@@ -29,15 +29,17 @@ pass "active Podman connection is rootless"
 
 gluetun_id=$(podman compose ps -q gluetun 2>/dev/null)
 qbt_id=$(podman compose ps -q qbittorrent 2>/dev/null)
+trackers_sync_id=$(podman compose ps -q trackers-sync 2>/dev/null)
 [ -n "$gluetun_id" ] || fail "Gluetun is not running for this Compose project"
 [ -n "$qbt_id" ] || fail "qBittorrent is not running for this Compose project"
+[ -n "$trackers_sync_id" ] || fail "tracker synchronizer is not running for this Compose project"
 
-for container_id in "$gluetun_id" "$qbt_id"; do
+for container_id in "$gluetun_id" "$qbt_id" "$trackers_sync_id"; do
   running=$(podman inspect --format '{{.State.Running}}' "$container_id" 2>/dev/null) ||
     fail "could not inspect container $container_id"
   [ "$running" = "true" ] || fail "container $container_id is not running"
 done
-pass "Gluetun and qBittorrent are running"
+pass "Gluetun, qBittorrent, and tracker synchronizer are running"
 
 health=$(podman inspect --format '{{.State.Health.Status}}' "$gluetun_id" 2>/dev/null) ||
   fail "could not read Gluetun's health status"
@@ -66,6 +68,8 @@ interface=$(printf '%s' "$preferences" | python3 -c 'import json,sys; print(json
 listen_port=$(printf '%s' "$preferences" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("listen_port", ""))')
 random_port=$(printf '%s' "$preferences" | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("random_port", "")).lower())')
 upnp=$(printf '%s' "$preferences" | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("upnp", "")).lower())')
+add_trackers_enabled=$(printf '%s' "$preferences" | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("add_trackers_enabled", "")).lower())')
+tracker_count=$(printf '%s' "$preferences" | python3 -c 'import json,sys; value=json.load(sys.stdin).get("add_trackers", ""); print(len(value.splitlines()) if isinstance(value, str) else -1)')
 
 [ "$interface" = "tun0" ] || fail "qBittorrent interface is '$interface', expected 'tun0'"
 case "$listen_port" in
@@ -73,6 +77,12 @@ case "$listen_port" in
 esac
 [ "$random_port" = "false" ] || fail "qBittorrent random-port selection is enabled"
 [ "$upnp" = "false" ] || fail "qBittorrent UPnP/NAT-PMP is enabled"
+[ "$add_trackers_enabled" = "true" ] || fail "automatic tracker addition is disabled"
+case "$tracker_count" in
+  ''|*[!0-9]*|0) fail "qBittorrent's automatic tracker list is empty" ;;
+esac
+[ "$tracker_count" -le 200 ] || fail "qBittorrent's automatic tracker list is unexpectedly large"
+pass "qBittorrent has $tracker_count synchronized automatic trackers"
 
 forwarded_port=$(podman exec "$gluetun_id" cat /tmp/gluetun/forwarded_port 2>/dev/null | tr -d '[:space:]') ||
   fail "could not read Gluetun's forwarded-port status"

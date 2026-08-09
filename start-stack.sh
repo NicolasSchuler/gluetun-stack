@@ -66,6 +66,11 @@ esac
 [ -d "$downloads_path" ] || fail "download directory does not exist: $downloads_path"
 [ -w "$downloads_path" ] || fail "download directory is not writable: $downloads_path"
 
+tracker_sync_script=qbittorrent/sync-trackers.sh
+[ -r "$tracker_sync_script" ] || fail "$tracker_sync_script is missing or unreadable"
+sh -n "$tracker_sync_script" || fail "$tracker_sync_script has invalid shell syntax"
+pass "tracker synchronization script passed static validation"
+
 qbt_seed=qbittorrent/defaults/qBittorrent.conf
 qbt_config=qbittorrent/config/qBittorrent/config/qBittorrent.conf
 if [ ! -f "$qbt_config" ]; then
@@ -96,4 +101,4 @@ fi
 podman compose up -d
 podman compose ps
 
-printf '\nWait for both services, then run ./check-connection.sh.\n'
+printf '\nWait for all services, then run ./check-connection.sh.\n'

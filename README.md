@@ -12,9 +12,13 @@ the Mac.
 
 - Podman must use the rootless `podman-machine-default` connection.
 - Gluetun receives only the required `NET_ADMIN` capability and `/dev/net/tun`.
-- Both services use `no-new-privileges`.
+- All services use `no-new-privileges`.
 - qBittorrent has a read-only root filesystem, a temporary `/tmp`, restrictive
   `077` process umask, and a 30-minute graceful-stop window.
+- The tracker synchronizer runs as an unprivileged user with no capabilities and
+  a read-only root filesystem. It shares Gluetun's complete network namespace,
+  including VPN egress and access to every namespace-local listener, but has no
+  independent network path.
 - Container logs are bounded with Podman's `k8s-file` `max-size` option.
 - Images are pinned to release tags and multi-architecture digests.
 - The WireGuard key is mounted as a Compose secret rather than placed in
@@ -24,7 +28,8 @@ the Mac.
 It is retained because the SELinux-enabled Podman VM previously denied the TUN
 device and macOS bind mounts. Rootless execution is therefore mandatory. Retest
 this workaround one service at a time after Podman upgrades; do not remove it
-from both services without a successful connection, write, and kill-switch test.
+from all services without successful connection, write, synchronization, and
+kill-switch tests.
 
 ## One-time setup
 
@@ -82,7 +87,8 @@ The script verifies rootless execution, local file permissions, the download
 path, and qBittorrent's required privacy settings. On a fresh installation it
 copies the tracked sanitized seed from
 `qbittorrent/defaults/qBittorrent.conf` into the ignored runtime directory. It
-never overwrites an existing qBittorrent configuration.
+never overwrites an existing qBittorrent configuration. It also validates the
+tracker synchronization script before Compose starts any container.
 
 Inspect startup with:
 
@@ -90,6 +96,7 @@ Inspect startup with:
 podman compose ps
 podman compose logs --tail 100 gluetun
 podman compose logs --tail 100 qbittorrent
+podman compose logs --tail 100 trackers-sync
 ```
 
 ## Open qBittorrent
@@ -117,9 +124,48 @@ provides:
 - DHT and PeX enabled for public-torrent availability;
 - peer encryption in `Prefer encryption` mode.
 
-Only Gluetun and qBittorrent should share this namespace. An additional
-container could reach qBittorrent's namespace-local Web API without
-authentication.
+Only Gluetun, qBittorrent, and the tracked `trackers-sync` service should share
+this namespace. The synchronizer can reach qBittorrent's namespace-local Web API
+without authentication because the existing port-forward integration requires
+localhost authentication bypass. Do not add another container to the namespace;
+it would receive the same API access.
+
+## Automatic tracker synchronization
+
+The `trackers-sync` service downloads
+[`trackers_best.txt`](https://github.com/ngosang/trackerslist/blob/master/trackers_best.txt)
+through Gluetun when the stack starts and every 24 hours thereafter. The upstream
+project updates this curated 20-tracker list daily.
+
+The floating `master` URL is intentional so the list can change automatically.
+HTTPS transport and syntactic validation do not establish that its contents are
+trustworthy: the upstream project controls which tracker endpoints receive public
+torrent infohashes and the VPN exit address. Keep synchronization enabled only
+while that trust boundary is acceptable.
+
+Before changing qBittorrent, the synchronizer rejects oversized input, invalid
+URLs, and unexpectedly large lists, then removes blank lines and duplicates. A
+valid list is written through qBittorrent's Web API as its automatic tracker list
+for newly added torrents. A failed download leaves the current qBittorrent
+setting unchanged. An API update or readback failure retries after five minutes;
+success is logged only after qBittorrent returns the exact normalized list.
+
+This qBittorrent preference affects only torrents added after synchronization;
+it does not modify existing torrents. qBittorrent does not document an exclusion
+for private torrents, so automatically appending public trackers may violate a
+private tracker's rules. This stack assumes the feature is used for public
+torrents; stop and remove `trackers-sync` and clear the automatic tracker setting
+before adding private-tracker torrents.
+
+Inspect synchronization logs with:
+
+```sh
+podman compose logs --tail 100 trackers-sync
+```
+
+The service reuses the pinned Gluetun image, runs as UID/GID `65534`, drops all
+capabilities, and has no writable persistent volume. Its only writable path is a
+size-limited ephemeral `/tmp` used while validating each downloaded list.
 
 ## Proton port forwarding
 
@@ -147,7 +193,7 @@ authenticated control API before upgrading to v4; do not expose control port
 
 ## Verify the live connection
 
-After both services are running:
+After all three services are running:
 
 ```sh
 ./check-connection.sh
@@ -156,8 +202,10 @@ After both services are running:
 The verifier checks:
 
 - effective Podman execution is rootless;
-- both Compose services are running and Gluetun is healthy;
+- Gluetun, qBittorrent, and the tracker synchronizer are running, and Gluetun is
+  healthy;
 - the Web UI is published only on `127.0.0.1:8080`;
+- automatic tracker addition is enabled with a non-empty, bounded list;
 - DNS and HTTPS work through Gluetun and its public IP differs from the Mac;
 - qBittorrent is bound to `tun0`;
 - qBittorrent's port equals Proton's forwarded port;
@@ -214,7 +262,8 @@ are therefore not stored in this stack.
 Use deliberate upgrades instead:
 
 1. Read the Gluetun and qBittorrent release notes.
-2. Update both the release tag and multi-architecture digest in `compose.yaml`.
+2. Update each release tag and multi-architecture digest in `compose.yaml`; the
+   anchored Gluetun image reference is shared by `gluetun` and `trackers-sync`.
 3. Run `podman compose config --quiet`.
 4. Run `podman compose pull`.
 5. Run `podman compose up -d`.
@@ -232,9 +281,11 @@ podman compose restart
 podman compose down
 ```
 
-Compose restarts qBittorrent after explicit Compose-controlled Gluetun restarts
-or recreations. Gluetun's internal VPN auto-healing remains the primary recovery
-mechanism; do not deploy an auto-healer that restarts only the Gluetun container.
+Compose restarts qBittorrent and the tracker synchronizer after explicit
+Compose-controlled Gluetun restarts or recreations. It also restarts the
+synchronizer after explicit qBittorrent restarts. Gluetun's internal VPN
+auto-healing remains the primary recovery mechanism; do not deploy an auto-healer
+that restarts only the Gluetun container.
 
 `restart: unless-stopped` handles runtime process exits. Restoring containers
 after a Podman VM reboot additionally requires the rootless user
