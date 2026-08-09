@@ -1,0 +1,88 @@
+#!/bin/sh
+
+set -eu
+
+CDPATH=
+project_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+cd "$project_dir"
+
+ip_check_url="${IP_CHECK_URL:-https://api.ipify.org}"
+show_ips="${SHOW_IPS:-0}"
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+pass() {
+  printf 'PASS: %s\n' "$*"
+}
+
+command -v podman >/dev/null 2>&1 || fail "podman is not installed or is not on PATH"
+command -v curl >/dev/null 2>&1 || fail "curl is not installed or is not on PATH"
+command -v python3 >/dev/null 2>&1 || fail "python3 is not installed or is not on PATH"
+
+rootless=$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null) ||
+  fail "could not inspect the active Podman connection"
+[ "$rootless" = "true" ] || fail "the active Podman connection is rootful"
+pass "active Podman connection is rootless"
+
+gluetun_id=$(podman compose ps -q gluetun 2>/dev/null)
+qbt_id=$(podman compose ps -q qbittorrent 2>/dev/null)
+[ -n "$gluetun_id" ] || fail "Gluetun is not running for this Compose project"
+[ -n "$qbt_id" ] || fail "qBittorrent is not running for this Compose project"
+
+for container_id in "$gluetun_id" "$qbt_id"; do
+  running=$(podman inspect --format '{{.State.Running}}' "$container_id" 2>/dev/null) ||
+    fail "could not inspect container $container_id"
+  [ "$running" = "true" ] || fail "container $container_id is not running"
+done
+pass "Gluetun and qBittorrent are running"
+
+health=$(podman inspect --format '{{.State.Health.Status}}' "$gluetun_id" 2>/dev/null) ||
+  fail "could not read Gluetun's health status"
+[ "$health" = "healthy" ] || fail "Gluetun health is '$health', expected 'healthy'"
+pass "Gluetun reports healthy"
+
+published_ports=$(podman port "$gluetun_id" 8080/tcp 2>/dev/null) ||
+  fail "could not inspect the qBittorrent Web UI publication"
+printf '%s\n' "$published_ports" | grep -Eq '^127\.0\.0\.1:8080$' ||
+  fail "qBittorrent Web UI is not published exclusively on 127.0.0.1:8080"
+pass "qBittorrent Web UI is host-loopback only"
+
+host_ip=$(curl -fsS --connect-timeout 10 --max-time 20 "$ip_check_url" | tr -d '[:space:]')
+[ -n "$host_ip" ] || fail "could not determine the Mac's public IP"
+
+vpn_ip=$(podman exec "$gluetun_id" wget -qO- -T 20 "$ip_check_url" | tr -d '[:space:]')
+[ -n "$vpn_ip" ] || fail "could not determine the public IP through Gluetun"
+[ "$host_ip" != "$vpn_ip" ] || fail "host and VPN public IPs are identical"
+pass "DNS and HTTPS work through Gluetun and the VPN exit differs from the host"
+
+preferences=$(podman exec "$gluetun_id" \
+  wget -qO- -T 10 http://127.0.0.1:8080/api/v2/app/preferences) ||
+  fail "could not query qBittorrent's namespace-local Web API"
+
+interface=$(printf '%s' "$preferences" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("current_network_interface", ""))')
+listen_port=$(printf '%s' "$preferences" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("listen_port", ""))')
+random_port=$(printf '%s' "$preferences" | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("random_port", "")).lower())')
+upnp=$(printf '%s' "$preferences" | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("upnp", "")).lower())')
+
+[ "$interface" = "tun0" ] || fail "qBittorrent interface is '$interface', expected 'tun0'"
+case "$listen_port" in
+  ''|*[!0-9]*|0) fail "qBittorrent listen port is not a positive integer" ;;
+esac
+[ "$random_port" = "false" ] || fail "qBittorrent random-port selection is enabled"
+[ "$upnp" = "false" ] || fail "qBittorrent UPnP/NAT-PMP is enabled"
+
+forwarded_port=$(podman exec "$gluetun_id" cat /tmp/gluetun/forwarded_port 2>/dev/null | tr -d '[:space:]') ||
+  fail "could not read Gluetun's forwarded-port status"
+case "$forwarded_port" in
+  ''|*[!0-9]*|0) fail "Gluetun forwarded port is not a positive integer" ;;
+esac
+[ "$listen_port" = "$forwarded_port" ] ||
+  fail "qBittorrent listens on $listen_port but Gluetun forwards $forwarded_port"
+pass "qBittorrent is bound to tun0 and synchronized to Proton's forwarded port"
+
+if [ "$show_ips" = "1" ]; then
+  printf 'Host public IP: %s\nVPN public IP:  %s\n' "$host_ip" "$vpn_ip"
+fi

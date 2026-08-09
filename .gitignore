@@ -1,0 +1,11 @@
+.DS_Store
+.env
+
+state/*
+!state/.gitkeep
+
+qbittorrent/config/*
+!qbittorrent/config/.gitkeep
+
+secrets/*
+!secrets/README.md
