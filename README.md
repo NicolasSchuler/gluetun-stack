@@ -13,8 +13,14 @@ the Mac.
 - Podman must use the rootless `podman-machine-default` connection.
 - Gluetun receives only the required `NET_ADMIN` capability and `/dev/net/tun`.
 - All services use `no-new-privileges`.
+- qBittorrent and the tracker synchronizer drop every capability. qBittorrent
+  still runs as UID 0 inside its namespace because the macOS bind mounts arrive
+  root-owned; under rootless Podman that maps to the invoking macOS account.
 - qBittorrent has a read-only root filesystem, a temporary `/tmp`, restrictive
   `077` process umask, and a 30-minute graceful-stop window.
+- Gluetun's control server is bound to `127.0.0.1:8000` inside the namespace.
+  Its public routes report the exit address without credentials, so it is kept
+  away from the Podman bridge; only namespace members can reach it.
 - The tracker synchronizer runs as an unprivileged user with no capabilities and
   a read-only root filesystem. It shares Gluetun's complete network namespace,
   including VPN egress and access to every namespace-local listener, but has no
@@ -42,6 +48,10 @@ podman info --format '{{.Host.Security.Rootless}}'
 
 The second command must print `true`. Both `start-stack.sh` and
 `check-connection.sh` fail closed if the effective connection is rootful.
+
+Project Compose operations go through `./stack-compose.sh`. It fixes the project
+name, absolute Compose file, and explicit `.env` file, so inherited or dotenv
+`COMPOSE_*` controls cannot redirect a lifecycle command to another project.
 
 ### 2. Configure local paths
 
@@ -135,14 +145,16 @@ SERVER_COUNTRIES=Switzerland,Chile
 ```
 
 The three Gluetun switches are derived from the selected mode, and they are what
-Compose substitutes into `compose.yaml`; recording them is what makes a later
-bare `podman compose up -d` reproduce the same mode instead of falling back to
-the defaults there. `VPN_MODE` is written alongside them as the readable label
-for that triple — `start-stack.sh` reads the mode back from the switches, not
-from `VPN_MODE`, so changing that line alone has no effect. To change modes, run
-the script with `VPN_MODE=...` in the environment, or use `--interactive`, and
-let it rewrite the whole block. A run that selects nothing new leaves `.env`
-alone, so values you set there by hand are honoured rather than overwritten.
+Compose substitutes into `compose.yaml`; recording them makes later rendering
+through `start-stack.sh` or `stack-compose.sh` reproduce the same mode instead
+of falling back to the defaults there. `VPN_MODE` is written alongside them as
+the readable label for that triple — `start-stack.sh` reads the mode back from
+the switches, not from `VPN_MODE`, so changing that line alone has no effect. To
+change modes, run the script with `VPN_MODE=...` in the environment, or use
+`--interactive`, and let it rewrite the whole block. A run that selects nothing
+new leaves `.env` alone, so values you set there by hand are honoured rather
+than overwritten. Country names are accepted only from a narrow label grammar
+before the comma-separated value can be written back to `.env`.
 
 When port forwarding is disabled, the script binds qBittorrent to `tun0` with
 listen port `6881`. Override that local, unforwarded listen port with
@@ -161,10 +173,14 @@ Before starting Compose, it downloads the monthly DB-IP City Lite database when
 the local copy is missing or more than 35 days old. The database is stored under
 the ignored `geoip/` directory and is queried locally; the exit IP is not sent to
 a geolocation API. The download is currently about 59 MiB and expands to roughly
-124 MiB on disk. The included reader uses only Python's standard library, so
-there is no runtime package installation. `GEOIP_DB_PATH` moves the database
-(default `geoip/dbip-city-lite.mmdb`, resolved relative to the project) and
-`GEOIP_DB_MAX_AGE_DAYS` changes the 35-day refresh threshold.
+124 MiB on disk. Downloads and redirects are HTTPS-only, the compressed transfer
+is capped at 96 MiB, and streaming decompression stops at 192 MiB. The included
+reader uses only Python's standard library, so there is no runtime package
+installation. `GEOIP_DB_PATH` moves the database (default
+`geoip/dbip-city-lite.mmdb`, resolved relative to the project),
+`GEOIP_DB_MAX_AGE_DAYS` changes the 35-day refresh threshold, and
+`GEOIP_ARCHIVE_MAX_BYTES` / `GEOIP_DATABASE_MAX_BYTES` override the two size
+limits.
 
 After Compose starts, the script waits for Gluetun to report healthy, applies the
 non-forwarded qBittorrent binding when the mode calls for it, and then runs
@@ -176,16 +192,21 @@ check's two public-IP requests while the tunnel is still coming up. A successful
 start ends by printing the VPN exit IP and its approximate city/region/country.
 If DB-IP cannot be reached and no usable local database exists, startup continues
 and reports that the approximate location is unavailable; GeoIP is informational,
-not part of the connection-safety gate.
+not part of the connection-safety gate. Once container creation begins, startup
+is transactional: any partial start, failed check, or inconclusive check tears
+the project back down instead of leaving an unverified stack running.
 
 Inspect startup with:
 
 ```sh
-podman compose ps
-podman compose logs --tail 100 gluetun
-podman compose logs --tail 100 qbittorrent
-podman compose logs --tail 100 trackers-sync
+./stack-compose.sh ps
+./stack-compose.sh logs --tail 100 gluetun
+./stack-compose.sh logs --tail 100 qbittorrent
+./stack-compose.sh logs --tail 100 trackers-sync
 ```
+
+Shut it down again with `./stop-stack.sh`, described under
+[Stop the stack](#stop-the-stack).
 
 ## Open qBittorrent
 
@@ -193,7 +214,7 @@ Open <http://127.0.0.1:8080>. The username is `admin`. On first startup,
 qBittorrent writes a temporary password to its container log:
 
 ```sh
-podman compose logs qbittorrent
+./stack-compose.sh logs qbittorrent
 ```
 
 Sign in and immediately replace the temporary password under **Tools → Options
@@ -210,13 +231,16 @@ provides:
 - disabled Local Peer Discovery and qBittorrent-managed UPnP/NAT-PMP;
 - enabled CSRF, clickjacking, and host-header protections;
 - DHT and PeX enabled for public-torrent availability;
-- peer encryption in `Prefer encryption` mode.
+- required peer encryption, so unencrypted peer connections are neither offered
+  nor accepted.
 
 Only Gluetun, qBittorrent, and the tracked `trackers-sync` service should share
 this namespace. The synchronizer can reach qBittorrent's namespace-local Web API
 without authentication because the existing port-forward integration requires
 localhost authentication bypass. Do not add another container to the namespace;
-it would receive the same API access.
+it would receive the same API access, plus Gluetun's control server on
+`127.0.0.1:8000`, whose public routes report the exit address and can stop the
+VPN without credentials.
 
 ## Automatic tracker synchronization
 
@@ -248,7 +272,7 @@ before adding private-tracker torrents.
 Inspect synchronization logs with:
 
 ```sh
-podman compose logs --tail 100 trackers-sync
+./stack-compose.sh logs --tail 100 trackers-sync
 ```
 
 The service reuses the pinned Gluetun image, runs as UID/GID `65534`, drops all
@@ -288,12 +312,15 @@ restart.
 The current Gluetun v3 status file can be inspected with:
 
 ```sh
-podman compose exec gluetun cat /tmp/gluetun/forwarded_port
+./stack-compose.sh exec gluetun cat /tmp/gluetun/forwarded_port
 ```
 
 That file is planned for deprecation in Gluetun v4. Migrate monitoring to the
-authenticated control API before upgrading to v4; do not expose control port
-`8000` without route-specific authentication and TLS where appropriate.
+authenticated control API before upgrading to v4. Control port `8000` is bound
+to the namespace loopback; do not move it off `127.0.0.1` without route-specific
+authentication and TLS where appropriate. On v3.41.3 its settings routes require
+authentication, but `GET /v1/publicip/ip`, `GET /v1/vpn/status` and
+`PUT /v1/vpn/status` do not.
 
 ## Verify the live connection
 
@@ -309,11 +336,55 @@ The verifier checks:
 - Gluetun, qBittorrent, and the tracker synchronizer are running, and Gluetun is
   healthy;
 - the Web UI is published only on `127.0.0.1:8080`;
+- the Web UI answers an unauthenticated request from the Mac with `403`;
 - automatic tracker addition is enabled with a non-empty, bounded list;
 - DNS and HTTPS work through Gluetun and its public IP differs from the Mac;
 - qBittorrent is bound to `tun0` with a positive listen port;
 - in port-forwarding mode, that port equals Proton's forwarded port;
-- random-port and qBittorrent UPnP/NAT-PMP settings remain disabled.
+- random-port and qBittorrent UPnP/NAT-PMP settings remain disabled;
+- peer encryption is required rather than merely preferred.
+
+The Web UI probe guards the one assumption the stack cannot enforce itself.
+qBittorrent grants unauthenticated admin access to any client whose source
+address is loopback, which is what Gluetun's port-forward hook and the tracker
+synchronizer rely on. Podman gives host connections a bridge address instead, so
+the Mac still needs the password — but if a Podman change ever preserved the
+host loopback address, every local process would silently gain admin API access,
+including the preferences that run an external program on torrent completion.
+
+### Leak shutdown
+
+A VPN exit address equal to the Mac's public address means traffic is leaving
+through the host connection rather than the tunnel. The verifier treats that as
+final: it stops qBittorrent, the tracker synchronizer, and Gluetun with
+`--time 0`, bypassing the 30-minute graceful-stop window, then runs
+`./stack-compose.sh down`. Stopping the containers explicitly also keeps the
+`unless-stopped` restart policy from bringing the leak back.
+
+| Exit status | Meaning |
+| ----------- | ------- |
+| `0` | every check passed |
+| `1` | a check failed: the stack is running, but not as configured |
+| `2` | a check could not be run, so no verdict was reached |
+| `3` | leak detected, every service stopped |
+| `4` | leak detected, at least one container could not be stopped |
+
+Only a positive match triggers a shutdown. Statuses `1` and `2` both leave the
+stack alone, and the difference between them matters: `1` is a verdict about the
+stack, `2` is the absence of one. A Mac with no network, an IP service that is
+down, and a Web UI that never answers all produce `2` — none of them says
+anything about where the container's traffic is going, and every check that did
+run had to pass to get that far.
+
+`start-stack.sh` retries both until its deadline and then reports which of the
+two it ended on; it aborts immediately on `3` or `4`. Any non-passing startup
+result exits non-zero and removes the project, because the script promises a
+verified running stack. Direct invocations of `check-connection.sh` retain the
+table's behavior: statuses `1` and `2` do not alter an already-running stack.
+
+Note the corollary: if the Mac itself is on the same VPN as the stack, both
+addresses can legitimately match and the stack will be stopped. That is the
+intended fail-closed direction.
 
 The VPN exit IP and its approximate DB-IP Lite location are always printed. To
 additionally print the Mac's public IP:
@@ -339,6 +410,63 @@ provided by [DB-IP.com](https://db-ip.com).
 
 If the Mac itself already uses the same VPN exit, disconnect that VPN before
 running the comparison. This script does not replace a dedicated DNS leak test.
+
+## Stop the stack
+
+```sh
+./stop-stack.sh
+```
+
+The services are stopped in reverse dependency order — the tracker
+synchronizer, then qBittorrent, then Gluetun. qBittorrent and the synchronizer
+live in Gluetun's network namespace, so both have to be gone before the tunnel
+is: stopping qBittorrent first is what lets its `stopped` tracker announcements
+still leave through the VPN instead of failing on an interface that no longer
+exists.
+
+Each service is given the graceful window `compose.yaml` declares for it, read
+back from the container so that window stays defined in one place. qBittorrent's
+is 30 minutes. A service that ignores `SIGTERM` for its whole window is killed
+and reported rather than passed over: a killed qBittorrent may not have written
+its session state.
+
+The script then runs Compose `down --remove-orphans` through the fixed project
+wrapper and verifies the result:
+
+- no container from this Compose project remains, running or stopped;
+- the project network is gone;
+- nothing answers on `127.0.0.1:8080`, the only port the stack publishes.
+
+Like the other scripts it refuses to run against a rootful Podman connection,
+where it would inspect a different engine, find nothing, and report a rootless
+stack that is still running as stopped.
+
+To cut the graceful window short:
+
+```sh
+./stop-stack.sh --timeout 30
+./stop-stack.sh --timeout 0
+```
+
+The value replaces every service's `stop_grace_period` for that run. `0` sends
+`SIGTERM` and kills immediately, which reports every service as unclean and can
+cost qBittorrent unsaved session state; prefer it only when the stack has to be
+gone now. `check-connection.sh` uses that same immediate teardown by itself when
+it reaches a leak verdict.
+
+| Exit status | Meaning |
+| ----------- | ------- |
+| `0` | every service stopped and was removed, and each exited cleanly |
+| `1` | the teardown is incomplete: something still exists or still listens |
+| `2` | everything is stopped and removed, but a service did not exit cleanly |
+
+Status `2` still means the stack is down. It separates *how* a service stopped
+from *whether* it stopped, so an unclean qBittorrent exit is visible instead of
+being averaged into an overall success.
+
+Running the script against an already stopped stack is safe and useful: it
+reports that there is nothing to stop, removes anything left over, and still
+verifies that the containers, the network, and the published port are gone.
 
 ## DNS privacy
 
@@ -388,10 +516,10 @@ Use deliberate upgrades instead:
 1. Read the Gluetun and qBittorrent release notes.
 2. Update each release tag and multi-architecture digest in `compose.yaml`; the
    anchored Gluetun image reference is shared by `gluetun` and `trackers-sync`.
-3. Run `podman compose config --quiet`.
-4. Run `podman compose pull`.
-5. Run `podman compose up -d`.
-6. Run `./check-connection.sh`.
+3. Run `./stack-compose.sh config --quiet`.
+4. Run `./stack-compose.sh pull`.
+5. Run `./start-stack.sh`; it recreates changed services, verifies them, and
+   rolls the project back if verification does not pass.
 
 Step 5 reads the mode and countries recorded in `.env`, so a selection made
 earlier survives the upgrade.
@@ -404,8 +532,9 @@ available.
 ## Restart and reboot behavior
 
 ```sh
-podman compose restart
-podman compose down
+./stack-compose.sh restart
+./check-connection.sh
+./stop-stack.sh
 ```
 
 Compose restarts qBittorrent and the tracker synchronizer after explicit
@@ -449,7 +578,7 @@ into a temporary directory rather than assuming a backup is usable.
   broaden `SERVER_COUNTRIES`.
 - **`dependency failed to start: container ... is unhealthy`:** Gluetun did not
   connect within its health grace period, so Compose gave up on the services
-  that wait for it. Inspect `podman compose logs gluetun`; if the first Proton
+  that wait for it. Inspect `./stack-compose.sh logs gluetun`; if the first Proton
   handshake is legitimately slow on this network, raise `start_period` in the
   Gluetun `healthcheck` block.
 - **Country menu reports a missing catalog:** run `./start-stack.sh` once without
