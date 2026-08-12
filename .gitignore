@@ -1,11 +1,17 @@
 .DS_Store
 .env
+.env.tmp
 
 state/*
 !state/.gitkeep
+
+geoip/*
+!geoip/.gitkeep
 
 qbittorrent/config/*
 !qbittorrent/config/.gitkeep
 
 secrets/*
 !secrets/README.md
+
+__pycache__/
