@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import struct
+import sys
+from pathlib import Path
+from typing import Any
+
+
+METADATA_MARKER = b"\xab\xcd\xefMaxMind.com"
+POINTER_OFFSETS = (0, 0, 2048, 526336, 0)
+
+
+class InvalidDatabaseError(ValueError):
+    pass
+
+
+class Decoder:
+    def __init__(self, data: bytes, pointer_base: int) -> None:
+        self.data = data
+        self.pointer_base = pointer_base
+
+    def decode(self, offset: int, depth: int = 0) -> tuple[Any, int]:
+        if depth > 128 or offset >= len(self.data):
+            raise InvalidDatabaseError("invalid or cyclic MMDB data pointer")
+
+        control = self.data[offset]
+        offset += 1
+        data_type = control >> 5
+        if data_type == 0:
+            if offset >= len(self.data):
+                raise InvalidDatabaseError("truncated MMDB extended type")
+            data_type = self.data[offset] + 7
+            offset += 1
+
+        if data_type == 1:
+            return self._decode_pointer(control, offset, depth)
+
+        size, offset = self._decode_size(control & 0x1F, offset)
+        end = offset + size
+        if end > len(self.data):
+            raise InvalidDatabaseError("truncated MMDB value")
+
+        if data_type == 2:
+            return self.data[offset:end].decode("utf-8"), end
+        if data_type == 3:
+            if size != 8:
+                raise InvalidDatabaseError("invalid MMDB double size")
+            return struct.unpack(">d", self.data[offset:end])[0], end
+        if data_type == 4:
+            return self.data[offset:end], end
+        if data_type in (5, 6, 9, 10):
+            return int.from_bytes(self.data[offset:end], "big"), end
+        if data_type == 7:
+            result = {}
+            current = offset
+            for _ in range(size):
+                key, current = self.decode(current, depth + 1)
+                value, current = self.decode(current, depth + 1)
+                if not isinstance(key, str):
+                    raise InvalidDatabaseError("MMDB map key is not text")
+                result[key] = value
+            return result, current
+        if data_type == 8:
+            raw = int.from_bytes(self.data[offset:end], "big")
+            sign_bit = 1 << (size * 8 - 1) if size else 0
+            return raw - (1 << (size * 8)) if sign_bit and raw & sign_bit else raw, end
+        if data_type == 11:
+            result = []
+            current = offset
+            for _ in range(size):
+                value, current = self.decode(current, depth + 1)
+                result.append(value)
+            return result, current
+        if data_type == 14:
+            if size not in (0, 1):
+                raise InvalidDatabaseError("invalid MMDB boolean")
+            # A boolean's value is its size; it has no payload bytes to skip.
+            return bool(size), offset
+        if data_type == 15:
+            if size != 4:
+                raise InvalidDatabaseError("invalid MMDB float size")
+            return struct.unpack(">f", self.data[offset:end])[0], end
+        raise InvalidDatabaseError(f"unsupported MMDB data type {data_type}")
+
+    def _decode_pointer(self, control: int, offset: int, depth: int) -> tuple[Any, int]:
+        pointer_size = ((control >> 3) & 0x3) + 1
+        pointer_end = offset + pointer_size
+        if pointer_end > len(self.data):
+            raise InvalidDatabaseError("truncated MMDB pointer")
+        if pointer_size == 4:
+            pointer = int.from_bytes(self.data[offset:pointer_end], "big")
+        else:
+            pointer = ((control & 0x7) << (pointer_size * 8)) | int.from_bytes(
+                self.data[offset:pointer_end], "big"
+            )
+        pointer += POINTER_OFFSETS[pointer_size]
+        value, _ = self.decode(self.pointer_base + pointer, depth + 1)
+        return value, pointer_end
+
+    def _decode_size(self, size: int, offset: int) -> tuple[int, int]:
+        if size < 29:
+            return size, offset
+        extra_bytes = size - 28
+        end = offset + extra_bytes
+        if end > len(self.data):
+            raise InvalidDatabaseError("truncated MMDB size")
+        extra = int.from_bytes(self.data[offset:end], "big")
+        base = (0, 29, 285, 65821)[extra_bytes]
+        return base + extra, end
+
+
+class MmdbReader:
+    def __init__(self, path: Path) -> None:
+        self.data = path.read_bytes()
+        marker_offset = self.data.rfind(METADATA_MARKER)
+        if marker_offset < 0:
+            raise InvalidDatabaseError("MMDB metadata marker is missing")
+        metadata_offset = marker_offset + len(METADATA_MARKER)
+        metadata, _ = Decoder(self.data, metadata_offset).decode(metadata_offset)
+        if not isinstance(metadata, dict):
+            raise InvalidDatabaseError("MMDB metadata is not a map")
+        self.metadata = metadata
+        self.node_count = self._metadata_integer("node_count")
+        self.record_size = self._metadata_integer("record_size")
+        self.ip_version = self._metadata_integer("ip_version")
+        if self.record_size not in (24, 28, 32) or self.ip_version not in (4, 6):
+            raise InvalidDatabaseError("unsupported MMDB search-tree metadata")
+        self.node_byte_size = self.record_size // 4
+        self.search_tree_size = self.node_count * self.node_byte_size
+        self.data_section_start = self.search_tree_size + 16
+        if self.data_section_start > marker_offset:
+            raise InvalidDatabaseError("MMDB search tree overlaps metadata")
+        self.decoder = Decoder(self.data, self.data_section_start)
+
+    def _metadata_integer(self, key: str) -> int:
+        value = self.metadata.get(key)
+        if not isinstance(value, int):
+            raise InvalidDatabaseError(f"MMDB metadata {key!r} is missing")
+        return value
+
+    def lookup(self, address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> Any:
+        if address.version == 6 and self.ip_version == 4:
+            raise ValueError("IPv6 address cannot be queried in an IPv4 database")
+
+        node = 0
+        if address.version == 4 and self.ip_version == 6:
+            for _ in range(96):
+                if node >= self.node_count:
+                    break
+                node = self._read_node(node, 0)
+
+        for byte in address.packed:
+            for bit_index in range(7, -1, -1):
+                if node >= self.node_count:
+                    break
+                node = self._read_node(node, (byte >> bit_index) & 1)
+            if node >= self.node_count:
+                break
+
+        if node == self.node_count:
+            return None
+        if node < self.node_count:
+            raise InvalidDatabaseError("MMDB search ended inside the tree")
+        record_offset = node - self.node_count + self.search_tree_size
+        record, _ = self.decoder.decode(record_offset)
+        return record
+
+    def _read_node(self, node: int, branch: int) -> int:
+        offset = node * self.node_byte_size
+        raw = self.data[offset : offset + self.node_byte_size]
+        if len(raw) != self.node_byte_size:
+            raise InvalidDatabaseError("truncated MMDB search tree")
+        if self.record_size == 24:
+            start = branch * 3
+            return int.from_bytes(raw[start : start + 3], "big")
+        if self.record_size == 28:
+            # The shared middle byte holds the most significant nibble of each
+            # record: its high nibble extends the left one, its low nibble the
+            # right one.
+            if branch == 0:
+                return ((raw[3] >> 4) << 24) | int.from_bytes(raw[:3], "big")
+            return ((raw[3] & 0x0F) << 24) | int.from_bytes(raw[4:], "big")
+        start = branch * 4
+        return int.from_bytes(raw[start : start + 4], "big")
+
+
+def english_name(value: Any) -> str:
+    if not isinstance(value, dict):
+        return ""
+    names = value.get("names")
+    if not isinstance(names, dict):
+        return ""
+    name = names.get("en")
+    return name if isinstance(name, str) else ""
+
+
+def subdivision_name(record: dict[str, Any]) -> str:
+    subdivisions = record.get("subdivisions")
+    if isinstance(subdivisions, list) and subdivisions:
+        return english_name(subdivisions[0])
+    if isinstance(subdivisions, dict):
+        return english_name(subdivisions)
+    return ""
+
+
+def format_location(record: dict[str, Any]) -> str:
+    candidates = [
+        english_name(record.get("city")),
+        subdivision_name(record),
+        english_name(record.get("country")),
+    ]
+    names = []
+    for candidate in candidates:
+        if candidate and candidate not in names:
+            names.append(candidate)
+
+    location = record.get("location")
+    coordinates = ""
+    if isinstance(location, dict):
+        latitude = location.get("latitude")
+        longitude = location.get("longitude")
+        if isinstance(latitude, (int, float)) and isinstance(longitude, (int, float)):
+            coordinates = f"{latitude:.2f}, {longitude:.2f}"
+
+    if names and coordinates:
+        return f"{', '.join(names)} [{coordinates}]"
+    if names:
+        return ", ".join(names)
+    if coordinates:
+        return f"coordinates [{coordinates}]"
+    raise ValueError("the database record contains no displayable location")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Look up an IP in a local MMDB GeoIP database")
+    parser.add_argument("database", type=Path)
+    parser.add_argument("ip", nargs="?")
+    parser.add_argument("--validate", action="store_true")
+    args = parser.parse_args()
+    if not args.validate and args.ip is None:
+        parser.error("ip is required unless --validate is used")
+    return args
+
+
+def main() -> int:
+    args = parse_args()
+    try:
+        reader = MmdbReader(args.database)
+        database_type = reader.metadata.get("database_type")
+        if args.validate:
+            if not isinstance(database_type, str) or "City" not in database_type:
+                raise ValueError(f"expected a city database, found {database_type!r}")
+            return 0
+
+        address = ipaddress.ip_address(args.ip)
+        record = reader.lookup(address)
+        if not isinstance(record, dict):
+            raise ValueError(f"no GeoIP record found for {args.ip}")
+        print(format_location(record))
+    except (OSError, ValueError) as exc:
+        print(f"geoip-lookup: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

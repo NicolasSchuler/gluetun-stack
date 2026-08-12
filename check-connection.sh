@@ -8,6 +8,7 @@ cd "$project_dir"
 
 ip_check_url="${IP_CHECK_URL:-https://api.ipify.org}"
 show_ips="${SHOW_IPS:-0}"
+geoip_db_path="${GEOIP_DB_PATH:-geoip/dbip-city-lite.mmdb}"
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
@@ -122,6 +123,14 @@ else
   pass "qBittorrent is bound to tun0 with port forwarding disabled"
 fi
 
+printf '\nVPN exit IP:       %s\n' "$vpn_ip"
+if [ ! -r "$geoip_db_path" ]; then
+  printf 'Approx. location:  unavailable (no database; run ./update-geoip.sh)\n'
+elif vpn_location=$(python3 ./geoip-lookup.py "$geoip_db_path" "$vpn_ip" 2>&1); then
+  printf 'Approx. location:  %s (DB-IP Lite)\n' "$vpn_location"
+else
+  printf 'Approx. location:  unavailable (%s)\n' "$vpn_location"
+fi
 if [ "$show_ips" = "1" ]; then
-  printf 'Host public IP: %s\nVPN public IP:  %s\n' "$host_ip" "$vpn_ip"
+  printf 'Host public IP:    %s\n' "$host_ip"
 fi

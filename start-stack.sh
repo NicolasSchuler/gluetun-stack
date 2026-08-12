@@ -304,6 +304,12 @@ if [ "${CHECK_ONLY:-0}" = "1" ]; then
   exit 0
 fi
 
+geoip_update_script=./update-geoip.sh
+[ -x "$geoip_update_script" ] || fail "$geoip_update_script is missing or not executable"
+if ! "$geoip_update_script"; then
+  printf 'WARN: GeoIP database is unavailable; the stack will start without an approximate location\n' >&2
+fi
+
 podman compose up -d
 podman compose ps
 
