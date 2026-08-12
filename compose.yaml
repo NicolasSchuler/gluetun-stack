@@ -21,6 +21,16 @@ services:
       - ./state:/gluetun
     secrets:
       - wireguard_private_key
+    healthcheck:
+      test: ["CMD", "/gluetun-entrypoint", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      # The image defines no HEALTHCHECK of its own, so this is what the
+      # dependents' service_healthy conditions wait on. Compose aborts the whole
+      # `up` once a dependency reports unhealthy, so the grace period has to
+      # cover a slow first Proton handshake rather than a typical one.
+      start_period: 60s
+      retries: 3
     environment:
       VPN_SERVICE_PROVIDER: protonvpn
       VPN_TYPE: wireguard
