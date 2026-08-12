@@ -7,19 +7,25 @@ from __future__ import annotations
 import argparse
 import curses
 import json
+import re
 import sys
 from pathlib import Path
-
 
 MODE_LABELS = {
     "port-forwarding": "Port forwarding",
     "secure-core": "Secure Core",
     "port-forwarding-off": "Port forwarding off",
 }
+COUNTRY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .()'&-]{0,79}\Z")
 
 
 class CatalogError(Exception):
     """The Gluetun server catalog is missing or unusable."""
+
+
+def is_safe_country_name(value: str) -> bool:
+    """Accepts country labels that are safe in the comma-separated dotenv value."""
+    return value == value.strip() and COUNTRY_NAME.fullmatch(value) is not None
 
 
 def is_compatible(server: dict[str, object], mode: str) -> bool:
@@ -63,8 +69,11 @@ def countries_from_catalog(catalog_path: Path, mode: str) -> list[str]:
         if not isinstance(server, dict) or not is_compatible(server, mode):
             continue
         country = server.get("country")
-        if isinstance(country, str) and country:
-            countries.add(country)
+        if not isinstance(country, str) or not country:
+            continue
+        if not is_safe_country_name(country):
+            raise CatalogError(f"{catalog_path} contains an invalid country name")
+        countries.add(country)
 
     if not countries:
         raise CatalogError(
