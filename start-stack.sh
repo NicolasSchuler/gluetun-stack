@@ -207,6 +207,57 @@ PY
   pass "recorded the selection in $env_file"
 }
 
+startup_deadline_reached() {
+  [ "$(date +%s)" -ge "$startup_deadline" ]
+}
+
+wait_for_gluetun_health() {
+  printf 'Waiting for Gluetun to report healthy...\n'
+  while :; do
+    health=$(podman inspect --format '{{.State.Health.Status}}' "$gluetun_id" 2>/dev/null) ||
+      health=""
+    [ -n "$health" ] || health=unknown
+    if [ "$health" = "healthy" ]; then
+      break
+    fi
+    if startup_deadline_reached; then
+      fail "Gluetun did not report healthy within ${startup_timeout_seconds}s (last status: $health)"
+    fi
+    sleep 2
+  done
+  pass "Gluetun reports healthy"
+}
+
+configure_unforwarded_qbittorrent() {
+  printf 'Waiting for qBittorrent to apply the non-forwarded VPN binding...\n'
+  while ! podman exec "$gluetun_id" wget -qO- -T 10 \
+    --post-data "json={\"listen_port\":${torrent_port},\"current_network_interface\":\"tun0\",\"random_port\":false,\"upnp\":false}" \
+    http://127.0.0.1:8080/api/v2/app/setPreferences >/dev/null 2>&1
+  do
+    if startup_deadline_reached; then
+      fail "qBittorrent did not accept its non-forwarded VPN binding within ${startup_timeout_seconds}s"
+    fi
+    sleep 2
+  done
+  pass "qBittorrent is configured on tun0 without port forwarding (listen port $torrent_port)"
+}
+
+run_connection_check() {
+  printf 'Running the live connection check...\n'
+  check_output=$(mktemp "${TMPDIR:-/tmp}/gluetun-connection-check.XXXXXX")
+  trap 'rm -f "$check_output"' EXIT
+  trap 'rm -f "$check_output"; exit 130' HUP INT TERM
+
+  while ! VPN_MODE="$vpn_mode" ./check-connection.sh >"$check_output" 2>&1; do
+    if startup_deadline_reached; then
+      cat "$check_output" >&2
+      fail "stack did not pass the live connection check within ${startup_timeout_seconds}s"
+    fi
+    sleep 5
+  done
+  cat "$check_output"
+}
+
 interactive=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -287,6 +338,18 @@ grep -Eq '^Session\\Interface=(lo|tun0)$' "$qbt_config" ||
   fail "qBittorrent must be bound to lo or tun0 before startup"
 pass "qBittorrent privacy and port-sync prerequisites are present"
 
+torrent_port=${QBT_UNFORWARDED_PORT:-6881}
+case "$torrent_port" in
+  ''|*[!0-9]*|0) fail "QBT_UNFORWARDED_PORT must be an integer from 1 to 65535" ;;
+esac
+[ "$torrent_port" -le 65535 ] ||
+  fail "QBT_UNFORWARDED_PORT must be an integer from 1 to 65535"
+
+startup_timeout_seconds="${STARTUP_TIMEOUT_SECONDS:-180}"
+case "$startup_timeout_seconds" in
+  ''|*[!0-9]*|0) fail "STARTUP_TIMEOUT_SECONDS must be a positive integer" ;;
+esac
+
 settings_changed=0
 resolve_compose_settings
 select_vpn_mode
@@ -313,4 +376,16 @@ fi
 podman compose up -d
 podman compose ps
 
-printf '\nWait for all services, then run ./check-connection.sh.\n'
+gluetun_id=$(podman compose ps -q gluetun 2>/dev/null)
+[ -n "$gluetun_id" ] || fail "Gluetun did not start"
+
+printf '\nAllowing up to %s seconds for the stack to settle...\n' "$startup_timeout_seconds"
+startup_deadline=$(( $(date +%s) + startup_timeout_seconds ))
+
+wait_for_gluetun_health
+if [ "$vpn_mode" != "port-forwarding" ]; then
+  configure_unforwarded_qbittorrent
+fi
+run_connection_check
+
+pass "stack started and passed the live connection check"
