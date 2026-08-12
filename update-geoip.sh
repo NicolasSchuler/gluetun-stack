@@ -8,6 +8,8 @@ cd "$project_dir"
 
 db_path="${GEOIP_DB_PATH:-geoip/dbip-city-lite.mmdb}"
 max_age_days="${GEOIP_DB_MAX_AGE_DAYS:-35}"
+archive_max_bytes="${GEOIP_ARCHIVE_MAX_BYTES:-100663296}"
+database_max_bytes="${GEOIP_DATABASE_MAX_BYTES:-201326592}"
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
@@ -21,9 +23,14 @@ pass() {
 case "$max_age_days" in
   ''|*[!0-9]*) fail "GEOIP_DB_MAX_AGE_DAYS must be a non-negative integer" ;;
 esac
+case "$archive_max_bytes" in
+  ''|*[!0-9]*|0) fail "GEOIP_ARCHIVE_MAX_BYTES must be a positive integer" ;;
+esac
+case "$database_max_bytes" in
+  ''|*[!0-9]*|0) fail "GEOIP_DATABASE_MAX_BYTES must be a positive integer" ;;
+esac
 
 command -v curl >/dev/null 2>&1 || fail "curl is not installed or is not on PATH"
-command -v gzip >/dev/null 2>&1 || fail "gzip is not installed or is not on PATH"
 command -v python3 >/dev/null 2>&1 || fail "python3 is not installed or is not on PATH"
 
 is_fresh=0
@@ -73,14 +80,40 @@ else:
 PY
 )
 
+decompress_bounded() {
+  python3 - "$1" "$2" "$database_max_bytes" <<'PY'
+import gzip
+import sys
+from pathlib import Path
+
+source = Path(sys.argv[1])
+destination = Path(sys.argv[2])
+limit = int(sys.argv[3])
+written = 0
+
+try:
+    with gzip.open(source, "rb") as compressed, destination.open("xb") as output:
+        while chunk := compressed.read(1024 * 1024):
+            written += len(chunk)
+            if written > limit:
+                raise ValueError(f"expanded database exceeds {limit} bytes")
+            output.write(chunk)
+except (EOFError, OSError, ValueError) as exc:
+    destination.unlink(missing_ok=True)
+    print(f"invalid DB-IP archive: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+}
+
 for release in $releases; do
   archive="$tmp_dir/dbip-city-lite-${release}.mmdb.gz"
   candidate="$tmp_dir/dbip-city-lite-${release}.mmdb"
   url="https://download.db-ip.com/free/dbip-city-lite-${release}.mmdb.gz"
   printf 'Downloading DB-IP City Lite %s...\n' "$release"
-  if curl -fL --retry 2 --connect-timeout 15 --max-time 300 -o "$archive" "$url" &&
-    gzip -t "$archive" &&
-    gzip -dc "$archive" >"$candidate" &&
+  if curl --disable -fL --proto '=https' --proto-redir '=https' \
+    --retry 2 --connect-timeout 15 --max-time 300 \
+    --max-filesize "$archive_max_bytes" -o "$archive" "$url" &&
+    decompress_bounded "$archive" "$candidate" &&
     python3 ./geoip-lookup.py --validate "$candidate"
   then
     install -m 644 "$candidate" "$destination_tmp"
