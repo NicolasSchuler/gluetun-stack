@@ -19,6 +19,35 @@ pass() {
   printf 'PASS: %s\n' "$*"
 }
 
+# Separates "this stack is misconfigured" from "this check could not be run".
+# A Mac with no network path to the IP service says nothing about where the
+# container's traffic is going, so it must not read as a verdict, must not stop
+# the stack, and must not be reported as a failure of the stack itself.
+unknown() {
+  printf 'UNKNOWN: %s\n' "$*" >&2
+  exit 2
+}
+
+# Called only on a positive leak verdict, never on an inconclusive check: a VPN
+# exit address equal to the Mac's public address means traffic is leaving
+# through the host connection instead of the tunnel, so the stack is torn down
+# before the leak continues. `--time 0` skips qBittorrent's 30-minute graceful
+# stop, and stopping the containers explicitly keeps the `unless-stopped`
+# restart policy from bringing the leak straight back. Exits 3 once everything
+# is stopped, or 4 if it could not be.
+emergency_shutdown() {
+  printf 'LEAK: %s\n' "$*" >&2
+  printf 'Stopping every service in this Compose project...\n' >&2
+  if ! podman stop --time 0 "$qbt_id" "$trackers_sync_id" "$gluetun_id" >/dev/null 2>&1; then
+    printf 'FAIL: could not stop every container; run ./stop-stack.sh --timeout 0 now\n' >&2
+    exit 4
+  fi
+  printf 'STOPPED: qBittorrent, the tracker synchronizer, and Gluetun\n' >&2
+  stack_compose "$project_dir/.env" down >/dev/null 2>&1 ||
+    printf 'WARN: the containers are stopped but Compose removal did not complete\n' >&2
+  exit 3
+}
+
 container_env_value() {
   printf '%s\n' "$container_environment" | awk -F= -v key="$1" '
     $1 == key {
@@ -35,15 +64,17 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is not installed or is not o
 
 [ -r ./vpn-mode.sh ] || fail "./vpn-mode.sh is missing or unreadable"
 . ./vpn-mode.sh
+[ -r ./stack-compose.sh ] || fail "./stack-compose.sh is missing or unreadable"
+. ./stack-compose.sh
 
 rootless=$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null) ||
   fail "could not inspect the active Podman connection"
 [ "$rootless" = "true" ] || fail "the active Podman connection is rootful"
 pass "active Podman connection is rootless"
 
-gluetun_id=$(podman compose ps -q gluetun 2>/dev/null)
-qbt_id=$(podman compose ps -q qbittorrent 2>/dev/null)
-trackers_sync_id=$(podman compose ps -q trackers-sync 2>/dev/null)
+gluetun_id=$(stack_compose "$project_dir/.env" ps -q gluetun 2>/dev/null)
+qbt_id=$(stack_compose "$project_dir/.env" ps -q qbittorrent 2>/dev/null)
+trackers_sync_id=$(stack_compose "$project_dir/.env" ps -q trackers-sync 2>/dev/null)
 [ -n "$gluetun_id" ] || fail "Gluetun is not running for this Compose project"
 [ -n "$qbt_id" ] || fail "qBittorrent is not running for this Compose project"
 [ -n "$trackers_sync_id" ] || fail "tracker synchronizer is not running for this Compose project"
@@ -72,18 +103,43 @@ health=$(podman inspect --format '{{.State.Health.Status}}' "$gluetun_id" 2>/dev
 [ "$health" = "healthy" ] || fail "Gluetun health is '$health', expected 'healthy'"
 pass "Gluetun reports healthy"
 
-published_ports=$(podman port "$gluetun_id" 8080/tcp 2>/dev/null) ||
-  fail "could not inspect the qBittorrent Web UI publication"
-printf '%s\n' "$published_ports" | grep -Eq '^127\.0\.0\.1:8080$' ||
+published_ports=$(podman port "$gluetun_id" 2>/dev/null) ||
+  fail "could not inspect the project's published ports"
+expected_ports='8080/tcp -> 127.0.0.1:8080'
+[ "$published_ports" = "$expected_ports" ] || {
+  printf 'FAIL: unexpected published-port set:\n%s\n' "${published_ports:-  (none)}" >&2
   fail "qBittorrent Web UI is not published exclusively on 127.0.0.1:8080"
+}
 pass "qBittorrent Web UI is host-loopback only"
 
-host_ip=$(curl -fsS --connect-timeout 10 --max-time 20 "$ip_check_url" | tr -d '[:space:]')
-[ -n "$host_ip" ] || fail "could not determine the Mac's public IP"
+# qBittorrent grants unauthenticated admin access to any client whose source
+# address is loopback, which is what lets Gluetun's port-forward hook and the
+# tracker synchronizer reach it from inside the namespace. Podman presents host
+# connections with a bridge address instead, so that trust stops at the Mac —
+# but that is Podman's behaviour rather than something this stack controls, so
+# it is asserted here instead of assumed.
+webui_status=$(curl --disable --noproxy '*' -s -o /dev/null -w '%{http_code}' \
+  --connect-timeout 10 --max-time 20 \
+  "http://127.0.0.1:8080/api/v2/app/version") || webui_status=000
+case "$webui_status" in
+  403) ;;
+  # curl reports 000 when it never got a response, which leaves the question
+  # open rather than answering it.
+  000) unknown "the Web UI did not answer a probe from the Mac; its authentication was not checked" ;;
+  *) fail "an unauthenticated host request to the Web UI returned HTTP $webui_status, expected 403" ;;
+esac
+pass "the Web UI refuses unauthenticated requests from the host"
+
+host_ip=$(curl --disable --noproxy '*' -fsS --connect-timeout 10 --max-time 20 \
+  "$ip_check_url" | tr -d '[:space:]')
+[ -n "$host_ip" ] ||
+  unknown "could not reach $ip_check_url from the Mac; the public-IP comparison was not made"
 
 vpn_ip=$(podman exec "$gluetun_id" wget -qO- -T 20 "$ip_check_url" | tr -d '[:space:]')
-[ -n "$vpn_ip" ] || fail "could not determine the public IP through Gluetun"
-[ "$host_ip" != "$vpn_ip" ] || fail "host and VPN public IPs are identical"
+[ -n "$vpn_ip" ] ||
+  unknown "could not reach $ip_check_url through Gluetun; the public-IP comparison was not made"
+[ "$host_ip" != "$vpn_ip" ] ||
+  emergency_shutdown "the VPN exit address equals the Mac's public address ($vpn_ip)"
 pass "DNS and HTTPS work through Gluetun and the VPN exit differs from the host"
 
 preferences=$(podman exec "$gluetun_id" \
@@ -94,6 +150,7 @@ interface=$(printf '%s' "$preferences" | python3 -c 'import json,sys; print(json
 listen_port=$(printf '%s' "$preferences" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("listen_port", ""))')
 random_port=$(printf '%s' "$preferences" | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("random_port", "")).lower())')
 upnp=$(printf '%s' "$preferences" | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("upnp", "")).lower())')
+encryption=$(printf '%s' "$preferences" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("encryption", ""))')
 add_trackers_enabled=$(printf '%s' "$preferences" | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("add_trackers_enabled", "")).lower())')
 tracker_count=$(printf '%s' "$preferences" | python3 -c 'import json,sys; value=json.load(sys.stdin).get("add_trackers", ""); print(len(value.splitlines()) if isinstance(value, str) else -1)')
 
@@ -103,6 +160,11 @@ case "$listen_port" in
 esac
 [ "$random_port" = "false" ] || fail "qBittorrent random-port selection is enabled"
 [ "$upnp" = "false" ] || fail "qBittorrent UPnP/NAT-PMP is enabled"
+# 1 is qBittorrent's "require encryption", so unencrypted peer connections are
+# neither offered nor accepted.
+[ "$encryption" = "1" ] ||
+  fail "qBittorrent peer encryption mode is '$encryption', expected '1' (require encryption)"
+pass "qBittorrent requires encrypted peer connections"
 [ "$add_trackers_enabled" = "true" ] || fail "automatic tracker addition is disabled"
 case "$tracker_count" in
   ''|*[!0-9]*|0) fail "qBittorrent's automatic tracker list is empty" ;;
