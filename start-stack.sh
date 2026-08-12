@@ -55,7 +55,7 @@ PY
 # the defaults in compose.yaml. Resolving instead of re-deriving keeps a single
 # definition of those defaults and lets an existing .env survive this run.
 resolve_compose_settings() {
-  compose_json=$(podman compose config --format json) ||
+  compose_json=$(stack_compose "$project_dir/$env_file" config --format json) ||
     fail "podman compose config failed; check compose.yaml and $env_file"
   compose_settings=$(printf '%s' "$compose_json" | python3 -c '
 import json, sys
@@ -114,9 +114,9 @@ select_vpn_mode() {
 # recorded there. Only the interactive path needs it, so nothing else pays for
 # the extra Compose call.
 default_server_countries() {
-  default_json=$(env -u SERVER_COUNTRIES -u VPN_PORT_FORWARDING -u PORT_FORWARD_ONLY \
-    -u SECURE_CORE_ONLY DOWNLOADS_PATH="$downloads_path" \
-    podman compose --env-file /dev/null config --format json) || return 1
+  default_json=$(SERVER_COUNTRIES='' VPN_PORT_FORWARDING='' PORT_FORWARD_ONLY='' \
+    SECURE_CORE_ONLY='' DOWNLOADS_PATH="$downloads_path" \
+    stack_compose /dev/null config --format json) || return 1
   printf '%s' "$default_json" | python3 -c '
 import json, sys
 
@@ -156,12 +156,28 @@ select_server_countries() {
 
   [ -n "$server_countries" ] || fail "no VPN countries are selected"
   [ "$server_countries" = "$effective_server_countries" ] || settings_changed=1
+  validate_server_countries
   pass "selected VPN countries: $server_countries"
 }
 
-# Compose reads .env, so recording the selection there is what makes a later
-# bare `podman compose up -d` reproduce this run instead of quietly falling back
-# to the defaults in compose.yaml.
+# Keep the persisted dotenv value line-oriented and inert regardless of whether
+# it came from the Gluetun catalog, .env, or a shell override. This repeats the
+# picker's narrow country-label grammar at the final write/use boundary.
+validate_server_countries() {
+  python3 - "$server_countries" <<'PY' ||
+import re
+import sys
+
+country_name = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .()'&-]{0,79}\Z")
+countries = sys.argv[1].split(",")
+raise SystemExit(0 if countries and all(country_name.fullmatch(c) for c in countries) else 1)
+PY
+    fail "SERVER_COUNTRIES contains an unsafe or unsupported country label"
+}
+
+# Compose reads .env, so recording the selection there makes later Compose
+# rendering reproduce this run instead of quietly falling back to the defaults
+# in compose.yaml.
 persist_settings() {
   python3 - "$env_file" "$vpn_mode" "$vpn_port_forwarding" "$port_forward_only" \
     "$secure_core_only" "$server_countries" <<'PY'
@@ -211,6 +227,46 @@ startup_deadline_reached() {
   [ "$(date +%s)" -ge "$startup_deadline" ]
 }
 
+# Once Compose is allowed to create containers, every non-successful exit rolls
+# the whole project back. That includes incomplete checks: start-stack.sh
+# promises a verified stack, not a running stack whose verdict is unknown.
+rollback_startup() {
+  startup_status=$?
+  trap - EXIT HUP INT TERM
+
+  if [ -n "$check_output" ]; then
+    rm -f "$check_output"
+    check_output=
+  fi
+
+  if [ "$startup_transaction_active" -eq 1 ]; then
+    [ "$startup_status" -ne 0 ] || startup_status=1
+    printf '\nStartup did not complete verification; stopping the stack...\n' >&2
+    rollback_status=0
+    ./stop-stack.sh --timeout 0 || rollback_status=$?
+    case "$rollback_status" in
+      0|2) ;;
+      *)
+        printf 'WARN: verified teardown failed; retrying Compose removal directly\n' >&2
+        stack_compose "$project_dir/$env_file" down --timeout 0 --remove-orphans ||
+          printf 'FAIL: automatic rollback was incomplete; run ./stop-stack.sh --timeout 0 now\n' >&2
+        startup_status=1
+        ;;
+    esac
+  fi
+
+  exit "$startup_status"
+}
+
+complete_startup_transaction() {
+  startup_transaction_active=0
+  if [ -n "$check_output" ]; then
+    rm -f "$check_output"
+    check_output=
+  fi
+  trap - EXIT HUP INT TERM
+}
+
 wait_for_gluetun_health() {
   printf 'Waiting for Gluetun to report healthy...\n'
   while :; do
@@ -245,12 +301,30 @@ configure_unforwarded_qbittorrent() {
 run_connection_check() {
   printf 'Running the live connection check...\n'
   check_output=$(mktemp "${TMPDIR:-/tmp}/gluetun-connection-check.XXXXXX")
-  trap 'rm -f "$check_output"' EXIT
-  trap 'rm -f "$check_output"; exit 130' HUP INT TERM
 
-  while ! VPN_MODE="$vpn_mode" ./check-connection.sh >"$check_output" 2>&1; do
+  while :; do
+    check_status=0
+    VPN_MODE="$vpn_mode" ./check-connection.sh >"$check_output" 2>&1 || check_status=$?
+    if [ "$check_status" -eq 0 ]; then
+      break
+    fi
+    # A leak verdict is final: the checker has already stopped the stack, so
+    # retrying would only wait out the deadline against dead containers.
+    case "$check_status" in
+      3|4)
+        cat "$check_output" >&2
+        fail "the live connection check detected a public-IP leak and stopped the stack"
+        ;;
+    esac
     if startup_deadline_reached; then
       cat "$check_output" >&2
+      # Status 2 is the checker reporting that it could not complete, typically
+      # because the Mac has no network path to the IP service. An unmade
+      # comparison is not evidence of a leak, but startup still rolls the stack
+      # back because its contract is a verified stack.
+      if [ "$check_status" -eq 2 ]; then
+        fail "the live connection check could not be completed within ${startup_timeout_seconds}s"
+      fi
       fail "stack did not pass the live connection check within ${startup_timeout_seconds}s"
     fi
     sleep 5
@@ -286,6 +360,8 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is not installed or is not o
 
 [ -r ./vpn-mode.sh ] || fail "./vpn-mode.sh is missing or unreadable"
 . ./vpn-mode.sh
+[ -r ./stack-compose.sh ] || fail "./stack-compose.sh is missing or unreadable"
+. ./stack-compose.sh
 
 rootless=$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null) ||
   fail "could not inspect the active Podman connection"
@@ -328,12 +404,16 @@ chmod 600 "$qbt_config"
 
 require_config_line 'Session\AnonymousModeEnabled=true'
 require_config_line 'Session\LSDEnabled=false'
+require_config_line 'Session\Encryption=1'
 require_config_line 'Connection\NAT-PMP=false'
 require_config_line 'Connection\UPnP=false'
 require_config_line 'WebUI\CSRFProtection=true'
 require_config_line 'WebUI\ClickjackingProtection=true'
 require_config_line 'WebUI\HostHeaderValidation=true'
 require_config_line 'WebUI\LocalHostAuth=false'
+# The namespace-local bypass above is deliberate; a subnet whitelist would
+# extend the same unauthenticated access to whatever that subnet covers.
+require_config_line 'WebUI\AuthSubnetWhitelistEnabled=false'
 grep -Eq '^Session\\Interface=(lo|tun0)$' "$qbt_config" ||
   fail "qBittorrent must be bound to lo or tun0 before startup"
 pass "qBittorrent privacy and port-sync prerequisites are present"
@@ -360,7 +440,7 @@ export VPN_PORT_FORWARDING="$vpn_port_forwarding"
 export PORT_FORWARD_ONLY="$port_forward_only"
 export SECURE_CORE_ONLY="$secure_core_only"
 export SERVER_COUNTRIES="$server_countries"
-podman compose config --quiet
+stack_compose "$project_dir/$env_file" config --quiet
 
 if [ "${CHECK_ONLY:-0}" = "1" ]; then
   pass "static preflight completed without starting containers"
@@ -373,10 +453,18 @@ if ! "$geoip_update_script"; then
   printf 'WARN: GeoIP database is unavailable; the stack will start without an approximate location\n' >&2
 fi
 
-podman compose up -d
-podman compose ps
+stop_stack_script=./stop-stack.sh
+[ -x "$stop_stack_script" ] || fail "$stop_stack_script is missing or not executable"
 
-gluetun_id=$(podman compose ps -q gluetun 2>/dev/null)
+startup_transaction_active=1
+check_output=
+trap rollback_startup EXIT
+trap 'exit 130' HUP INT TERM
+
+stack_compose "$project_dir/$env_file" up -d
+stack_compose "$project_dir/$env_file" ps
+
+gluetun_id=$(stack_compose "$project_dir/$env_file" ps -q gluetun 2>/dev/null)
 [ -n "$gluetun_id" ] || fail "Gluetun did not start"
 
 printf '\nAllowing up to %s seconds for the stack to settle...\n' "$startup_timeout_seconds"
@@ -388,4 +476,5 @@ if [ "$vpn_mode" != "port-forwarding" ]; then
 fi
 run_connection_check
 
+complete_startup_transaction
 pass "stack started and passed the live connection check"
