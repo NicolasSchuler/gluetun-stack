@@ -6,6 +6,8 @@ CDPATH=
 project_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 cd "$project_dir"
 
+env_file=.env
+
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
   exit 1
@@ -13,6 +15,10 @@ fail() {
 
 pass() {
   printf 'PASS: %s\n' "$*"
+}
+
+usage() {
+  printf 'Usage: %s [--interactive]\n' "${0##*/}"
 }
 
 file_mode() {
@@ -24,8 +30,211 @@ require_config_line() {
     fail "required qBittorrent setting is missing: $1"
 }
 
+# Prints the value of a key in .env, or nothing when the key is absent.
+env_file_value() {
+  python3 - "$env_file" "$1" <<'PY'
+import sys
+from pathlib import Path
+
+env_path, key = sys.argv[1], sys.argv[2]
+for raw_line in Path(env_path).read_text().splitlines():
+    line = raw_line.strip()
+    if not line or line.startswith('#') or '=' not in line:
+        continue
+    name, value = line.split('=', 1)
+    if name.strip() == key:
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        print(value)
+        break
+PY
+}
+
+# Reads what Compose would actually use right now, which is .env layered over
+# the defaults in compose.yaml. Resolving instead of re-deriving keeps a single
+# definition of those defaults and lets an existing .env survive this run.
+resolve_compose_settings() {
+  compose_json=$(podman compose config --format json) ||
+    fail "podman compose config failed; check compose.yaml and $env_file"
+  compose_settings=$(printf '%s' "$compose_json" | python3 -c '
+import json, sys
+
+environment = json.load(sys.stdin)["services"]["gluetun"]["environment"]
+for key in (
+    "VPN_PORT_FORWARDING",
+    "PORT_FORWARD_ONLY",
+    "SECURE_CORE_ONLY",
+    "SERVER_COUNTRIES",
+):
+    print(environment.get(key, ""))
+') || fail "could not read Gluetun settings from the resolved Compose configuration"
+
+  effective_vpn_port_forwarding=$(printf '%s\n' "$compose_settings" | sed -n 1p)
+  effective_port_forward_only=$(printf '%s\n' "$compose_settings" | sed -n 2p)
+  effective_secure_core_only=$(printf '%s\n' "$compose_settings" | sed -n 3p)
+  effective_server_countries=$(printf '%s\n' "$compose_settings" | sed -n 4p)
+
+  effective_vpn_mode=$(vpn_mode_from_flags \
+    "$effective_vpn_port_forwarding" \
+    "$effective_port_forward_only" \
+    "$effective_secure_core_only") ||
+    fail "compose.yaml and $env_file resolve to an unsupported VPN mode: port-forwarding=$effective_vpn_port_forwarding, port-forward-only=$effective_port_forward_only, secure-core-only=$effective_secure_core_only"
+}
+
+select_vpn_mode() {
+  requested_mode=${VPN_MODE:-}
+  if [ -z "$requested_mode" ] && [ "$interactive" -eq 1 ]; then
+    printf '%s\n' \
+      'Select Proton VPN mode:' \
+      '  1) Port forwarding' \
+      '  2) Secure Core' \
+      '  3) Port forwarding off'
+    printf 'Choice [keep %s]: ' "$effective_vpn_mode"
+    IFS= read -r requested_mode || fail "could not read VPN mode selection"
+  fi
+
+  case "$requested_mode" in
+    '') vpn_mode=$effective_vpn_mode ;;
+    1) vpn_mode=port-forwarding ;;
+    2) vpn_mode=secure-core ;;
+    3) vpn_mode=port-forwarding-off ;;
+    *) vpn_mode=$requested_mode ;;
+  esac
+
+  vpn_flags_from_mode "$vpn_mode" ||
+    fail "VPN_MODE must be one of: $VPN_MODE_NAMES"
+
+  [ "$vpn_mode" = "$effective_vpn_mode" ] || settings_changed=1
+  pass "selected VPN mode: $vpn_mode"
+}
+
+# The country list compose.yaml falls back to, resolved with .env deliberately
+# left out so the picker can still offer it after a different selection has been
+# recorded there. Only the interactive path needs it, so nothing else pays for
+# the extra Compose call.
+default_server_countries() {
+  default_json=$(env -u SERVER_COUNTRIES -u VPN_PORT_FORWARDING -u PORT_FORWARD_ONLY \
+    -u SECURE_CORE_ONLY DOWNLOADS_PATH="$downloads_path" \
+    podman compose --env-file /dev/null config --format json) || return 1
+  printf '%s' "$default_json" | python3 -c '
+import json, sys
+
+environment = json.load(sys.stdin)["services"]["gluetun"]["environment"]
+print(environment.get("SERVER_COUNTRIES", ""))
+'
+}
+
+select_server_countries() {
+  server_countries=$effective_server_countries
+
+  if [ "$interactive" -eq 1 ]; then
+    country_selector=./select-countries.py
+    [ -r "$country_selector" ] || fail "$country_selector is missing or unreadable"
+    recommended_countries=$(default_server_countries) || recommended_countries=""
+    country_selection_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-country-selection.XXXXXX")
+    trap 'rm -f "$country_selection_file"' EXIT
+    trap 'rm -f "$country_selection_file"; exit 130' HUP INT TERM
+
+    selector_status=0
+    python3 "$country_selector" \
+      --mode "$vpn_mode" \
+      --selected "$server_countries" \
+      --recommended "$recommended_countries" \
+      --catalog state/servers/protonvpn.json \
+      --output "$country_selection_file" || selector_status=$?
+    case "$selector_status" in
+      0) ;;
+      130) fail "country selection was cancelled" ;;
+      *) fail "country selection failed" ;;
+    esac
+
+    server_countries=$(cat "$country_selection_file")
+    rm -f "$country_selection_file"
+    trap - EXIT HUP INT TERM
+  fi
+
+  [ -n "$server_countries" ] || fail "no VPN countries are selected"
+  [ "$server_countries" = "$effective_server_countries" ] || settings_changed=1
+  pass "selected VPN countries: $server_countries"
+}
+
+# Compose reads .env, so recording the selection there is what makes a later
+# bare `podman compose up -d` reproduce this run instead of quietly falling back
+# to the defaults in compose.yaml.
+persist_settings() {
+  python3 - "$env_file" "$vpn_mode" "$vpn_port_forwarding" "$port_forward_only" \
+    "$secure_core_only" "$server_countries" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+env_path = Path(sys.argv[1])
+managed = {
+    "VPN_MODE": sys.argv[2],
+    "VPN_PORT_FORWARDING": sys.argv[3],
+    "PORT_FORWARD_ONLY": sys.argv[4],
+    "SECURE_CORE_ONLY": sys.argv[5],
+    "SERVER_COUNTRIES": sys.argv[6],
+}
+banner = [
+    "# Written by start-stack.sh. VPN_MODE and SERVER_COUNTRIES are the",
+    "# selection; the three Gluetun switches are derived from VPN_MODE.",
+]
+
+kept = []
+for raw_line in env_path.read_text().splitlines():
+    stripped = raw_line.strip()
+    name = stripped.split("=", 1)[0].strip() if "=" in stripped else ""
+    if name in managed or stripped in banner:
+        continue
+    kept.append(raw_line)
+while kept and not kept[-1].strip():
+    kept.pop()
+
+block = banner + [f"{key}={value}" for key, value in managed.items()]
+content = "\n".join(kept + [""] + block) + "\n"
+
+# Write through a fresh restricted temp file so .env is replaced atomically and
+# is never briefly readable by anyone else.
+tmp_path = env_path.with_name(env_path.name + ".tmp")
+tmp_path.unlink(missing_ok=True)
+descriptor = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(descriptor, "w") as handle:
+    handle.write(content)
+os.replace(tmp_path, env_path)
+PY
+  pass "recorded the selection in $env_file"
+}
+
+interactive=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --interactive)
+      [ "$interactive" -eq 0 ] || fail "--interactive may only be specified once"
+      interactive=1
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage >&2
+      fail "unknown argument: $1"
+      ;;
+  esac
+  shift
+done
+
+if [ "$interactive" -eq 1 ] && [ ! -t 0 ]; then
+  fail "--interactive requires an interactive terminal"
+fi
+
 command -v podman >/dev/null 2>&1 || fail "podman is not installed or is not on PATH"
 command -v python3 >/dev/null 2>&1 || fail "python3 is not installed or is not on PATH"
+
+[ -r ./vpn-mode.sh ] || fail "./vpn-mode.sh is missing or unreadable"
+. ./vpn-mode.sh
 
 rootless=$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null) ||
   fail "could not inspect the active Podman connection"
@@ -33,8 +242,8 @@ rootless=$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null) ||
   fail "the active Podman connection is rootful; select podman-machine-default"
 pass "active Podman connection is rootless"
 
-[ -f .env ] || fail ".env is missing; copy .env.example and set DOWNLOADS_PATH"
-[ "$(file_mode .env)" = "600" ] || fail ".env must have mode 600"
+[ -f "$env_file" ] || fail "$env_file is missing; copy .env.example and set DOWNLOADS_PATH"
+[ "$(file_mode "$env_file")" = "600" ] || fail "$env_file must have mode 600"
 
 [ -s secrets/wireguard_private_key ] ||
   fail "secrets/wireguard_private_key is missing or empty"
@@ -43,22 +252,8 @@ pass "active Podman connection is rootless"
   fail "secrets/wireguard_private_key must have mode 600"
 pass "local secret permissions are restricted"
 
-downloads_path=$(python3 - <<'PY'
-from pathlib import Path
-for raw_line in Path('.env').read_text().splitlines():
-    line = raw_line.strip()
-    if not line or line.startswith('#') or '=' not in line:
-        continue
-    key, value = line.split('=', 1)
-    if key.strip() == 'DOWNLOADS_PATH':
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-            value = value[1:-1]
-        print(value)
-        break
-PY
-)
-[ -n "$downloads_path" ] || fail "DOWNLOADS_PATH is missing from .env"
+downloads_path=$(env_file_value DOWNLOADS_PATH)
+[ -n "$downloads_path" ] || fail "DOWNLOADS_PATH is missing from $env_file"
 case "$downloads_path" in
   /*) ;;
   *) fail "DOWNLOADS_PATH must be an absolute path" ;;
@@ -92,12 +287,23 @@ grep -Eq '^Session\\Interface=(lo|tun0)$' "$qbt_config" ||
   fail "qBittorrent must be bound to lo or tun0 before startup"
 pass "qBittorrent privacy and port-sync prerequisites are present"
 
+settings_changed=0
+resolve_compose_settings
+select_vpn_mode
+select_server_countries
+[ "$settings_changed" -eq 0 ] || persist_settings
+
+export VPN_PORT_FORWARDING="$vpn_port_forwarding"
+export PORT_FORWARD_ONLY="$port_forward_only"
+export SECURE_CORE_ONLY="$secure_core_only"
+export SERVER_COUNTRIES="$server_countries"
 podman compose config --quiet
 
 if [ "${CHECK_ONLY:-0}" = "1" ]; then
   pass "static preflight completed without starting containers"
   exit 0
 fi
+
 podman compose up -d
 podman compose ps
 

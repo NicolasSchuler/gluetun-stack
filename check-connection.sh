@@ -18,9 +18,22 @@ pass() {
   printf 'PASS: %s\n' "$*"
 }
 
+container_env_value() {
+  printf '%s\n' "$container_environment" | awk -F= -v key="$1" '
+    $1 == key {
+      sub(/^[^=]*=/, "")
+      value = $0
+    }
+    END { print value }
+  '
+}
+
 command -v podman >/dev/null 2>&1 || fail "podman is not installed or is not on PATH"
 command -v curl >/dev/null 2>&1 || fail "curl is not installed or is not on PATH"
 command -v python3 >/dev/null 2>&1 || fail "python3 is not installed or is not on PATH"
+
+[ -r ./vpn-mode.sh ] || fail "./vpn-mode.sh is missing or unreadable"
+. ./vpn-mode.sh
 
 rootless=$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null) ||
   fail "could not inspect the active Podman connection"
@@ -33,6 +46,18 @@ trackers_sync_id=$(podman compose ps -q trackers-sync 2>/dev/null)
 [ -n "$gluetun_id" ] || fail "Gluetun is not running for this Compose project"
 [ -n "$qbt_id" ] || fail "qBittorrent is not running for this Compose project"
 [ -n "$trackers_sync_id" ] || fail "tracker synchronizer is not running for this Compose project"
+
+container_environment=$(podman inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$gluetun_id" 2>/dev/null) ||
+  fail "could not inspect Gluetun's environment"
+vpn_port_forwarding=$(container_env_value VPN_PORT_FORWARDING)
+port_forward_only=$(container_env_value PORT_FORWARD_ONLY)
+secure_core_only=$(container_env_value SECURE_CORE_ONLY)
+detected_vpn_mode=$(vpn_mode_from_flags "$vpn_port_forwarding" "$port_forward_only" "$secure_core_only") ||
+  fail "Gluetun has an unsupported VPN mode configuration: port-forwarding=$vpn_port_forwarding, port-forward-only=$port_forward_only, secure-core-only=$secure_core_only"
+if [ -n "${VPN_MODE:-}" ] && [ "$VPN_MODE" != "$detected_vpn_mode" ]; then
+  fail "Gluetun is running in $detected_vpn_mode mode, expected $VPN_MODE"
+fi
+pass "Gluetun is configured for $detected_vpn_mode mode"
 
 for container_id in "$gluetun_id" "$qbt_id" "$trackers_sync_id"; do
   running=$(podman inspect --format '{{.State.Running}}' "$container_id" 2>/dev/null) ||
@@ -84,14 +109,18 @@ esac
 [ "$tracker_count" -le 200 ] || fail "qBittorrent's automatic tracker list is unexpectedly large"
 pass "qBittorrent has $tracker_count synchronized automatic trackers"
 
-forwarded_port=$(podman exec "$gluetun_id" cat /tmp/gluetun/forwarded_port 2>/dev/null | tr -d '[:space:]') ||
-  fail "could not read Gluetun's forwarded-port status"
-case "$forwarded_port" in
-  ''|*[!0-9]*|0) fail "Gluetun forwarded port is not a positive integer" ;;
-esac
-[ "$listen_port" = "$forwarded_port" ] ||
-  fail "qBittorrent listens on $listen_port but Gluetun forwards $forwarded_port"
-pass "qBittorrent is bound to tun0 and synchronized to Proton's forwarded port"
+if [ "$detected_vpn_mode" = "port-forwarding" ]; then
+  forwarded_port=$(podman exec "$gluetun_id" cat /tmp/gluetun/forwarded_port 2>/dev/null | tr -d '[:space:]') ||
+    fail "could not read Gluetun's forwarded-port status"
+  case "$forwarded_port" in
+    ''|*[!0-9]*|0) fail "Gluetun forwarded port is not a positive integer" ;;
+  esac
+  [ "$listen_port" = "$forwarded_port" ] ||
+    fail "qBittorrent listens on $listen_port but Gluetun forwards $forwarded_port"
+  pass "qBittorrent is bound to tun0 and synchronized to Proton's forwarded port"
+else
+  pass "qBittorrent is bound to tun0 with port forwarding disabled"
+fi
 
 if [ "$show_ips" = "1" ]; then
   printf 'Host public IP: %s\nVPN public IP:  %s\n' "$host_ip" "$vpn_ip"
