@@ -63,9 +63,9 @@ the local account unless sharing is intentional.
 
 ### 3. Add the Proton WireGuard key
 
-In Proton VPN, generate a GNU/Linux WireGuard configuration and enable
-**NAT-PMP (Port Forwarding)** under the VPN options. Copy only the `PrivateKey`
-value from its `[Interface]` section:
+In Proton VPN, generate a GNU/Linux WireGuard configuration. Enable **NAT-PMP
+(Port Forwarding)** under the VPN options if you intend to use the port-forwarding
+startup mode. Copy only the `PrivateKey` value from its `[Interface]` section:
 
 ```sh
 mkdir -p secrets
@@ -83,12 +83,100 @@ secret file is ignored by Git.
 ./start-stack.sh
 ```
 
+To choose the VPN mode and exit countries from an interactive menu, run:
+
+```sh
+./start-stack.sh --interactive
+```
+
+The country menu is a scrollable checklist of every country compatible with the
+selected mode, read from the server catalog Gluetun writes to
+`state/servers/protonvpn.json`. The countries currently in effect are preselected
+and shown first. Use the arrow keys to move, Space to select or deselect, `A` to
+select all, `N` to clear all, `D` to restore the built-in default list, and Enter
+to confirm.
+
+`D` reselects the thirteen countries `compose.yaml` falls back to, which is how
+you get back to the shipped privacy-ranked set after saving a narrower one. In a
+mode that does not offer all of them — Proton runs Secure Core exits in six of
+the thirteen — it selects those it can and says how many it had to leave out.
+
+The mode menu offers:
+
+1. **Port forwarding** (the default): selects Proton P2P servers, obtains a
+   forwarded port, and synchronizes it to qBittorrent.
+2. **Secure Core**: selects Proton's multi-hop servers and disables port
+   forwarding.
+3. **Port forwarding off**: uses ordinary single-hop servers without requesting
+   a forwarded port.
+
+Because the catalog is written by Gluetun itself, `--interactive` needs one
+ordinary `./start-stack.sh` run to have happened first; until then the menu
+reports that the catalog does not exist yet.
+
+For unattended use, set the choice explicitly:
+
+```sh
+VPN_MODE=port-forwarding ./start-stack.sh
+VPN_MODE=secure-core ./start-stack.sh
+VPN_MODE=port-forwarding-off ./start-stack.sh
+SERVER_COUNTRIES='Switzerland,Chile' ./start-stack.sh
+```
+
+Whenever a run selects something other than what is already in effect, the
+script records it in `.env`, which Compose reads:
+
+```sh
+VPN_MODE=secure-core
+VPN_PORT_FORWARDING=off
+PORT_FORWARD_ONLY=off
+SECURE_CORE_ONLY=on
+SERVER_COUNTRIES=Switzerland,Chile
+```
+
+The three Gluetun switches are derived from the selected mode, and they are what
+Compose substitutes into `compose.yaml`; recording them is what makes a later
+bare `podman compose up -d` reproduce the same mode instead of falling back to
+the defaults there. `VPN_MODE` is written alongside them as the readable label
+for that triple — `start-stack.sh` reads the mode back from the switches, not
+from `VPN_MODE`, so changing that line alone has no effect. To change modes, run
+the script with `VPN_MODE=...` in the environment, or use `--interactive`, and
+let it rewrite the whole block. A run that selects nothing new leaves `.env`
+alone, so values you set there by hand are honoured rather than overwritten.
+
+When port forwarding is disabled, the script binds qBittorrent to `tun0` with
+listen port `6881`. Override that local, unforwarded listen port with
+`QBT_UNFORWARDED_PORT`; it must be between 1 and 65535. The port remains
+unreachable from the public internet unless the remote peer initiated the
+connection or another mapping mechanism exists.
+
 The script verifies rootless execution, local file permissions, the download
 path, and qBittorrent's required privacy settings. On a fresh installation it
 copies the tracked sanitized seed from
 `qbittorrent/defaults/qBittorrent.conf` into the ignored runtime directory. It
 never overwrites an existing qBittorrent configuration. It also validates the
 tracker synchronization script before Compose starts any container.
+
+Before starting Compose, it downloads the monthly DB-IP City Lite database when
+the local copy is missing or more than 35 days old. The database is stored under
+the ignored `geoip/` directory and is queried locally; the exit IP is not sent to
+a geolocation API. The download is currently about 59 MiB and expands to roughly
+124 MiB on disk. The included reader uses only Python's standard library, so
+there is no runtime package installation. `GEOIP_DB_PATH` moves the database
+(default `geoip/dbip-city-lite.mmdb`, resolved relative to the project) and
+`GEOIP_DB_MAX_AGE_DAYS` changes the 35-day refresh threshold.
+
+After Compose starts, the script waits for Gluetun to report healthy, applies the
+non-forwarded qBittorrent binding when the mode calls for it, and then runs
+`check-connection.sh`, retrying until it passes. The whole settling phase shares
+one three-minute budget; set `STARTUP_TIMEOUT_SECONDS` to a different positive
+number if the initial VPN connection regularly takes longer. Waiting on the
+container's health status first keeps the script from repeatedly issuing the
+check's two public-IP requests while the tunnel is still coming up. A successful
+start ends by printing the VPN exit IP and its approximate city/region/country.
+If DB-IP cannot be reached and no usable local database exists, startup continues
+and reports that the approximate location is unavailable; GeoIP is informational,
+not part of the connection-safety gate.
 
 Inspect startup with:
 
@@ -167,15 +255,31 @@ The service reuses the pinned Gluetun image, runs as UID/GID `65534`, drops all
 capabilities, and has no writable persistent volume. Its only writable path is a
 size-limited ephemeral `/tmp` used while validating each downloaded list.
 
-## Proton port forwarding
+## Proton VPN modes
 
-`VPN_PORT_FORWARDING=on` enables Gluetun's native Proton integration, and
-`PORT_FORWARD_ONLY=on` restricts selection to compatible P2P servers. Proton
-assigns a random port.
+The startup selection maps to Gluetun as follows:
 
-Gluetun's official up command configures qBittorrent to listen on that port via
-`tun0`, with random-port selection and UPnP disabled. The down command sets the
-port to `0` and interface to `lo`, including during VPN reconnects.
+| Startup mode | `VPN_PORT_FORWARDING` | `PORT_FORWARD_ONLY` | `SECURE_CORE_ONLY` |
+| --- | --- | --- | --- |
+| Port forwarding | `on` | `on` | `off` |
+| Secure Core | `off` | `off` | `on` |
+| Port forwarding off | `off` | `off` | `off` |
+
+`vpn-mode.sh` holds this table once and is sourced by both `start-stack.sh`,
+which turns a mode into switches, and `check-connection.sh`, which turns the
+running container's switches back into a mode. Any other combination is reported
+rather than interpreted.
+
+In port-forwarding mode, Proton assigns a random port. Gluetun's official up
+command configures qBittorrent to listen on that port via `tun0`, with
+random-port selection and UPnP disabled. The down command sets the port to `0`
+and interface to `lo`, including during VPN reconnects.
+
+Secure Core is Proton's predefined multi-hop service. It cannot be combined with
+this stack's Proton port forwarding: the bundled server catalog has no server
+marked for both features. It also adds latency and generally reduces throughput.
+The ordinary port-forwarding-off mode avoids that multi-hop cost but does not
+provide inbound reachability for qBittorrent.
 
 `QBT_TORRENTING_PORT` is deliberately unset. The official qBittorrent image
 would otherwise reapply a static command-line port after every qBittorrent
@@ -207,15 +311,31 @@ The verifier checks:
 - the Web UI is published only on `127.0.0.1:8080`;
 - automatic tracker addition is enabled with a non-empty, bounded list;
 - DNS and HTTPS work through Gluetun and its public IP differs from the Mac;
-- qBittorrent is bound to `tun0`;
-- qBittorrent's port equals Proton's forwarded port;
+- qBittorrent is bound to `tun0` with a positive listen port;
+- in port-forwarding mode, that port equals Proton's forwarded port;
 - random-port and qBittorrent UPnP/NAT-PMP settings remain disabled.
 
-Public IP values are not printed by default. To display them:
+The VPN exit IP and its approximate DB-IP Lite location are always printed. To
+additionally print the Mac's public IP:
 
 ```sh
 SHOW_IPS=1 ./check-connection.sh
 ```
+
+GeoIP is an estimate: VPN endpoints are commonly registered to a provider or
+nearby network location, so it should not be treated as the server's exact
+physical position. When the database is missing or has no entry for the exit IP,
+the location line reports why instead of failing the check.
+
+Refresh the local database without restarting the stack with:
+
+```sh
+./update-geoip.sh
+```
+
+DB-IP Lite is updated monthly, has reduced coverage and accuracy compared with
+the commercial database, and is licensed under CC BY 4.0. IP geolocation data is
+provided by [DB-IP.com](https://db-ip.com).
 
 If the Mac itself already uses the same VPN exit, disconnect that VPN before
 running the comparison. This script does not replace a dedicated DNS leak test.
@@ -249,6 +369,10 @@ if measured throughput matters more than geographic diversity. Avoid pinning a
 single hostname unless reduced availability is acceptable. See
 [the complete country ranking](./proton-country-privacy-ranking.md).
 
+In Secure Core mode this remains an exit-country filter. Only countries in the
+list that Proton currently offers as Secure Core exits can match; Gluetun chooses
+the corresponding protected entry route from its server catalog.
+
 Keep Gluetun's default WireGuard MTU unless measurements show fragmentation or
 poor throughput; tune it only with before-and-after tests.
 
@@ -268,6 +392,9 @@ Use deliberate upgrades instead:
 4. Run `podman compose pull`.
 5. Run `podman compose up -d`.
 6. Run `./check-connection.sh`.
+
+Step 5 reads the mode and countries recorded in `.env`, so a selection made
+earlier survives the upgrade.
 
 A future stable Gluetun release may include
 `UPDATER_PREFER_DIRECT_DOWNLOAD=yes`, which can refresh server data without
@@ -314,8 +441,19 @@ into a temporary directory rather than assuming a backup is usable.
   `podman info` reports rootless execution.
 - **Missing secret:** ensure `secrets/wireguard_private_key` contains only the
   WireGuard `PrivateKey` value and has mode `600`.
-- **Port forwarding unavailable:** confirm the Proton-generated configuration
-  had NAT-PMP enabled, inspect Gluetun logs, and run `check-connection.sh`.
+- **Port forwarding unavailable:** confirm port-forwarding mode was selected and
+  the Proton-generated configuration had NAT-PMP enabled, inspect Gluetun logs,
+  and run `check-connection.sh`.
+- **No server found in Secure Core mode:** the configured country list contains
+  no currently available Secure Core exit; inspect Gluetun's server list or
+  broaden `SERVER_COUNTRIES`.
+- **`dependency failed to start: container ... is unhealthy`:** Gluetun did not
+  connect within its health grace period, so Compose gave up on the services
+  that wait for it. Inspect `podman compose logs gluetun`; if the first Proton
+  handshake is legitimately slow on this network, raise `start_period` in the
+  Gluetun `healthcheck` block.
+- **Country menu reports a missing catalog:** run `./start-stack.sh` once without
+  `--interactive` so Gluetun writes `state/servers/protonvpn.json`.
 - **TUN or bind-mount denial:** inspect `/dev/net/tun` inside the VM and SELinux
   denials. Retain `label=disable` until a narrower configuration is proven.
 - **qBittorrent prerequisite failure:** compare the ignored live configuration
