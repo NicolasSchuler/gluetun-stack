@@ -43,6 +43,11 @@ services:
       PORT_FORWARD_ONLY: "${PORT_FORWARD_ONLY:-on}"
       SECURE_CORE_ONLY: "${SECURE_CORE_ONLY:-off}"
       SERVER_COUNTRIES: "${SERVER_COUNTRIES:-Switzerland,Chile,Costa Rica,Taiwan,Mauritius,Argentina,Mongolia,Korea,Panama,South Africa,Brazil,Ghana,Senegal}"
+      # Bound to the namespace loopback so the control server is not reachable
+      # from the Podman bridge. Its public routes need no credentials and report
+      # the exit address, so the only clients that should reach it are the ones
+      # already inside this namespace.
+      HTTP_CONTROL_SERVER_ADDRESS: 127.0.0.1:8000
       DNS_UPSTREAM_RESOLVER_TYPE: dot
       DNS_UPSTREAM_RESOLVERS: cloudflare,google
       DNS_CACHING: "on"
@@ -63,6 +68,11 @@ services:
       gluetun:
         condition: service_healthy
         restart: true
+    # qBittorrent parses hostile input from peers, trackers and torrent files,
+    # and needs none of the default capabilities: its listen port is above 1024
+    # and it owns the files it writes.
+    cap_drop:
+      - ALL
     security_opt:
       - label=disable
       - no-new-privileges:true
