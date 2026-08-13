@@ -85,7 +85,9 @@ def countries_from_catalog(catalog_path: Path, mode: str) -> list[str]:
 
 def ordered_choices(available: list[str], configured: list[str]) -> list[str]:
     available_set = set(available)
-    configured_available = [country for country in configured if country in available_set]
+    configured_available = [
+        country for country in configured if country in available_set
+    ]
     configured_set = set(configured_available)
     return configured_available + [
         country for country in available if country not in configured_set
@@ -102,7 +104,10 @@ def checklist(
     curses.curs_set(0)
     screen.keypad(True)
     selected = set(initially_selected)
-    offered_recommended = [country for country in choices if country in set(recommended)]
+    recommended_set = set(recommended)
+    offered_recommended = [
+        country for country in choices if country in recommended_set
+    ]
     current = 0
     top = 0
     message = ""
@@ -203,7 +208,9 @@ def parse_args() -> argparse.Namespace:
 
 def split_countries(value: str) -> list[str]:
     return list(
-        dict.fromkeys(country.strip() for country in value.split(",") if country.strip())
+        dict.fromkeys(
+            country.strip() for country in value.split(",") if country.strip()
+        )
     )
 
 

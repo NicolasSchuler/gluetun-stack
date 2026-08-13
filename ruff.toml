@@ -1,0 +1,44 @@
+# Lint configuration for the three Python helpers. They are stdlib-only scripts
+# run by the shell entry points, not a package, so the selection targets
+# correctness, security, and exception hygiene rather than packaging or
+# docstring style.
+#
+#   ruff check .
+#   ruff check --fix .
+#
+# The Python embedded in the shell scripts' heredocs is not covered — only
+# geoip-lookup.py, select-countries.py, and the test suite are.
+
+line-length = 88
+target-version = "py311"
+
+[lint]
+select = [
+  "F",    # pyflakes
+  "E",    # pycodestyle errors
+  "W",    # pycodestyle warnings
+  "I",    # import ordering
+  "UP",   # pyupgrade
+  "B",    # bugbear
+  "C4",   # comprehensions
+  "SIM",  # simplifications
+  "RET",  # return-path clarity
+  "EXE",  # shebang and executable bit must agree
+  "TRY",  # exception antipatterns
+  "S",    # bandit security checks
+  "PTH",  # prefer pathlib over os.path
+  "RUF",
+]
+ignore = [
+  # These scripts report to a terminal and have no message catalogue, so
+  # messages are written where they are raised.
+  "TRY003",
+]
+
+[lint.per-file-ignores]
+# The suite asserts, shells out to the scripts under test, and resolves them
+# through PATH so the fakes can intercept — all three are the point of it.
+"tests/*" = ["S101", "S603", "S607"]
+
+[lint.isort]
+required-imports = ["from __future__ import annotations"]
