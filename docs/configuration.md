@@ -76,9 +76,15 @@ GEOIP_DB_MAX_AGE_DAYS=35 ./update-geoip.sh
 | Variable | Default | Controls |
 | --- | --- | --- |
 | `IP_CHECK_URL` | `https://api.ipify.org` | The public-IP service used for both the host and in-namespace lookups. Point it elsewhere if ipify is unreachable or you would rather not use it. |
+| `IPV6_CHECK_URL` | `https://api6.ipify.org` | An **IPv6-only** service — it has no `A` record, so it can only be reached over IPv6, which is what makes an answer meaningful. Set it **empty** to skip the IPv6 egress assertion entirely. |
 | `SHOW_IPS` | `0` | `1` also prints the Mac's public IP in the report. |
 | `GEOIP_DB_PATH` | `geoip/dbip-city-lite.mmdb` | MMDB used for the approximate-location line. |
+| `PROTON_CATALOG_PATH` | `state/servers/protonvpn.json` | Gluetun's Proton catalog, used to identify the exit address and name the server. Missing or unreadable is fine — the identification is skipped and nothing fails. |
 | `VPN_MODE` | unset | If set, asserts the running stack is in that mode and fails otherwise. `start-stack.sh` sets it when it calls the checker. |
+
+Replacing `IPV6_CHECK_URL` with a dual-stack address defeats the assertion: the
+probe would succeed over IPv4 and the answer would not be an IPv6 literal, which
+reports an unmade check rather than a pass.
 
 ### `update-geoip.sh`
 

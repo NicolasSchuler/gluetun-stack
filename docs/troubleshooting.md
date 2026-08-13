@@ -77,9 +77,9 @@ applies to that run only, so set it in `.env` directly if it needs to stick.
 
 **`check-connection.sh` exited `2`**
 Nothing is necessarily wrong with the stack. Exit `2` is an *unmade* check, not
-a failed one: the Mac could not reach `IP_CHECK_URL`, or the Web UI probe
-returned no status. Every check that did run passed. Retry, or point the lookup
-elsewhere:
+a failed one: the Mac could not reach `IP_CHECK_URL`, the Web UI probe returned
+no status, or the IPv6 route/probe check was inconclusive. Every check that did
+run passed. Retry, or point the lookup elsewhere:
 
 ```sh
 IP_CHECK_URL=https://ifconfig.me/ip ./check-connection.sh
@@ -91,13 +91,46 @@ an HTML body is non-empty, so it would pass the emptiness guard and then fail
 the comparison in a confusing way.
 
 **`check-connection.sh` exited `3` or `4` — `LEAK:`**
-The VPN exit address equalled the Mac's public address, and the stack was
-stopped. First confirm the Mac is not itself on the same VPN — that produces a
-legitimate match and a deliberate fail-closed shutdown. Disconnect the host VPN
-and start again. On exit `4` something could not be stopped:
+One of the two [leak triggers](./architecture.md#leak-shutdown) fired and the
+stack was stopped. On exit `4` something could not be stopped:
 
 ```sh
 ./stop-stack.sh --timeout 0
+```
+
+If the message names a *public address*, first confirm the Mac is not itself on
+the same VPN — that produces a legitimate match and a deliberate fail-closed
+shutdown. Disconnect the host VPN and start again.
+
+If it names *IPv6 outside the tunnel*, the namespace reached the IPv6 internet,
+which Proton's WireGuard tunnel does not carry. Check whether anything in
+`compose.yaml` enabled IPv6 for Gluetun, and inspect the connection log:
+
+```sh
+./stack-compose.sh logs --tail 100 gluetun
+```
+
+To confirm the finding by hand, or to keep the stack up while investigating:
+
+```sh
+./stack-compose.sh exec gluetun wget -qO- -T 15 https://api6.ipify.org  # expect failure
+IPV6_CHECK_URL= ./check-connection.sh                                   # skip the assertion
+```
+
+**`NOTE: … does not list the exit address`**
+Not a fault. The Proton catalog records the addresses Gluetun connects *to*,
+which need not be the address it exits from, and a server added since Gluetun
+last wrote the catalog is missing from it. The check still passes. Refresh the
+catalog by starting the stack again, or point `PROTON_CATALOG_PATH` elsewhere.
+
+**`WARN: the exit server is in … which is not in SERVER_COUNTRIES`**
+The catalog identified the server, and its country is outside your selection.
+In Secure Core this is reported as a `NOTE` instead and is expected — the
+matched server is the entry hop, not the exit. Outside Secure Core, check what
+`.env` actually records:
+
+```sh
+./stack-compose.sh config | grep SERVER_COUNTRIES
 ```
 
 **`FAIL: unexpected published-port set`**

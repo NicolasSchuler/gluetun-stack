@@ -22,8 +22,12 @@ the Mac.
   unreachable IP service is not a verdict about your tunnel, and is never
   reported as one.
 - **Leak shutdown** — if the VPN exit address ever equals the Mac's public
-  address, every service is stopped immediately, bypassing grace periods and the
-  restart policy.
+  address, or anything answers over IPv6 from inside the namespace, every
+  service is stopped immediately, bypassing grace periods and the restart
+  policy.
+- **A positive check, not just a negative one** — the exit address is looked up
+  in Gluetun's own Proton catalog and the server named, so verification can say
+  "this left through Proton" and not only "this did not leave through the Mac".
 - **Verified teardown** — services stop in reverse dependency order, and the
   script confirms the containers and the published port are really gone.
 - **Interactive country picker** — a scrollable checklist over Gluetun's Proton
@@ -37,8 +41,8 @@ the Mac.
 - **Hardened containers** — `cap_drop: ALL`, `no-new-privileges`, read-only root
   filesystems, umask `077`, digest-pinned images, bounded logs, and the
   WireGuard key as a Compose secret rather than an environment variable.
-- **Offline security-regression suite** — six fixed regressions, pinned with
-  faked `podman`/`curl`/`date`, needing no VM, network, or tunnel.
+- **Offline security-regression suite** — twenty-eight tests pinned with faked
+  `podman`/`curl`/`wget`/`timeout`/`date`, needing no VM, network, or tunnel.
 
 ## Quick start
 
@@ -71,6 +75,7 @@ Full instructions, including rootless Podman selection and the Proton key: see
 | `./stack-compose.sh logs --tail 100 gluetun` | Any other Compose operation |
 | `./update-geoip.sh` | Refresh the local GeoIP database |
 | `python3 -m unittest discover -s tests` | Run the security regression suite |
+| `ruff check . && shellcheck -s sh *.sh qbittorrent/sync-trackers.sh` | Lint everything |
 
 Flags, exit codes, and the rest: [docs/commands.md](./docs/commands.md).
 

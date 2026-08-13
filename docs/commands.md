@@ -12,6 +12,7 @@ be present.
 | [`./update-geoip.sh`](#update-geoipsh) | Refresh the local GeoIP database. |
 | [`./stack-compose.sh`](#stack-composesh) | Any other Compose operation — logs, ps, pull, exec. |
 | [`python3 -m unittest discover -s tests`](#tests) | Run the security regression suite. |
+| [`ruff check .` / `shellcheck`](#linting) | Lint the Python helpers and the shell scripts. |
 
 Two files look like commands but are not: see [Not commands](#not-commands).
 
@@ -57,12 +58,13 @@ CHECK_ONLY=1 ./start-stack.sh                         # validate only; create no
 ```
 
 Takes **no arguments** and has no `--help`; everything is environment-driven.
-Verifies a running stack against ten assertions and reports the VPN exit
+Verifies a running stack against twelve assertions and reports the VPN exit
 address. See [Verification](./verification.md#3-live-check) for the full
 assertion list.
 
-Environment knobs: `IP_CHECK_URL`, `SHOW_IPS`, `GEOIP_DB_PATH`, `VPN_MODE` —
-see [Configuration](./configuration.md#check-connectionsh).
+Environment knobs: `IP_CHECK_URL`, `IPV6_CHECK_URL`, `SHOW_IPS`,
+`GEOIP_DB_PATH`, `PROTON_CATALOG_PATH`, `VPN_MODE` — see
+[Configuration](./configuration.md#check-connectionsh).
 
 | Exit | Meaning | Stack touched? |
 | --- | --- | --- |
@@ -79,6 +81,7 @@ The `1` vs `2` split is the least obvious thing in this repo — read
 ./check-connection.sh
 SHOW_IPS=1 ./check-connection.sh                 # also print the Mac's public IP
 VPN_MODE=secure-core ./check-connection.sh       # assert the running mode
+IPV6_CHECK_URL= ./check-connection.sh            # skip the IPv6 egress assertion
 ```
 
 ## `stop-stack.sh`
@@ -177,16 +180,28 @@ in the right order and verifies the result.
 python3 -m unittest discover -s tests    # or: python3 tests/test_security_regressions.py
 ```
 
-Run from the project root. The suite fakes `podman`, `curl`, and `date` on
-`PATH`, so it needs no Podman machine, network, or tunnel — but it does read
-`.env` and `state/servers/protonvpn.json`, both git-ignored, so it does not pass
-on a fresh clone until `./start-stack.sh` has run once.
+Run from the project root. The suite fakes `podman`, `curl`, `wget`, `timeout`,
+and `date` on `PATH`, so it needs no Podman machine, network, or tunnel — but
+two of its twenty-eight tests read `.env` and `state/servers/protonvpn.json`,
+both git-ignored, so that pair does not pass on a fresh clone until
+`cp .env.example .env` and one `./start-stack.sh` run.
 
 `python3 -m unittest discover -s tests -t .` does **not** work: `tests/` has no
 `__init__.py`, so unittest rejects it as a top-level start directory.
 
 See [Verification](./verification.md#2-offline-test-suite) for what each test
 pins.
+
+## Linting
+
+```sh
+ruff check .                                        # config in ruff.toml
+shellcheck -s sh *.sh qbittorrent/sync-trackers.sh
+```
+
+Pass the whole script set to `shellcheck` in one invocation. The sourced
+`vpn-mode.sh` and `stack-compose.sh` are resolved from the argument list, so
+checking a single file reports `SC1091` for them instead.
 
 ## Not commands
 

@@ -133,9 +133,18 @@ checker has already stopped everything.
 
 ### Leak shutdown
 
-One trigger, in `check-connection.sh`: the VPN exit address equals the Mac's
-public address. That means traffic is leaving through the host connection rather
-than the tunnel, and the checker treats it as final.
+Two triggers, both in `check-connection.sh`, both final:
+
+- **The VPN exit address equals the Mac's public address.** Traffic is leaving
+  through the host connection rather than the tunnel.
+- **Something answered over IPv6 from inside the namespace.** Proton's WireGuard
+  tunnel carries no IPv6, so an IPv6 address that comes back was reached outside
+  it.
+
+The checker first inspects the namespace's IPv6 default route. No route is the
+normal passing state. If a route exists, the checker runs the IPv6-only probe
+and preserves its status: an IPv6 answer is a leak verdict, while a failed
+probe or a non-IPv6 body is inconclusive and reports exit `2`.
 
 ```
 LEAK: the VPN exit address equals the Mac's public address (203.0.113.7)
@@ -152,6 +161,13 @@ if everything stopped, `4` if something did not.
 Corollary: if the Mac itself is on the same VPN as the stack, both addresses
 legitimately match and the stack will be stopped. That is the intended
 fail-closed direction.
+
+Alongside the two triggers, the checker makes one *positive* statement about the
+exit address: it looks the address up in Gluetun's own Proton catalog and names
+the server. That is reported and never asserted. A miss is not evidence of a
+leak — the catalog records the addresses Gluetun connects *to*, which need not
+be the address it exits from, and a server added since Gluetun last wrote the
+catalog is absent from it. Both are ordinary, so neither may fail the check.
 
 ## Teardown
 
@@ -193,6 +209,9 @@ hide another.
 | `qbittorrent/sync-trackers.sh` | `trackers-sync` entrypoint, bind-mounted read-only. |
 | `qbittorrent/defaults/qBittorrent.conf` | Tracked sanitized seed configuration. |
 | `tests/test_security_regressions.py` | Offline regression suite. |
+| `ruff.toml` | Lint selection for the Python helpers. |
+| `CLAUDE.md` | The invariants an agent working here must not break. |
+| `.github/dependabot.yml` | Opens pull requests when a pinned image digest moves. |
 | `state/` | Gluetun's downloaded server catalogs (git-ignored). |
 | `geoip/` | Local GeoIP database (git-ignored). |
 | `secrets/` | WireGuard private key (git-ignored). |
