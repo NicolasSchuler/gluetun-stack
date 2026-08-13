@@ -7,6 +7,13 @@ v3.41.3's Proton updater requires Proton account credentials and waits a full
 configured interval of continuous uptime before its first run, so full account
 credentials are deliberately not stored in this stack.
 
+Image digests do not move on their own either, which is the point of pinning —
+and also why staleness is invisible. `.github/dependabot.yml` makes it visible:
+Dependabot opens a weekly pull request when a pinned digest changes. Treat that
+pull request as a notification, not a deployment; the steps below still apply
+after merging it. The Gluetun image is YAML-anchored and reused by
+`trackers-sync` through an alias, so one update covers both services.
+
 Upgrade deliberately instead:
 
 1. Read the Gluetun and qBittorrent release notes.

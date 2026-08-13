@@ -1,0 +1,25 @@
+# Both images in compose.yaml are pinned to a release tag *and* a
+# multi-architecture digest. Pinning is deliberate — it is also why nothing
+# changes on its own, so this exists to make staleness visible rather than to
+# apply updates.
+#
+# A pull request here is a notification, not a deployment. The manual upgrade
+# steps still apply after merging: read the release notes, then
+# `./stack-compose.sh pull` and `./start-stack.sh`. See docs/maintenance.md.
+#
+# The Gluetun image is YAML-anchored (`&gluetun-image`) and reused by
+# trackers-sync through an alias, so a single update covers both services.
+version: 2
+updates:
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore
+      include: scope
+    labels:
+      - dependencies
+    # One image at a time: the two have unrelated release notes, and each
+    # upgrade is verified by a real `./start-stack.sh` run.
+    open-pull-requests-limit: 3
