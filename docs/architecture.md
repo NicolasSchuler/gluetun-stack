@@ -1,0 +1,198 @@
+# Architecture
+
+## The shape of it
+
+Gluetun owns a network namespace and runs the WireGuard tunnel inside it.
+qBittorrent and the tracker synchronizer join that namespace rather than getting
+their own, so neither has an independent network path. Gluetun's firewall is the
+kill switch: if the tunnel is down, there is nowhere for their traffic to go.
+
+```
+  Mac (host)
+   │
+   │  127.0.0.1:8080  ← the only published port
+   ▼
+┌──────────────────────────────────────────────────┐
+│ network namespace, owned by  gluetun             │
+│                                                  │
+│   gluetun ──── WireGuard tun0 ────► Proton VPN   │
+│     ├── control server  127.0.0.1:8000           │
+│     │                                            │
+│   qbittorrent      ── network_mode: service:gluetun
+│     └── Web UI     127.0.0.1:8080                │
+│                                                  │
+│   trackers-sync    ── network_mode: service:gluetun
+│                                                  │
+└──────────────────────────────────────────────────┘
+```
+
+Proton's forwarded torrent port exists on the VPN side and is not published on
+the Mac.
+
+## Services
+
+| Service | Image | Network | Capabilities | Filesystem | Waits for |
+| --- | --- | --- | --- | --- | --- |
+| `gluetun` | `qmcgaw/gluetun` (pinned) | owns the namespace | `NET_ADMIN` only, `no-new-privileges` | `./state` mounted at `/gluetun` | — |
+| `qbittorrent` | `qbittorrent-nox` (pinned) | `service:gluetun` | `cap_drop: ALL`, `no-new-privileges` | read-only root, tmpfs `/tmp`, umask `077` | `gluetun` healthy |
+| `trackers-sync` | same pinned Gluetun image | `service:gluetun` | `cap_drop: ALL`, `no-new-privileges`, UID/GID `65534` | read-only root, 1 MiB tmpfs `/tmp` | `gluetun` healthy + `qbittorrent` started |
+
+qBittorrent still runs as UID 0 inside its namespace because the macOS bind
+mounts arrive root-owned; under rootless Podman that maps to the invoking macOS
+account.
+
+Gluetun's healthcheck (`/gluetun-entrypoint healthcheck`, 5s interval, 60s start
+period) is what the dependents' `service_healthy` conditions wait on — the image
+defines no `HEALTHCHECK` of its own. Compose aborts the whole `up` once a
+dependency reports unhealthy, so the start period has to cover a slow first
+Proton handshake rather than a typical one.
+
+## Security model
+
+- Podman must use the rootless `podman-machine-default` connection.
+- Gluetun receives only `NET_ADMIN` and `/dev/net/tun`.
+- All services use `no-new-privileges`.
+- qBittorrent and the tracker synchronizer drop every capability.
+- qBittorrent has a read-only root filesystem, a temporary `/tmp`, a restrictive
+  `077` process umask, and a 30-minute graceful-stop window.
+- Gluetun's control server is bound to `127.0.0.1:8000` inside the namespace.
+  Its public routes report the exit address without credentials, so it is kept
+  away from the Podman bridge; only namespace members can reach it. On v3.41.3
+  its settings routes require authentication, but `GET /v1/publicip/ip`,
+  `GET /v1/vpn/status`, and `PUT /v1/vpn/status` do not.
+- The tracker synchronizer runs as an unprivileged user with no capabilities and
+  a read-only root filesystem. It shares Gluetun's complete network namespace,
+  including VPN egress and access to every namespace-local listener, but has no
+  independent network path.
+- Container logs are bounded with Podman's `k8s-file` `max-size` option.
+- Images are pinned to release tags and multi-architecture digests.
+- The WireGuard key is mounted as a Compose secret rather than placed in
+  container environment metadata.
+
+`label=disable` disables SELinux separation for the entire affected container.
+It is retained because the SELinux-enabled Podman VM previously denied the TUN
+device and macOS bind mounts. Rootless execution is therefore mandatory. Retest
+this workaround one service at a time after Podman upgrades; do not remove it
+from all services without successful connection, write, synchronization, and
+kill-switch tests.
+
+## Why `stack-compose.sh` exists
+
+Every lifecycle command goes through one wrapper that pins `--project-name`, the
+absolute `--file`, and an explicit `--env-file`, and clears six `COMPOSE_*`
+variables from the environment first. Without it, an inherited or dotenv
+`COMPOSE_FILE` or `COMPOSE_PROJECT_NAME` could point a `down` — or a
+verification — at a different project entirely. A stop that silently inspects
+the wrong project would report a still-running stack as stopped.
+
+## Startup
+
+```
+./start-stack.sh [--interactive]
+  ├─ source vpn-mode.sh, stack-compose.sh
+  ├─ preflight: rootless · .env 600 · secrets 700/600 · DOWNLOADS_PATH
+  │             · sh -n sync-trackers.sh · 11 qBittorrent settings · port/timeout
+  ├─ resolve mode + countries  (--interactive → select-countries.py)
+  ├─ rewrite .env               (only if the selection changed)
+  ├─ compose config --quiet
+  ├─ CHECK_ONLY=1 → exit 0 here
+  ├─ ./update-geoip.sh          (non-fatal; a failure is only a WARN)
+  │
+  ══ transaction opens ═════════════════════════════════════════════
+  ├─ compose up -d
+  ├─ wait_for_gluetun_health
+  ├─ configure_unforwarded_qbittorrent   (only when mode ≠ port-forwarding)
+  ├─ ./check-connection.sh               (retry until the deadline)
+  ══ commit ════════════════════════════════════════════════════════
+  └─ PASS: stack started and passed the live connection check
+```
+
+### Transactional startup
+
+Everything before `up -d` is side-effect-free apart from four things: the GeoIP
+refresh, the qBittorrent seed installation, re-applying mode `600` to the live
+qBittorrent configuration, and the `.env` rewrite when the selection changed.
+Once container creation begins, an `EXIT` trap owns the
+outcome: any partial start, failed check, or inconclusive check tears the
+project back down. The script promises a *verified* stack, not a running one.
+
+Rollback runs `./stop-stack.sh --timeout 0` and accepts exit `0` or `2` — `2`
+means everything is down but something exited uncleanly, which is still down. On
+any other status it falls back to `compose down --timeout 0 --remove-orphans`,
+and if that also fails it tells you to run `./stop-stack.sh --timeout 0`
+yourself.
+
+The whole settling phase shares one budget, `STARTUP_TIMEOUT_SECONDS` (default
+180). Waiting on the container's health status before running the check keeps
+the script from repeatedly issuing the check's two public-IP requests while the
+tunnel is still coming up.
+
+`check-connection.sh` exits `1` and `2` are retried until the deadline and then
+distinguished in the failure message; `3` and `4` abort immediately, because the
+checker has already stopped everything.
+
+### Leak shutdown
+
+One trigger, in `check-connection.sh`: the VPN exit address equals the Mac's
+public address. That means traffic is leaving through the host connection rather
+than the tunnel, and the checker treats it as final.
+
+```
+LEAK: the VPN exit address equals the Mac's public address (203.0.113.7)
+Stopping every service in this Compose project...
+STOPPED: qBittorrent, the tracker synchronizer, and Gluetun
+```
+
+It runs `podman stop --time 0` against all three containers, then
+`compose down`. `--time 0` deliberately bypasses qBittorrent's 30-minute
+graceful window — and stopping the containers explicitly is also what keeps the
+`restart: unless-stopped` policy from bringing the leak straight back. Exit `3`
+if everything stopped, `4` if something did not.
+
+Corollary: if the Mac itself is on the same VPN as the stack, both addresses
+legitimately match and the stack will be stopped. That is the intended
+fail-closed direction.
+
+## Teardown
+
+Services stop in reverse dependency order — `trackers-sync`, then `qbittorrent`,
+then `gluetun`. Both dependents live in Gluetun's namespace, so both have to be
+gone before the tunnel is: stopping qBittorrent while the tunnel is still up is
+what lets its `stopped` tracker announcements leave through the VPN instead of
+failing on an interface that no longer exists.
+
+Each service gets the graceful window `compose.yaml` declares for it, read back
+from the container so the window stays defined in one place. A service that
+ignores `SIGTERM` for its whole window is killed and *reported* rather than
+passed over — a killed qBittorrent may not have written its session state.
+
+After `down --remove-orphans`, three post-conditions are verified:
+
+- no container from this Compose project remains, running or stopped (checked
+  both through Compose and by sweeping the `com.docker.compose.project` and
+  `io.podman.compose.project` labels);
+- the project network is gone (a warning only, not a failure);
+- nothing answers on `127.0.0.1:8080`.
+
+Failures are recorded rather than raised immediately, so one leftover cannot
+hide another.
+
+## File map
+
+| File | Role |
+| --- | --- |
+| `compose.yaml` | The three services, images, capabilities, mounts, healthcheck. |
+| `stack-compose.sh` | Compose boundary — sourced by every script, executable directly. |
+| `vpn-mode.sh` | Sourced mode ↔ switches table. Not executable. |
+| `start-stack.sh` | Preflight, selection, transactional startup. |
+| `check-connection.sh` | Live verification and leak shutdown. |
+| `stop-stack.sh` | Ordered, verified teardown. |
+| `update-geoip.sh` | Bounded DB-IP City Lite download and install. |
+| `select-countries.py` | Curses country picker (`--interactive` only). |
+| `geoip-lookup.py` | Stdlib MMDB reader; no third-party geolocation call. |
+| `qbittorrent/sync-trackers.sh` | `trackers-sync` entrypoint, bind-mounted read-only. |
+| `qbittorrent/defaults/qBittorrent.conf` | Tracked sanitized seed configuration. |
+| `tests/test_security_regressions.py` | Offline regression suite. |
+| `state/` | Gluetun's downloaded server catalogs (git-ignored). |
+| `geoip/` | Local GeoIP database (git-ignored). |
+| `secrets/` | WireGuard private key (git-ignored). |

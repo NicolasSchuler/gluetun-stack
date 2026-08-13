@@ -1,0 +1,204 @@
+# Configuration
+
+Every knob, grouped by where it lives. Each row cites the file that reads it, so
+a default can be checked rather than trusted.
+
+The layers, outermost first:
+
+1. [`.env`](#1-env) — the only file you normally edit.
+2. [Script knobs](#2-script-knobs-passed-on-the-command-line) — passed on the command line, not read from `.env`.
+3. [`compose.yaml` constants](#3-composeyaml-constants) — edit in place.
+4. [Upstream pass-through](#4-upstream-pass-through) — set deliberately; changing them has security consequences.
+5. [Not knobs](#5-not-knobs-but-tunable-if-you-edit-code) — hardcoded, but findable.
+6. [qBittorrent config](#6-qbittorrent-configuration) — the seed and the eleven enforced settings.
+
+## 1. `.env`
+
+Mode `600`, git-ignored, created from `.env.example`. Compose interpolates it
+into `compose.yaml`; `stack-compose.sh` passes it explicitly with `--env-file`.
+
+| Variable | Default | Controls |
+| --- | --- | --- |
+| `DOWNLOADS_PATH` | none — **required** | Host directory bind-mounted at `/downloads`. Hard error in `compose.yaml` if unset; `start-stack.sh` additionally requires it to be absolute, existing, and writable. |
+| `TZ` | `Europe/Berlin` | Timezone for both `gluetun` and `qbittorrent`. Any IANA zone name. |
+
+### The managed block
+
+When a run selects something other than what is already in effect,
+`start-stack.sh` rewrites `.env` atomically at mode `600`, appending a managed
+block:
+
+```dotenv
+VPN_MODE=secure-core
+VPN_PORT_FORWARDING=off
+PORT_FORWARD_ONLY=off
+SECURE_CORE_ONLY=on
+SERVER_COUNTRIES=Switzerland,Chile
+```
+
+The three Gluetun switches are what Compose actually substitutes; recording them
+makes a later render through `start-stack.sh` or `stack-compose.sh` reproduce
+the same mode instead of falling back to the `compose.yaml` defaults.
+
+`VPN_MODE` in this block is a **readable label only**. `start-stack.sh` derives
+the mode by reading the three switches back, not by reading `VPN_MODE`, so
+editing that line alone changes nothing. To change modes, run the script with
+`VPN_MODE=…` in the environment or use `--interactive`, and let it rewrite the
+whole block.
+
+A run that selects nothing new leaves `.env` alone, so values set there by hand
+are honoured rather than overwritten.
+
+## 2. Script knobs, passed on the command line
+
+The scripts read their own knobs from the environment, **not** from `.env`. Pass
+them inline:
+
+```sh
+VPN_MODE=secure-core ./start-stack.sh
+QBT_UNFORWARDED_PORT=6881 STARTUP_TIMEOUT_SECONDS=300 ./start-stack.sh
+GEOIP_DB_MAX_AGE_DAYS=35 ./update-geoip.sh
+```
+
+### `start-stack.sh`
+
+| Variable | Default | Controls |
+| --- | --- | --- |
+| `VPN_MODE` | keep whatever is in effect | `port-forwarding`, `secure-core`, or `port-forwarding-off`. The interactive menu also accepts `1`/`2`/`3`. See [VPN modes](./vpn-modes.md). |
+| `SERVER_COUNTRIES` | resolved from `.env`, else the `compose.yaml` default | Comma-separated exit countries, as a **one-run override** — it is not recorded. Durable changes come from `--interactive` or from editing `.env`. Each label is re-validated against a narrow grammar before it can be written anywhere. |
+| `QBT_UNFORWARDED_PORT` | `6881` | qBittorrent's listen port when port forwarding is off. Must be 1–65535. |
+| `STARTUP_TIMEOUT_SECONDS` | `180` | One shared budget covering the health wait, the qBittorrent binding, and the connection-check retries. Positive integer. |
+| `CHECK_ONLY` | `0` | `1` runs the static preflight and exits `0` before creating any container. See [Verification](./verification.md#1-static-preflight-no-containers). |
+| `TMPDIR` | `/tmp` | Scratch location for the country picker and the check output. |
+
+### `check-connection.sh`
+
+| Variable | Default | Controls |
+| --- | --- | --- |
+| `IP_CHECK_URL` | `https://api.ipify.org` | The public-IP service used for both the host and in-namespace lookups. Point it elsewhere if ipify is unreachable or you would rather not use it. |
+| `SHOW_IPS` | `0` | `1` also prints the Mac's public IP in the report. |
+| `GEOIP_DB_PATH` | `geoip/dbip-city-lite.mmdb` | MMDB used for the approximate-location line. |
+| `VPN_MODE` | unset | If set, asserts the running stack is in that mode and fails otherwise. `start-stack.sh` sets it when it calls the checker. |
+
+### `update-geoip.sh`
+
+| Variable | Default | Controls |
+| --- | --- | --- |
+| `GEOIP_DB_PATH` | `geoip/dbip-city-lite.mmdb` | Install path, resolved relative to the project. |
+| `GEOIP_DB_MAX_AGE_DAYS` | `35` | Refresh threshold. A non-negative integer; `0` forces a refresh every run. |
+| `GEOIP_ARCHIVE_MAX_BYTES` | `100663296` (96 MiB) | `curl --max-filesize` for the compressed download. |
+| `GEOIP_DATABASE_MAX_BYTES` | `201326592` (192 MiB) | Streaming decompression cap; the extraction aborts past it. |
+| `TMPDIR` | `/tmp` | Download scratch directory. |
+
+The current release is roughly 59 MiB compressed and 124 MiB expanded, so both
+limits have headroom. Lower them only if you have measured the real sizes.
+
+### `sync-trackers.sh`
+
+These are read by the `trackers-sync` container entrypoint. The six numeric ones
+are validated as positive integers at startup; `TRACKERS_SYNC_RUN_ONCE` must be
+`0` or `1`; the two URLs are taken as given.
+
+| Variable | Default | Controls |
+| --- | --- | --- |
+| `TRACKERS_URL` | `https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt` | Source list. Floating `master` is intentional. |
+| `QBITTORRENT_URL` | `http://127.0.0.1:8080` | Web API base; a trailing `/` is stripped. |
+| `SYNC_INTERVAL_SECONDS` | `86400` | Wait after a successful sync. |
+| `RETRY_INTERVAL_SECONDS` | `300` | Wait after a failed sync. |
+| `QBITTORRENT_READY_RETRY_SECONDS` | `5` | Spacing between readiness polls at startup. |
+| `QBITTORRENT_READY_MAX_ATTEMPTS` | `60` | Readiness polls before giving up. |
+| `MAX_TRACKERS` | `200` | Reject a list with more entries than this. |
+| `MAX_DOWNLOAD_BYTES` | `65536` | Reject a download larger than this. |
+| `TRACKERS_SYNC_RUN_ONCE` | `0` | `1` performs a single pass and exits. Must be `0` or `1`. |
+
+**These four are also declared literally in `compose.yaml`** — `TRACKERS_URL`,
+`QBITTORRENT_URL`, `SYNC_INTERVAL_SECONDS`, `RETRY_INTERVAL_SECONDS` — with no
+`${…}` indirection. Changing them means editing `compose.yaml`, not `.env`. The
+other five fall through to the script defaults above and can only be set by
+adding them to the service's `environment:` block.
+
+## 3. `compose.yaml` constants
+
+Edit in place; there is no indirection for these.
+
+| Setting | Value | Notes |
+| --- | --- | --- |
+| Gluetun image | `qmcgaw/gluetun:v3.41.3` + digest | YAML-anchored and reused by `trackers-sync`. |
+| qBittorrent image | `qbittorrentofficial/qbittorrent-nox:5.2.3-1` + digest | |
+| Published port | `127.0.0.1:8080:8080/tcp` | The only host-published port. `check-connection.sh` fails if the set differs at all. |
+| Gluetun healthcheck | `interval: 5s`, `timeout: 5s`, `start_period: 60s`, `retries: 3` | Raise `start_period`, not `STARTUP_TIMEOUT_SECONDS`, when the first Proton handshake is slow — Compose aborts the whole `up` once a dependency reports unhealthy. |
+| Log bound | `k8s-file`, `max-size: 10mb` | Per service. |
+| `stop_grace_period` | `30m` (qbittorrent), `35s` (trackers-sync) | Read back from the container by `stop-stack.sh`, so the window stays defined here only. |
+| `trackers-sync` user | `65534:65534` | Unprivileged, no capabilities. |
+| `trackers-sync` tmpfs | `/tmp:size=1m,mode=1777` | Its only writable path. |
+| Project name | `gluetun-stack` | Also pinned in `stack-compose.sh`; the two must agree. |
+
+## 4. Upstream pass-through
+
+Set deliberately. Each is a security or correctness decision, not a preference.
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| `VPN_SERVICE_PROVIDER` / `VPN_TYPE` | `protonvpn` / `wireguard` | What the secret and the mode table assume. |
+| `VPN_INTERFACE` | `tun0` | `check-connection.sh` asserts qBittorrent is bound to it. |
+| `VPN_PORT_FORWARDING_UP_COMMAND` | posts `listen_port` + `tun0` to qBittorrent | Gluetun's official port-sync integration. Also disables random-port and UPnP. |
+| `VPN_PORT_FORWARDING_DOWN_COMMAND` | posts port `0` + `lo` | Fails closed on disconnect and during reconnects. |
+| `HTTP_CONTROL_SERVER_ADDRESS` | `127.0.0.1:8000` | Namespace loopback only. Its public routes report the exit address and can stop the VPN without credentials — do not move it off loopback without per-route authentication and TLS. |
+| `DNS_UPSTREAM_RESOLVER_TYPE` / `DNS_UPSTREAM_RESOLVERS` | `dot` / `cloudflare,google` | DNS over TLS through the tunnel. See [Maintenance → DNS privacy](./maintenance.md#dns-privacy). |
+| `DNS_CACHING` / `DNS_UPSTREAM_IPV6` | `on` / `off` | |
+| `BLOCK_MALICIOUS` | `on` | Ad and surveillance blocklists stay off — they break trackers and web seeds. |
+| `UPDATER_PERIOD` | `0` | Server-data updates disabled; the v3.41.3 Proton updater would need full account credentials. |
+| `QBT_LEGAL_NOTICE` | `confirm` | Required for unattended start. |
+| `QBT_WEBUI_PORT` | `8080` | Must match the published port and `QBITTORRENT_URL`. |
+| `UMASK` | `077` | qBittorrent process umask. |
+| `QBT_TORRENTING_PORT` | **deliberately unset** | Setting it makes the official image reapply a static command-line port after every qBittorrent restart, defeating the forwarded-port sync. |
+
+## 5. Not knobs, but tunable if you edit code
+
+Hardcoded values that are tuning-shaped. Listed so they can be found, not so
+they can be changed casually.
+
+| Where | What |
+| --- | --- |
+| `start-stack.sh` | Country-label grammar (duplicated in `select-countries.py`), poll intervals inside the startup budget, the `wget` timeout for the qBittorrent binding POST. |
+| `check-connection.sh` | `expected_ports` — the exact published-port set; curl and wget timeouts; the tracker-count ceiling of 200, which **duplicates** `MAX_TRACKERS` but is not derived from it, so raising one requires raising the other. |
+| `stop-stack.sh` | The stop order `trackers-sync qbittorrent gluetun`; the Web UI probe target `127.0.0.1:8080`; the fallback grace of 10s when `StopTimeout` is unreadable; the 5-attempt port-release retry. |
+| `update-geoip.sh` | The DB-IP URL template; `--retry`/`--connect-timeout`/`--max-time`; the current-then-previous-month release candidates. |
+| `sync-trackers.sh` | The tracker URL grammar and 2048-character limit; download and API timeouts. |
+| `vpn-mode.sh` | The mode table itself — the single source of truth for mode ↔ switches. |
+
+## 6. qBittorrent configuration
+
+`qbittorrent/defaults/qBittorrent.conf` is the tracked, sanitized seed. On a
+fresh installation `start-stack.sh` installs it at mode `600` as:
+
+```
+qbittorrent/config/qBittorrent/config/qBittorrent.conf
+```
+
+It never overwrites an existing configuration, and re-applies mode `600` on
+every run. The live file diverges over time — it gains a password hash, the
+session port, and the synchronized tracker list.
+
+Eleven settings are re-asserted on **every** start. Changing any of them in the
+Web UI will make the next startup fail:
+
+```
+Session\AnonymousModeEnabled=true
+Session\LSDEnabled=false
+Session\Encryption=1
+Connection\NAT-PMP=false
+Connection\UPnP=false
+WebUI\CSRFProtection=true
+WebUI\ClickjackingProtection=true
+WebUI\HostHeaderValidation=true
+WebUI\LocalHostAuth=false
+WebUI\AuthSubnetWhitelistEnabled=false
+Session\Interface=lo  or  Session\Interface=tun0
+```
+
+`WebUI\LocalHostAuth=false` is the localhost authentication bypass that Gluetun's
+port-forward hook and the tracker synchronizer depend on.
+`WebUI\AuthSubnetWhitelistEnabled=false` is enforced alongside it because a
+subnet whitelist would extend that same unauthenticated access to whatever the
+subnet covers.

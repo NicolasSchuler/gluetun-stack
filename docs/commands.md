@@ -1,0 +1,198 @@
+# Commands
+
+Every entry point in the repository. All paths are relative to the project root;
+the scripts resolve their own directory, but Compose operations expect `.env` to
+be present.
+
+| Command | Use it when |
+| --- | --- |
+| [`./start-stack.sh`](#start-stacksh) | Bring the stack up and prove it works. |
+| [`./check-connection.sh`](#check-connectionsh) | Verify a stack that is already running. |
+| [`./stop-stack.sh`](#stop-stacksh) | Tear the stack down and prove it is gone. |
+| [`./update-geoip.sh`](#update-geoipsh) | Refresh the local GeoIP database. |
+| [`./stack-compose.sh`](#stack-composesh) | Any other Compose operation — logs, ps, pull, exec. |
+| [`python3 -m unittest discover -s tests`](#tests) | Run the security regression suite. |
+
+Two files look like commands but are not: see [Not commands](#not-commands).
+
+## `start-stack.sh`
+
+```
+Usage: start-stack.sh [--interactive]
+```
+
+Validates the host and configuration, starts Compose, waits for Gluetun to
+become healthy, then runs `check-connection.sh` until it passes. Startup is
+[transactional](./architecture.md#transactional-startup): anything short of a
+passing check tears the project back down.
+
+| Flag | Meaning |
+| --- | --- |
+| `--interactive` | Pick the VPN mode and exit countries from a terminal menu. May be given only once. Requires a TTY, and requires one plain run first so Gluetun has written `state/servers/protonvpn.json`. |
+| `-h`, `--help` | Print usage and exit `0`. |
+
+Environment knobs: `VPN_MODE`, `SERVER_COUNTRIES`, `QBT_UNFORWARDED_PORT`,
+`STARTUP_TIMEOUT_SECONDS`, `CHECK_ONLY` — see
+[Configuration](./configuration.md#start-stacksh).
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Stack started and passed the live connection check. Also `--help`, and `CHECK_ONLY=1`. |
+| `1` | A check failed. If containers had been created, the project was rolled back. |
+| `130` | Interrupted (`SIGHUP`/`SIGINT`/`SIGTERM`). |
+| other | A Podman or Compose command failed and its status propagated — `125` from Podman, for instance. The rollback still ran; only a `0` is coerced to `1`. |
+
+```sh
+./start-stack.sh
+./start-stack.sh --interactive                        # change mode and countries
+VPN_MODE=secure-core ./start-stack.sh                 # recorded in .env
+SERVER_COUNTRIES='Switzerland,Chile' ./start-stack.sh # this run only, not recorded
+CHECK_ONLY=1 ./start-stack.sh                         # validate only; create nothing
+```
+
+## `check-connection.sh`
+
+```
+./check-connection.sh
+```
+
+Takes **no arguments** and has no `--help`; everything is environment-driven.
+Verifies a running stack against ten assertions and reports the VPN exit
+address. See [Verification](./verification.md#3-live-check) for the full
+assertion list.
+
+Environment knobs: `IP_CHECK_URL`, `SHOW_IPS`, `GEOIP_DB_PATH`, `VPN_MODE` —
+see [Configuration](./configuration.md#check-connectionsh).
+
+| Exit | Meaning | Stack touched? |
+| --- | --- | --- |
+| `0` | Every check passed. | no |
+| `1` | **Failed check** — running, but not as configured. | no |
+| `2` | **Unmade check** — it could not be run, so there is no verdict. | no |
+| `3` | Leak detected; every service stopped. | yes |
+| `4` | Leak detected; at least one container could not be stopped. | yes |
+
+The `1` vs `2` split is the least obvious thing in this repo — read
+[Exit codes](./verification.md#exit-codes) before acting on either.
+
+```sh
+./check-connection.sh
+SHOW_IPS=1 ./check-connection.sh                 # also print the Mac's public IP
+VPN_MODE=secure-core ./check-connection.sh       # assert the running mode
+```
+
+## `stop-stack.sh`
+
+```
+Usage: stop-stack.sh [--timeout SECONDS]
+  --timeout SECONDS  graceful window per service, overriding the
+                     stop_grace_period in compose.yaml
+```
+
+Stops services in reverse dependency order (`trackers-sync` → `qbittorrent` →
+`gluetun`), removes the project, then verifies the containers and the published
+port are gone. A leftover project network is only warned about — an empty
+network carries no traffic — so it does not affect the exit status. Safe to run
+against an already stopped stack.
+
+| Flag | Meaning |
+| --- | --- |
+| `--timeout N`, `--timeout=N` | Replace every service's `stop_grace_period` for this run. Whole seconds. `0` kills immediately and reports every service unclean. |
+| `-h`, `--help` | Print usage and exit `0`. |
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Stopped, removed, and verified; every service exited cleanly. |
+| `1` | Teardown is incomplete — something still exists or still listens. |
+| `2` | Stopped and removed, but a service did not exit cleanly. |
+
+Status `2` still means the stack is down. It separates *how* a service stopped
+from *whether* it stopped. `start-stack.sh`'s rollback accepts both `0` and `2`
+as success, but for a human running the script directly it is a non-zero exit
+worth reading the logs over.
+
+```sh
+./stop-stack.sh
+./stop-stack.sh --timeout 30
+./stop-stack.sh --timeout 0     # gone now; may cost qBittorrent session state
+```
+
+## `update-geoip.sh`
+
+```
+./update-geoip.sh
+```
+
+No arguments. Keeps `geoip/dbip-city-lite.mmdb` current: if the local database
+validates and is within the age threshold it does nothing, otherwise it
+downloads the current month's DB-IP City Lite release, falling back to the
+previous month. Called automatically by `start-stack.sh`, where a failure is
+only a warning.
+
+Environment knobs: `GEOIP_DB_PATH`, `GEOIP_DB_MAX_AGE_DAYS`,
+`GEOIP_ARCHIVE_MAX_BYTES`, `GEOIP_DATABASE_MAX_BYTES` — see
+[Configuration](./configuration.md#update-geoipsh).
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Database is current, was installed, or the refresh failed but a usable stale copy remains (`WARN`). |
+| `1` | No valid database could be downloaded and none is usable locally. |
+| `130` | Interrupted. |
+
+## `stack-compose.sh`
+
+```
+./stack-compose.sh <any podman compose arguments>
+```
+
+The Compose boundary. It pins `--project-name gluetun-stack`, the absolute
+`compose.yaml`, and the explicit `--env-file`, and clears `COMPOSE_FILE`,
+`COMPOSE_PROJECT_NAME`, `COMPOSE_PROFILES`, `COMPOSE_ENV_FILES`,
+`COMPOSE_DISABLE_ENV_FILE`, and `COMPOSE_PATH_SEPARATOR` from the environment
+first, so no inherited or dotenv setting can redirect a lifecycle command at
+another project. Every lifecycle script sources it; run it directly for
+everything else.
+
+Requires `.env` to exist (exits `1` otherwise). All other exit statuses are
+Podman's, passed through unchanged.
+
+```sh
+./stack-compose.sh ps
+./stack-compose.sh logs --tail 100 gluetun
+./stack-compose.sh logs --tail 100 qbittorrent
+./stack-compose.sh logs --tail 100 trackers-sync
+./stack-compose.sh config --quiet                              # validate the rendered file
+./stack-compose.sh pull                                        # fetch updated digests
+./stack-compose.sh restart gluetun
+./stack-compose.sh exec gluetun cat /tmp/gluetun/forwarded_port
+./stack-compose.sh down --remove-orphans
+```
+
+Prefer `./stop-stack.sh` over `down` for ordinary teardown — it stops services
+in the right order and verifies the result.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests    # or: python3 tests/test_security_regressions.py
+```
+
+Run from the project root. The suite fakes `podman`, `curl`, and `date` on
+`PATH`, so it needs no Podman machine, network, or tunnel — but it does read
+`.env` and `state/servers/protonvpn.json`, both git-ignored, so it does not pass
+on a fresh clone until `./start-stack.sh` has run once.
+
+`python3 -m unittest discover -s tests -t .` does **not** work: `tests/` has no
+`__init__.py`, so unittest rejects it as a top-level start directory.
+
+See [Verification](./verification.md#2-offline-test-suite) for what each test
+pins.
+
+## Not commands
+
+| File | What it actually is |
+| --- | --- |
+| `vpn-mode.sh` | A sourced table mapping mode names to the three Gluetun switches. Not executable; sourced by `start-stack.sh` and `check-connection.sh`. |
+| `qbittorrent/sync-trackers.sh` | The `trackers-sync` container entrypoint, bind-mounted read-only. It loops forever; do not run it on the host. |
+| `select-countries.py` | The curses country picker, spawned by `start-stack.sh --interactive`. |
+| `geoip-lookup.py` | A stdlib MMDB reader called by `check-connection.sh` and `update-geoip.sh`. |
