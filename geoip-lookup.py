@@ -9,7 +9,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-
 METADATA_MARKER = b"\xab\xcd\xefMaxMind.com"
 POINTER_OFFSETS = (0, 0, 2048, 526336, 0)
 
@@ -235,8 +234,27 @@ def format_location(record: dict[str, Any]) -> str:
     raise ValueError("the database record contains no displayable location")
 
 
+def validate_city_database(reader: MmdbReader) -> None:
+    """Raises unless the database identifies itself as city-level."""
+    database_type = reader.metadata.get("database_type")
+    if not isinstance(database_type, str) or "City" not in database_type:
+        raise InvalidDatabaseError(f"expected a city database, found {database_type!r}")
+
+
+def describe_address(reader: MmdbReader, address_text: str) -> str:
+    """Formats the located address, distinguishing a miss from a corrupt record."""
+    record = reader.lookup(ipaddress.ip_address(address_text))
+    if record is None:
+        raise ValueError(f"no GeoIP record found for {address_text}")
+    if not isinstance(record, dict):
+        raise InvalidDatabaseError("the located database record is not a map")
+    return format_location(record)
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Look up an IP in a local MMDB GeoIP database")
+    parser = argparse.ArgumentParser(
+        description="Look up an IP in a local MMDB GeoIP database"
+    )
     parser.add_argument("database", type=Path)
     parser.add_argument("ip", nargs="?")
     parser.add_argument("--validate", action="store_true")
@@ -250,17 +268,10 @@ def main() -> int:
     args = parse_args()
     try:
         reader = MmdbReader(args.database)
-        database_type = reader.metadata.get("database_type")
         if args.validate:
-            if not isinstance(database_type, str) or "City" not in database_type:
-                raise ValueError(f"expected a city database, found {database_type!r}")
+            validate_city_database(reader)
             return 0
-
-        address = ipaddress.ip_address(args.ip)
-        record = reader.lookup(address)
-        if not isinstance(record, dict):
-            raise ValueError(f"no GeoIP record found for {args.ip}")
-        print(format_location(record))
+        print(describe_address(reader, args.ip))
     except (OSError, ValueError) as exc:
         print(f"geoip-lookup: {exc}", file=sys.stderr)
         return 1
