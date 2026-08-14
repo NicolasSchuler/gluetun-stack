@@ -1,0 +1,431 @@
+#!/bin/sh
+
+# shellcheck shell=sh
+#
+# Event-driven watch over a *verified* stack. start-stack.sh spawns this after
+# the startup transaction commits and stop-stack.sh stops it before the first
+# container goes down, so it never observes — or reacts to — a half-torn-down
+# stack. In steady state it sends no packets at all: everything that can flip
+# egress (a container restart, a health transition, a published-port change, a
+# change of the Mac's default route) is observable locally, and each event is
+# answered by running ./check-connection.sh, which stays the single source of
+# verification truth. A jittered backstop check covers anything the events
+# cannot see, so a steady stack makes one paired lookup a day at most instead
+# of a metronomic third-party-visible cadence.
+
+set -eu
+
+CDPATH=
+project_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+cd "$project_dir"
+
+[ -r ./stack-compose.sh ] || {
+  printf 'FAIL: ./stack-compose.sh is missing or unreadable\n' >&2
+  exit 1
+}
+# shellcheck source=stack-compose.sh
+. ./stack-compose.sh
+[ -r ./monitor-lock.sh ] || {
+  printf 'FAIL: ./monitor-lock.sh is missing or unreadable\n' >&2
+  exit 1
+}
+# shellcheck source=monitor-lock.sh
+. ./monitor-lock.sh
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+require_positive_integer() {
+  case "$2" in
+    ''|*[!0-9]*|0) fail "$1 must be a positive integer" ;;
+  esac
+}
+
+require_non_negative_integer() {
+  case "$2" in
+    ''|*[!0-9]*) fail "$1 must be a non-negative integer" ;;
+  esac
+}
+
+tick_seconds="${MONITOR_TICK_SECONDS:-20}"
+backstop_seconds="${MONITOR_BACKSTOP_SECONDS:-86400}"
+backstop_jitter_seconds="${MONITOR_BACKSTOP_JITTER_SECONDS:-1800}"
+unhealthy_grace_seconds="${MONITOR_UNHEALTHY_GRACE_SECONDS:-180}"
+min_check_interval_seconds="${MONITOR_MIN_CHECK_INTERVAL_SECONDS:-60}"
+max_consecutive_unknown="${MONITOR_MAX_CONSECUTIVE_UNKNOWN:-4}"
+max_ticks="${MONITOR_MAX_TICKS:-}"
+alert_command="${MONITOR_ALERT_COMMAND:-}"
+
+require_positive_integer MONITOR_TICK_SECONDS "$tick_seconds"
+require_non_negative_integer MONITOR_BACKSTOP_SECONDS "$backstop_seconds"
+require_non_negative_integer MONITOR_BACKSTOP_JITTER_SECONDS \
+  "$backstop_jitter_seconds"
+require_positive_integer MONITOR_UNHEALTHY_GRACE_SECONDS \
+  "$unhealthy_grace_seconds"
+require_non_negative_integer MONITOR_MIN_CHECK_INTERVAL_SECONDS \
+  "$min_check_interval_seconds"
+require_positive_integer MONITOR_MAX_CONSECUTIVE_UNKNOWN \
+  "$max_consecutive_unknown"
+[ -z "$max_ticks" ] || require_positive_integer MONITOR_MAX_TICKS "$max_ticks"
+
+mkdir -p "$monitor_state_dir"
+
+# Single instance. The recorded pid is confirmed to still be *this* monitor
+# before it is obeyed, so neither a recycled pid nor an unrelated process that
+# merely names the script can silence a second instance — which, since
+# start-stack.sh reports what this exit says, would otherwise leave a stack
+# running with no watcher at all.
+if [ -d "$monitor_lock_dir" ]; then
+  if existing_pid=$(monitor_lock_holder); then
+    printf 'PASS: a stack monitor is already running (pid %s)\n' "$existing_pid"
+    exit 0
+  fi
+  # Stale: the holder is gone, or the pid now belongs to something else.
+  rm -rf "$monitor_lock_dir"
+fi
+
+# The lock goes away with the monitor; the log deliberately does not, so the
+# reason for a leak teardown survives until the next start-stack run. The tick
+# below is waited on in the background, so it is killed here rather than left
+# to outlive the monitor by up to one tick.
+monitor_cleanup() {
+  # The checker is a child that can still be in a network probe when teardown
+  # signals us. Stop and reap it before releasing the lock or touching the
+  # containers, so it cannot outlive this monitor and race the teardown.
+  if monitor_checker_holder >/dev/null; then
+    kill "$checker_pid" 2>/dev/null || :
+    wait "$checker_pid" 2>/dev/null || :
+  fi
+  monitor_checker_clear
+  [ -z "${tick_pid:-}" ] || kill "$tick_pid" 2>/dev/null || :
+  [ -z "${tick_pid:-}" ] || wait "$tick_pid" 2>/dev/null || :
+  rm -rf "$monitor_lock_dir"
+}
+
+# The directory is the lock, so the traps go up the moment it exists and before
+# it is filled in: a signal landing in that gap would otherwise leave a lock
+# behind with no owner and no process to release it.
+mkdir "$monitor_lock_dir"
+trap monitor_cleanup EXIT
+trap 'exit 130' HUP INT
+trap 'exit 143' TERM
+monitor_lock_record "$$"
+
+# Everything from here on — including the checker's own output — lands in the
+# bounded log rather than the spawning terminal.
+exec >>"$monitor_log_file" 2>&1
+
+# Bound the log by truncating in place: the appending file descriptor above
+# stays valid because O_APPEND always writes at the current end of the file.
+# Called every tick rather than once at startup — this process is designed to
+# live for days, and a flapping stack writes several lines a tick plus a full
+# checker transcript per triggered check.
+bound_log() {
+  [ "$(wc -l <"$monitor_log_file" | awk '{print $1}')" -gt 2000 ] || return 0
+  tail -n 1000 "$monitor_log_file" >"$monitor_log_file.tail"
+  cat "$monitor_log_file.tail" >"$monitor_log_file"
+  rm -f "$monitor_log_file.tail"
+}
+bound_log
+
+log() {
+  printf '%s monitor: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"
+}
+
+alert() {
+  log "ALERT: $*"
+  if [ -n "$alert_command" ]; then
+    # The operator's command runs with the message as $1.
+    if ! sh -c "$alert_command \"\$1\"" sh "$*" >/dev/null 2>&1; then
+      log "WARN: MONITOR_ALERT_COMMAND failed"
+    fi
+  elif command -v osascript >/dev/null 2>&1; then
+    osascript -e "display notification \"stack monitor: $*\"" \
+      >/dev/null 2>&1 || :
+  fi
+}
+
+# Compose owns the mapping from service name to container. Its exit status is
+# preserved: the caller needs to tell "no such container" from "could not ask".
+compose_service_id() {
+  stack_compose "$project_dir/.env" ps -aq "$1" 2>/dev/null
+}
+
+# The Mac's default route as a pair of local facts — no packets leave to learn
+# it. This is what catches a network change, including the Mac itself joining
+# a VPN (a new utun default route), which the equality corollary exists for.
+host_network_signature() {
+  if ! route_path=$(command -v route 2>/dev/null); then
+    printf 'no-route-command'
+    return 0
+  fi
+  # `route -n get default` indents its fields, so the spaces are stripped
+  # before anchoring; grep last also makes the pipeline report "no match", so
+  # the no-default-route fallback actually fires when the route is gone.
+  "$route_path" -n get default 2>/dev/null | tr -d ' ' |
+    grep -E '^(interface|gateway):' || printf 'no-default-route'
+}
+
+stack_signature() {
+  # RestartCount and StartedAt move on every restart; Running and health catch
+  # a wedge; the port set catches a recreation with drifted configuration. The
+  # tracker synchronizer and qBittorrent have no healthcheck, so only Gluetun's
+  # signature carries one — inspecting .State.Health on a nil Health errors.
+  stack_gluetun=$(podman inspect --format \
+    '{{.State.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}|{{.State.Health.Status}}' \
+    "$gluetun_id" 2>/dev/null) || stack_gluetun='inspect-failed'
+  stack_qbittorrent=$(podman inspect --format \
+    '{{.State.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}' \
+    "$qbt_id" 2>/dev/null) || stack_qbittorrent='inspect-failed'
+  stack_trackers=$(podman inspect --format \
+    '{{.State.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}' \
+    "$sync_id" 2>/dev/null) || stack_trackers='inspect-failed'
+  stack_ports=$(podman port "$gluetun_id" 2>/dev/null || :)
+  printf 'gluetun=%s\nqbittorrent=%s\ntrackers=%s\nports=%s\nhost=%s\n' \
+    "$stack_gluetun" "$stack_qbittorrent" "$stack_trackers" \
+    "$stack_ports" "$(host_network_signature)"
+}
+
+random_jitter() {
+  awk -v span="$backstop_jitter_seconds" \
+    'BEGIN { srand(); print int(rand() * (span + 1)) }'
+}
+
+consecutive_unknown=0
+unknown_alerted=0
+consecutive_unreadable=0
+unreadable_alerted=0
+last_check_epoch=0
+
+record_unknown() {
+  consecutive_unknown=$((consecutive_unknown + 1))
+  log "UNKNOWN: $1 ($consecutive_unknown consecutive)"
+  if [ "$consecutive_unknown" -ge "$max_consecutive_unknown" ] &&
+    [ "$unknown_alerted" -eq 0 ]; then
+    unknown_alerted=1
+    alert "the live check has been unmade $consecutive_unknown times in a row; the stack is running unverified"
+  fi
+}
+
+# Every teardown goes through the verified path; the monitor never invents its
+# own stop sequence. A successful-but-unclean exit 2 still means the stack is
+# down. Any other failure leaves this monitor alive, with its lock intact, so it
+# can retry rather than abandoning a known-bad stack unwatched.
+teardown_stack() {
+  alert "$1"
+  log "stopping the stack: ./stop-stack.sh --timeout 0"
+  teardown_status=0
+  STACK_MONITOR_PID=$$ ./stop-stack.sh --timeout 0 || teardown_status=$?
+  case "$teardown_status" in
+    0|2)
+      log "verified teardown completed (exit $teardown_status); the monitor exits"
+      exit 1
+      ;;
+    *)
+      log "WARN: verified teardown failed (exit $teardown_status); the monitor will retry"
+      return 1
+      ;;
+  esac
+}
+
+run_check() {
+  run_check_reason=$1
+  last_check_epoch=$(date +%s)
+  log "running the live check ($run_check_reason)"
+  check_status=0
+  ./check-connection.sh &
+  checker_pid=$!
+  monitor_checker_record "$checker_pid"
+  wait "$checker_pid" || check_status=$?
+  monitor_checker_clear
+  checker_pid=''
+
+  case "$check_status" in
+    0)
+      consecutive_unknown=0
+      unknown_alerted=0
+      log "the live check passed"
+      return 0
+      ;;
+    1)
+      # Exit 1 is an observed stack verdict, not an unmade check.
+      teardown_stack "the live check failed; the monitor is stopping the stack" ||
+        record_unknown "the failed stack could not be torn down"
+      return 1
+      ;;
+    2)
+      record_unknown "the live check could not be completed"
+      return 1
+      ;;
+    3)
+      # The checker stopped every container itself; only its log and alert remain.
+      alert "LEAK: the live check detected a leak and stopped the stack (exit 3)"
+      log "the checker already stopped the stack; the monitor exits"
+      exit 1
+      ;;
+    4)
+      # Exit 4 is also a positive leak verdict, but its emergency stop was
+      # incomplete. Fall back to the verified path and keep monitoring on error.
+      teardown_stack "LEAK: the checker detected a leak but could not stop every container" ||
+        record_unknown "the leaked stack could not be torn down"
+      return 1
+      ;;
+    *)
+      record_unknown "the live checker exited unexpectedly ($check_status)"
+      return 1
+      ;;
+  esac
+}
+
+start_epoch=$(date +%s)
+# A backstop of 0 is pure event-driven operation, so the due date is never.
+next_backstop_epoch=$((start_epoch + backstop_seconds + $(random_jitter)))
+[ "$backstop_seconds" -gt 0 ] || next_backstop_epoch=2147483647
+
+baseline_signature=''
+down_since_epoch=0
+tick_count=0
+
+log "watching the verified stack (tick=${tick_seconds}s, backstop=${backstop_seconds}s, unhealthy grace=${unhealthy_grace_seconds}s, pid $$)"
+
+while :; do
+  tick_count=$((tick_count + 1))
+  bound_log
+
+  # A listing that failed and a listing that came back empty are different
+  # answers, and only one of them is about the project. Every service below is
+  # named in compose.yaml, so an empty listing means the containers are gone;
+  # a non-zero exit means Compose could not be asked — a Podman machine
+  # restarting, a Mac waking up — which says nothing at all.
+  #
+  # Listing stopped containers too: a container that exists but is not running
+  # is a restart in progress (an event to re-verify once it recovers), while an
+  # absent container means the project is being torn down by someone else.
+  unreadable=0
+  gluetun_id=$(compose_service_id gluetun) || unreadable=1
+  qbt_id=$(compose_service_id qbittorrent) || unreadable=1
+  sync_id=$(compose_service_id trackers-sync) || unreadable=1
+
+  if [ "$unreadable" -eq 0 ]; then
+    if [ -z "$gluetun_id" ] || [ -z "$qbt_id" ] || [ -z "$sync_id" ]; then
+      log "the project's containers are gone; the monitor exits"
+      exit 0
+    fi
+
+    all_running=true
+    for container_id in "$gluetun_id" "$qbt_id" "$sync_id"; do
+      container_running=$(podman inspect --format '{{.State.Running}}' \
+        "$container_id" 2>/dev/null) || {
+        unreadable=1
+        container_running=''
+      }
+      [ "$container_running" = "true" ] || all_running=false
+    done
+    gluetun_health=$(podman inspect --format '{{.State.Health.Status}}' \
+      "$gluetun_id" 2>/dev/null) || {
+      unreadable=1
+      gluetun_health=''
+    }
+  fi
+
+  if [ "$unreadable" -eq 0 ]; then
+    consecutive_unreadable=0
+    unreadable_alerted=0
+  fi
+
+  now=$(date +%s)
+
+  if [ "$unreadable" -eq 1 ]; then
+    # An engine that cannot be read is not a degraded stack. Treating it as one
+    # would tear down a perfectly healthy stack whose kill switch never lapsed
+    # every time Podman went away for longer than the grace window — the same
+    # unmade-check distinction the exit-2 branch makes, in the direction that
+    # destroys something. The degraded clock is left untouched, so a stack that
+    # was already degraded keeps counting once it can be read again.
+    consecutive_unreadable=$((consecutive_unreadable + 1))
+    log "UNKNOWN: the containers' state could not be read ($consecutive_unreadable consecutive)"
+    if [ "$consecutive_unreadable" -ge "$max_consecutive_unknown" ] &&
+      [ "$unreadable_alerted" -eq 0 ]; then
+      unreadable_alerted=1
+      alert "the containers' state has been unreadable $consecutive_unreadable times in a row; the stack is running unwatched"
+    fi
+  elif [ "$all_running" != "true" ] || [ "$gluetun_health" != "healthy" ]; then
+    # Never probe while degraded: the checker's own running and health
+    # assertions would fail and read as a verdict about the stack, tearing down
+    # a restart that might have recovered seconds later. Give it the grace
+    # window instead, and only act when it holds.
+    if [ "$down_since_epoch" -eq 0 ]; then
+      down_since_epoch=$now
+      log "degraded state (all running: $all_running, health: ${gluetun_health:-unknown}); allowing ${unhealthy_grace_seconds}s to recover"
+    fi
+    if [ $((now - down_since_epoch)) -ge "$unhealthy_grace_seconds" ]; then
+      teardown_stack "the stack stayed degraded for over ${unhealthy_grace_seconds}s"
+    fi
+  else
+    trigger_reason=''
+    if [ "$down_since_epoch" -ne 0 ]; then
+      down_since_epoch=0
+      trigger_reason='the stack recovered from a degraded state'
+      log "the stack recovered from a degraded state"
+    fi
+
+    current_signature=$(stack_signature)
+    if [ -z "$baseline_signature" ]; then
+      # The monitor starts after startup's check, but a restart or route change
+      # can land in the gap. Establish a fresh, stable verification before this
+      # first state becomes a baseline or start-stack.sh reports us ready.
+      if [ $((now - last_check_epoch)) -ge "$min_check_interval_seconds" ]; then
+        if run_check "initial verification"; then
+          verified_signature=$(stack_signature)
+          if [ "$current_signature" = "$verified_signature" ]; then
+            baseline_signature=$verified_signature
+            : >"$monitor_ready_file"
+            next_backstop_epoch=$(($(date +%s) + backstop_seconds + $(random_jitter)))
+            log "initial verification completed; the monitor is ready"
+          else
+            log "the stack or host changed during initial verification; retrying"
+          fi
+        fi
+      fi
+    else
+      trigger_reason=''
+      if [ "$down_since_epoch" -ne 0 ]; then
+        down_since_epoch=0
+        trigger_reason='the stack recovered from a degraded state'
+        log "the stack recovered from a degraded state"
+      elif [ "$current_signature" != "$baseline_signature" ]; then
+        trigger_reason='the stack or the host network changed'
+      elif [ "$backstop_seconds" -gt 0 ] &&
+        [ "$now" -ge "$next_backstop_epoch" ]; then
+        trigger_reason='the backstop check is due'
+      fi
+
+      if [ -n "$trigger_reason" ] &&
+        [ $((now - last_check_epoch)) -ge "$min_check_interval_seconds" ]; then
+        if run_check "$trigger_reason"; then
+          # Only a completed check can verify a new baseline. Unknown, crashed,
+          # and failed-teardown results keep the old value so the event retries.
+          next_backstop_epoch=$(($(date +%s) + backstop_seconds + $(random_jitter)))
+          baseline_signature=$(stack_signature)
+        fi
+      fi
+      # A rate-limited trigger keeps the old baseline and fires on a later tick.
+    fi
+  fi
+
+  if [ -n "$max_ticks" ] && [ "$tick_count" -ge "$max_ticks" ]; then
+    log "reached MONITOR_MAX_TICKS=$max_ticks; the monitor exits"
+    exit 0
+  fi
+
+  # Waited on in the background on purpose. A foreground child defers every
+  # trap until it finishes, so a monitor sleeping through its tick would take
+  # the rest of that tick to notice stop-stack.sh's TERM — long enough to be
+  # escalated to SIGKILL on every single teardown, taking the EXIT trap that
+  # releases the lock with it.
+  sleep "$tick_seconds" &
+  tick_pid=$!
+  wait "$tick_pid" || :
+done

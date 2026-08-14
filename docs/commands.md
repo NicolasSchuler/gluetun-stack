@@ -58,13 +58,14 @@ CHECK_ONLY=1 ./start-stack.sh                         # validate only; create no
 ```
 
 Takes **no arguments** and has no `--help`; everything is environment-driven.
-Verifies a running stack against twelve assertions and reports the VPN exit
+Verifies a running stack against fourteen assertions and reports the VPN exit
 address. See [Verification](./verification.md#3-live-check) for the full
 assertion list.
 
 Environment knobs: `IP_CHECK_URL`, `IPV6_CHECK_URL`, `SHOW_IPS`,
 `GEOIP_DB_PATH`, `PROTON_CATALOG_PATH`, `VPN_MODE` — see
-[Configuration](./configuration.md#check-connectionsh).
+[Configuration](./configuration.md#check-connectionsh). `IP_CHECK_URL` is also
+read from `.env` when the environment is silent about it.
 
 | Exit | Meaning | Stack touched? |
 | --- | --- | --- |
@@ -84,6 +85,35 @@ VPN_MODE=secure-core ./check-connection.sh       # assert the running mode
 IPV6_CHECK_URL= ./check-connection.sh            # skip the IPv6 egress assertion
 ```
 
+## `monitor-stack.sh`
+
+```
+Not normally invoked by hand — start-stack.sh spawns it after the live check
+passes, and stop-stack.sh stops it before the first container goes down.
+```
+
+The event-driven watch over a verified stack. It first runs a fresh live check
+and accepts its initial signature only if it stayed stable; it is silent and
+packet-free after that handoff until a locally observable change (container
+restart, health transition, published-port change, or Mac default route) or a
+jittered daily backstop. Exit `1` or `4` invokes `stop-stack.sh --timeout 0`;
+exit `2` and unexpected checker errors remain unmade checks, never teardowns.
+See [Verification](./verification.md#5-continuous-watch) for the response matrix.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | the project's containers are gone (an *empty* listing, not a failed one), or `MONITOR_MAX_TICKS` was reached |
+| `1` | a check verdict tore the stack down (via `stop-stack.sh`, or the checker's own leak shutdown) |
+
+A state it cannot read — Compose or `podman inspect` failing — is neither of
+those: it is retried on the next tick and alerted about after
+`MONITOR_MAX_CONSECUTIVE_UNKNOWN`, but it never tears the stack down and never
+exits.
+
+Log: `state/monitor/monitor.log` (re-bounded every tick, kept across runs —
+including across the teardown it records the reason for). Knobs:
+[Configuration](./configuration.md#monitor-stacksh).
+
 ## `stop-stack.sh`
 
 ```
@@ -92,11 +122,15 @@ Usage: stop-stack.sh [--timeout SECONDS]
                      stop_grace_period in compose.yaml
 ```
 
-Stops services in reverse dependency order (`trackers-sync` → `qbittorrent` →
-`gluetun`), removes the project, then verifies the containers and the published
-port are gone. A leftover project network is only warned about — an empty
-network carries no traffic — so it does not affect the exit status. Safe to run
-against an already stopped stack.
+Stops the [stack monitor](#monitor-stacksh) first, then the services in reverse
+dependency order (`trackers-sync` → `qbittorrent` → `gluetun`), removes the
+project, and verifies the containers and the published port are gone. A leftover
+project network is only warned about — an empty network carries no traffic — so
+it does not affect the exit status. Safe to run against an already stopped stack.
+
+It removes the monitor's lock and keeps its log. Set `STACK_MONITOR_PID` to the
+pid of a monitor that is *calling* this script and it will leave that process
+alone; the monitor's own teardown path does exactly that.
 
 | Flag | Meaning |
 | --- | --- |
@@ -182,7 +216,7 @@ python3 -m unittest discover -s tests    # or: python3 tests/test_security_regre
 
 Run from the project root. The suite fakes `podman`, `curl`, `wget`, `timeout`,
 and `date` on `PATH`, so it needs no Podman machine, network, or tunnel — but
-two of its twenty-eight tests read `.env` and `state/servers/protonvpn.json`,
+two of its sixty tests read `.env` and `state/servers/protonvpn.json`,
 both git-ignored, so that pair does not pass on a fresh clone until
 `cp .env.example .env` and one `./start-stack.sh` run.
 
@@ -208,6 +242,8 @@ checking a single file reports `SC1091` for them instead.
 | File | What it actually is |
 | --- | --- |
 | `vpn-mode.sh` | A sourced table mapping mode names to the three Gluetun switches. Not executable; sourced by `start-stack.sh` and `check-connection.sh`. |
+| `env-file.sh` | The sourced `.env` reader. One parser for `start-stack.sh` and `check-connection.sh`, so the two cannot disagree about what an empty value means. |
+| `monitor-lock.sh` | The sourced stack-monitor lock: where it lives, how a monitor claims it, and whether a recorded pid is still that monitor. Used by `monitor-stack.sh`, `start-stack.sh`, and `stop-stack.sh`. |
 | `qbittorrent/sync-trackers.sh` | The `trackers-sync` container entrypoint, bind-mounted read-only. It loops forever; do not run it on the host. |
 | `select-countries.py` | The curses country picker, spawned by `start-stack.sh --interactive`. |
 | `geoip-lookup.py` | A stdlib MMDB reader called by `check-connection.sh` and `update-geoip.sh`. |

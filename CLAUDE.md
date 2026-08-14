@@ -61,8 +61,11 @@ build their own fixtures and do not.
 - Every Compose invocation goes through `stack_compose` in `stack-compose.sh`,
   which pins the project, file and env-file and clears the `COMPOSE_*`
   variables. Never call `podman compose` directly.
-- `vpn-mode.sh` is the single source of truth for the mode ↔ switch-triple
-  mapping. Add a mode there, not in a caller.
+- Logic more than one script needs lives in a sourced file, never in a second
+  copy: `vpn-mode.sh` (mode ↔ switch triple), `env-file.sh` (reading `.env`),
+  `monitor-lock.sh` (who holds the stack monitor's lock), `stack-compose.sh`.
+  Add to the file, not to a caller — copies drift silently, and the drift shows
+  up as two scripts disagreeing about the same fact.
 - Comments explain *why*, especially where a check looks redundant — most of
   them encode a specific failure that has already happened once. Do not delete
   one without understanding what it pins.

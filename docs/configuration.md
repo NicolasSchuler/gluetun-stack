@@ -75,16 +75,26 @@ GEOIP_DB_MAX_AGE_DAYS=35 ./update-geoip.sh
 
 | Variable | Default | Controls |
 | --- | --- | --- |
-| `IP_CHECK_URL` | `https://api.ipify.org` | The public-IP service used for both the host and in-namespace lookups. Point it elsewhere if ipify is unreachable or you would rather not use it. |
+| `IP_CHECK_URL` | `https://api.ipify.org` | The public-IP service used for both the host and in-namespace lookups. Must answer over **IPv4** — see below. Unlike the other knobs here it may also be recorded in `.env`, where it applies to every run; an exported variable still wins for a single invocation, and the built-in default holds when neither has it. Point it elsewhere if ipify is unreachable or you would rather not use it. |
 | `IPV6_CHECK_URL` | `https://api6.ipify.org` | An **IPv6-only** service — it has no `A` record, so it can only be reached over IPv6, which is what makes an answer meaningful. Set it **empty** to skip the IPv6 egress assertion entirely. |
 | `SHOW_IPS` | `0` | `1` also prints the Mac's public IP in the report. |
 | `GEOIP_DB_PATH` | `geoip/dbip-city-lite.mmdb` | MMDB used for the approximate-location line. |
 | `PROTON_CATALOG_PATH` | `state/servers/protonvpn.json` | Gluetun's Proton catalog, used to identify the exit address and name the server. Missing or unreadable is fine — the identification is skipped and nothing fails. |
+| `LISTEN_RECHECK_SECONDS` | `2` | Wait between re-observations of an *absent* listen socket. `tun0` is recreated on every reconnect and libtorrent re-binds a moment later, so that one fault is observed three times before it becomes a verdict. A socket on the wrong interface is never retried. |
 | `VPN_MODE` | unset | If set, asserts the running stack is in that mode and fails otherwise. `start-stack.sh` sets it when it calls the checker. |
 
 Replacing `IPV6_CHECK_URL` with a dual-stack address defeats the assertion: the
 probe would succeed over IPv4 and the answer would not be an IPv6 literal, which
 reports an unmade check rather than a pass.
+
+`IP_CHECK_URL` has the mirror-image requirement, and it is checked rather than
+assumed. The host lookup is pinned with `curl -4`; the container's busybox
+`wget` has no such flag, so both answers are instead validated as IPv4 literals.
+A dual-stack service would let a dual-stack Mac report its IPv6 address while
+the container — which has no IPv6 route — reports IPv4, and the equality behind
+the [leak backstop](./verification.md#3-live-check) could then never match. Such
+a run reports exit `2` instead of a hollow pass. `api.ipify.org` is A-only
+today, but that is a third party's property, not a guarantee.
 
 ### `update-geoip.sh`
 
@@ -123,6 +133,23 @@ are validated as positive integers at startup; `TRACKERS_SYNC_RUN_ONCE` must be
 other five fall through to the script defaults above and can only be set by
 adding them to the service's `environment:` block.
 
+### `monitor-stack.sh`
+
+Spawned automatically by `start-stack.sh` (unless `MONITOR_DISABLE=1`); all
+knobs are environment-only. See
+[Verification](./verification.md#5-continuous-watch) for the response matrix.
+
+| Variable | Default | Controls |
+| --- | --- | --- |
+| `MONITOR_TICK_SECONDS` | `20` | How often the locally observable signatures are compared. Every tick is packet-free. |
+| `MONITOR_BACKSTOP_SECONDS` | `86400` | Maximum time between live checks even when nothing changed. `0` is pure event-driven operation. |
+| `MONITOR_BACKSTOP_JITTER_SECONDS` | `1800` | Random extra delay on the backstop, so steady-state lookups carry no metronomic fingerprint. |
+| `MONITOR_UNHEALTHY_GRACE_SECONDS` | `180` | How long a degraded stack (a container down, or Gluetun unhealthy) may recover before the monitor tears it down. The checker never runs while degraded. |
+| `MONITOR_MIN_CHECK_INTERVAL_SECONDS` | `60` | Rate limit across triggers, so a flapping event source cannot hammer the echo endpoint. |
+| `MONITOR_MAX_CONSECUTIVE_UNKNOWN` | `4` | How many unmade checks (exit `2`) in a row before the operator is alerted that the stack runs unverified. Never a teardown. |
+| `MONITOR_ALERT_COMMAND` | *(macOS notification)* | `sh -c` command run with the message as `$1`. |
+| `MONITOR_MAX_TICKS` | *(unbounded)* | Test/benchmark knob: exit `0` after N ticks. |
+| `MONITOR_DISABLE` | `0` | `1` makes `start-stack.sh` skip spawning the monitor entirely. |
 ## 3. `compose.yaml` constants
 
 Edit in place; there is no indirection for these.

@@ -21,34 +21,20 @@ usage() {
   printf 'Usage: %s [--interactive]\n' "${0##*/}"
 }
 
+# The two spellings cannot be probed by falling back on failure: GNU `stat -f`
+# means "filesystem status" and *succeeds* with unrelated output, so a
+# `stat -f … || stat -c …` chain never reaches the second form and returns
+# something that is not a mode at all. The platform is what decides.
 file_mode() {
-  stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1" 2>/dev/null
+  case "$(uname -s)" in
+    Darwin|*BSD) stat -f '%Lp' "$1" 2>/dev/null ;;
+    *) stat -c '%a' "$1" 2>/dev/null ;;
+  esac
 }
 
 require_config_line() {
   grep -Fqx "$1" "$qbt_config" ||
     fail "required qBittorrent setting is missing: $1"
-}
-
-# Prints the value of a key in .env, or nothing when the key is absent.
-env_file_value() {
-  python3 - "$env_file" "$1" <<'PY'
-import sys
-from pathlib import Path
-
-env_path, key = sys.argv[1], sys.argv[2]
-for raw_line in Path(env_path).read_text().splitlines():
-    line = raw_line.strip()
-    if not line or line.startswith('#') or '=' not in line:
-        continue
-    name, value = line.split('=', 1)
-    if name.strip() == key:
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-            value = value[1:-1]
-        print(value)
-        break
-PY
 }
 
 # Reads what Compose would actually use right now, which is .env layered over
@@ -298,6 +284,33 @@ configure_unforwarded_qbittorrent() {
   pass "qBittorrent is configured on tun0 without port forwarding (listen port $torrent_port)"
 }
 
+# PASS here means the monitor has completed its own stable live check, not merely
+# that a process created a lock. That closes the gap between startup verification
+# and the monitor's first observation, where a restart or route change could
+# otherwise become an unverified baseline.
+start_stack_monitor() {
+  mkdir -p "$monitor_state_dir"
+  nohup ./monitor-stack.sh </dev/null >>"$monitor_log_file" 2>&1 &
+
+  monitor_wait=0
+  while [ "$monitor_wait" -lt 45 ]; do
+    if monitor_pid=$(monitor_lock_holder) && [ -f "$monitor_ready_file" ]; then
+      pass "stack monitor is watching (pid $monitor_pid, log: $monitor_log_file)"
+      return 0
+    fi
+    monitor_wait=$((monitor_wait + 1))
+    sleep 1
+  done
+
+  if monitor_pid=$(monitor_lock_holder); then
+    printf 'WARN: the stack monitor is running (pid %s) but did not complete initial verification; the stack remains continuously unverified\n' \
+      "$monitor_pid" >&2
+  else
+    printf 'WARN: the stack monitor did not start; the stack is running without continuous monitoring\n' >&2
+  fi
+  tail -n 5 "$monitor_log_file" 2>/dev/null | sed 's/^/  /' >&2 || :
+}
+
 run_connection_check() {
   printf 'Running the live connection check...\n'
   check_output=$(mktemp "${TMPDIR:-/tmp}/gluetun-connection-check.XXXXXX")
@@ -308,12 +321,17 @@ run_connection_check() {
     if [ "$check_status" -eq 0 ]; then
       break
     fi
-    # A leak verdict is final: the checker has already stopped the stack, so
-    # retrying would only wait out the deadline against dead containers.
+    # A leak verdict is final. Exit 3 stopped every container; exit 4 confirms
+    # the leak but could not, so the still-active startup transaction rolls it
+    # back through stop-stack.sh rather than claiming the stack is already down.
     case "$check_status" in
-      3|4)
+      3)
         cat "$check_output" >&2
         fail "the live connection check detected a public-IP leak and stopped the stack"
+        ;;
+      4)
+        cat "$check_output" >&2
+        fail "the live connection check detected a public-IP leak but its emergency shutdown was incomplete"
         ;;
     esac
     if startup_deadline_reached; then
@@ -362,6 +380,10 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is not installed or is not o
 . ./vpn-mode.sh
 [ -r ./stack-compose.sh ] || fail "./stack-compose.sh is missing or unreadable"
 . ./stack-compose.sh
+[ -r ./env-file.sh ] || fail "./env-file.sh is missing or unreadable"
+. ./env-file.sh
+[ -r ./monitor-lock.sh ] || fail "./monitor-lock.sh is missing or unreadable"
+. ./monitor-lock.sh
 
 rootless=$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null) ||
   fail "could not inspect the active Podman connection"
@@ -379,7 +401,7 @@ pass "active Podman connection is rootless"
   fail "secrets/wireguard_private_key must have mode 600"
 pass "local secret permissions are restricted"
 
-downloads_path=$(env_file_value DOWNLOADS_PATH)
+downloads_path=$(env_file_value "$env_file" DOWNLOADS_PATH) || downloads_path=''
 [ -n "$downloads_path" ] || fail "DOWNLOADS_PATH is missing from $env_file"
 case "$downloads_path" in
   /*) ;;
@@ -478,3 +500,15 @@ run_connection_check
 
 complete_startup_transaction
 pass "stack started and passed the live connection check"
+
+# Spawned only after the transaction commits, so a failed or rolled-back
+# startup never leaves a watcher behind — the rollback path's stop-stack call
+# finds no monitor and moves on. The monitor owns its own log and lock under
+# state/monitor/. MONITOR_* settings pass through the environment.
+if [ "${MONITOR_DISABLE:-0}" != "1" ]; then
+  if [ -x ./monitor-stack.sh ]; then
+    start_stack_monitor
+  else
+    printf 'WARN: ./monitor-stack.sh is missing; the stack runs without continuous monitoring\n' >&2
+  fi
+fi

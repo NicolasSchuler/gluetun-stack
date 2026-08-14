@@ -244,6 +244,8 @@ done
 command -v podman >/dev/null 2>&1 || fail "podman is not installed or is not on PATH"
 [ -r ./stack-compose.sh ] || fail "./stack-compose.sh is missing or unreadable"
 . ./stack-compose.sh
+[ -r ./monitor-lock.sh ] || fail "./monitor-lock.sh is missing or unreadable"
+. ./monitor-lock.sh
 
 # A rootful connection would inspect a different Podman engine, find nothing,
 # and report a rootless stack that is still running as stopped.
@@ -253,6 +255,56 @@ rootless=$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null) ||
   fail "the active Podman connection is rootful; select podman-machine-default"
 pass "active Podman connection is rootless"
 
+# The stack monitor reacts to container events by running the live check, so it
+# must not observe — or react to — the half-torn-down states produced below. It
+# goes down before the first container does. The lock is only a hint: the
+# recorded pid is confirmed to still be *that* monitor before anything is
+# signalled, so a recycled pid belonging to an unrelated process is left alone.
+kill_stack_monitor() {
+  [ -d "$monitor_state_dir" ] || return 0
+
+  monitor_pid=$(monitor_lock_holder) || monitor_pid=''
+  monitor_is_caller=0
+  if [ -n "$monitor_pid" ] && [ "$monitor_pid" = "${STACK_MONITOR_PID:-}" ]; then
+    # The monitor is blocked on this call and will release its own lock once it
+    # returns; killing it here would lose the log line if teardown fails.
+    monitor_is_caller=1
+    printf 'The stack monitor started this teardown (pid %s); it stops itself\n' \
+      "$monitor_pid"
+  elif [ -n "$monitor_pid" ]; then
+    printf 'Stopping the stack monitor (pid %s)...\n' "$monitor_pid"
+    kill "$monitor_pid" 2>/dev/null || :
+    monitor_wait=0
+    while [ "$monitor_wait" -lt 10 ] &&
+      { monitor_lock_holder >/dev/null || monitor_checker_holder >/dev/null; }; do
+      sleep 1
+      monitor_wait=$((monitor_wait + 1))
+    done
+    if monitor_lock_holder >/dev/null || monitor_checker_holder >/dev/null; then
+      # A monitor that ignored TERM cannot run its EXIT trap to reap its child.
+      # The checker has a separately identity-checked record for precisely this
+      # escalation path, so neither process is left to race container teardown.
+      monitor_lock_holder >/dev/null && kill -9 "$monitor_pid" 2>/dev/null || :
+      if checker_pid=$(monitor_checker_holder); then
+        kill -9 "$checker_pid" 2>/dev/null || :
+      fi
+      sleep 1
+    fi
+    if monitor_lock_holder >/dev/null || monitor_checker_holder >/dev/null; then
+      printf 'FAIL: could not stop the stack monitor and its active checker\n' >&2
+      return 1
+    fi
+    pass "the stack monitor is stopped"
+  elif [ -e "$monitor_pid_file" ]; then
+    printf 'WARN: %s does not name a running stack monitor; leaving it alone\n' \
+      "$monitor_pid_file" >&2
+  fi
+
+  # The lock goes; the log stays. It may hold the reason for this very teardown.
+  [ "$monitor_is_caller" -eq 1 ] || rm -rf "$monitor_lock_dir"
+}
+# Compose must be readable before the monitor goes down. Otherwise a transient
+# engine failure could turn a running stack into an unwatched one.
 for service in $services; do
   id=$(compose_ids "$service") ||
     fail "Compose could not read this project; check compose.yaml and .env"
@@ -262,7 +314,12 @@ for service in $services; do
   fi
   captured="$captured $service:$id"
   [ -n "$project_name" ] || project_name=$(container_project "$id") || project_name=''
-  stop_service "$service" "$id"
+done
+
+kill_stack_monitor || fail "could not stop the stack monitor before teardown"
+
+for pair in $captured; do
+  stop_service "${pair%%:*}" "${pair#*:}"
 done
 
 # With nothing left running there is no container label to read the project name

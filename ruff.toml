@@ -37,8 +37,10 @@ ignore = [
 
 [lint.per-file-ignores]
 # The suite asserts, shells out to the scripts under test, and resolves them
-# through PATH so the fakes can intercept — all three are the point of it.
-"tests/*" = ["S101", "S603", "S607"]
+# through PATH so the fakes can intercept — all three are the point of it. S104
+# likewise: the 0.0.0.0 fixture *is* the wildcard bind under test, the failure
+# the checker has to catch.
+"tests/*" = ["S101", "S603", "S607", "S104"]
 
 [lint.isort]
 required-imports = ["from __future__ import annotations"]

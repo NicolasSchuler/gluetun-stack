@@ -25,6 +25,10 @@ the Mac.
   address, or anything answers over IPv6 from inside the namespace, every
   service is stopped immediately, bypassing grace periods and the restart
   policy.
+- **Bindings observed, not just configured** — qBittorrent's listen socket is
+  read out of the namespace's own socket tables and required to sit on `tun0`'s
+  address, because the preference only records what libtorrent was *told* to
+  bind.
 - **A positive check, not just a negative one** — the exit address is looked up
   in Gluetun's own Proton catalog and the server named, so verification can say
   "this left through Proton" and not only "this did not leave through the Mac".
@@ -41,7 +45,12 @@ the Mac.
 - **Hardened containers** — `cap_drop: ALL`, `no-new-privileges`, read-only root
   filesystems, umask `077`, digest-pinned images, bounded logs, and the
   WireGuard key as a Compose secret rather than an environment variable.
-- **Offline security-regression suite** — twenty-eight tests pinned with faked
+- **Event-driven leak watch** — a host-side monitor (no fourth container) freshly
+  verifies its initial state before accepting it, then re-runs the full check
+  when a container restart, health transition, published-port change, or host
+  route change is observed. It tears the stack down on a verdict and stays
+  packet-free after that handoff, apart from a jittered daily backstop.
+- **Offline security-regression suite** — sixty tests pinned with faked
   `podman`/`curl`/`wget`/`timeout`/`date`, needing no VM, network, or tunnel.
 
 ## Quick start

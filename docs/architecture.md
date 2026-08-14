@@ -68,6 +68,11 @@ Proton handshake rather than a typical one.
 - Images are pinned to release tags and multi-architecture digests.
 - The WireGuard key is mounted as a Compose secret rather than placed in
   container environment metadata.
+- Continuous verification is a host-side process (`monitor-stack.sh`), never a
+  fourth container — a container would either join the namespace (unauthenticated
+  access to the Web API and the control server) or need a published port to be
+  reachable, both worse than the problem it solves. The monitor adds *detection*
+  on top of the kill switch; containment was never monitoring-dependent.
 
 `label=disable` disables SELinux separation for the entire affected container.
 It is retained because the SELinux-enabled Podman VM previously denied the TUN
@@ -104,7 +109,9 @@ the wrong project would report a still-running stack as stopped.
   ├─ configure_unforwarded_qbittorrent   (only when mode ≠ port-forwarding)
   ├─ ./check-connection.sh               (retry until the deadline)
   ══ commit ════════════════════════════════════════════════════════
-  └─ PASS: stack started and passed the live connection check
+  ├─ PASS: stack started and passed the live connection check
+  └─ nohup ./monitor-stack.sh          (unless MONITOR_DISABLE=1)
+     └─ fresh live check + stable signature, then a readiness marker before PASS
 ```
 
 ### Transactional startup
@@ -128,8 +135,9 @@ the script from repeatedly issuing the check's two public-IP requests while the
 tunnel is still coming up.
 
 `check-connection.sh` exits `1` and `2` are retried until the deadline and then
-distinguished in the failure message; `3` and `4` abort immediately, because the
-checker has already stopped everything.
+reported separately. Exit `3` aborts immediately because the checker stopped
+everything; exit `4` also aborts immediately, but the still-active transaction
+runs `stop-stack.sh --timeout 0` because its emergency shutdown was incomplete.
 
 ### Leak shutdown
 
@@ -141,10 +149,17 @@ Two triggers, both in `check-connection.sh`, both final:
   tunnel carries no IPv6, so an IPv6 address that comes back was reached outside
   it.
 
-The checker first inspects the namespace's IPv6 default route. No route is the
-normal passing state. If a route exists, the checker runs the IPv6-only probe
-and preserves its status: an IPv6 answer is a leak verdict, while a failed
-probe or a non-IPv6 body is inconclusive and reports exit `2`.
+The checker first inspects the namespace's IPv6 routes — all of them, not just
+the default entry, since a per-prefix route reaches the global internet with no
+default present. Only a route overlapping global unicast space (`2000::/3`)
+counts; the link-local route a plain Podman container carries is not a path out.
+No such route is the normal passing state. If one exists, the checker runs the
+IPv6-only probe and preserves its status: an IPv6 answer is a leak verdict,
+while a failed probe or a non-IPv6 body is inconclusive and reports exit `2`.
+
+Neither trigger fires on a qBittorrent binding fault. If the listen port is
+observed bound outside `tun0`, the firewall still blocks `eth0` egress, so that
+is a failed check (exit `1`), not a leak.
 
 ```
 LEAK: the VPN exit address equals the Mac's public address (203.0.113.7)
@@ -177,6 +192,22 @@ gone before the tunnel is: stopping qBittorrent while the tunnel is still up is
 what lets its `stopped` tracker announcements leave through the VPN instead of
 failing on an interface that no longer exists.
 
+After Compose has first proved that it can enumerate the project's containers,
+the stack monitor and any live checker it owns go down *before* the first
+container. This ordering avoids both an unwatched stack when the engine is
+unreadable and a checker observing the half-torn-down state. The lock records
+pid plus kernel start time, and the active checker has the same identity check,
+so a recycled pid cannot signal an unrelated process. `stop-stack.sh` does not
+report success after escalation unless both processes are gone.
+
+Its log is *not* removed with the lock. The monitor's own teardown path runs
+this script, so `state/monitor/monitor.log` is where the reason for that
+teardown was just written — and where this teardown's own output is still being
+written as it runs. That path also passes `STACK_MONITOR_PID`, which is what
+keeps this script from killing the process blocked on it: the monitor stops
+itself once the call returns, and the line it logs when a teardown *fails* stays
+reachable.
+
 Each service gets the graceful window `compose.yaml` declares for it, read back
 from the container so the window stays defined in one place. A service that
 ignores `SIGTERM` for its whole window is killed and *reported* rather than
@@ -200,9 +231,12 @@ hide another.
 | `compose.yaml` | The three services, images, capabilities, mounts, healthcheck. |
 | `stack-compose.sh` | Compose boundary — sourced by every script, executable directly. |
 | `vpn-mode.sh` | Sourced mode ↔ switches table. Not executable. |
+| `env-file.sh` | Sourced `.env` reader. One parser, so the two callers cannot drift. Not executable. |
+| `monitor-lock.sh` | Sourced stack-monitor lock: who holds it, and whether that pid is still it. Not executable. |
 | `start-stack.sh` | Preflight, selection, transactional startup. |
 | `check-connection.sh` | Live verification and leak shutdown. |
-| `stop-stack.sh` | Ordered, verified teardown. |
+| `stop-stack.sh` | Ordered, verified teardown; stops the stack monitor first. |
+| `monitor-stack.sh` | Event-driven watch over a verified stack — spawned by `start-stack.sh`, stopped by `stop-stack.sh`. |
 | `update-geoip.sh` | Bounded DB-IP City Lite download and install. |
 | `select-countries.py` | Curses country picker (`--interactive` only). |
 | `geoip-lookup.py` | Stdlib MMDB reader; no third-party geolocation call. |

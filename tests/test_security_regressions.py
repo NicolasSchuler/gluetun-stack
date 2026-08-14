@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import time
 import unittest
 from pathlib import Path
 from typing import ClassVar, NamedTuple
@@ -47,9 +49,92 @@ def install_fake_podman(fake_bin: Path) -> None:
         fake_bin / "podman",
         r'''
         #!/usr/bin/env python3
+        import ipaddress
         import json
+        from pathlib import Path
         import os
+        import subprocess
         import sys
+
+        # libtorrent binds the interface's link-local IPv6 alongside its IPv4,
+        # so the healthy fixture carries both — a checker that collected only
+        # `inet` addresses would report this one as bound off the tunnel.
+        TUN0_LINK_LOCAL = "fe80::2056:a4ff:fe03:1d"
+
+        TCP_HEADER = ("  sl  local_address rem_address   st tx_queue rx_queue"
+                      " tr tm->when retrnsmt   uid  timeout inode")
+        TCP6_HEADER = ("  sl  local_address                         "
+                       "remote_address                        st tx_queue"
+                       " rx_queue tr tm->when retrnsmt   uid  timeout inode")
+
+        # Resolved once per observation, so FAKE_BT_LISTEN_AFTER counts
+        # observations rather than tables: a listener that only appears on a
+        # later read is libtorrent re-binding a moment after tun0 came back.
+        def listen_address_for(tun0_address):
+            listen_address = os.environ.get("FAKE_BT_LISTEN_ADDRESS", tun0_address)
+            appears_after = os.environ.get("FAKE_BT_LISTEN_AFTER")
+            if appears_after:
+                counter = Path(os.environ["FAKE_BT_COUNTER"])
+                seen = len(counter.read_text().splitlines()) if counter.exists() else 0
+                with counter.open("a") as handle:
+                    handle.write("x\n")
+                if seen < int(appears_after):
+                    return ""
+            return listen_address
+
+        # /proc/net/tcp rows, built the way the kernel writes them: each 32-bit
+        # word of the address in host byte order, so every four-byte group is
+        # reversed. The checker decodes these, so generating them here keeps the
+        # fixtures readable without weakening what is being exercised.
+        def listen_rows(family, tun0_address, listen_address):
+            sockets = [("0.0.0.0", 8080), ("127.0.0.1", 8000)]
+            if listen_address:
+                port = int(os.environ.get("FAKE_BT_LISTEN_PORT", "6881"))
+                sockets.append((listen_address, port))
+                if tun0_address and listen_address == tun0_address:
+                    sockets.append((TUN0_LINK_LOCAL, port))
+            rows = []
+            for index, (address, port) in enumerate(sockets):
+                packed = ipaddress.ip_address(address).packed
+                if (len(packed) == 4) != (family == 4):
+                    continue
+                local = "".join(
+                    packed[at:at + 4][::-1].hex().upper()
+                    for at in range(0, len(packed), 4)
+                )
+                rows.append(
+                    "%4d: %s:%04X %s:0000 0A 00000000:00000000 00:00000000"
+                    " 00000000     0        0 %d 1 0000000000000000 100 0 0 10 0"
+                    % (index, local, port, "0" * len(local), 600000 + index)
+                )
+            return rows
+
+        def inspect_state(container):
+            # Stable defaults, overridable per container from
+            # FAKE_INSPECT_STATE_FILE. With FAKE_INSPECT_STATE_AFTER_FILE and
+            # FAKE_INSPECT_MUTATE_AFTER set, each state-resolving inspect
+            # increments a counter and the "after" file takes over once the
+            # count reaches the threshold — a deterministic mid-run change such
+            # as a container restarting between two monitor ticks.
+            state = {
+                "running": True,
+                "health": "healthy",
+                "restart_count": 0,
+                "started_at": "2026-01-01T00:00:00Z",
+            }
+            source = os.environ.get("FAKE_INSPECT_STATE_FILE")
+            after = os.environ.get("FAKE_INSPECT_STATE_AFTER_FILE")
+            threshold = os.environ.get("FAKE_INSPECT_MUTATE_AFTER")
+            if after and threshold:
+                counter = Path(os.environ["FAKE_INSPECT_COUNTER"])
+                seen = len(counter.read_text().splitlines()) if counter.exists() else 0
+                if seen + 1 >= int(threshold):
+                    source = after
+                with counter.open("a") as handle:
+                    handle.write("x\n")
+            if source:
+                state.update(json.loads(Path(source).read_text()).get(container, {}))
+            return state
 
         args = sys.argv[1:]
         controls = (
@@ -68,44 +153,133 @@ def install_fake_podman(fake_bin: Path) -> None:
 
         command = args[0]
         if command == "info":
+            if os.environ.get("FAKE_INFO_EXIT"):
+                raise SystemExit(int(os.environ["FAKE_INFO_EXIT"]))
             print("true")
         elif command == "stop":
-            pass
+            # When a stand-in monitor pid is supplied, record whether it was
+            # still alive at the moment of the stop call — that ordering is
+            # what stop-stack.sh's monitor handling has to guarantee. The
+            # process state is what decides: this platform has no /proc, and a
+            # killed child of the test process lingers as a reapable zombie
+            # that still answers `kill -0`.
+            monitor_pid = os.environ.get("FAKE_MONITOR_PID")
+            if monitor_pid:
+                state = subprocess.run(
+                    ["ps", "-p", monitor_pid, "-o", "state="],
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+                alive = bool(state) and not state.startswith("Z")
+                with open(os.environ["PODMAN_LOG"], "a") as handle:
+                    handle.write(
+                        json.dumps({"stop_saw_monitor_alive": alive}) + "\n"
+                    )
         elif command == "compose":
             if "config" in args and "--format" in args:
                 print(os.environ.get("FAKE_COMPOSE_CONFIG", "{}"))
+            elif "down" in args:
+                # Teardown removes the project's containers, so every later
+                # listing must come back empty for the teardown verification.
+                marker = os.environ.get("FAKE_COMPOSE_DOWN_MARKER")
+                if marker:
+                    Path(marker).write_text("down")
             elif "ps" in args and ("-q" in args or "-aq" in args):
-                service = args[-1]
-                print({
-                    "gluetun": "gluetun-id",
-                    "qbittorrent": "qbt-id",
-                    "trackers-sync": "sync-id",
-                }.get(service, ""))
+                # A listing that could not be made is not an empty listing.
+                if os.environ.get("FAKE_COMPOSE_PS_EXIT"):
+                    raise SystemExit(int(os.environ["FAKE_COMPOSE_PS_EXIT"]))
+                marker = os.environ.get("FAKE_COMPOSE_DOWN_MARKER")
+                missing = os.environ.get("FAKE_PS_MISSING") or (
+                    marker and Path(marker).exists()
+                )
+                if not missing:
+                    service = args[-1]
+                    print({
+                        "gluetun": "gluetun-id",
+                        "qbittorrent": "qbt-id",
+                        "trackers-sync": "sync-id",
+                    }.get(service, ""))
         elif command == "inspect":
+            # An engine that cannot be inspected says nothing about the
+            # containers; it is not the same answer as "not running".
+            if os.environ.get("FAKE_INSPECT_EXIT"):
+                raise SystemExit(int(os.environ["FAKE_INSPECT_EXIT"]))
             template = args[args.index("--format") + 1]
             if "range .Config.Env" in template:
                 print("VPN_PORT_FORWARDING=off")
                 print("PORT_FORWARD_ONLY=off")
                 print("SECURE_CORE_ONLY=off")
+            elif "RestartCount" in template:
+                # The monitor's signature template; must precede the
+                # .State.Running branch because it contains that substring.
+                state = inspect_state(args[-1])
+                fields = [
+                    str(state["restart_count"]),
+                    state["started_at"],
+                    str(state["running"]).lower(),
+                ]
+                if ".State.Health.Status" in template:
+                    fields.append(state["health"])
+                print("|".join(fields))
+            elif ".State.Health.Status" in template:
+                print(inspect_state(args[-1])["health"])
+            elif ".State.Status" in template:
+                print(os.environ.get("FAKE_CONTAINER_STATUS", "running"))
+            elif ".State.ExitCode" in template:
+                print(os.environ.get("FAKE_CONTAINER_EXIT_CODE", "0"))
             elif ".State.Running" in template:
                 print("true")
-            elif ".State.Health.Status" in template:
-                print("healthy")
         elif command == "port":
             print(os.environ["FAKE_PORTS"])
         elif command == "exec":
             joined = " ".join(args)
-            if "ip -6 route show default" in joined:
-                if os.environ.get("FAKE_IPV6_DEFAULT_ROUTE"):
-                    print(os.environ["FAKE_IPV6_DEFAULT_ROUTE"])
-            elif "api6.ipify.org" in joined:
-                if os.environ.get("FAKE_VPN_IPV6_WGET_EXIT"):
-                    raise SystemExit(int(os.environ["FAKE_VPN_IPV6_WGET_EXIT"]))
-                if os.environ.get("FAKE_VPN_IPV6"):
-                    print(os.environ["FAKE_VPN_IPV6"])
-            elif "api.ipify.org" in joined:
-                print(os.environ.get("FAKE_VPN_IP", "203.0.113.20"))
+            tun0_address = os.environ.get("FAKE_TUN0_ADDRESS", "10.2.0.2")
+            if "ip -6 route show" in joined:
+                # A plain Podman container really does carry a link-local route,
+                # so an empty table would be the unrealistic default.
+                routes = os.environ.get(
+                    "FAKE_IPV6_ROUTES",
+                    "fe80::/64 dev eth0 proto kernel metric 256 pref medium",
+                )
+                if joined.endswith("default"):
+                    # `show default` really does hide every more specific route,
+                    # which is the narrowness the checker must not depend on.
+                    routes = "\n".join(
+                        line for line in routes.splitlines()
+                        if line.startswith("default")
+                    )
+                if routes:
+                    print(routes)
+            elif "ip -o addr show" in joined:
+                print(r"1: lo    inet 127.0.0.1/8 scope host lo\       "
+                      r"valid_lft forever preferred_lft forever")
+                print(r"2: eth0    inet 10.88.0.30/16 brd 10.88.255.255 scope "
+                      r"global eth0\       valid_lft forever preferred_lft forever")
+                if tun0_address:
+                    print(r"3: tun0    inet %s/32 scope global tun0\       "
+                          r"valid_lft forever preferred_lft forever" % tun0_address)
+                    print(r"3: tun0    inet6 %s/64 scope link proto kernel_ll \  "
+                          r"     valid_lft forever preferred_lft forever"
+                          % TUN0_LINK_LOCAL)
+            elif "/proc/net/tcp" in joined:
+                # One exec reads both tables, with the existence test for tcp6
+                # running inside the namespace — so a read that did not happen
+                # is a failure here rather than an empty table.
+                if os.environ.get("FAKE_SOCKETS_EXIT"):
+                    raise SystemExit(int(os.environ["FAKE_SOCKETS_EXIT"]))
+                listen_address = listen_address_for(tun0_address)
+                print(TCP_HEADER)
+                for row in listen_rows(4, tun0_address, listen_address):
+                    print(row)
+                # Absent on a kernel with IPv6 compiled out, which the shell in
+                # the namespace answers for without failing the read.
+                if not os.environ.get("FAKE_NO_TCP6"):
+                    print(TCP6_HEADER)
+                    for row in listen_rows(6, tun0_address, listen_address):
+                        print(row)
             elif "/api/v2/app/preferences" in joined:
+                if os.environ.get("FAKE_PREFERENCES_EXIT"):
+                    raise SystemExit(int(os.environ["FAKE_PREFERENCES_EXIT"]))
                 print(json.dumps({
                     "current_network_interface": "tun0",
                     "listen_port": 6881,
@@ -115,6 +289,18 @@ def install_fake_podman(fake_bin: Path) -> None:
                     "add_trackers_enabled": True,
                     "add_trackers": "udp://tracker-one.example\nudp://tracker-two.example",
                 }))
+            elif args[-1:] == [os.environ.get(
+                "IPV6_CHECK_URL", "https://api6.ipify.org"
+            )]:
+                if os.environ.get("FAKE_VPN_IPV6_WGET_EXIT"):
+                    raise SystemExit(int(os.environ["FAKE_VPN_IPV6_WGET_EXIT"]))
+                if os.environ.get("FAKE_VPN_IPV6"):
+                    print(os.environ["FAKE_VPN_IPV6"])
+            elif args[-1:] and args[-1].startswith("http"):
+                # The echo service is whatever IP_CHECK_URL resolved to, which
+                # the checker now reads from .env as well as the environment, so
+                # the fake answers any HTTP fetch that is not the IPv6 probe.
+                print(os.environ.get("FAKE_VPN_IP", "203.0.113.20"))
         ''',
     )
 
@@ -123,7 +309,13 @@ def build_start_stack_project(root: Path) -> Path:
     """A self-contained copy of the startup scripts and the files they require."""
     project = root / "project"
     project.mkdir()
-    for name in ("start-stack.sh", "vpn-mode.sh", "stack-compose.sh"):
+    for name in (
+        "start-stack.sh",
+        "vpn-mode.sh",
+        "stack-compose.sh",
+        "env-file.sh",
+        "monitor-lock.sh",
+    ):
         shutil.copy2(REPO / name, project / name)
 
     downloads = project / "downloads"
@@ -174,6 +366,9 @@ class ScriptTestCase(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         return Path(temporary.name)
+
+    def lines(self, path: Path) -> list[str]:
+        return path.read_text().splitlines() if path.exists() else []
 
 
 class SecurityRegressionTests(ScriptTestCase):
@@ -255,7 +450,13 @@ class SecurityRegressionTests(ScriptTestCase):
         )
         self.assertTrue(all(value is None for value in call["compose_env"].values()))
 
-    def run_connection_checker(self, ports: str, **extra_env: str) -> CheckerRun:
+    def run_connection_checker(
+        self, ports: str, *, project: Path | None = None, **extra_env: str
+    ) -> CheckerRun:
+        # project, when given, is a self-contained copy of the checker and the
+        # files it sources, so a test can control the .env sitting next to it
+        # instead of the operator's git-ignored one.
+        checker = (project or REPO) / "check-connection.sh"
         root = self.temporary_directory()
         fake_bin = root / "bin"
         fake_bin.mkdir()
@@ -294,8 +495,8 @@ class SecurityRegressionTests(ScriptTestCase):
         )
         env.update(extra_env)
         result = subprocess.run(
-            [str(REPO / "check-connection.sh")],
-            cwd=REPO,
+            [str(checker)],
+            cwd=checker.parent,
             env=env,
             text=True,
             capture_output=True,
@@ -314,6 +515,10 @@ class SecurityRegressionTests(ScriptTestCase):
         for args in run.curl_calls:
             self.assertEqual(args[0], "--disable")
             self.assertEqual(args[args.index("--noproxy") + 1], "*")
+        # The public-IP lookup is also pinned to IPv4, so a dual-stack Mac
+        # cannot answer with an address the container could never match.
+        public_ip_call = next(args for args in run.curl_calls if "-w" not in args)
+        self.assertIn("-4", public_ip_call)
 
     def test_connection_checker_rejects_any_extra_published_port(self) -> None:
         run = self.run_connection_checker(
@@ -354,44 +559,266 @@ class SecurityRegressionTests(ScriptTestCase):
         # the namespace reaching the internet outside the tunnel.
         run = self.run_connection_checker(
             "8080/tcp -> 127.0.0.1:8080",
-            FAKE_IPV6_DEFAULT_ROUTE="default via fe80::1 dev eth0",
+            FAKE_IPV6_ROUTES="default via fe80::1 dev eth0",
             FAKE_VPN_IPV6="2001:db8::1",
         )
         self.assert_emergency_shutdown(run)
         self.assertIn("outside the tunnel", run.result.stderr)
 
-    def test_absent_ipv6_path_passes(self) -> None:
+    def test_a_global_ipv6_route_without_a_default_entry_is_probed(self) -> None:
+        # `ip -6 route show default` prints nothing for a more specific route
+        # that still covers global unicast space, which reads exactly like the
+        # normal passing state while leaving the probe unrun.
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_IPV6_ROUTES="2000::/3 dev eth0 metric 1024 pref medium",
+            FAKE_VPN_IPV6="2001:db8::1",
+        )
+        self.assert_emergency_shutdown(run)
+        self.assertIn("outside the tunnel", run.result.stderr)
+
+    def test_ipv6_without_a_global_route_passes(self) -> None:
+        # The default fake serves the link-local route a plain Podman container
+        # carries. It reaches nothing off the machine, so it must pass rather
+        # than probe on every healthy run.
         run = self.run_connection_checker("8080/tcp -> 127.0.0.1:8080")
         self.assertEqual(run.result.returncode, 0, run.result.stderr)
-        self.assertIn("no IPv6 default route out", run.result.stdout)
+        self.assertIn("no IPv6 route to the global internet", run.result.stdout)
 
     def test_failed_ipv6_probe_is_not_route_absence(self) -> None:
         run = self.run_connection_checker(
             "8080/tcp -> 127.0.0.1:8080",
-            FAKE_IPV6_DEFAULT_ROUTE="default via fe80::1 dev eth0",
+            FAKE_IPV6_ROUTES="default via fe80::1 dev eth0",
             FAKE_VPN_IPV6_WGET_EXIT="4",
         )
         self.assertEqual(run.result.returncode, 2)
         self.assertIn("UNKNOWN", run.result.stderr)
-        self.assertIn("despite an IPv6 default route", run.result.stderr)
-        self.assertNotIn("no IPv6 default route out", run.result.stdout)
+        self.assertIn("despite an IPv6 route to the global internet", run.result.stderr)
+        self.assertNotIn("no IPv6 route to the global internet", run.result.stdout)
         self.assertNotIn(
             "stop", [call[0] for call in run.podman_calls if call]
         )
 
-    def test_unexpected_ipv6_body_is_not_a_verdict(self) -> None:
-        # A non-address answer says nothing about IPv6 egress either way, so it
-        # must report an unmade check rather than tear the stack down.
+    def test_an_ipv6_leak_is_not_masked_by_a_non_ipv4_answer(self) -> None:
+        # The two assertions are not independent in the direction that matters.
+        # Busybox wget prefers IPv6, so the very route that gives the namespace
+        # a path out is what makes the container answer the *IPv4* probe with
+        # an IPv6 address — and that answer reports an unmade check. Behind the
+        # family check, a live IPv6 leak would exit 2 and tear nothing down, so
+        # the IPv6 assertion runs first.
         run = self.run_connection_checker(
             "8080/tcp -> 127.0.0.1:8080",
-            FAKE_IPV6_DEFAULT_ROUTE="default via fe80::1 dev eth0",
-            FAKE_VPN_IPV6="<html>blocked</html>",
+            FAKE_IPV6_ROUTES="default via fe80::1 dev eth0",
+            FAKE_VPN_IP="2001:db8::1",
+            FAKE_VPN_IPV6="2001:db8::1",
+        )
+        self.assert_emergency_shutdown(run)
+        self.assertIn("outside the tunnel", run.result.stderr)
+
+    def test_a_route_type_prefix_is_read_or_reported_never_dropped(self) -> None:
+        # `ip` may prefix a route with its type. Dropping a line the parser
+        # cannot read produces an empty result, which is indistinguishable from
+        # the normal passing state — so a known forwarding type is read, and
+        # anything else reports an unmade check.
+        probed = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_IPV6_ROUTES="unicast 2000::/3 via fe80::1 dev eth0",
+            FAKE_VPN_IPV6="2001:db8::1",
+        )
+        self.assert_emergency_shutdown(probed)
+
+        unreadable = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_IPV6_ROUTES="wormhole 2000::/3 via fe80::1 dev eth0",
+        )
+        self.assertEqual(unreadable.result.returncode, 2)
+        self.assertIn("UNKNOWN", unreadable.result.stderr)
+        self.assertNotIn(
+            "no IPv6 route to the global internet", unreadable.result.stdout
+        )
+        self.assertNotIn(
+            "stop", [call[0] for call in unreadable.podman_calls if call]
+        )
+
+    def test_unexpected_ipv6_body_is_not_a_verdict(self) -> None:
+        # A non-address answer — even colon-bearing error text — says nothing
+        # about IPv6 egress, so it must report an unmade check rather than tear
+        # the stack down.
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_IPV6_ROUTES="default via fe80::1 dev eth0",
+            FAKE_VPN_IPV6="error: denied",
         )
         self.assertEqual(run.result.returncode, 2)
         self.assertIn("UNKNOWN", run.result.stderr)
         self.assertNotIn(
             "stop", [call[0] for call in run.podman_calls if call]
         )
+
+    def test_a_tun0_preference_does_not_stand_in_for_the_bound_socket(self) -> None:
+        # `current_network_interface` is what qBittorrent was told to bind, not
+        # what libtorrent bound. With the interface missing as the session
+        # starts, the pinned image binds nothing at all and other builds bind
+        # every interface — while the preference reads back "tun0" either way,
+        # so the socket has to be observed rather than inferred.
+        cases = (
+            ({"FAKE_BT_LISTEN_ADDRESS": "0.0.0.0"}, "bound on 0.0.0.0, not tun0"),
+            ({"FAKE_BT_LISTEN_ADDRESS": ""}, "listens on qBittorrent's port 6881"),
+            ({"FAKE_TUN0_ADDRESS": ""}, "tun0 does not exist"),
+        )
+        for overrides, expected in cases:
+            with self.subTest(**overrides):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080",
+                    LISTEN_RECHECK_SECONDS="0",
+                    **overrides,
+                )
+                self.assertEqual(
+                    run.result.returncode, 1, run.result.stdout + run.result.stderr
+                )
+                self.assertIn(expected, run.result.stderr)
+                # A binding fault is not a leak verdict: the firewall still
+                # blocks eth0 egress, so nothing is torn down over it.
+                self.assertNotIn(
+                    "stop", [call[0] for call in run.podman_calls if call]
+                )
+
+    def test_an_unread_socket_table_is_not_an_absent_one(self) -> None:
+        # Both come back as no IPv6 sockets, and only one of them is an answer.
+        # A kernel with IPv6 compiled out has no socket that could disagree
+        # with the IPv4 ones; a read that did not happen would hide a `::`
+        # wildcard bind — the exact fault this assertion exists to catch —
+        # behind the same empty result.
+        absent = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", FAKE_NO_TCP6="1"
+        )
+        self.assertEqual(absent.result.returncode, 0, absent.result.stderr)
+        self.assertIn("is bound on tun0", absent.result.stdout)
+
+        unread = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", FAKE_SOCKETS_EXIT="1"
+        )
+        self.assertEqual(unread.result.returncode, 2)
+        self.assertIn("socket tables", unread.result.stderr)
+        self.assertNotIn("is bound on tun0", unread.result.stdout)
+
+    def test_an_absent_listener_is_re_observed_before_it_is_a_verdict(self) -> None:
+        # tun0 is recreated on every Gluetun reconnect and libtorrent re-binds
+        # a moment later. Under the stack monitor a verdict tears the whole
+        # stack down, which is a heavy answer to a socket that is one second
+        # from existing — and to the absence of any traffic at all.
+        root = self.temporary_directory()
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_BT_LISTEN_AFTER="1",
+            FAKE_BT_COUNTER=str(root / "listen.count"),
+            LISTEN_RECHECK_SECONDS="0",
+        )
+        self.assertEqual(run.result.returncode, 0, run.result.stderr)
+        self.assertIn("is bound on tun0", run.result.stdout)
+        # The first observation really did see nothing, so this cannot pass by
+        # never having had anything to re-observe.
+        self.assertEqual(len(self.lines(root / "listen.count")), 2)
+
+    def test_the_observed_socket_is_reported_on_the_passing_path(self) -> None:
+        # Without this the assertion above could pass by never observing
+        # anything at all. The fixture binds tun0's link-local IPv6 alongside
+        # its IPv4, the way libtorrent does, so it also pins that both families
+        # of a tunnel address count as the tunnel.
+        run = self.run_connection_checker("8080/tcp -> 127.0.0.1:8080")
+        self.assertEqual(run.result.returncode, 0, run.result.stderr)
+        self.assertIn(
+            "listen port 6881 is bound on tun0 "
+            "(10.2.0.2, fe80::2056:a4ff:fe03:1d)",
+            run.result.stdout,
+        )
+
+    def test_noncanonical_or_non_ipv4_public_addresses_are_not_compared(self) -> None:
+        # The equality backstop only means something while both sides are the
+        # same family *and* each spelling has one unambiguous interpretation.
+        # An IPv6 answer or a leading-zero IPv4 form must report an unmade check
+        # rather than a mismatch that can never fire.
+        for side, value in (
+            ("FAKE_HOST_IP", "2001:db8::1"),
+            ("FAKE_HOST_IP", "198.051.100.010"),
+            ("FAKE_VPN_IP", "2001:db8::1"),
+            ("FAKE_VPN_IP", "203.000.113.020"),
+        ):
+            with self.subTest(side=side, value=value):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080", **{side: value}
+                )
+                self.assertEqual(run.result.returncode, 2)
+                self.assertIn("IPv4 address", run.result.stderr)
+                # The Mac's public address stays behind SHOW_IPS even while
+                # refusing it, and a malformed result never stops the stack.
+                self.assertNotIn(value, run.result.stdout + run.result.stderr)
+                self.assertNotIn(
+                    "stop", [call[0] for call in run.podman_calls if call]
+                )
+    def test_operational_checker_failures_are_unknown_not_verdicts(self) -> None:
+        # An engine/API failure did not observe a bad stack value. Under the
+        # monitor it must remain exit 2, otherwise transient Podman failures
+        # become destructive teardowns.
+        for overrides in (
+            {"FAKE_INFO_EXIT": "1"},
+            {"FAKE_COMPOSE_PS_EXIT": "1"},
+            {"FAKE_INSPECT_EXIT": "1"},
+            {"FAKE_PREFERENCES_EXIT": "1"},
+        ):
+            with self.subTest(**overrides):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080", **overrides
+                )
+                self.assertEqual(run.result.returncode, 2, run.result.stderr)
+                self.assertIn("UNKNOWN", run.result.stderr)
+                self.assertNotIn(
+                    "stop", [call[0] for call in run.podman_calls if call]
+                )
+
+    def test_env_file_ip_check_url_sticks_and_an_export_wins(self) -> None:
+        # IP_CHECK_URL recorded in .env applies to every run without a prefix,
+        # while an exported variable still wins for one invocation — the same
+        # precedence Compose gives the shell over .env. The built-in default
+        # holds when neither has it.
+        project = self.temporary_directory() / "project"
+        project.mkdir()
+        for name in (
+            "check-connection.sh",
+            "vpn-mode.sh",
+            "stack-compose.sh",
+            "env-file.sh",
+        ):
+            shutil.copy2(REPO / name, project / name)
+        env_file = project / ".env"
+        env_file.write_text("IP_CHECK_URL=https://from-env-file.example/ip\n")
+
+        def public_ip_call(run: CheckerRun) -> str:
+            (call,) = (args for args in run.curl_calls if "-w" not in args)
+            return " ".join(call)
+
+        stuck = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", project=project
+        )
+        self.assertEqual(stuck.result.returncode, 0, stuck.result.stderr)
+        self.assertIn("https://from-env-file.example/ip", public_ip_call(stuck))
+
+        exported = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            project=project,
+            IP_CHECK_URL="https://exported.example/ip",
+        )
+        self.assertEqual(exported.result.returncode, 0, exported.result.stderr)
+        exported_call = public_ip_call(exported)
+        self.assertIn("https://exported.example/ip", exported_call)
+        self.assertNotIn("from-env-file", exported_call)
+
+        env_file.write_text("TZ=Europe/Berlin\n")
+        defaulted = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", project=project
+        )
+        self.assertEqual(defaulted.result.returncode, 0, defaulted.result.stderr)
+        self.assertIn("https://api.ipify.org", public_ip_call(defaulted))
 
     def test_exit_address_is_identified_against_the_proton_catalog(self) -> None:
         catalog = self.temporary_directory() / "protonvpn.json"
@@ -546,6 +973,828 @@ class SecurityRegressionTests(ScriptTestCase):
         self.assertIn("stopping the stack", result.stderr)
         calls = [entry["argv"] for entry in read_json_lines(podman_log)]
         self.assertTrue(any("up" in call for call in calls))
+
+class StackMonitorTests(ScriptTestCase):
+    """The event-driven watch start-stack.sh leaves behind.
+
+    Its contract is narrow: silent and packet-free in steady state, one full
+    live check when something locally observable changed, teardown strictly
+    through the verified path on a verdict — and never a teardown for an
+    unmade check.
+    """
+
+    def build_monitor_project(self, root: Path) -> Path:
+        project = root / "project"
+        fake_bin = root / "bin"
+        project.mkdir()
+        fake_bin.mkdir()
+        for name in (
+            "monitor-stack.sh",
+            "stack-compose.sh",
+            "vpn-mode.sh",
+            "monitor-lock.sh",
+        ):
+            shutil.copy2(REPO / name, project / name)
+        env_file = project / ".env"
+        env_file.write_text("TZ=Europe/Berlin\n")
+        env_file.chmod(0o600)
+        # The checker and the teardown are stubs because the monitor's own
+        # behaviour under test is *which* of them it invokes, and with what.
+        write_executable(
+            project / "check-connection.sh",
+            '#!/bin/sh\n'
+            'printf "check\\n" >>"$CHECK_LOG"\n'
+            '[ -z "${CHECK_PID_FILE:-}" ] || printf "%s\\n" "$$" >"$CHECK_PID_FILE"\n'
+            '[ -z "${FAKE_CHECK_SLEEP:-}" ] || sleep "$FAKE_CHECK_SLEEP"\n'
+            'exit "${FAKE_CHECK_EXIT:-0}"\n',
+        )
+        write_executable(
+            project / "stop-stack.sh",
+            '#!/bin/sh\n'
+            'printf "stop-stack %s\\n" "$*" >>"$STOP_LOG"\n'
+            'exit "${FAKE_STOP_EXIT:-0}"\n',
+        )
+        return project
+
+    def run_monitor(
+        self, project: Path, fake_bin: Path, root: Path, **extra_env: str
+    ) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env.update(
+            {
+                "PATH": f"{fake_bin}{os.pathsep}{env['PATH']}",
+                "PODMAN_LOG": str(root / "podman.jsonl"),
+                "FAKE_PORTS": "8080/tcp -> 127.0.0.1:8080",
+                "CHECK_LOG": str(root / "check.log"),
+                "STOP_LOG": str(root / "stop.log"),
+                "MONITOR_TICK_SECONDS": "1",
+                "MONITOR_MIN_CHECK_INTERVAL_SECONDS": "0",
+                "MONITOR_MAX_TICKS": "3",
+            }
+        )
+        env.update(extra_env)
+        return subprocess.run(
+            [str(project / "monitor-stack.sh")],
+            cwd=project,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=90,
+        )
+
+    def spawn_stand_in(self, script: Path) -> subprocess.Popen[bytes]:
+        """A live process for the lock to point at, reaped however the test ends."""
+        process = subprocess.Popen([str(script)])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
+
+    def claim_monitor_lock(self, project: Path, pid: int) -> Path:
+        """Record `pid` in the lock exactly the way monitor-stack.sh does.
+
+        Through the shared helper rather than by hand: the recorded process
+        start time is half of the identity check, and a test that wrote its own
+        would stop exercising the comparison it exists to pin.
+        """
+        lock_dir = project / "state/monitor/lock"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["/bin/sh", "-c", f". ./monitor-lock.sh && monitor_lock_record {pid}"],
+            cwd=project,
+            check=True,
+        )
+        return lock_dir
+
+    def install_changing_route(self, fake_bin: Path) -> None:
+        # The first call describes one default route, every later call another,
+        # so a host-network change lands deterministically between two ticks.
+        write_executable(
+            fake_bin / "route",
+            r'''
+            #!/usr/bin/env python3
+            import os
+            from pathlib import Path
+
+            counter = Path(os.environ["ROUTE_COUNTER"])
+            seen = len(counter.read_text().splitlines()) if counter.exists() else 0
+            with counter.open("a") as handle:
+                handle.write("x\n")
+            if seen < int(os.environ.get("ROUTE_CHANGES_AFTER", "1")):
+                print("   interface: en0")
+                print("       gateway: 192.168.0.1")
+            else:
+                print("   interface: en1")
+                print("       gateway: 10.0.0.1")
+            ''',
+        )
+
+    def test_steady_state_runs_no_checks_and_stops_nothing(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        install_fake_podman(root / "bin")
+
+        result = self.run_monitor(project, root / "bin", root)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # The first snapshot must be freshly checked before it is accepted as a
+        # baseline; a startup check cannot prove a restart did not land in the
+        # handoff gap.
+        self.assertEqual(self.lines(root / "check.log"), ["check"])
+        self.assertEqual(self.lines(root / "stop.log"), [])
+        log = (project / "state/monitor/monitor.log").read_text()
+        self.assertIn("initial verification completed", log)
+        self.assertNotIn("the stack or the host network changed", log)
+
+    def test_a_host_network_change_runs_the_live_check_once(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        self.install_changing_route(fake_bin)
+
+        result = self.run_monitor(
+            project,
+            fake_bin,
+            root,
+            ROUTE_COUNTER=str(root / "route.count"),
+            ROUTE_CHANGES_AFTER="3",
+            MONITOR_MAX_TICKS="4",
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # One initial check establishes the handoff baseline; the changed route
+        # then causes exactly one more check, and its refreshed baseline does
+        # not re-trigger on later ticks.
+        self.assertEqual(len(self.lines(root / "check.log")), 2)
+        self.assertEqual(self.lines(root / "stop.log"), [])
+        log = (project / "state/monitor/monitor.log").read_text()
+        self.assertIn("the stack or the host network changed", log)
+        self.assertIn("the live check passed", log)
+
+    def test_a_container_restart_runs_the_live_check_once(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        # The first stable handoff consumes nine state reads; the twelfth lands
+        # between later ticks and simulates Gluetun restarting after readiness.
+        after = root / "after.json"
+        after.write_text(
+            json.dumps(
+                {
+                    "gluetun-id": {
+                        "restart_count": 1,
+                        "started_at": "2026-01-02T00:00:00Z",
+                    }
+                }
+            )
+        )
+
+        result = self.run_monitor(
+            project,
+            fake_bin,
+            root,
+            FAKE_INSPECT_STATE_AFTER_FILE=str(after),
+            FAKE_INSPECT_MUTATE_AFTER="12",
+            FAKE_INSPECT_COUNTER=str(root / "inspect.count"),
+            MONITOR_MAX_TICKS="4",
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.lines(root / "check.log")), 2)
+        self.assertEqual(self.lines(root / "stop.log"), [])
+        self.assertIn(
+            "the stack or the host network changed",
+            (project / "state/monitor/monitor.log").read_text(),
+        )
+
+    def test_a_failed_verdict_tears_the_stack_down_through_stop_stack(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        self.install_changing_route(fake_bin)
+
+        result = self.run_monitor(
+            project,
+            fake_bin,
+            root,
+            FAKE_CHECK_EXIT="1",
+            ROUTE_COUNTER=str(root / "route.count"),
+        )
+
+        # Exit 1 is a verdict about the stack, so it comes down — through the
+        # verified teardown, never a stop sequence of the monitor's own.
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(len(self.lines(root / "check.log")), 1)
+        stop_calls = self.lines(root / "stop.log")
+        self.assertEqual(stop_calls, ["stop-stack --timeout 0"])
+        log = (project / "state/monitor/monitor.log").read_text()
+        self.assertIn("ALERT", log)
+        self.assertIn("the live check failed", log)
+
+    def test_unmade_checks_never_tear_the_stack_down(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+
+        result = self.run_monitor(
+            project,
+            fake_bin,
+            root,
+            FAKE_CHECK_EXIT="2",
+            MONITOR_BACKSTOP_SECONDS="1",
+            MONITOR_BACKSTOP_JITTER_SECONDS="0",
+            MONITOR_MAX_CONSECUTIVE_UNKNOWN="3",
+            MONITOR_MAX_TICKS="7",
+        )
+
+        # Exit 2 says nothing about the stack, so no number of them may take it
+        # down; the operator is told once that it runs unverified.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreaterEqual(len(self.lines(root / "check.log")), 3)
+        self.assertEqual(self.lines(root / "stop.log"), [])
+        log = (project / "state/monitor/monitor.log").read_text()
+        self.assertIn("UNKNOWN", log)
+        self.assertEqual(log.count("ALERT"), 1)
+
+    def test_unexpected_checker_exit_remains_unknown_and_retries(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+
+        result = self.run_monitor(
+            project,
+            fake_bin,
+            root,
+            FAKE_CHECK_EXIT="125",
+            MONITOR_MAX_CONSECUTIVE_UNKNOWN="2",
+            MONITOR_MAX_TICKS="3",
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreaterEqual(len(self.lines(root / "check.log")), 2)
+        self.assertEqual(self.lines(root / "stop.log"), [])
+        log = (project / "state/monitor/monitor.log").read_text()
+        self.assertIn("exited unexpectedly", log)
+        self.assertIn("ALERT", log)
+
+    def test_a_leak_verdict_alerts_without_touching_the_stack(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        self.install_changing_route(fake_bin)
+
+        result = self.run_monitor(
+            project,
+            fake_bin,
+            root,
+            FAKE_CHECK_EXIT="3",
+            ROUTE_COUNTER=str(root / "route.count"),
+        )
+
+        # The checker has already torn the stack down; a second teardown would
+        # only race it. The lock goes with the monitor, the log stays behind.
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.lines(root / "stop.log"), [])
+        log = (project / "state/monitor/monitor.log").read_text()
+        self.assertIn("LEAK", log)
+        self.assertFalse((project / "state/monitor/lock").exists())
+        self.assertTrue((project / "state/monitor/monitor.log").exists())
+
+    def test_an_incomplete_leak_shutdown_falls_back_to_verified_teardown(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+
+        result = self.run_monitor(project, fake_bin, root, FAKE_CHECK_EXIT="4")
+
+        # Exit 4 confirms a leak but says the checker's own emergency stop did
+        # not finish. It must therefore go through stop-stack, unlike exit 3.
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.lines(root / "stop.log"), ["stop-stack --timeout 0"])
+        self.assertIn(
+            "could not stop every container",
+            (project / "state/monitor/monitor.log").read_text(),
+        )
+
+    def test_a_failed_teardown_keeps_the_monitor_retrying(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+
+        result = self.run_monitor(
+            project,
+            fake_bin,
+            root,
+            FAKE_CHECK_EXIT="1",
+            FAKE_STOP_EXIT="1",
+            MONITOR_MAX_TICKS="3",
+        )
+
+        # A failed teardown must not make a known-bad stack unwatched. The
+        # monitor keeps its event unacknowledged and retries on later ticks.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreaterEqual(len(self.lines(root / "stop.log")), 2)
+        self.assertIn(
+            "teardown failed",
+            (project / "state/monitor/monitor.log").read_text(),
+        )
+
+    def test_a_degraded_stack_is_never_probed(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        state = root / "state.json"
+        state.write_text(json.dumps({"gluetun-id": {"health": "unhealthy"}}))
+
+        result = self.run_monitor(
+            project,
+            fake_bin,
+            root,
+            FAKE_INSPECT_STATE_FILE=str(state),
+            MONITOR_UNHEALTHY_GRACE_SECONDS="2",
+            MONITOR_MAX_TICKS="6",
+        )
+
+        # While degraded the checker must never run: its own running and
+        # health assertions would fail and read as a verdict about a stack that
+        # might have recovered seconds later.
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.lines(root / "check.log"), [])
+        self.assertEqual(self.lines(root / "stop.log"), ["stop-stack --timeout 0"])
+        log = (project / "state/monitor/monitor.log").read_text()
+        self.assertIn("degraded state", log)
+        self.assertIn("stayed degraded", log)
+
+    def test_the_monitor_exits_when_the_project_is_gone(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+
+        result = self.run_monitor(project, fake_bin, root, FAKE_PS_MISSING="1")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lines(root / "check.log"), [])
+        self.assertEqual(self.lines(root / "stop.log"), [])
+        log = (project / "state/monitor/monitor.log").read_text()
+        self.assertIn("the project's containers are gone", log)
+
+    def test_an_unreadable_engine_never_tears_the_stack_down(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+
+        result = self.run_monitor(
+            project,
+            fake_bin,
+            root,
+            FAKE_INSPECT_EXIT="1",
+            MONITOR_UNHEALTHY_GRACE_SECONDS="1",
+            MONITOR_MAX_CONSECUTIVE_UNKNOWN="2",
+            MONITOR_MAX_TICKS="4",
+        )
+
+        # A Podman machine restarting or a Mac waking up makes every inspect
+        # fail, which is not the same answer as "the containers are not
+        # running". Read as degradation it would tear down a healthy stack
+        # whose kill switch never lapsed — the unmade-check distinction in the
+        # direction that destroys something.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lines(root / "stop.log"), [])
+        self.assertEqual(self.lines(root / "check.log"), [])
+        log = (project / "state/monitor/monitor.log").read_text()
+        self.assertIn("could not be read", log)
+        self.assertNotIn("degraded state", log)
+        self.assertEqual(log.count("ALERT"), 1)
+
+    def test_a_failed_container_listing_is_not_an_absent_project(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+
+        result = self.run_monitor(
+            project, fake_bin, root, FAKE_COMPOSE_PS_EXIT="1", MONITOR_MAX_TICKS="2"
+        )
+
+        # Every service is named in compose.yaml, so an empty listing means the
+        # containers are gone. A listing that *failed* says nothing — and
+        # exiting on it would leave a running stack with no watcher at all.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = (project / "state/monitor/monitor.log").read_text()
+        self.assertNotIn("the project's containers are gone", log)
+        self.assertIn("could not be read", log)
+
+    def test_the_log_is_re_bounded_while_the_monitor_runs(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        monitor_log = project / "state/monitor/monitor.log"
+
+        def flood() -> None:
+            # Appended *after* startup, so a monitor that bounds its log once
+            # and then never again cannot pass this. It is the growth a
+            # long-lived process actually sees: a flapping stack writing
+            # several lines a tick, plus a checker transcript per check.
+            for _ in range(50):
+                if monitor_log.exists() and "watching" in monitor_log.read_text():
+                    break
+                time.sleep(0.1)
+            with monitor_log.open("a") as handle:
+                handle.write("".join(f"filler {n}\n" for n in range(3000)))
+
+        flooder = threading.Thread(target=flood)
+        flooder.start()
+        self.addCleanup(flooder.join)
+        result = self.run_monitor(project, fake_bin, root, MONITOR_MAX_TICKS="4")
+        flooder.join()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(len(self.lines(monitor_log)), 2000)
+        # Bounded by discarding the oldest, so the newest lines survive.
+        self.assertIn("reached MONITOR_MAX_TICKS", monitor_log.read_text())
+
+    def test_a_signal_reaps_an_active_live_checker(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        checker_pid_file = root / "checker.pid"
+        env = os.environ.copy()
+        env.update(
+            {
+                "PATH": f"{fake_bin}{os.pathsep}{env['PATH']}",
+                "PODMAN_LOG": str(root / "podman.jsonl"),
+                "FAKE_PORTS": "8080/tcp -> 127.0.0.1:8080",
+                "CHECK_LOG": str(root / "check.log"),
+                "STOP_LOG": str(root / "stop.log"),
+                "CHECK_PID_FILE": str(checker_pid_file),
+                "FAKE_CHECK_SLEEP": "120",
+            }
+        )
+        monitor = subprocess.Popen(
+            [str(project / "monitor-stack.sh")], cwd=project, env=env
+        )
+        self.addCleanup(monitor.wait)
+        self.addCleanup(monitor.kill)
+        for _ in range(50):
+            if checker_pid_file.exists():
+                break
+            time.sleep(0.1)
+        self.assertTrue(checker_pid_file.exists(), "the checker did not start")
+        checker_pid = checker_pid_file.read_text().strip()
+
+        monitor.terminate()
+        self.assertEqual(monitor.wait(timeout=15), 143)
+        state = subprocess.run(
+            ["ps", "-p", checker_pid, "-o", "state="],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        self.assertEqual(state, "", "the active checker outlived its monitor")
+
+    def test_the_monitor_stops_on_a_signal_without_waiting_out_its_tick(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        env = os.environ.copy()
+        env.update(
+            {
+                "PATH": f"{fake_bin}{os.pathsep}{env['PATH']}",
+                "PODMAN_LOG": str(root / "podman.jsonl"),
+                "FAKE_PORTS": "8080/tcp -> 127.0.0.1:8080",
+                "CHECK_LOG": str(root / "check.log"),
+                "STOP_LOG": str(root / "stop.log"),
+                # Far longer than the window stop-stack.sh waits, so a tick
+                # that swallowed the signal could not pass this.
+                "MONITOR_TICK_SECONDS": "120",
+            }
+        )
+        monitor = subprocess.Popen(
+            [str(project / "monitor-stack.sh")], cwd=project, env=env
+        )
+        self.addCleanup(monitor.wait)
+        self.addCleanup(monitor.kill)
+        monitor_log = project / "state/monitor/monitor.log"
+        for _ in range(50):
+            if monitor_log.exists() and "watching" in monitor_log.read_text():
+                break
+            time.sleep(0.1)
+        # Long enough to be inside the tick rather than still setting up.
+        time.sleep(0.5)
+
+        monitor.terminate()
+
+        # A foreground `sleep` defers every trap until it finishes, which would
+        # make stop-stack.sh escalate to SIGKILL on essentially every teardown
+        # — taking with it the EXIT trap that releases the lock.
+        self.assertEqual(monitor.wait(timeout=15), 143)
+        self.assertFalse((project / "state/monitor/lock").exists())
+        self.assertTrue((project / "state/monitor/monitor.log").exists())
+
+    def test_stop_stack_keeps_the_log_that_records_the_teardown(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        shutil.copy2(REPO / "stop-stack.sh", project / "stop-stack.sh")
+        write_executable(fake_bin / "curl", "#!/bin/sh\nexit 7\n")
+        monitor_log = project / "state/monitor/monitor.log"
+        monitor_log.parent.mkdir(parents=True)
+        monitor_log.write_text("ALERT: the live check failed\n")
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "PATH": f"{fake_bin}{os.pathsep}{env['PATH']}",
+                "PODMAN_LOG": str(root / "podman.jsonl"),
+                "FAKE_COMPOSE_DOWN_MARKER": str(root / "down.marker"),
+            }
+        )
+        result = subprocess.run(
+            [str(project / "stop-stack.sh")],
+            cwd=project,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+
+        # The monitor's teardown path runs this script, so this is the log the
+        # reason for a leak teardown was just written to — and it is the only
+        # record of why a stack the operator did not stop is stopped.
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(monitor_log.read_text(), "ALERT: the live check failed\n")
+
+    def test_a_pid_that_is_not_this_monitor_is_left_alone(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        shutil.copy2(REPO / "stop-stack.sh", project / "stop-stack.sh")
+        write_executable(fake_bin / "curl", "#!/bin/sh\nexit 7\n")
+        # A live process whose command line names the script — a recycled pid
+        # landing on an editor, a `tail` on the log, another checkout's monitor
+        # — but whose start time is not the one the lock recorded.
+        write_executable(project / "monitor-stack.sh", "#!/bin/sh\nsleep 30\n")
+        impostor = self.spawn_stand_in(project / "monitor-stack.sh")
+        lock_dir = project / "state/monitor/lock"
+        lock_dir.mkdir(parents=True)
+        (lock_dir / "pid").write_text(f"{impostor.pid}\n")
+        (lock_dir / "started").write_text("Thu Jan  1 00:00:00 1970\n")
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "PATH": f"{fake_bin}{os.pathsep}{env['PATH']}",
+                "PODMAN_LOG": str(root / "podman.jsonl"),
+                "FAKE_COMPOSE_DOWN_MARKER": str(root / "down.marker"),
+            }
+        )
+        result = subprocess.run(
+            [str(project / "stop-stack.sh")],
+            cwd=project,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("does not name a running stack monitor", result.stderr)
+        self.assertIsNone(impostor.poll(), "an unrelated process was signalled")
+
+    def test_a_monitor_initiated_teardown_does_not_kill_its_caller(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        shutil.copy2(REPO / "stop-stack.sh", project / "stop-stack.sh")
+        write_executable(fake_bin / "curl", "#!/bin/sh\nexit 7\n")
+        write_executable(project / "monitor-stack.sh", "#!/bin/sh\nsleep 30\n")
+        monitor = self.spawn_stand_in(project / "monitor-stack.sh")
+        self.claim_monitor_lock(project, monitor.pid)
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "PATH": f"{fake_bin}{os.pathsep}{env['PATH']}",
+                "PODMAN_LOG": str(root / "podman.jsonl"),
+                "FAKE_COMPOSE_DOWN_MARKER": str(root / "down.marker"),
+                "STACK_MONITOR_PID": str(monitor.pid),
+            }
+        )
+        result = subprocess.run(
+            [str(project / "stop-stack.sh")],
+            cwd=project,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+
+        # The monitor's own teardown path runs this script and is blocked on
+        # it. Signalling it here kills it mid-call, so the line it logs when
+        # the teardown *fails* — the one that says the stack is still up — is
+        # never written. It stops itself once this returns, and its EXIT trap
+        # is what releases the lock.
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("it stops itself", result.stdout)
+        self.assertIsNone(monitor.poll(), "the calling monitor was killed")
+        self.assertTrue((project / "state/monitor/lock").exists())
+
+    def test_stop_stack_stops_the_monitor_before_the_containers(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        # This test exercises the real stop-stack.sh, so it replaces the stub
+        # the monitor fixture installs for the delegation tests above.
+        shutil.copy2(REPO / "stop-stack.sh", project / "stop-stack.sh")
+        # A stand-in whose command line names it as the monitor; the real
+        # stop-stack must confirm that before signalling it.
+        write_executable(project / "monitor-stack.sh", "#!/bin/sh\nsleep 300\n")
+        write_executable(fake_bin / "curl", "#!/bin/sh\nexit 7\n")
+        monitor = self.spawn_stand_in(project / "monitor-stack.sh")
+        self.claim_monitor_lock(project, monitor.pid)
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "PATH": f"{fake_bin}{os.pathsep}{env['PATH']}",
+                "PODMAN_LOG": str(root / "podman.jsonl"),
+                "FAKE_MONITOR_PID": str(monitor.pid),
+                "FAKE_COMPOSE_DOWN_MARKER": str(root / "down.marker"),
+            }
+        )
+        result = subprocess.run(
+            [str(project / "stop-stack.sh")],
+            cwd=project,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("the stack monitor is stopped", result.stdout)
+        monitor.wait(timeout=10)
+        self.assertFalse((project / "state/monitor/lock").exists())
+        # The ordering this test exists for: by the time the first container
+        # stop ran, the monitor was already gone.
+        entries = read_json_lines(root / "podman.jsonl")
+        self.assertIn({"stop_saw_monitor_alive": False}, entries)
+
+    # A stand-in that takes the lock the way the real monitor does and then
+    # stays alive: start-stack.sh confirms the watcher it reports rather than
+    # assuming the spawn worked, so a monitor fixture has to hold the lock.
+    LIVE_MONITOR: ClassVar[str] = (
+        '#!/bin/sh\n'
+        'printf "monitor\\n" >>"$ORDER_LOG"\n'
+        '. ./monitor-lock.sh\n'
+        'mkdir -p "$monitor_lock_dir"\n'
+        'monitor_lock_record "$$"\n'
+        ': >"$monitor_ready_file"\n'
+        'trap \'rm -rf "$monitor_lock_dir"\' EXIT\n'
+        'sleep 3\n'
+    )
+
+    def build_spawn_project(
+        self, root: Path, monitor_script: str
+    ) -> tuple[Path, dict[str, str], Path]:
+        """A start-stack project whose every step but the monitor is a stub."""
+        fake_bin = root / "bin"
+        fake_bin.mkdir()
+        project = build_start_stack_project(root)
+        order_log = root / "order.log"
+        write_executable(project / "update-geoip.sh", "#!/bin/sh\nexit 0\n")
+        write_executable(
+            project / "check-connection.sh",
+            '#!/bin/sh\nprintf "check\\n" >>"$ORDER_LOG"\nexit 0\n',
+        )
+        write_executable(project / "monitor-stack.sh", monitor_script)
+        write_executable(
+            project / "stop-stack.sh",
+            '#!/bin/sh\nprintf "rollback\\n" >>"$ORDER_LOG"\nexit 0\n',
+        )
+        install_fake_podman(fake_bin)
+        write_executable(
+            fake_bin / "date",
+            r'''
+            #!/usr/bin/env python3
+            import os
+            from pathlib import Path
+
+            state = Path(os.environ["FAKE_DATE_STATE"])
+            if state.exists():
+                print(101)
+            else:
+                state.write_text("called")
+                print(100)
+            ''',
+        )
+        env = os.environ.copy()
+        env.update(
+            {
+                "PATH": f"{fake_bin}{os.pathsep}{env['PATH']}",
+                "PODMAN_LOG": str(root / "podman.jsonl"),
+                "FAKE_COMPOSE_CONFIG": json.dumps(EFFECTIVE_COMPOSE_CONFIG),
+                "FAKE_DATE_STATE": str(root / "date-state"),
+                "ORDER_LOG": str(order_log),
+                "STARTUP_TIMEOUT_SECONDS": "1",
+            }
+        )
+        return project, env, order_log
+
+    def test_a_monitor_that_did_not_start_is_reported_as_such(self) -> None:
+        root = self.temporary_directory()
+        # Every one of the monitor's own startup failures looks like this: an
+        # invalid MONITOR_* value, a lock it declines to take, a mkdir race.
+        # It exits within milliseconds, and its diagnostic used to go to
+        # /dev/null while start-stack printed PASS — leaving the operator
+        # believing a stack is continuously verified with nothing watching it.
+        project, env, order_log = self.build_spawn_project(
+            root,
+            '#!/bin/sh\n'
+            'printf "monitor\\n" >>"$ORDER_LOG"\n'
+            'printf "FAIL: MONITOR_TICK_SECONDS must be a positive integer\\n" >&2\n'
+            'exit 1\n',
+        )
+
+        result = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("stack monitor is watching", result.stdout)
+        self.assertIn("the stack monitor did not start", result.stderr)
+        self.assertEqual(self.lines(order_log), ["check", "monitor"])
+        # Its reason is kept rather than discarded, which is the only way the
+        # operator can act on it.
+        self.assertIn(
+            "MONITOR_TICK_SECONDS",
+            (project / "state/monitor/monitor.log").read_text(),
+        )
+
+    def test_start_stack_spawns_the_monitor_only_after_the_check_commits(self) -> None:
+        root = self.temporary_directory()
+        project, env, order_log = self.build_spawn_project(root, self.LIVE_MONITOR)
+
+        spawned = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+        self.assertEqual(spawned.returncode, 0, spawned.stderr)
+        self.assertIn("stack monitor is watching", spawned.stdout)
+        # The monitor is spawned after the commit, so the live check it exists
+        # to repeat has itself run first.
+        for _ in range(50):
+            if "monitor" in self.lines(order_log):
+                break
+            time.sleep(0.1)
+        self.assertEqual(self.lines(order_log), ["check", "monitor"])
+
+        disabled = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env={**env, "MONITOR_DISABLE": "1"},
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+        self.assertEqual(disabled.returncode, 0, disabled.stderr)
+        time.sleep(1.5)
+        self.assertEqual(self.lines(order_log), ["check", "monitor", "check"])
+
 
 
 class VpnModeTableTests(ScriptTestCase):

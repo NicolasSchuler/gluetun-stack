@@ -77,18 +77,39 @@ applies to that run only, so set it in `.env` directly if it needs to stick.
 
 **`check-connection.sh` exited `2`**
 Nothing is necessarily wrong with the stack. Exit `2` is an *unmade* check, not
-a failed one: the Mac could not reach `IP_CHECK_URL`, the Web UI probe returned
-no status, or the IPv6 route/probe check was inconclusive. Every check that did
-run passed. Retry, or point the lookup elsewhere:
+a failed one: the Mac could not reach `IP_CHECK_URL`, the lookup answered with
+something that is not an IPv4 address, the Web UI probe returned no status, the
+IPv6 route/probe check was inconclusive, or the namespace's address and socket
+tables could not be read. Every check that did run passed. Retry, or point the
+lookup elsewhere:
 
 ```sh
 IP_CHECK_URL=https://ifconfig.me/ip ./check-connection.sh
 ```
 
-The service must return the bare address as plain text. Some return HTML to
-clients they do not recognize, and the in-namespace lookup uses busybox `wget` —
-an HTML body is non-empty, so it would pass the emptiness guard and then fail
-the comparison in a confusing way.
+The service must return the bare address as plain text over IPv4. Some return
+HTML to clients they do not recognize, and the in-namespace lookup uses busybox
+`wget`, which cannot be pinned to IPv4 with a flag — so both answers are checked
+for being IPv4 literals. An HTML body or an IPv6 address is reported as an
+unmade check rather than compared, which would otherwise be a comparison that
+can never match.
+
+**`FAIL: qBittorrent's listen port … is bound on …, not tun0`**
+or **`FAIL: tun0 does not exist in Gluetun's namespace`**
+or **`FAIL: nothing in Gluetun's namespace listens on qBittorrent's port …`**
+The preference says `tun0`, but the socket observed in the namespace disagrees.
+libtorrent binds every interface when the configured one is missing as the
+session starts, so this usually means qBittorrent came up while `tun0` was gone
+— a Gluetun reconnect, or a restart race. It is not a leak: the firewall still
+blocks `eth0` egress. The last two are re-observed three times before they are
+reported, so a socket that simply had not been re-bound yet does not get here.
+Restarting qBittorrent against a healthy tunnel rebinds it:
+
+```sh
+./stack-compose.sh exec gluetun ip -o addr show tun0   # tun0 exists and has an address?
+./stack-compose.sh restart qbittorrent
+./check-connection.sh
+```
 
 **`check-connection.sh` exited `3` or `4` — `LEAK:`**
 One of the two [leak triggers](./architecture.md#leak-shutdown) fired and the
@@ -116,6 +137,52 @@ To confirm the finding by hand, or to keep the stack up while investigating:
 ./stack-compose.sh exec gluetun wget -qO- -T 15 https://api6.ipify.org  # expect failure
 IPV6_CHECK_URL= ./check-connection.sh                                   # skip the assertion
 ```
+
+**`WARN: the stack monitor did not start`** or **`… did not complete initial verification`**
+The stack passed startup's live check, but it is either unwatched or the monitor
+could not establish a stable handoff state. `start-stack.sh` requires both a
+live monitor lock and its readiness marker — written only after a fresh stable
+check — before it reports continuous verification. It prints the last monitor
+log lines when that does not happen. Fix the reported `MONITOR_*` or network
+problem and start the monitor by hand, or run `./start-stack.sh` again:
+
+```sh
+tail -20 state/monitor/monitor.log
+nohup ./monitor-stack.sh >>state/monitor/monitor.log 2>&1 &
+```
+
+**`ALERT: the live check has been unmade … the stack is running unverified`**
+The stack monitor ran the live check and it could not complete — repeatedly.
+Nothing is wrong with the stack by that fact alone (that is the `exited 2`
+case above), but the last *verified* state is stale.
+Find out what has been failing, and run the check by hand once the Mac's
+network path is back:
+
+```sh
+tail -50 state/monitor/monitor.log
+./check-connection.sh
+```
+
+**`ALERT: the containers' state has been unreadable … the stack is running unwatched`**
+Compose or `podman inspect` kept failing, so the monitor could not observe the
+containers at all — a stopped or restarting Podman machine, or a Mac that woke
+up before it. The stack itself is untouched: an engine that cannot be read says
+nothing about where traffic is going, so this is never a teardown. Bring the
+Podman machine back (`podman machine start`) and the monitor picks up on its
+next tick; the alert repeats only after the counter resets.
+
+**The monitor stopped the stack: `ALERT: … stayed degraded`**
+A container was down, or Gluetun unhealthy, for longer than
+`MONITOR_UNHEALTHY_GRACE_SECONDS` (default 180 s). The stack came down through
+`stop-stack.sh`, not a leak verdict — look in `state/monitor/monitor.log` and
+Gluetun's logs for what kept the tunnel from recovering, then
+`./start-stack.sh` again.
+
+**`ALERT: LEAK: …` in `state/monitor/monitor.log`**
+The monitor's periodic or event-driven check hit the same trigger as the
+manual `exited 3 or 4 — LEAK:` case above: the checker tore the stack
+down itself and the monitor only reported it. Treat it exactly like a manual
+leak verdict.
 
 **`NOTE: … does not list the exit address`**
 Not a fault. The Proton catalog records the addresses Gluetun connects *to*,
