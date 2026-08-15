@@ -34,12 +34,24 @@ the Mac.
 | Service | Image | Network | Capabilities | Filesystem | Waits for |
 | --- | --- | --- | --- | --- | --- |
 | `gluetun` | `qmcgaw/gluetun` (pinned) | owns the namespace | `NET_ADMIN` only, `no-new-privileges` | `./state` mounted at `/gluetun` | — |
-| `qbittorrent` | `qbittorrent-nox` (pinned) | `service:gluetun` | `cap_drop: ALL`, `no-new-privileges` | read-only root, tmpfs `/tmp`, umask `077` | `gluetun` healthy |
+| `qbittorrent` | `qbittorrent-nox` (pinned) | `service:gluetun` | `cap_drop: ALL` plus `CHOWN`, `SETUID`, `SETGID`, `KILL`, `no-new-privileges` | read-only root, tmpfs `/tmp`, umask `077` | `gluetun` healthy |
 | `trackers-sync` | same pinned Gluetun image | `service:gluetun` | `cap_drop: ALL`, `no-new-privileges`, UID/GID `65534` | read-only root, 1 MiB tmpfs `/tmp` | `gluetun` healthy + `qbittorrent` started |
 
-qBittorrent still runs as UID 0 inside its namespace because the macOS bind
-mounts arrive root-owned; under rootless Podman that maps to the invoking macOS
-account.
+qBittorrent's container *starts* as UID 0 because the macOS bind mounts arrive
+root-owned; under rootless Podman that maps to the invoking macOS account. The
+image's entrypoint chowns `/config` to `qbtUser`, then re-executes qBittorrent
+as that user through `doas`, so the process parsing peer traffic is
+unprivileged — only the entrypoint and tini stay UID 0.
+
+That hand-off is the only reason any capability survives `cap_drop: ALL`.
+qBittorrent needs none of them once it is running — its listen port is above
+1024 and it owns the files it writes:
+
+| Capability | Used by | If dropped |
+| --- | --- | --- |
+| `SETUID`, `SETGID` | the `doas` switch to `qbtUser` | the container crash-loops on `doas: setresgid: Operation not permitted`, which `start-stack.sh` can only observe as a live check that never passes |
+| `KILL` | tini forwarding SIGTERM across the UID boundary | a stop waits out the 30-minute `stop_grace_period` and is killed with resume data unsaved |
+| `CHOWN` | `chown -R qbtUser /config` before the switch | the chown fails per file. On the macOS bind mount `qbtUser` reads and writes the profile anyway, so this is the one loss that is not visibly fatal; it is kept because access to the profile should not depend on that |
 
 Gluetun's healthcheck (`/gluetun-entrypoint healthcheck`, 5s interval, 60s start
 period) is what the dependents' `service_healthy` conditions wait on — the image
@@ -52,7 +64,9 @@ Proton handshake rather than a typical one.
 - Podman must use the rootless `podman-machine-default` connection.
 - Gluetun receives only `NET_ADMIN` and `/dev/net/tun`.
 - All services use `no-new-privileges`.
-- qBittorrent and the tracker synchronizer drop every capability.
+- The tracker synchronizer drops every capability; qBittorrent keeps only the
+  four its image needs to hand off to an unprivileged user (`CHOWN`, `SETUID`,
+  `SETGID`, `KILL`) and none that the daemon itself uses.
 - qBittorrent has a read-only root filesystem, a temporary `/tmp`, a restrictive
   `077` process umask, and a 30-minute graceful-stop window.
 - Gluetun's control server is bound to `127.0.0.1:8000` inside the namespace.

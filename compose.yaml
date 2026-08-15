@@ -36,10 +36,25 @@ services:
       VPN_TYPE: wireguard
       VPN_INTERFACE: tun0
       VPN_PORT_FORWARDING: "${VPN_PORT_FORWARDING:-on}"
+      # Retries here are wanted: Gluetun can hold a forwarded port before
+      # qBittorrent's Web API is listening, and this is the call that keeps the
+      # two agreeing on the port.
       VPN_PORT_FORWARDING_UP_COMMAND: >-
         /bin/sh -c 'wget -O- -nv --retry-connrefused --post-data "json={\"listen_port\":{{PORT}},\"current_network_interface\":\"{{VPN_INTERFACE}}\",\"random_port\":false,\"upnp\":false}" http://127.0.0.1:8080/api/v2/app/setPreferences'
+      # The reverse call must not retry a refused connection. A teardown stops
+      # qBittorrent before Gluetun, so at shutdown this command's target is
+      # always already gone and every retry is spent on a connection that
+      # cannot come back. With --retry-connrefused wget kept trying for over
+      # half a minute, well past Gluetun's fixed 5s shutdown budget, so the run
+      # ended in `Shutdown timed out` and exit status 1 — which stop-stack.sh
+      # correctly reports as a service that did not exit on its own terms.
+      # `--tries=2` stays inside that budget and still fails teardown
+      # immediately: wget treats a refused connection as a fatal error it never
+      # retries, so the second try only serves a mid-session port change, where
+      # qBittorrent is up but its Web API briefly hangs — two attempts of at
+      # most two seconds each.
       VPN_PORT_FORWARDING_DOWN_COMMAND: >-
-        /bin/sh -c 'wget -O- -nv --retry-connrefused --post-data "json={\"listen_port\":0,\"current_network_interface\":\"lo\"}" http://127.0.0.1:8080/api/v2/app/setPreferences'
+        /bin/sh -c 'wget -O- -nv --tries=2 --timeout=2 --post-data "json={\"listen_port\":0,\"current_network_interface\":\"lo\"}" http://127.0.0.1:8080/api/v2/app/setPreferences'
       PORT_FORWARD_ONLY: "${PORT_FORWARD_ONLY:-on}"
       SECURE_CORE_ONLY: "${SECURE_CORE_ONLY:-off}"
       SERVER_COUNTRIES: "${SERVER_COUNTRIES:-Switzerland,Chile,Costa Rica,Taiwan,Mauritius,Argentina,Mongolia,Korea,Panama,South Africa,Brazil,Ghana,Senegal}"
@@ -68,11 +83,31 @@ services:
       gluetun:
         condition: service_healthy
         restart: true
-    # qBittorrent parses hostile input from peers, trackers and torrent files,
-    # and needs none of the default capabilities: its listen port is above 1024
-    # and it owns the files it writes.
+    # qBittorrent parses hostile input from peers, trackers and torrent files
+    # and needs no capability of its own: its listen port is above 1024 and it
+    # owns the files it writes. What survives the drop is only what the image's
+    # privilege hand-off needs, because the entrypoint starts as root and
+    # re-executes qBittorrent as qbtUser:
+    #   SETUID, SETGID  the doas switch itself. Without them the container
+    #                   crash-loops on `doas: setresgid: Operation not
+    #                   permitted`, which start-stack.sh can only observe as a
+    #                   live check that never passes.
+    #   KILL            tini forwarding SIGTERM to a child that no longer shares
+    #                   its uid. Without it a stop waits out the 30m
+    #                   stop_grace_period and is killed with resume data unsaved.
+    #   CHOWN           `chown -R qbtUser /config` before the switch. This is
+    #                   the one whose loss is not visibly fatal here — the macOS
+    #                   bind mount lets qbtUser read and write the profile
+    #                   regardless, and only the per-file chown errors show. It
+    #                   is kept because access to the profile should not depend
+    #                   on that.
     cap_drop:
       - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - KILL
     security_opt:
       - label=disable
       - no-new-privileges:true

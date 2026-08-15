@@ -42,7 +42,8 @@ the Mac.
   with a stdlib reader. The exit IP is never sent to a geolocation API.
 - **Daily tracker-list sync** performed from inside the namespace, with
   validation and bounded input.
-- **Hardened containers** — `cap_drop: ALL`, `no-new-privileges`, read-only root
+- **Hardened containers** — `cap_drop: ALL` (qBittorrent keeps only the four its
+  image needs to drop to an unprivileged user), `no-new-privileges`, read-only root
   filesystems, umask `077`, digest-pinned images, bounded logs, and the
   WireGuard key as a Compose secret rather than an environment variable.
 - **Event-driven leak watch** — a host-side monitor (no fourth container) freshly
@@ -105,8 +106,10 @@ Flags, exit codes, and the rest: [docs/commands.md](./docs/commands.md).
 ## Security model
 
 Rootless Podman is mandatory. Gluetun gets only `NET_ADMIN` and `/dev/net/tun`;
-qBittorrent and the tracker synchronizer drop every capability and run on
-read-only root filesystems. Gluetun's control server stays on the namespace
+the tracker synchronizer drops every capability and both it and qBittorrent run
+on read-only root filesystems. qBittorrent keeps only the four capabilities its
+image needs to chown its profile, re-execute as an unprivileged user, and
+forward signals to it. Gluetun's control server stays on the namespace
 loopback because its public routes report the exit address and can stop the VPN
 without credentials. Images are digest-pinned and the WireGuard key is a Compose
 secret.

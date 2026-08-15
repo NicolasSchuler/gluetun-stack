@@ -36,6 +36,23 @@ If the first Proton handshake is legitimately slow on this network, raise
 `STARTUP_TIMEOUT_SECONDS`. Compose aborts the whole `up` on an unhealthy
 dependency before the script's own budget is ever consulted.
 
+**Startup sits on `Running the live connection check...` while a container
+restarts**
+Not a hang. The check re-runs every five seconds until
+`STARTUP_TIMEOUT_SECONDS`, and a container in a restart loop can never satisfy
+it, so the wait runs to the deadline and rolls the stack back. Name the loop
+while it is still up:
+
+```sh
+./stack-compose.sh ps
+./stack-compose.sh logs qbittorrent
+```
+
+`doas: setresgid: Operation not permitted` means qBittorrent lost a capability
+its image needs to drop privileges. It must keep `CHOWN`, `SETUID`, `SETGID`,
+and `KILL` through `cap_drop: ALL` — see
+[`compose.yaml` constants](./configuration.md#3-composeyaml-constants).
+
 **`FAIL: required qBittorrent setting is missing: …`**
 or **`FAIL: qBittorrent must be bound to lo or tun0 before startup`**
 A required setting was changed in the Web UI. Compare the live configuration
@@ -262,6 +279,22 @@ because it ignored `SIGTERM` for its whole grace window and was killed (status
 ```
 
 This is also the expected outcome of `--timeout 0`.
+
+**`WARN: gluetun exited with status 1` and `Shutdown timed out` in its log**
+Gluetun's port-forwarding *down* command could not reach qBittorrent's Web API.
+That is expected during teardown — qBittorrent is stopped first, deliberately —
+so the command is configured to fail immediately on it: wget treats a refused
+connection as a fatal error it never retries, so the two `--tries=2` buys only
+cover a mid-session hang, not the dead teardown target. If it is retrying
+instead, the attempts outlast Gluetun's fixed 5-second shutdown budget and the
+process is torn down mid-shutdown. Check that `VPN_PORT_FORWARDING_DOWN_COMMAND`
+in `compose.yaml` carries no `--retry-connrefused`; the single
+`ERROR [port forwarding] failed: Connection refused.` line that remains is the
+expected one.
+
+Unrelated but adjacent in the same log: `ERROR [port forwarding] … URL:http://…
+[0/0] -> "-" [1]` at *startup* is `wget -nv` reporting **success** on stderr,
+which Gluetun tags as `ERROR`. The port was applied.
 
 **`./stop-stack.sh` exited `1`**
 Teardown is incomplete: a container still exists, or something still answers on

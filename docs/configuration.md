@@ -162,6 +162,7 @@ Edit in place; there is no indirection for these.
 | Gluetun healthcheck | `interval: 5s`, `timeout: 5s`, `start_period: 60s`, `retries: 3` | Raise `start_period`, not `STARTUP_TIMEOUT_SECONDS`, when the first Proton handshake is slow — Compose aborts the whole `up` once a dependency reports unhealthy. |
 | Log bound | `k8s-file`, `max-size: 10mb` | Per service. |
 | `stop_grace_period` | `30m` (qbittorrent), `35s` (trackers-sync) | Read back from the container by `stop-stack.sh`, so the window stays defined here only. |
+| `qbittorrent` capabilities | `cap_drop: ALL` plus `CHOWN`, `SETUID`, `SETGID`, `KILL` | Exactly what the image's entrypoint needs to chown `/config`, re-exec as `qbtUser`, and let tini forward SIGTERM across that UID boundary. Dropping `SETUID`/`SETGID` crash-loops the container and `KILL` breaks the graceful stop; see [architecture](./architecture.md#services). |
 | `trackers-sync` user | `65534:65534` | Unprivileged, no capabilities. |
 | `trackers-sync` tmpfs | `/tmp:size=1m,mode=1777` | Its only writable path. |
 | Project name | `gluetun-stack` | Also pinned in `stack-compose.sh`; the two must agree. |
@@ -174,8 +175,8 @@ Set deliberately. Each is a security or correctness decision, not a preference.
 | --- | --- | --- |
 | `VPN_SERVICE_PROVIDER` / `VPN_TYPE` | `protonvpn` / `wireguard` | What the secret and the mode table assume. |
 | `VPN_INTERFACE` | `tun0` | `check-connection.sh` asserts qBittorrent is bound to it. |
-| `VPN_PORT_FORWARDING_UP_COMMAND` | posts `listen_port` + `tun0` to qBittorrent | Gluetun's official port-sync integration. Also disables random-port and UPnP. |
-| `VPN_PORT_FORWARDING_DOWN_COMMAND` | posts port `0` + `lo` | Fails closed on disconnect and during reconnects. |
+| `VPN_PORT_FORWARDING_UP_COMMAND` | posts `listen_port` + `tun0` to qBittorrent | Gluetun's official port-sync integration. Also disables random-port and UPnP. Retries on a refused connection, because Gluetun can hold a port before qBittorrent's Web API is listening. |
+| `VPN_PORT_FORWARDING_DOWN_COMMAND` | posts port `0` + `lo` | Fails closed on disconnect and during reconnects. No `--retry-connrefused`, unlike the up command: at teardown qBittorrent is already stopped, wget never retries a refused connection on its own, and the two `--tries=2 --timeout=2` attempts cover a mid-session hang while staying inside Gluetun's fixed 5s shutdown budget — see [Teardown](./troubleshooting.md#teardown). |
 | `HTTP_CONTROL_SERVER_ADDRESS` | `127.0.0.1:8000` | Namespace loopback only. Its public routes report the exit address and can stop the VPN without credentials — do not move it off loopback without per-route authentication and TLS. |
 | `DNS_UPSTREAM_RESOLVER_TYPE` / `DNS_UPSTREAM_RESOLVERS` | `dot` / `cloudflare,google` | DNS over TLS through the tunnel. See [Maintenance → DNS privacy](./maintenance.md#dns-privacy). |
 | `DNS_CACHING` / `DNS_UPSTREAM_IPV6` | `on` / `off` | |

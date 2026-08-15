@@ -4,6 +4,7 @@ import gzip
 import importlib.util
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -42,6 +43,81 @@ def read_json_lines(path: Path) -> list[dict[str, object]]:
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def compose_service_block(path: Path, name: str) -> list[str]:
+    """Every line of one Compose service, from its name to the next service."""
+    block: list[str] = []
+    inside = False
+    for line in path.read_text().splitlines():
+        if re.fullmatch(rf"  {re.escape(name)}:\s*", line):
+            inside = True
+        elif inside and line.strip() and not line.startswith("    "):
+            break
+        elif inside:
+            block.append(line)
+    if not inside:
+        raise AssertionError(f"compose.yaml declares no {name} service")
+    return block
+
+
+def compose_service(path: Path, name: str) -> dict[str, object]:
+    """The top-level keys of one Compose service, read without a YAML library.
+
+    Only the shapes compose.yaml actually uses are understood: scalars, and
+    lists written one `- item` per line. A key introducing a nested block reads
+    as None, which is still enough to tell an absent key from a set one.
+
+    This reader and `compose_environment` are locked to compose.yaml's exact
+    indentation — services at two spaces, service keys at four, list items at
+    six — so reformatting or renaming there means re-checking these helpers.
+    """
+    block = compose_service_block(path, name)
+    service: dict[str, object] = {}
+    key = ""
+    for line in block:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 4 and not stripped.startswith("- "):
+            key, _, value = (part.strip() for part in stripped.partition(":"))
+            service[key] = value or None
+        elif indent == 6 and stripped.startswith("- ") and key:
+            items = service.get(key)
+            if not isinstance(items, list):
+                items = []
+                service[key] = items
+            items.append(stripped[2:].strip())
+    return service
+
+
+def compose_environment(path: Path, name: str) -> dict[str, str]:
+    """The `environment:` mapping of one service, with folded values joined.
+
+    The two port-forwarding hook commands are written as `>-` blocks, so a
+    reader that took only the first line would see none of what they run.
+
+    Indentation-locked like `compose_service`: keys at six spaces, folded-value
+    continuation at eight or more. Reformatting compose.yaml means re-checking.
+    """
+    environment: dict[str, str] = {}
+    key = ""
+    inside = False
+    for line in compose_service_block(path, name):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 4:
+            inside = stripped == "environment:"
+        elif inside and indent == 6:
+            key, _, value = (part.strip() for part in stripped.partition(":"))
+            # `>-` and friends introduce the value on the lines below.
+            environment[key] = "" if value in (">-", ">", "|", "|-") else value
+        elif inside and indent >= 8 and key:
+            environment[key] = f"{environment[key]} {stripped}".strip()
+    return environment
 
 
 def install_fake_podman(fake_bin: Path) -> None:
@@ -506,6 +582,49 @@ class SecurityRegressionTests(ScriptTestCase):
             result=result,
             curl_calls=read_json_lines(curl_log),
             podman_calls=[entry["argv"] for entry in read_json_lines(podman_log)],
+        )
+
+    def test_qbittorrent_keeps_the_capabilities_its_entrypoint_drops_with(
+        self,
+    ) -> None:
+        # The qbittorrent-nox image drops its own privileges: the entrypoint
+        # starts as root, chowns /config to qbtUser, re-execs through doas, and
+        # leaves tini forwarding signals across that uid boundary. A bare
+        # `cap_drop: ALL` crash-looped the container on `doas: setresgid:
+        # Operation not permitted`, which surfaced only as a live connection
+        # check that never passed. Tightening this set is a deliberate act, so
+        # it is pinned exactly rather than as a lower bound.
+        qbittorrent = compose_service(REPO / "compose.yaml", "qbittorrent")
+        self.assertEqual(qbittorrent["cap_drop"], ["ALL"])
+        self.assertEqual(
+            sorted(qbittorrent["cap_add"]), ["CHOWN", "KILL", "SETGID", "SETUID"]
+        )
+        # Nothing above hands qBittorrent itself a capability: it runs as
+        # qbtUser, binds a port above 1024, and owns the files it writes.
+        self.assertEqual(qbittorrent.get("user"), None)
+
+    def test_the_port_forwarding_hooks_retry_only_where_one_can_succeed(
+        self,
+    ) -> None:
+        environment = compose_environment(REPO / "compose.yaml", "gluetun")
+        # The down command runs during teardown, and stop-stack.sh stops
+        # qBittorrent before Gluetun, so its target is already gone every time.
+        # `--retry-connrefused` spent over half a minute on a connection that
+        # could not come back, outlasting Gluetun's fixed 5s shutdown budget:
+        # every stop ended in `Shutdown timed out` and exit status 1, which
+        # stop-stack.sh reports as a service that did not exit on its own terms.
+        # `--tries=2` is safe because wget never retries a refused connection
+        # on its own: the second try only covers a mid-session hang, and with
+        # `--timeout=2` two attempts stay inside the 5s budget.
+        down = environment["VPN_PORT_FORWARDING_DOWN_COMMAND"]
+        self.assertIn("--tries=2", down)
+        self.assertIn("--timeout=2", down)
+        self.assertNotIn("--retry-connrefused", down)
+        # The up command runs while the stack is live, where Gluetun really can
+        # hold a port before qBittorrent's Web API is listening. Retrying there
+        # is what keeps the two agreeing on the port.
+        self.assertIn(
+            "--retry-connrefused", environment["VPN_PORT_FORWARDING_UP_COMMAND"]
         )
 
     def test_connection_checker_bypasses_host_curl_configuration(self) -> None:
