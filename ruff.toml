@@ -7,7 +7,7 @@
 #   ruff check --fix .
 #
 # The Python embedded in the shell scripts' heredocs is not covered — only
-# geoip-lookup.py, select-countries.py, monitor-files.py, and the test suite are.
+# env-file.py, geoip-lookup.py, select-countries.py, monitor-files.py, and tests are.
 
 line-length = 88
 target-version = "py311"

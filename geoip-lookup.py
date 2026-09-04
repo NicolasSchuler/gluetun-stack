@@ -53,6 +53,10 @@ class Decoder:
             return self._decode_pointer(control, offset, depth)
 
         size, offset = self._decode_size(control & 0x1F, offset)
+        if data_type == 14:
+            if size not in (0, 1):
+                raise InvalidDatabaseError("invalid MMDB boolean")
+            return bool(size), offset
         end = offset + size
         if end > len(self.data):
             raise InvalidDatabaseError("truncated MMDB value")
@@ -82,9 +86,10 @@ class Decoder:
                 result[key] = value
             return result, current
         if data_type == 8:
+            if size > 4:
+                raise InvalidDatabaseError("invalid MMDB signed integer size")
             raw = int.from_bytes(self.data[offset:end], "big")
-            sign_bit = 1 << (size * 8 - 1) if size else 0
-            return raw - (1 << (size * 8)) if sign_bit and raw & sign_bit else raw, end
+            return raw - (1 << 32) if size == 4 and raw & (1 << 31) else raw, end
         if data_type == 11:
             result = []
             current = offset
@@ -92,11 +97,6 @@ class Decoder:
                 value, current = self.decode(current, depth + 1)
                 result.append(value)
             return result, current
-        if data_type == 14:
-            if size not in (0, 1):
-                raise InvalidDatabaseError("invalid MMDB boolean")
-            # A boolean's value is its size; it has no payload bytes to skip.
-            return bool(size), offset
         if data_type == 15:
             if size != 4:
                 raise InvalidDatabaseError("invalid MMDB float size")

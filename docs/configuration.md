@@ -19,7 +19,7 @@ into `compose.yaml`; `stack-compose.sh` passes it explicitly with `--env-file`.
 
 | Variable | Default | Controls |
 | --- | --- | --- |
-| `DOWNLOADS_PATH` | none — **required** | Host directory bind-mounted at `/downloads`. Hard error in `compose.yaml` if unset; `start-stack.sh` additionally requires it to be absolute, existing, and writable. |
+| `DOWNLOADS_PATH` | none — **required** | Host directory bind-mounted at `/downloads`. Hard error in `compose.yaml` if unset; startup validates the resolved Compose bind source as absolute, existing, and writable, including interpolation and exported overrides. |
 | `TZ` | `Europe/Berlin` | Timezone for both `gluetun` and `qbittorrent`. Any IANA zone name. |
 
 ### The managed block
@@ -74,9 +74,17 @@ GEOIP_DB_MAX_AGE_DAYS=35 ./update-geoip.sh
 
 ### `check-connection.sh`
 
+For script-only dotenv settings, the reader supports single-line assignments,
+inline comments, single/double quotes, and last-definition-wins. Unquoted and
+double-quoted values expand `$NAME`, `${NAME}`, and the `-`, `:-`, `+`, `:+`, `?`,
+and `:?` forms; exported variables take precedence during expansion. Single
+quotes are literal. Multiline or malformed assignments are rejected explicitly.
+Compose resolves service settings independently, including the `/downloads`
+bind source that startup validates.
+
 | Variable | Default | Controls |
 | --- | --- | --- |
-| `IP_CHECK_URL` | `https://api.ipify.org` | The public-IP service used for both the host and in-namespace lookups. Must answer over **IPv4** — see below. Unlike the other knobs here it may also be recorded in `.env`, where it applies to every run; an exported variable still wins for a single invocation, and the built-in default holds when neither has it. Point it elsewhere if ipify is unreachable or you would rather not use it. |
+| `IP_CHECK_URL` | `https://api.ipify.org` | The public-IP service used for both lookups; must answer over **IPv4**. May be recorded in `.env`; an exported value wins. The default applies only when absent. Empty values or malformed configuration return `UNKNOWN` (exit `2`) without a probe. |
 | `IPV6_CHECK_URL` | `https://api6.ipify.org` | An **IPv6-only** service — it has no `A` record, so it can only be reached over IPv6, which is what makes an answer meaningful. Set it **empty** to skip the IPv6 egress assertion entirely. |
 | `SHOW_IPS` | `0` | `1` also prints the Mac's public IP in the report. |
 | `GEOIP_DB_PATH` | `geoip/dbip-city-lite.mmdb` | MMDB used for the approximate-location line. |

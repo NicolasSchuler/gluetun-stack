@@ -83,15 +83,23 @@ container_project() {
 }
 
 labelled_containers() {
+  labelled_ids=''
   for key in $project_label_keys; do
-    podman ps -a --filter "label=$key=$1" --format '{{.ID}}' 2>/dev/null || :
-  done | sort -u
+    label_result=$(podman ps -a --filter "label=$key=$1" --format '{{.ID}}' 2>/dev/null) || return 1
+    labelled_ids="$labelled_ids
+$label_result"
+  done
+  printf '%s\n' "$labelled_ids" | sed '/^$/d' | sort -u
 }
 
 labelled_networks() {
+  labelled_names=''
   for key in $project_label_keys; do
-    podman network ls --filter "label=$key=$1" --format '{{.Name}}' 2>/dev/null || :
-  done | sort -u
+    label_result=$(podman network ls --filter "label=$key=$1" --format '{{.Name}}' 2>/dev/null) || return 1
+    labelled_names="$labelled_names
+$label_result"
+  done
+  printf '%s\n' "$labelled_names" | sed '/^$/d' | sort -u
 }
 
 # `podman compose down` takes the container logs with it, so whatever explains
@@ -152,7 +160,12 @@ verify_containers_removed() {
   remaining=$(compose_ids) ||
     fail "Compose could not confirm the teardown; inspect \`podman ps -a\`"
   stragglers=''
-  [ -z "$project_name" ] || stragglers=$(labelled_containers "$project_name")
+  if [ -n "$project_name" ]; then
+    stragglers=$(labelled_containers "$project_name") || {
+      check_failed "could not enumerate project-labelled containers; teardown is unverified"
+      return 0
+    }
+  fi
 
   leftovers=$(printf '%s\n%s\n' "$remaining" "$stragglers" | sed '/^[[:space:]]*$/d' | sort -u)
   if [ -n "$leftovers" ]; then
@@ -165,7 +178,10 @@ verify_containers_removed() {
 
 verify_network_removed() {
   [ -n "$project_name" ] || return 0
-  networks=$(labelled_networks "$project_name")
+  networks=$(labelled_networks "$project_name") || {
+    check_failed "could not enumerate project-labelled networks; teardown is unverified"
+    return 0
+  }
   if [ -n "$networks" ]; then
     # Harmless on its own: an empty network carries no traffic. It is still
     # reported, because the teardown was supposed to remove it.
@@ -178,7 +194,7 @@ verify_network_removed() {
 
 verify_webui_port_released() {
   if ! command -v curl >/dev/null 2>&1; then
-    warn "curl is not installed, so $webui_address could not be probed"
+    check_failed "curl is not installed, so $webui_address could not be probed"
     return 0
   fi
 
@@ -187,7 +203,7 @@ verify_webui_port_released() {
   attempt=1
   while :; do
     probe_status=0
-    curl --disable --noproxy '*' -s -o /dev/null --connect-timeout 5 \
+    curl --disable --noproxy '*' -s -o /dev/null --connect-timeout 5 --max-time 5 \
       "http://$webui_address/" || probe_status=$?
     case "$probe_status" in
       7)
@@ -200,7 +216,7 @@ verify_webui_port_released() {
         fi
         ;;
       *)
-        warn "could not probe $webui_address (curl exit status $probe_status)"
+        check_failed "could not probe $webui_address (curl exit status $probe_status)"
         return 0
         ;;
     esac
@@ -260,54 +276,6 @@ pass "active Podman connection is rootless"
 # goes down before the first container does. The lock is only a hint: the
 # recorded pid is confirmed to still be *that* monitor before anything is
 # signalled, so a recycled pid belonging to an unrelated process is left alone.
-kill_stack_monitor() {
-  [ ! -L "$monitor_state_dir" ] || {
-    printf 'FAIL: monitor state must not be a symbolic link\n' >&2
-    return 1
-  }
-  [ -d "$monitor_state_dir" ] || return 0
-  python3 ./monitor-files.py "$monitor_state_dir" prepare || return 1
-
-  monitor_pid=$(monitor_lock_holder) || monitor_pid=''
-  monitor_is_caller=0
-  if [ -n "$monitor_pid" ] && [ "$monitor_pid" = "${STACK_MONITOR_PID:-}" ]; then
-    # The monitor is blocked on this call and will release its own lock once it
-    # returns; killing it here would lose the log line if teardown fails.
-    monitor_is_caller=1
-    printf 'The stack monitor started this teardown (pid %s); it stops itself\n' \
-      "$monitor_pid"
-  elif [ -n "$monitor_pid" ]; then
-    printf 'Stopping the stack monitor (pid %s)...\n' "$monitor_pid"
-    kill "$monitor_pid" 2>/dev/null || :
-    monitor_wait=0
-    while [ "$monitor_wait" -lt 10 ] &&
-      { monitor_lock_holder >/dev/null || monitor_checker_holder >/dev/null; }; do
-      sleep 1
-      monitor_wait=$((monitor_wait + 1))
-    done
-    if monitor_lock_holder >/dev/null || monitor_checker_holder >/dev/null; then
-      # A monitor that ignored TERM cannot run its EXIT trap to reap its child.
-      # The checker has a separately identity-checked record for precisely this
-      # escalation path, so neither process is left to race container teardown.
-      monitor_lock_holder >/dev/null && kill -9 "$monitor_pid" 2>/dev/null || :
-      if checker_pid=$(monitor_checker_holder); then
-        kill -9 "$checker_pid" 2>/dev/null || :
-      fi
-      sleep 1
-    fi
-    if monitor_lock_holder >/dev/null || monitor_checker_holder >/dev/null; then
-      printf 'FAIL: could not stop the stack monitor and its active checker\n' >&2
-      return 1
-    fi
-    pass "the stack monitor is stopped"
-  elif [ -e "$monitor_pid_file" ]; then
-    printf 'WARN: %s does not name a running stack monitor; leaving it alone\n' \
-      "$monitor_pid_file" >&2
-  fi
-
-  # The lock goes; the log stays. It may hold the reason for this very teardown.
-  [ "$monitor_is_caller" -eq 1 ] || rm -rf "$monitor_lock_dir"
-}
 # Compose must be readable before the monitor goes down. Otherwise a transient
 # engine failure could turn a running stack into an unwatched one.
 for service in $services; do
@@ -321,7 +289,7 @@ for service in $services; do
   [ -n "$project_name" ] || project_name=$(container_project "$id") || project_name=''
 done
 
-kill_stack_monitor || fail "could not stop the stack monitor before teardown"
+monitor_stop || fail "could not stop the stack monitor before teardown"
 
 for pair in $captured; do
   stop_service "${pair%%:*}" "${pair#*:}"

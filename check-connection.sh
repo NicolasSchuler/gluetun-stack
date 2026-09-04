@@ -20,10 +20,21 @@ env_file=.env
 
 # The public-IP service for both legs of the leak comparison: exported
 # IP_CHECK_URL, then .env, then the built-in default.
-ip_check_url=${IP_CHECK_URL:-}
-[ -n "$ip_check_url" ] ||
-  ip_check_url=$(env_file_value "$env_file" IP_CHECK_URL) ||
-    ip_check_url=https://api.ipify.org
+if [ "${IP_CHECK_URL+x}" = x ]; then
+  ip_check_url=$IP_CHECK_URL
+else
+  env_status=0
+  ip_check_url=$(env_file_value "$env_file" IP_CHECK_URL) || env_status=$?
+  case "$env_status" in
+    0) ;;
+    1) ip_check_url=https://api.ipify.org ;;
+    *) printf 'UNKNOWN: could not read IP_CHECK_URL configuration\n' >&2; exit 2 ;;
+  esac
+fi
+[ -n "$ip_check_url" ] || {
+  printf 'UNKNOWN: IP_CHECK_URL is explicitly empty\n' >&2
+  exit 2
+}
 # An IPv6-only service: it has no A record, so it can only be reached over IPv6.
 # Set empty to skip the IPv6 egress assertion entirely.
 ipv6_check_url="${IPV6_CHECK_URL-https://api6.ipify.org}"

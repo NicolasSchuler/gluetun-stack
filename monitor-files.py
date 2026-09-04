@@ -5,9 +5,12 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
+import shutil
 import stat
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 
@@ -85,13 +88,38 @@ def rotate_log(descriptor: int) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("action", choices=("prepare", "run", "rotate"))
+    parser.add_argument(
+        "action", choices=("prepare", "inspect-lock", "clear-lock", "run", "rotate")
+    )
     args = parser.parse_args()
     try:
         args.directory.mkdir(mode=0o700, exist_ok=True)
         directory = open_directory(args.directory)
         try:
+            if args.action in ("run", "clear-lock"):
+                # POSIX record locks survive exec but are not inherited by children.
+                # Keep this file permanently: unlinking it would allow two owners
+                # to lock different inodes. The shell retains our open descriptor.
+                guard = open_file(directory, "monitor.guard", create=True)
+                try:
+                    fcntl.lockf(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    os.close(guard)
+                    if args.action == "clear-lock":
+                        raise ValueError(
+                            "a monitor still owns the process lock"
+                        ) from None
+                    print("PASS: a stack monitor already owns the process lock")
+                    return 0
+                os.set_inheritable(guard, True)
             check_lock(directory)
+            if args.action == "inspect-lock":
+                return 0
+            if args.action == "clear-lock":
+                with suppress(FileNotFoundError):
+                    shutil.rmtree(args.directory / "lock")
+                os.close(guard)
+                return 0
             descriptor = open_file(
                 directory, "monitor.log", create=True, append=args.action == "run"
             )

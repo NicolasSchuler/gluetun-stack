@@ -4,7 +4,7 @@
 
 This repository runs Gluetun and qBittorrent over Proton WireGuard using rootless Podman on macOS. `compose.yaml` defines the services. Root-level shell scripts handle lifecycle, verification, and monitoring; Python helpers provide country selection, local GeoIP, and secure monitor-file handling. Shared shell logic lives in `vpn-mode.sh`, `env-file.sh`, `monitor-lock.sh`, and `stack-compose.sh`.
 
-`qbittorrent/` contains tracker synchronization and configuration assets. Regression tests live in `tests/test_security_regressions.py`; operational documentation lives in `docs/`. This file is the authoritative contributor guide. Read `docs/architecture.md` before changing service relationships.
+`qbittorrent/` contains tracker synchronization and configuration assets. Regression tests live in `tests/`; operational documentation lives in `docs/`. This file is the authoritative contributor guide. Read `docs/architecture.md` before changing service relationships.
 
 ## Build, Test, and Development Commands
 
@@ -26,7 +26,7 @@ Use POSIX `sh`, `set -eu`, two-space shell indentation, and quoted expansions. P
 
 ## Testing Guidelines
 
-Use `unittest` with `test_*` methods and focused regression fixtures. External commands are faked; two legacy tests require local `.env` and `state/servers/protonvpn.json` from an initialized installation. Prefer self-contained fixtures for new tests. No numeric coverage threshold is configured. Add a regression for security fixes, run the four validation commands above, and report unavailable live checks separately.
+Use `unittest` with `test_*` methods and focused regression fixtures. Container operations and external requests are faked; tests create their own configuration and catalogs. Process lifecycle tests need local `ps` and child signalling; the HTTP timeout regression uses an ephemeral loopback listener. No numeric coverage threshold is configured. Add a regression for security fixes, run the four validation commands above, and report unavailable live checks separately.
 
 ## Commit & Pull Request Guidelines
 

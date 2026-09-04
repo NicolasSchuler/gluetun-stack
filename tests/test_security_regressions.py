@@ -273,7 +273,15 @@ def install_fake_podman(fake_bin: Path) -> None:
                     )
         elif command == "compose":
             if "config" in args and "--format" in args:
-                print(os.environ.get("FAKE_COMPOSE_CONFIG", "{}"))
+                config = json.loads(os.environ.get("FAKE_COMPOSE_CONFIG", "{}"))
+                if "services" in config:
+                    project = Path(args[args.index("--file") + 1]).parent
+                    config["services"]["qbittorrent"] = {"volumes": [{
+                        "type": "bind", "target": "/downloads",
+                        "source": os.environ.get("FAKE_DOWNLOADS_PATH",
+                                                 str(project / "downloads")),
+                    }]}
+                print(json.dumps(config))
             elif "down" in args:
                 # Teardown removes the project's containers, so every later
                 # listing must come back empty for the teardown verification.
@@ -326,7 +334,11 @@ def install_fake_podman(fake_bin: Path) -> None:
             elif ".State.ExitCode" in template:
                 print(os.environ.get("FAKE_CONTAINER_EXIT_CODE", "0"))
             elif ".State.Running" in template:
-                print("true")
+                print(str(inspect_state(args[-1])["running"]).lower())
+        elif command in ("ps", "network"):
+            failure = os.environ.get("FAKE_LABEL_FAILURE", "")
+            if failure and any(failure in argument for argument in args):
+                raise SystemExit(125)
         elif command == "port":
             print(os.environ["FAKE_PORTS"])
         elif command == "exec":
@@ -413,6 +425,7 @@ def build_start_stack_project(root: Path) -> Path:
         "vpn-mode.sh",
         "stack-compose.sh",
         "env-file.sh",
+        "env-file.py",
         "monitor-lock.sh",
         "monitor-files.py",
     ):
@@ -518,16 +531,15 @@ class SecurityRegressionTests(ScriptTestCase):
                         catalog, "port-forwarding-off"
                     )
 
-        current = SELECT_COUNTRIES.countries_from_catalog(
-            REPO / "state/servers/protonvpn.json", "port-forwarding-off"
-        )
-        self.assertIn("Switzerland", current)
-
     def test_compose_wrapper_pins_project_inputs_and_drops_controls(self) -> None:
         root = self.temporary_directory()
         fake_bin = root / "bin"
         fake_bin.mkdir()
         install_fake_podman(fake_bin)
+        project = root / "project"
+        project.mkdir()
+        shutil.copy2(REPO / "stack-compose.sh", project / "stack-compose.sh")
+        (project / ".env").write_text("TZ=Europe/Berlin\n")
         log = root / "podman.jsonl"
         env = os.environ.copy()
         env.update(
@@ -544,8 +556,8 @@ class SecurityRegressionTests(ScriptTestCase):
         )
 
         result = subprocess.run(
-            [str(REPO / "stack-compose.sh"), "config", "--quiet"],
-            cwd=REPO,
+            [str(project / "stack-compose.sh"), "config", "--quiet"],
+            cwd=project,
             env=env,
             text=True,
             capture_output=True,
@@ -560,9 +572,9 @@ class SecurityRegressionTests(ScriptTestCase):
                 "--project-name",
                 "gluetun-stack",
                 "--file",
-                str(REPO / "compose.yaml"),
+                str(project / "compose.yaml"),
                 "--env-file",
-                str(REPO / ".env"),
+                str(project / ".env"),
                 "config",
                 "--quiet",
             ],
@@ -575,7 +587,14 @@ class SecurityRegressionTests(ScriptTestCase):
         # project, when given, is a self-contained copy of the checker and the
         # files it sources, so a test can control the .env sitting next to it
         # instead of the operator's git-ignored one.
-        checker = (project or REPO) / "check-connection.sh"
+        if project is None:
+            project = self.temporary_directory() / "project"
+            project.mkdir()
+            for name in ("check-connection.sh", "vpn-mode.sh", "stack-compose.sh",
+                         "env-file.sh", "env-file.py"):
+                shutil.copy2(REPO / name, project / name)
+            (project / ".env").write_text("TZ=Europe/Berlin\n")
+        checker = project / "check-connection.sh"
         root = self.temporary_directory()
         fake_bin = root / "bin"
         fake_bin.mkdir()
@@ -951,6 +970,7 @@ class SecurityRegressionTests(ScriptTestCase):
             "vpn-mode.sh",
             "stack-compose.sh",
             "env-file.sh",
+            "env-file.py",
         ):
             shutil.copy2(REPO / name, project / name)
         env_file = project / ".env"

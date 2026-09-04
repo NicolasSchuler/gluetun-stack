@@ -78,7 +78,9 @@ require_positive_integer MONITOR_MAX_CONSECUTIVE_UNKNOWN \
   "$max_consecutive_unknown"
 [ -z "$max_ticks" ] || require_positive_integer MONITOR_MAX_TICKS "$max_ticks"
 
-# Single instance. The recorded pid is confirmed to still be *this* monitor
+# The Python launcher holds a process lock across this shell's entire lifetime,
+# including creation and removal of the ownership records below.
+# The recorded pid is confirmed to still be *this* monitor
 # before it is obeyed, so neither a recycled pid nor an unrelated process that
 # merely names the script can silence a second instance — which, since
 # start-stack.sh reports what this exit says, would otherwise leave a stack
@@ -104,6 +106,8 @@ monitor_cleanup() {
     kill "$checker_pid" 2>/dev/null || :
     wait "$checker_pid" 2>/dev/null || :
   fi
+  # Never remove records owned by another process (including a legacy monitor).
+  [ "$(cat "$monitor_pid_file" 2>/dev/null)" = "$$" ] || return 0
   monitor_checker_clear
   [ -z "${tick_pid:-}" ] || kill "$tick_pid" 2>/dev/null || :
   [ -z "${tick_pid:-}" ] || wait "$tick_pid" 2>/dev/null || :
@@ -285,7 +289,7 @@ next_backstop_epoch=$((start_epoch + backstop_seconds + $(random_jitter)))
 
 baseline_signature=''
 down_since_epoch=0
-recovery_check_pending=0
+pending_check_reason=''
 tick_count=0
 
 log "watching the verified stack (tick=${tick_seconds}s, backstop=${backstop_seconds}s, unhealthy grace=${unhealthy_grace_seconds}s, pid $$)"
@@ -374,7 +378,7 @@ while :; do
   else
     if [ "$down_since_epoch" -ne 0 ]; then
       down_since_epoch=0
-      recovery_check_pending=1
+      pending_check_reason='the stack recovered from a degraded state'
       log "the stack recovered from a degraded state"
     fi
 
@@ -388,7 +392,7 @@ while :; do
           verified_signature=$(stack_signature)
           if [ "$current_signature" = "$verified_signature" ]; then
             baseline_signature=$verified_signature
-            recovery_check_pending=0
+            pending_check_reason=''
             : >"$monitor_ready_file"
             next_backstop_epoch=$(($(date +%s) + backstop_seconds + $(random_jitter)))
             log "initial verification completed; the monitor is ready"
@@ -399,14 +403,18 @@ while :; do
       fi
     else
       trigger_reason=''
-      if [ "$recovery_check_pending" -eq 1 ]; then
-        trigger_reason='the stack recovered from a degraded state'
+      if [ -n "$pending_check_reason" ]; then
+        trigger_reason=$pending_check_reason
       elif [ "$current_signature" != "$baseline_signature" ]; then
         trigger_reason='the stack or the host network changed'
       elif [ "$backstop_seconds" -gt 0 ] &&
         [ "$now" -ge "$next_backstop_epoch" ]; then
         trigger_reason='the backstop check is due'
       fi
+
+      # An observed event remains pending even if its signature returns to the
+      # previous value while rate-limited, or after an inconclusive check.
+      [ -z "$trigger_reason" ] || pending_check_reason=$trigger_reason
 
       if [ -n "$trigger_reason" ] &&
         [ $((now - last_check_epoch)) -ge "$min_check_interval_seconds" ]; then
@@ -417,11 +425,11 @@ while :; do
           if [ "$current_signature" = "$verified_signature" ]; then
             next_backstop_epoch=$(($(date +%s) + backstop_seconds + $(random_jitter)))
             baseline_signature=$verified_signature
-            recovery_check_pending=0
+            pending_check_reason=''
           else
             # Keep an explicit pending event even if a later signature returns
             # to the old baseline. That returned state has not been checked.
-            recovery_check_pending=1
+            pending_check_reason='the stack or host changed during verification'
             log "the stack or host changed during verification; retrying"
           fi
         fi

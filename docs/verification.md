@@ -6,7 +6,7 @@ preflight may update local configuration, and tests create temporary fixtures.
 | Layer | Command | Needs |
 | --- | --- | --- |
 | [Static preflight](#1-static-preflight-no-containers) | `CHECK_ONLY=1 ./start-stack.sh` | A reachable Podman connection |
-| [Offline test suite](#2-offline-test-suite) | `python3 -m unittest discover -s tests` | Python and two local fixtures described below; external commands are faked |
+| [Offline test suite](#2-offline-test-suite) | `python3 -m unittest discover -s tests` | Python, local process inspection, and an ephemeral loopback listener; container operations are faked |
 | [Live check](#3-live-check) | `./check-connection.sh` | A running stack |
 | [Manual spot checks](#4-manual-spot-checks) | see below | A running stack |
 | [Continuous watch](#5-continuous-watch) | automatic — spawned by `start-stack.sh` | A verified stack |
@@ -178,11 +178,16 @@ and never a teardown for an unmade check.
 | `test_monitor_rejects_linked_state_without_touching_targets` | Linked directories/logs/locks/PID files and hard-linked logs are rejected without modifying external targets. |
 | `test_log_rotation_never_uses_a_planted_temporary_link` | Rotation bounds a large single-line log and does not touch a planted temporary-path symlink. |
 
-The suite fakes `podman`, `curl`, `wget`, `timeout`, and `date` on `PATH`, so it
-needs no Podman machine, no network, and no tunnel. Two of the tests still read
-`.env` and `state/servers/protonvpn.json`, both git-ignored, so **that pair does
-not pass on a fresh clone** until `cp .env.example .env` and one
-`./start-stack.sh` run. Everything added since builds its own fixtures.
+The suite fakes container operations and external requests and builds all of
+its own dotenv and catalog fixtures. No Podman machine, external network, or
+tunnel is needed. The HTTP timeout regression uses a real curl against an
+ephemeral loopback listener which accepts connections but sends no response.
+
+`tests/test_review_fixes.py` additionally covers concurrent launch before PID
+records are initialized, replacing the monitor across mode changes, pending
+verification after route reversals, stopped-service recovery, teardown with
+unusable logs, failed label sweeps, bounded HTTP probes, resolved bind mounts,
+dotenv parsing, and independent MMDB integer/boolean byte fixtures.
 
 The monitor lifecycle tests use real local processes and `ps` to verify
 process identity and shutdown ordering. Run them in an environment that
@@ -429,7 +434,8 @@ The log lives in `.monitor/monitor.log`, re-bounded every tick and kept
 across runs — including across the teardown it may be recording the reason for.
 The directory is mode `700`, its files mode `600`, and no VPN container mounts
 it. Log access rejects links, and rotation uses the same file without opening
-a temporary pathname. Recovery events survive rate limiting and remain pending
+a temporary pathname. Observed events survive rate limiting and inconclusive
+checks, even when the signature returns to its old value. They remain pending
 until a stable check succeeds.
 Set `MONITOR_DISABLE=1` to start the stack without it. Knobs:
 [Configuration](./configuration.md#monitor-stacksh).

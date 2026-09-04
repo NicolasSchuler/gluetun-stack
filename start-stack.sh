@@ -46,7 +46,8 @@ resolve_compose_settings() {
   compose_settings=$(printf '%s' "$compose_json" | python3 -c '
 import json, sys
 
-environment = json.load(sys.stdin)["services"]["gluetun"]["environment"]
+services = json.load(sys.stdin)["services"]
+environment = services["gluetun"]["environment"]
 for key in (
     "VPN_PORT_FORWARDING",
     "PORT_FORWARD_ONLY",
@@ -54,12 +55,18 @@ for key in (
     "SERVER_COUNTRIES",
 ):
     print(environment.get(key, ""))
+downloads = [volume["source"] for volume in services["qbittorrent"]["volumes"]
+             if volume.get("type") == "bind" and volume.get("target") == "/downloads"]
+if len(downloads) != 1 or "\n" in downloads[0]:
+    raise SystemExit("expected one line-oriented downloads bind mount")
+print(downloads[0])
 ') || fail "could not read Gluetun settings from the resolved Compose configuration"
 
   effective_vpn_port_forwarding=$(printf '%s\n' "$compose_settings" | sed -n 1p)
   effective_port_forward_only=$(printf '%s\n' "$compose_settings" | sed -n 2p)
   effective_secure_core_only=$(printf '%s\n' "$compose_settings" | sed -n 3p)
   effective_server_countries=$(printf '%s\n' "$compose_settings" | sed -n 4p)
+  downloads_path=$(printf '%s\n' "$compose_settings" | sed -n 5p)
 
   effective_vpn_mode=$(vpn_mode_from_flags \
     "$effective_vpn_port_forwarding" \
@@ -294,7 +301,7 @@ start_stack_monitor() {
     return 0
   fi
   # The helper safely opens the log before exec, including for early failures.
-  nohup python3 ./monitor-files.py "$monitor_state_dir" run </dev/null >/dev/null 2>&1 &
+  VPN_MODE="$vpn_mode" nohup python3 ./monitor-files.py "$monitor_state_dir" run </dev/null >/dev/null 2>&1 &
 
   monitor_wait=0
   while [ "$monitor_wait" -lt 45 ]; do
@@ -405,8 +412,8 @@ pass "active Podman connection is rootless"
   fail "secrets/wireguard_private_key must have mode 600"
 pass "local secret permissions are restricted"
 
-downloads_path=$(env_file_value "$env_file" DOWNLOADS_PATH) || downloads_path=''
-[ -n "$downloads_path" ] || fail "DOWNLOADS_PATH is missing from $env_file"
+resolve_compose_settings
+[ -n "$downloads_path" ] || fail "the resolved downloads bind mount is empty"
 case "$downloads_path" in
   /*) ;;
   *) fail "DOWNLOADS_PATH must be an absolute path" ;;
@@ -457,7 +464,6 @@ case "$startup_timeout_seconds" in
 esac
 
 settings_changed=0
-resolve_compose_settings
 select_vpn_mode
 select_server_countries
 [ "$settings_changed" -eq 0 ] || persist_settings
@@ -481,6 +487,13 @@ fi
 
 stop_stack_script=./stop-stack.sh
 [ -x "$stop_stack_script" ] || fail "$stop_stack_script is missing or not executable"
+
+# A previous watcher carries the previous mode and must not react to the
+# container transitions this startup is about to perform. CHECK_ONLY never
+# reaches this point. Keep monitoring intact if the project cannot be listed.
+stack_compose "$project_dir/$env_file" ps -aq >/dev/null ||
+  fail "could not inspect the project before replacing its monitor"
+monitor_stop || fail "could not stop the previous monitor before startup"
 
 startup_transaction_active=1
 check_output=

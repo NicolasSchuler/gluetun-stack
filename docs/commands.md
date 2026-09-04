@@ -136,6 +136,10 @@ project, and verifies the containers and the published port are gone. A leftover
 project network is only warned about — an empty network carries no traffic — so
 it does not affect the exit status. Safe to run against an already stopped stack.
 
+An unavailable label sweep or inconclusive port probe fails verification instead
+of reporting the stack as verified. Each HTTP attempt has a five-second total
+timeout. Stopping does not require a writable monitor log.
+
 It removes the monitor's lock and keeps its log. Set `STACK_MONITOR_PID` to the
 pid of a monitor that is *calling* this script and it will leave that process
 alone; the monitor's own teardown path does exactly that.
@@ -219,14 +223,13 @@ in the right order and verifies the result.
 ## Tests
 
 ```sh
-python3 -m unittest discover -s tests    # or: python3 tests/test_security_regressions.py
+python3 -m unittest discover -s tests
 ```
 
 Run from the project root. The suite fakes `podman`, `curl`, `wget`, `timeout`,
-and `date` on `PATH`, so it needs no Podman machine, network, or tunnel — but
-two tests read `.env` and `state/servers/protonvpn.json`,
-both git-ignored, so that pair does not pass on a fresh clone until
-`cp .env.example .env` and one `./start-stack.sh` run.
+and `date` on `PATH`, so it needs no Podman machine, external network, or tunnel.
+All configuration and catalog fixtures are disposable. Process tests require
+local process inspection; one HTTP timeout test uses an ephemeral loopback port.
 
 `python3 -m unittest discover -s tests -t .` does **not** work: `tests/` has no
 `__init__.py`, so unittest rejects it as a top-level start directory.
@@ -250,9 +253,9 @@ checking a single file reports `SC1091` for them instead.
 | File | What it actually is |
 | --- | --- |
 | `vpn-mode.sh` | A sourced table mapping mode names to the three Gluetun switches. Not executable; sourced by `start-stack.sh` and `check-connection.sh`. |
-| `env-file.sh` | The sourced `.env` reader. One parser for `start-stack.sh` and `check-connection.sh`, so the two cannot disagree about what an empty value means. |
+| `env-file.sh` / `env-file.py` | Sourced wrapper and dotenv parser for script-only settings; service settings are resolved through Compose. |
 | `monitor-lock.sh` | The sourced stack-monitor lock: where it lives, how a monitor claims it, and whether a recorded pid is still that monitor. Used by `monitor-stack.sh`, `start-stack.sh`, and `stop-stack.sh`. |
-| `monitor-files.py` | Internal helper for private state checks, safe log opening, and rotation. Invoked by the lifecycle scripts. |
+| `monitor-files.py` | Internal helper for the OS process lock, private state checks, safe log opening, and rotation. Invoked by the lifecycle scripts. |
 | `qbittorrent/sync-trackers.sh` | The `trackers-sync` container entrypoint, bind-mounted read-only. It loops forever; do not run it on the host. |
 | `select-countries.py` | The curses country picker, spawned by `start-stack.sh --interactive`. |
 | `geoip-lookup.py` | A stdlib MMDB reader called by `check-connection.sh` and `update-geoip.sh`. |

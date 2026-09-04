@@ -228,10 +228,9 @@ Something published a port beyond `8080/tcp -> 127.0.0.1:8080`. Check
 the namespace.
 
 **Tests fail on a fresh clone**
-Two tests read `.env` and `state/servers/protonvpn.json`, both git-ignored.
-Complete [first-time setup](./getting-started.md), including the download path
-and key, then run `./start-stack.sh` once to obtain the catalog. The remaining
-tests construct their own fixtures; test execution itself uses no live VPN.
+Tests create their own dotenv and catalog fixtures; no initial VPN startup is
+needed. Check the Python version, local process permissions, and permission to
+bind an ephemeral loopback port for the HTTP timeout regression.
 
 **Monitor tests report `Operation not permitted: ps`**
 The test environment blocks local process inspection. The monitor uses `ps`

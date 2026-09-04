@@ -175,10 +175,9 @@ an encrypted backup system. The Gluetun server catalog can be recreated, and
 bulk download data can follow a separate retention policy. Periodically test
 restoring into a temporary directory rather than assuming a backup is usable.
 
-The [test suite](./verification.md#2-offline-test-suite) depends on two
-git-ignored files. `.env` you recreate yourself with `cp .env.example .env`;
-`state/servers/protonvpn.json` Gluetun writes on the first successful run.
-Startup refuses to begin without `.env`, so that one comes first.
+The [test suite](./verification.md#2-offline-test-suite) creates its own dotenv
+and catalog fixtures. A fresh checkout can run it without initializing a VPN
+installation. Live startup still requires the normal configuration and key.
 
 ## Monitor state upgrade
 

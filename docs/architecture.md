@@ -96,6 +96,13 @@ open log inode and uses no predictable temporary pathname. None of that state
 is placed in Gluetun's writable `./state` mount. Old `state/monitor` files are
 not trusted or migrated; see [Maintenance](./maintenance.md#monitor-state-upgrade).
 
+The launcher holds a POSIX process lock on the permanent `.monitor/monitor.guard`
+file across exec into the shell. Children do not inherit lock ownership; the OS
+releases it when the monitor exits. This serializes even partially initialized
+PID records. Do not delete the guard file while monitoring is active. Shutdown
+validates process records separately from logs, so an unusable log does not
+prevent container teardown.
+
 Gluetun's explicit capability set retains `NET_ADMIN` for WireGuard and its
 firewall, `NET_BIND_SERVICE` for DNS port 53, and `CHOWN`/`DAC_OVERRIDE` for its
 status files. The pinned image changes those files to PUID/PGID ownership and
@@ -131,6 +138,7 @@ the wrong project would report a still-running stack as stopped.
   ├─ compose config --quiet
   ├─ CHECK_ONLY=1 → exit 0 here
   ├─ ./update-geoip.sh          (non-fatal; a failure is only a WARN)
+  ├─ stop any previous monitor and its checker (before container changes)
   │
   ══ transaction opens ═════════════════════════════════════════════
   ├─ compose up -d
@@ -158,6 +166,11 @@ means everything is down but something exited uncleanly, which is still down. On
 any other status it falls back to `compose down --timeout 0 --remove-orphans`,
 and if that also fails it tells you to run `./stop-stack.sh --timeout 0`
 yourself.
+
+Every live startup replaces the previous monitor after confirming the project
+can be listed. The new monitor receives the selected VPN mode after verification;
+it cannot retain a previous mode or react to startup's intermediate states.
+`CHECK_ONLY=1` does not stop or replace monitoring.
 
 The settling phase after `compose up -d` shares one budget,
 `STARTUP_TIMEOUT_SECONDS` (default 180). Compose startup and GeoIP refresh
@@ -255,6 +268,10 @@ After `down --remove-orphans`, three post-conditions are verified:
 - the project network is gone (a warning only, not a failure);
 - nothing answers on `127.0.0.1:8080`.
 
+Failed label sweeps and inconclusive port probes fail verification. Each HTTP
+attempt has a five-second total timeout, including response transfer. An observed
+leftover network remains a warning, distinct from a sweep that could not run.
+
 Failures are recorded rather than raised immediately, so one leftover cannot
 hide another.
 
@@ -265,9 +282,9 @@ hide another.
 | `compose.yaml` | The three services, images, capabilities, mounts, healthcheck. |
 | `stack-compose.sh` | Compose boundary — sourced by every script, executable directly. |
 | `vpn-mode.sh` | Sourced mode ↔ switches table. Not executable. |
-| `env-file.sh` | Sourced `.env` reader. One parser, so the two callers cannot drift. Not executable. |
-| `monitor-lock.sh` | Sourced stack-monitor lock: who holds it, and whether that pid is still it. Not executable. |
-| `monitor-files.py` | Secure host-only log opening, permissions, and bounded in-place rotation. |
+| `env-file.sh` / `env-file.py` | Sourced wrapper and stdlib dotenv reader for script-only settings. Compose resolves service configuration. |
+| `monitor-lock.sh` | Shared monitor process identification and shutdown, used by startup and teardown. Not executable. |
+| `monitor-files.py` | Host-only process lock, state validation, safe log opening, and bounded rotation. |
 | `start-stack.sh` | Preflight, selection, transactional startup. |
 | `check-connection.sh` | Live verification and leak shutdown. |
 | `stop-stack.sh` | Ordered, verified teardown; stops the stack monitor first. |
@@ -277,9 +294,9 @@ hide another.
 | `geoip-lookup.py` | Stdlib MMDB reader; no third-party geolocation call. |
 | `qbittorrent/sync-trackers.sh` | `trackers-sync` entrypoint, bind-mounted read-only. |
 | `qbittorrent/defaults/qBittorrent.conf` | Tracked sanitized seed configuration. |
-| `tests/test_security_regressions.py` | Offline regression suite. |
+| `tests/` | Offline regression suite with disposable configuration and process fixtures. |
 | `ruff.toml` | Lint selection for the Python helpers. |
-| `CLAUDE.md` | The invariants an agent working here must not break. |
+| `AGENTS.md` | Contributor guidance and safety invariants. |
 | `.github/dependabot.yml` | Opens pull requests when a pinned image digest moves. |
 | `state/` | Gluetun's downloaded server catalogs (git-ignored). |
 | `.monitor/` | Private host monitor lock and log, never mounted into Gluetun (git-ignored). |

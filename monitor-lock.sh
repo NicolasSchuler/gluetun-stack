@@ -68,3 +68,57 @@ monitor_checker_holder() {
 monitor_checker_clear() {
   rm -f "$monitor_checker_pid_file" "$monitor_checker_started_file"
 }
+
+# Used by startup before container changes and by shutdown before any stop.
+# Inspect only process records: an unavailable log must not block teardown.
+monitor_stop() {
+  [ ! -L "$monitor_state_dir" ] || {
+    printf 'FAIL: monitor state must not be a symbolic link\n' >&2
+    return 1
+  }
+  [ -d "$monitor_state_dir" ] || return 0
+  python3 ./monitor-files.py "$monitor_state_dir" inspect-lock || return 1
+
+  monitor_pid=$(monitor_lock_holder) || monitor_pid=''
+  if [ -n "$monitor_pid" ] && [ "$monitor_pid" = "${STACK_MONITOR_PID:-}" ]; then
+    printf 'The stack monitor started this teardown (pid %s); it stops itself\n' \
+      "$monitor_pid"
+    return 0
+  fi
+
+  if [ -n "$monitor_pid" ]; then
+    printf 'Stopping the stack monitor (pid %s)...\n' "$monitor_pid"
+    kill "$monitor_pid" 2>/dev/null || :
+  elif [ -e "$monitor_pid_file" ]; then
+    printf 'WARN: %s does not name a running stack monitor; leaving it alone\n' \
+      "$monitor_pid_file" >&2
+  fi
+
+  # An orphaned checker still needs stopping when the monitor died first.
+  if checker_pid=$(monitor_checker_holder); then
+    kill "$checker_pid" 2>/dev/null || :
+  fi
+  monitor_wait=0
+  while [ "$monitor_wait" -lt 10 ] &&
+    { monitor_lock_holder >/dev/null || monitor_checker_holder >/dev/null; }; do
+    sleep 1
+    monitor_wait=$((monitor_wait + 1))
+  done
+  if monitor_lock_holder >/dev/null || monitor_checker_holder >/dev/null; then
+    if monitor_pid=$(monitor_lock_holder); then
+      kill -9 "$monitor_pid" 2>/dev/null || :
+    fi
+    if checker_pid=$(monitor_checker_holder); then
+      kill -9 "$checker_pid" 2>/dev/null || :
+    fi
+    sleep 1
+  fi
+  if monitor_lock_holder >/dev/null || monitor_checker_holder >/dev/null; then
+    printf 'FAIL: could not stop the stack monitor and its active checker\n' >&2
+    return 1
+  fi
+  # Acquire the launcher's guard before deleting records so a concurrent new
+  # monitor cannot lose its lock. Failure leaves that monitor and its state alone.
+  python3 ./monitor-files.py "$monitor_state_dir" clear-lock || return 1
+  [ -z "$monitor_pid" ] || printf 'PASS: the stack monitor is stopped\n'
+}
