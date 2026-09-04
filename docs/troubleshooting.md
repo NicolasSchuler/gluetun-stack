@@ -96,8 +96,9 @@ applies to that run only, so set it in `.env` directly if it needs to stick.
 Nothing is necessarily wrong with the stack. Exit `2` is an *unmade* check, not
 a failed one: the Mac could not reach `IP_CHECK_URL`, the lookup answered with
 something that is not an IPv4 address, the Web UI probe returned no status, the
-IPv6 route/probe check was inconclusive, or the namespace's address and socket
-tables could not be read. Every check that did run passed. Retry, or point the
+IPv6 route/probe check was inconclusive, Podman info/list/inspect failed, or
+the namespace tables or qBittorrent preferences could not be read. Later
+checks may not have run; there is no complete verdict. Retry, or point the
 lookup elsewhere:
 
 ```sh
@@ -148,11 +149,10 @@ which Proton's WireGuard tunnel does not carry. Check whether anything in
 ./stack-compose.sh logs --tail 100 gluetun
 ```
 
-To confirm the finding by hand, or to keep the stack up while investigating:
+For a manual probe on a running diagnostic stack:
 
 ```sh
 ./stack-compose.sh exec gluetun wget -qO- -T 15 https://api6.ipify.org  # expect failure
-IPV6_CHECK_URL= ./check-connection.sh                                   # skip the assertion
 ```
 
 **`WARN: the stack monitor did not start`** or **`… did not complete initial verification`**
@@ -164,9 +164,14 @@ log lines when that does not happen. Fix the reported `MONITOR_*` or network
 problem and start the monitor by hand, or run `./start-stack.sh` again:
 
 ```sh
-tail -20 state/monitor/monitor.log
-nohup ./monitor-stack.sh >>state/monitor/monitor.log 2>&1 &
+tail -20 .monitor/monitor.log
+nohup ./monitor-stack.sh </dev/null >/dev/null 2>&1 &
 ```
+
+The monitor opens its own log safely. A private-state error means a directory
+or file is linked, has the wrong owner, or cannot be accessed. Inspect that
+path before repairing it; do not copy a legacy `state/monitor` lock into
+`.monitor/` or work around the check with an external log redirection.
 
 **`ALERT: the live check has been unmade … the stack is running unverified`**
 The stack monitor ran the live check and it could not complete — repeatedly.
@@ -176,7 +181,7 @@ Find out what has been failing, and run the check by hand once the Mac's
 network path is back:
 
 ```sh
-tail -50 state/monitor/monitor.log
+tail -50 .monitor/monitor.log
 ./check-connection.sh
 ```
 
@@ -191,11 +196,11 @@ next tick; the alert repeats only after the counter resets.
 **The monitor stopped the stack: `ALERT: … stayed degraded`**
 A container was down, or Gluetun unhealthy, for longer than
 `MONITOR_UNHEALTHY_GRACE_SECONDS` (default 180 s). The stack came down through
-`stop-stack.sh`, not a leak verdict — look in `state/monitor/monitor.log` and
+`stop-stack.sh`, not a leak verdict — look in `.monitor/monitor.log` and
 Gluetun's logs for what kept the tunnel from recovering, then
 `./start-stack.sh` again.
 
-**`ALERT: LEAK: …` in `state/monitor/monitor.log`**
+**`ALERT: LEAK: …` in `.monitor/monitor.log`**
 The monitor's periodic or event-driven check hit the same trigger as the
 manual `exited 3 or 4 — LEAK:` case above: the checker tore the stack
 down itself and the monitor only reported it. Treat it exactly like a manual
@@ -223,8 +228,16 @@ Something published a port beyond `8080/tcp -> 127.0.0.1:8080`. Check
 the namespace.
 
 **Tests fail on a fresh clone**
-The suite reads `.env` and `state/servers/protonvpn.json`, both git-ignored. Run
-`./start-stack.sh` once, then re-run the tests.
+Two tests read `.env` and `state/servers/protonvpn.json`, both git-ignored.
+Complete [first-time setup](./getting-started.md), including the download path
+and key, then run `./start-stack.sh` once to obtain the catalog. The remaining
+tests construct their own fixtures; test execution itself uses no live VPN.
+
+**Monitor tests report `Operation not permitted: ps`**
+The test environment blocks local process inspection. The monitor uses `ps`
+to validate process identity, and its lifecycle tests exercise real child
+processes. Re-run the affected tests outside that restriction; no Podman VM
+or network is needed for test execution.
 
 **`ImportError: Start directory is not importable: '…/tests'`**
 `-t .` was passed. `tests/` has no `__init__.py`:

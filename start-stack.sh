@@ -289,8 +289,12 @@ configure_unforwarded_qbittorrent() {
 # and the monitor's first observation, where a restart or route change could
 # otherwise become an unverified baseline.
 start_stack_monitor() {
-  mkdir -p "$monitor_state_dir"
-  nohup ./monitor-stack.sh </dev/null >>"$monitor_log_file" 2>&1 &
+  if ! python3 ./monitor-files.py "$monitor_state_dir" prepare; then
+    printf 'WARN: the stack monitor did not start; its private state is unsafe or unavailable\n' >&2
+    return 0
+  fi
+  # The helper safely opens the log before exec, including for early failures.
+  nohup python3 ./monitor-files.py "$monitor_state_dir" run </dev/null >/dev/null 2>&1 &
 
   monitor_wait=0
   while [ "$monitor_wait" -lt 45 ]; do
@@ -504,7 +508,7 @@ pass "stack started and passed the live connection check"
 # Spawned only after the transaction commits, so a failed or rolled-back
 # startup never leaves a watcher behind — the rollback path's stop-stack call
 # finds no monitor and moves on. The monitor owns its own log and lock under
-# state/monitor/. MONITOR_* settings pass through the environment.
+# .monitor/. MONITOR_* settings pass through the environment.
 if [ "${MONITOR_DISABLE:-0}" != "1" ]; then
   if [ -x ./monitor-stack.sh ]; then
     start_stack_monitor

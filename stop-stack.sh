@@ -261,7 +261,12 @@ pass "active Podman connection is rootless"
 # recorded pid is confirmed to still be *that* monitor before anything is
 # signalled, so a recycled pid belonging to an unrelated process is left alone.
 kill_stack_monitor() {
+  [ ! -L "$monitor_state_dir" ] || {
+    printf 'FAIL: monitor state must not be a symbolic link\n' >&2
+    return 1
+  }
   [ -d "$monitor_state_dir" ] || return 0
+  python3 ./monitor-files.py "$monitor_state_dir" prepare || return 1
 
   monitor_pid=$(monitor_lock_holder) || monitor_pid=''
   monitor_is_caller=0

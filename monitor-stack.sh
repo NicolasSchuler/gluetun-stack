@@ -32,6 +32,14 @@ cd "$project_dir"
 # shellcheck source=monitor-lock.sh
 . ./monitor-lock.sh
 
+# The helper opens the private log with O_NOFOLLOW before execing this script.
+# Exec preserves the PID, including the one start-stack.sh is waiting for.
+if [ "${STACK_MONITOR_LOGGED_PID:-}" != "$$" ]; then
+  exec python3 ./monitor-files.py "$monitor_state_dir" run
+fi
+unset STACK_MONITOR_LOGGED_PID
+umask 077
+
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
   exit 1
@@ -69,8 +77,6 @@ require_non_negative_integer MONITOR_MIN_CHECK_INTERVAL_SECONDS \
 require_positive_integer MONITOR_MAX_CONSECUTIVE_UNKNOWN \
   "$max_consecutive_unknown"
 [ -z "$max_ticks" ] || require_positive_integer MONITOR_MAX_TICKS "$max_ticks"
-
-mkdir -p "$monitor_state_dir"
 
 # Single instance. The recorded pid is confirmed to still be *this* monitor
 # before it is obeyed, so neither a recycled pid nor an unrelated process that
@@ -113,20 +119,13 @@ trap 'exit 130' HUP INT
 trap 'exit 143' TERM
 monitor_lock_record "$$"
 
-# Everything from here on — including the checker's own output — lands in the
-# bounded log rather than the spawning terminal.
-exec >>"$monitor_log_file" 2>&1
-
 # Bound the log by truncating in place: the appending file descriptor above
 # stays valid because O_APPEND always writes at the current end of the file.
 # Called every tick rather than once at startup — this process is designed to
 # live for days, and a flapping stack writes several lines a tick plus a full
 # checker transcript per triggered check.
 bound_log() {
-  [ "$(wc -l <"$monitor_log_file" | awk '{print $1}')" -gt 2000 ] || return 0
-  tail -n 1000 "$monitor_log_file" >"$monitor_log_file.tail"
-  cat "$monitor_log_file.tail" >"$monitor_log_file"
-  rm -f "$monitor_log_file.tail"
+  python3 ./monitor-files.py "$monitor_state_dir" rotate
 }
 bound_log
 
@@ -286,6 +285,7 @@ next_backstop_epoch=$((start_epoch + backstop_seconds + $(random_jitter)))
 
 baseline_signature=''
 down_since_epoch=0
+recovery_check_pending=0
 tick_count=0
 
 log "watching the verified stack (tick=${tick_seconds}s, backstop=${backstop_seconds}s, unhealthy grace=${unhealthy_grace_seconds}s, pid $$)"
@@ -309,13 +309,17 @@ while :; do
   sync_id=$(compose_service_id trackers-sync) || unreadable=1
 
   if [ "$unreadable" -eq 0 ]; then
-    if [ -z "$gluetun_id" ] || [ -z "$qbt_id" ] || [ -z "$sync_id" ]; then
+    if [ -z "$gluetun_id" ] && [ -z "$qbt_id" ] && [ -z "$sync_id" ]; then
       log "the project's containers are gone; the monitor exits"
       exit 0
     fi
 
     all_running=true
     for container_id in "$gluetun_id" "$qbt_id" "$sync_id"; do
+      if [ -z "$container_id" ]; then
+        all_running=false
+        continue
+      fi
       container_running=$(podman inspect --format '{{.State.Running}}' \
         "$container_id" 2>/dev/null) || {
         unreadable=1
@@ -323,11 +327,14 @@ while :; do
       }
       [ "$container_running" = "true" ] || all_running=false
     done
-    gluetun_health=$(podman inspect --format '{{.State.Health.Status}}' \
-      "$gluetun_id" 2>/dev/null) || {
-      unreadable=1
-      gluetun_health=''
-    }
+    gluetun_health=missing
+    if [ -n "$gluetun_id" ]; then
+      gluetun_health=$(podman inspect --format '{{.State.Health.Status}}' \
+        "$gluetun_id" 2>/dev/null) || {
+        unreadable=1
+        gluetun_health=''
+      }
+    fi
   fi
 
   if [ "$unreadable" -eq 0 ]; then
@@ -361,13 +368,13 @@ while :; do
       log "degraded state (all running: $all_running, health: ${gluetun_health:-unknown}); allowing ${unhealthy_grace_seconds}s to recover"
     fi
     if [ $((now - down_since_epoch)) -ge "$unhealthy_grace_seconds" ]; then
-      teardown_stack "the stack stayed degraded for over ${unhealthy_grace_seconds}s"
+      teardown_stack "the stack stayed degraded for over ${unhealthy_grace_seconds}s" ||
+        record_unknown "the degraded stack could not be torn down"
     fi
   else
-    trigger_reason=''
     if [ "$down_since_epoch" -ne 0 ]; then
       down_since_epoch=0
-      trigger_reason='the stack recovered from a degraded state'
+      recovery_check_pending=1
       log "the stack recovered from a degraded state"
     fi
 
@@ -381,6 +388,7 @@ while :; do
           verified_signature=$(stack_signature)
           if [ "$current_signature" = "$verified_signature" ]; then
             baseline_signature=$verified_signature
+            recovery_check_pending=0
             : >"$monitor_ready_file"
             next_backstop_epoch=$(($(date +%s) + backstop_seconds + $(random_jitter)))
             log "initial verification completed; the monitor is ready"
@@ -391,10 +399,8 @@ while :; do
       fi
     else
       trigger_reason=''
-      if [ "$down_since_epoch" -ne 0 ]; then
-        down_since_epoch=0
+      if [ "$recovery_check_pending" -eq 1 ]; then
         trigger_reason='the stack recovered from a degraded state'
-        log "the stack recovered from a degraded state"
       elif [ "$current_signature" != "$baseline_signature" ]; then
         trigger_reason='the stack or the host network changed'
       elif [ "$backstop_seconds" -gt 0 ] &&
@@ -407,8 +413,17 @@ while :; do
         if run_check "$trigger_reason"; then
           # Only a completed check can verify a new baseline. Unknown, crashed,
           # and failed-teardown results keep the old value so the event retries.
-          next_backstop_epoch=$(($(date +%s) + backstop_seconds + $(random_jitter)))
-          baseline_signature=$(stack_signature)
+          verified_signature=$(stack_signature)
+          if [ "$current_signature" = "$verified_signature" ]; then
+            next_backstop_epoch=$(($(date +%s) + backstop_seconds + $(random_jitter)))
+            baseline_signature=$verified_signature
+            recovery_check_pending=0
+          else
+            # Keep an explicit pending event even if a later signature returns
+            # to the old baseline. That returned state has not been checked.
+            recovery_check_pending=1
+            log "the stack or host changed during verification; retrying"
+          fi
         fi
       fi
       # A rate-limited trigger keeps the old baseline and fires on a later tick.

@@ -29,9 +29,9 @@ the Mac.
   read out of the namespace's own socket tables and required to sit on `tun0`'s
   address, because the preference only records what libtorrent was *told* to
   bind.
-- **A positive check, not just a negative one** — the exit address is looked up
-  in Gluetun's own Proton catalog and the server named, so verification can say
-  "this left through Proton" and not only "this did not leave through the Mac".
+- **Local server identification** — the exit address is looked up in Gluetun's
+  Proton catalog. A match names the server; a missing or stale catalog does not
+  fail verification. This is supporting information, not proof of the traffic path.
 - **Verified teardown** — services stop in reverse dependency order, and the
   script confirms the containers and the published port are really gone.
 - **Interactive country picker** — a scrollable checklist over Gluetun's Proton
@@ -43,15 +43,18 @@ the Mac.
 - **Daily tracker-list sync** performed from inside the namespace, with
   validation and bounded input.
 - **Hardened containers** — `cap_drop: ALL` (qBittorrent keeps only the four its
-  image needs to drop to an unprivileged user), `no-new-privileges`, read-only root
-  filesystems, umask `077`, digest-pinned images, bounded logs, and the
+  image needs to drop to an unprivileged user), `no-new-privileges`, read-only
+  roots for qBittorrent and tracker sync, umask `077`, digest-pinned images,
+  bounded logs, and the
   WireGuard key as a Compose secret rather than an environment variable.
 - **Event-driven leak watch** — a host-side monitor (no fourth container) freshly
   verifies its initial state before accepting it, then re-runs the full check
   when a container restart, health transition, published-port change, or host
   route change is observed. It tears the stack down on a verdict and stays
   packet-free after that handoff, apart from a jittered daily backstop.
-- **Offline security-regression suite** — sixty tests pinned with faked
+- **Private monitor state** — the host-only `.monitor/` directory is outside
+  container mounts; log access rejects links and rotation uses no temporary path.
+- **Offline security-regression suite** — regression checks with faked
   `podman`/`curl`/`wget`/`timeout`/`date`, needing no VM, network, or tunnel.
 
 ## Quick start
@@ -69,7 +72,17 @@ chmod 600 secrets/wireguard_private_key
 ./check-connection.sh
 ```
 
-The permission modes are not decoration — startup fails closed without them.
+Set `DOWNLOADS_PATH` to an existing, writable absolute directory before starting.
+Startup enforces the permission modes above.
+
+After the live check passes, startup separately waits up to 45 seconds for the
+host monitor to finish its initial verification. Look for `PASS: stack monitor
+is watching`; a monitor warning does not roll back an already committed start.
+See [continuous watch](./docs/verification.md#5-continuous-watch) for its limits.
+
+This configuration assumes public torrents: the tracker synchronizer adds its
+list to newly added torrents. See [tracker synchronization](./docs/maintenance.md#tracker-synchronization)
+before using private trackers.
 
 Full instructions, including rootless Podman selection and the Proton key: see
 [docs/getting-started.md](./docs/getting-started.md).
@@ -105,7 +118,8 @@ Flags, exit codes, and the rest: [docs/commands.md](./docs/commands.md).
 
 ## Security model
 
-Rootless Podman is mandatory. Gluetun gets only `NET_ADMIN` and `/dev/net/tun`;
+Rootless Podman is mandatory. Gluetun drops all default capabilities and keeps `NET_ADMIN`, `NET_BIND_SERVICE`,
+`CHOWN`, and `DAC_OVERRIDE`, with `/dev/net/tun`;
 the tracker synchronizer drops every capability and both it and qBittorrent run
 on read-only root filesystems. qBittorrent keeps only the four capabilities its
 image needs to chown its profile, re-execute as an unprivileged user, and

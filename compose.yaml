@@ -8,8 +8,18 @@ services:
       driver: k8s-file
       options:
         max-size: 10mb
+    # WireGuard/firewall need NET_ADMIN; DNS binds port 53. The pinned image
+    # chowns its public-IP and forwarded-port files to PUID/PGID, then rewrites
+    # those mode-644 files as root: both CHOWN and DAC_OVERRIDE are required.
+    # NET_RAW stays dropped; Gluetun supports a DNS healthcheck fallback when
+    # ICMP sockets are unavailable. No UID/GID switch is used for WireGuard.
+    cap_drop:
+      - ALL
     cap_add:
       - NET_ADMIN
+      - NET_BIND_SERVICE
+      - CHOWN
+      - DAC_OVERRIDE
     security_opt:
       - label=disable
       - no-new-privileges:true

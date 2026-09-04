@@ -5,7 +5,9 @@
 # time. Pids are recycled, so a pid or command-name check alone can signal an
 # unrelated process from another checkout.
 
-monitor_state_dir=state/monitor
+# Host control state must never live in Gluetun's writable ./state mount.
+# The old state/monitor directory is deliberately neither trusted nor migrated.
+monitor_state_dir=.monitor
 monitor_lock_dir=$monitor_state_dir/lock
 monitor_pid_file=$monitor_lock_dir/pid
 monitor_started_file=$monitor_lock_dir/started

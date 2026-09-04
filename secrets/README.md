@@ -2,7 +2,9 @@
 
 Create `wireguard_private_key` in this directory with only the `PrivateKey` value from a Proton-generated WireGuard configuration.
 
-When generating that configuration, enable **NAT-PMP (Port Forwarding)**. Protect the local files with:
+For the default port-forwarding mode, enable **NAT-PMP (Port Forwarding)**
+when generating that configuration. The other supported modes do not request
+a forwarded port. Protect the local files with:
 
 ```sh
 chmod 700 secrets

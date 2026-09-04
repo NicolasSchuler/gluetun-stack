@@ -33,7 +33,7 @@ the Mac.
 
 | Service | Image | Network | Capabilities | Filesystem | Waits for |
 | --- | --- | --- | --- | --- | --- |
-| `gluetun` | `qmcgaw/gluetun` (pinned) | owns the namespace | `NET_ADMIN` only, `no-new-privileges` | `./state` mounted at `/gluetun` | — |
+| `gluetun` | `qmcgaw/gluetun` (pinned) | owns the namespace | `cap_drop: ALL` plus `NET_ADMIN`, `NET_BIND_SERVICE`, `CHOWN`, `DAC_OVERRIDE`; `no-new-privileges` | `./state` mounted at `/gluetun` | — |
 | `qbittorrent` | `qbittorrent-nox` (pinned) | `service:gluetun` | `cap_drop: ALL` plus `CHOWN`, `SETUID`, `SETGID`, `KILL`, `no-new-privileges` | read-only root, tmpfs `/tmp`, umask `077` | `gluetun` healthy |
 | `trackers-sync` | same pinned Gluetun image | `service:gluetun` | `cap_drop: ALL`, `no-new-privileges`, UID/GID `65534` | read-only root, 1 MiB tmpfs `/tmp` | `gluetun` healthy + `qbittorrent` started |
 
@@ -43,7 +43,7 @@ image's entrypoint chowns `/config` to `qbtUser`, then re-executes qBittorrent
 as that user through `doas`, so the process parsing peer traffic is
 unprivileged — only the entrypoint and tini stay UID 0.
 
-That hand-off is the only reason any capability survives `cap_drop: ALL`.
+That hand-off is the only reason qBittorrent retains capabilities after `cap_drop: ALL`.
 qBittorrent needs none of them once it is running — its listen port is above
 1024 and it owns the files it writes:
 
@@ -62,7 +62,8 @@ Proton handshake rather than a typical one.
 ## Security model
 
 - Podman must use the rootless `podman-machine-default` connection.
-- Gluetun receives only `NET_ADMIN` and `/dev/net/tun`.
+- Gluetun drops all default capabilities and adds back `NET_ADMIN`,
+  `NET_BIND_SERVICE`, `CHOWN`, and `DAC_OVERRIDE`, with `/dev/net/tun`.
 - All services use `no-new-privileges`.
 - The tracker synchronizer drops every capability; qBittorrent keeps only the
   four its image needs to hand off to an unprivileged user (`CHOWN`, `SETUID`,
@@ -87,6 +88,20 @@ Proton handshake rather than a typical one.
   access to the Web API and the control server) or need a published port to be
   reachable, both worse than the problem it solves. The monitor adds *detection*
   on top of the kill switch; containment was never monitoring-dependent.
+
+The monitor's `.monitor/` directory is host-only, mode `700`, with mode `600`
+files. `monitor-files.py` rejects symlinks, hard-linked files, non-regular files,
+and state owned by another user before opening its log. Rotation preserves the
+open log inode and uses no predictable temporary pathname. None of that state
+is placed in Gluetun's writable `./state` mount. Old `state/monitor` files are
+not trusted or migrated; see [Maintenance](./maintenance.md#monitor-state-upgrade).
+
+Gluetun's explicit capability set retains `NET_ADMIN` for WireGuard and its
+firewall, `NET_BIND_SERVICE` for DNS port 53, and `CHOWN`/`DAC_OVERRIDE` for its
+status files. The pinned image changes those files to PUID/PGID ownership and
+then rewrites them as root. `NET_RAW` is dropped; Gluetun supports falling back
+to DNS health checks when ICMP sockets are unavailable. Runtime validation of
+this set is part of the upgrade procedure.
 
 `label=disable` disables SELinux separation for the entire affected container.
 It is retained because the SELinux-enabled Podman VM previously denied the TUN
@@ -124,7 +139,8 @@ the wrong project would report a still-running stack as stopped.
   ├─ ./check-connection.sh               (retry until the deadline)
   ══ commit ════════════════════════════════════════════════════════
   ├─ PASS: stack started and passed the live connection check
-  └─ nohup ./monitor-stack.sh          (unless MONITOR_DISABLE=1)
+  └─ nohup python3 ./monitor-files.py … run  (unless MONITOR_DISABLE=1)
+     ├─ safely open log, then exec monitor-stack.sh
      └─ fresh live check + stable signature, then a readiness marker before PASS
 ```
 
@@ -143,8 +159,12 @@ any other status it falls back to `compose down --timeout 0 --remove-orphans`,
 and if that also fails it tells you to run `./stop-stack.sh --timeout 0`
 yourself.
 
-The whole settling phase shares one budget, `STARTUP_TIMEOUT_SECONDS` (default
-180). Waiting on the container's health status before running the check keeps
+The settling phase after `compose up -d` shares one budget,
+`STARTUP_TIMEOUT_SECONDS` (default 180). Compose startup and GeoIP refresh
+precede that budget; the monitor handoff follows it and can wait another
+45 seconds. Monitor setup failure warns without rolling back the committed
+start. Individual blocking commands can also run past the settling deadline.
+Waiting on the container's health status before running the check keeps
 the script from repeatedly issuing the check's two public-IP requests while the
 tunnel is still coming up.
 
@@ -215,7 +235,7 @@ so a recycled pid cannot signal an unrelated process. `stop-stack.sh` does not
 report success after escalation unless both processes are gone.
 
 Its log is *not* removed with the lock. The monitor's own teardown path runs
-this script, so `state/monitor/monitor.log` is where the reason for that
+this script, so `.monitor/monitor.log` is where the reason for that
 teardown was just written — and where this teardown's own output is still being
 written as it runs. That path also passes `STACK_MONITOR_PID`, which is what
 keeps this script from killing the process blocked on it: the monitor stops
@@ -247,6 +267,7 @@ hide another.
 | `vpn-mode.sh` | Sourced mode ↔ switches table. Not executable. |
 | `env-file.sh` | Sourced `.env` reader. One parser, so the two callers cannot drift. Not executable. |
 | `monitor-lock.sh` | Sourced stack-monitor lock: who holds it, and whether that pid is still it. Not executable. |
+| `monitor-files.py` | Secure host-only log opening, permissions, and bounded in-place rotation. |
 | `start-stack.sh` | Preflight, selection, transactional startup. |
 | `check-connection.sh` | Live verification and leak shutdown. |
 | `stop-stack.sh` | Ordered, verified teardown; stops the stack monitor first. |
@@ -261,5 +282,6 @@ hide another.
 | `CLAUDE.md` | The invariants an agent working here must not break. |
 | `.github/dependabot.yml` | Opens pull requests when a pinned image digest moves. |
 | `state/` | Gluetun's downloaded server catalogs (git-ignored). |
+| `.monitor/` | Private host monitor lock and log, never mounted into Gluetun (git-ignored). |
 | `geoip/` | Local GeoIP database (git-ignored). |
 | `secrets/` | WireGuard private key (git-ignored). |

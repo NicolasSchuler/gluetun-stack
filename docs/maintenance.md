@@ -27,6 +27,17 @@ Upgrade deliberately instead:
 Step 5 reads the mode and countries recorded in `.env`, so a selection made
 earlier survives the upgrade.
 
+Gluetun's capabilities are explicitly limited to `NET_ADMIN`,
+`NET_BIND_SERVICE`, `CHOWN`, and `DAC_OVERRIDE`. The ownership requirements come
+from its pinned [public-IP writer](https://github.com/qdm12/gluetun/blob/v3.41.3/internal/publicip/fs.go)
+and [forwarded-port writer](https://github.com/qdm12/gluetun/blob/v3.41.3/internal/portforward/service/fs.go).
+Its [health checker](https://github.com/qdm12/gluetun/blob/v3.41.3/internal/healthcheck/checker.go)
+falls back to DNS when raw ICMP sockets are unavailable. A successful Compose
+render only checks configuration syntax: after recreating the stack, inspect
+`/proc/1/status` inside Gluetun to confirm effective/bounding capabilities, then
+verify DNS, a reconnect, and at least two port/status-file updates. This catches
+permissions that allow first creation but prevent rewriting an existing file.
+
 A future stable Gluetun release may include
 `UPDATER_PREFER_DIRECT_DOWNLOAD=yes`, which can refresh server data without
 Proton credentials. Do not enable it while pinned to v3.41.3, where it does not
@@ -52,6 +63,12 @@ The database is stored under the ignored `geoip/` directory and queried locally
 standard library, so there is no runtime package installation. Downloads and
 redirects are HTTPS-only, the compressed transfer is capped at 96 MiB, and
 streaming decompression stops at 192 MiB.
+
+Each metadata or location decode additionally allows at most 10,000 decoded
+values, 1 MiB of scalar payload, and one second of decoding time. The reader
+counts repeated pointer expansion against these limits as well as checking
+depth, so a tiny database cannot expand exponentially in host memory. These
+are per-decode budgets, not a one-second bound on reading the database file.
 
 DB-IP Lite is updated monthly, has reduced coverage and accuracy compared with
 the commercial database, and is licensed under CC BY 4.0. IP geolocation data is
@@ -128,8 +145,13 @@ after a Podman VM reboot additionally requires the rootless user
 `podman-restart.service`, and starting the VM after macOS login is a separate
 host policy. Enable those only if automatic boot-time torrenting is desired.
 
-Always re-run `./check-connection.sh` after a restart — a running stack is not
-the same as a verified one.
+The host monitor is a detached process, not a macOS login service. Container
+restart policies do not launch it after a host reboot. Use `./start-stack.sh`
+after restoring the VM to verify the stack and establish monitoring again;
+look for the separate `PASS: stack monitor is watching` line.
+
+After a manual Compose restart, re-run `./check-connection.sh` and confirm the
+monitor is still running. A one-off check does not start it.
 
 ## Data, backups, and Git
 
@@ -144,6 +166,7 @@ Git ignores:
 | `secrets/*` (except `README.md`) | The WireGuard private key |
 | `qbittorrent/config/*` | Live configuration, password hash, cookies, torrent state |
 | `state/*` | Gluetun's downloaded server catalogs |
+| `.monitor/` | Private host monitor lock and log |
 | `geoip/*` | The DB-IP database |
 | `__pycache__/` | Python bytecode |
 
@@ -156,3 +179,12 @@ The [test suite](./verification.md#2-offline-test-suite) depends on two
 git-ignored files. `.env` you recreate yourself with `cp .env.example .env`;
 `state/servers/protonvpn.json` Gluetun writes on the first successful run.
 Startup refuses to begin without `.env`, so that one comes first.
+
+## Monitor state upgrade
+
+Before applying this update to a running installation that uses
+`state/monitor`, stop it with the old `./stop-stack.sh`, then update and start
+normally. The new scripts use `.monitor/` outside all VPN container mounts.
+They deliberately do not copy, follow, or delete legacy locks and logs from
+the container-writable directory. Historical logs remain at their old path;
+only the new log is used for subsequent runs.

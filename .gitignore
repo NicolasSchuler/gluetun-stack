@@ -1,6 +1,7 @@
 .DS_Store
 .env
 .env.tmp
+.monitor/
 
 # Generated per machine: it records absolute host paths and bind-mounts local
 # agent credentials into the container, neither of which is shareable.

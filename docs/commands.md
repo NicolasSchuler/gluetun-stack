@@ -8,13 +8,14 @@ be present.
 | --- | --- |
 | [`./start-stack.sh`](#start-stacksh) | Bring the stack up and prove it works. |
 | [`./check-connection.sh`](#check-connectionsh) | Verify a stack that is already running. |
+| [`./monitor-stack.sh`](#monitor-stacksh) | Watch for changes after startup; normally launched automatically. |
 | [`./stop-stack.sh`](#stop-stacksh) | Tear the stack down and prove it is gone. |
 | [`./update-geoip.sh`](#update-geoipsh) | Refresh the local GeoIP database. |
 | [`./stack-compose.sh`](#stack-composesh) | Any other Compose operation — logs, ps, pull, exec. |
 | [`python3 -m unittest discover -s tests`](#tests) | Run the security regression suite. |
 | [`ruff check .` / `shellcheck`](#linting) | Lint the Python helpers and the shell scripts. |
 
-Two files look like commands but are not: see [Not commands](#not-commands).
+Internal helpers and sourced files are listed under [Not commands](#not-commands).
 
 ## `start-stack.sh`
 
@@ -33,15 +34,16 @@ passing check tears the project back down.
 | `-h`, `--help` | Print usage and exit `0`. |
 
 Environment knobs: `VPN_MODE`, `SERVER_COUNTRIES`, `QBT_UNFORWARDED_PORT`,
-`STARTUP_TIMEOUT_SECONDS`, `CHECK_ONLY` — see
+`STARTUP_TIMEOUT_SECONDS`, `CHECK_ONLY`, `MONITOR_DISABLE`, and the other
+`MONITOR_*` settings — see
 [Configuration](./configuration.md#start-stacksh).
 
 | Exit | Meaning |
 | --- | --- |
-| `0` | Stack started and passed the live connection check. Also `--help`, and `CHECK_ONLY=1`. |
-| `1` | A check failed. If containers had been created, the project was rolled back. |
+| `0` | Stack passed startup verification; monitor handoff may still have warned. Also `--help`, and `CHECK_ONLY=1`. |
+| `1` | Validation failed. If the startup transaction had opened, rollback was attempted; inspect any teardown errors. |
 | `130` | Interrupted (`SIGHUP`/`SIGINT`/`SIGTERM`). |
-| other | A Podman or Compose command failed and its status propagated — `125` from Podman, for instance. The rollback still ran; only a `0` is coerced to `1`. |
+| other | A Podman or Compose command failed and its status propagated — `125` from Podman, for instance. Rollback is attempted if the startup transaction had opened. |
 
 ```sh
 ./start-stack.sh
@@ -58,7 +60,7 @@ CHECK_ONLY=1 ./start-stack.sh                         # validate only; create no
 ```
 
 Takes **no arguments** and has no `--help`; everything is environment-driven.
-Verifies a running stack against fourteen assertions and reports the VPN exit
+Runs the documented live checks and informational lookups, and reports the VPN exit
 address. See [Verification](./verification.md#3-live-check) for the full
 assertion list.
 
@@ -70,7 +72,7 @@ read from `.env` when the environment is silent about it.
 | Exit | Meaning | Stack touched? |
 | --- | --- | --- |
 | `0` | Every check passed. | no |
-| `1` | **Failed check** — running, but not as configured. | no |
+| `1` | **Failed check** — an observed state violates an assertion, or a local prerequisite/configuration is invalid. | no |
 | `2` | **Unmade check** — it could not be run, so there is no verdict. | no |
 | `3` | Leak detected; every service stopped. | yes |
 | `4` | Leak detected; at least one container could not be stopped. | yes |
@@ -93,7 +95,7 @@ passes, and stop-stack.sh stops it before the first container goes down.
 ```
 
 The event-driven watch over a verified stack. It first runs a fresh live check
-and accepts its initial signature only if it stayed stable; it is silent and
+and accepts a signature only if it stayed stable throughout the check; it is silent and
 packet-free after that handoff until a locally observable change (container
 restart, health transition, published-port change, or Mac default route) or a
 jittered daily backstop. Exit `1` or `4` invokes `stop-stack.sh --timeout 0`;
@@ -102,17 +104,23 @@ See [Verification](./verification.md#5-continuous-watch) for the response matrix
 
 | Exit | Meaning |
 | --- | --- |
-| `0` | the project's containers are gone (an *empty* listing, not a failed one), or `MONITOR_MAX_TICKS` was reached |
-| `1` | a check verdict tore the stack down (via `stop-stack.sh`, or the checker's own leak shutdown) |
+| `0` | All three project containers are gone (empty listings, not failed ones), another monitor already holds the lock, or `MONITOR_MAX_TICKS` was reached. |
+| `1` | A verdict or prolonged degradation tore the stack down, or monitor setup/configuration failed. Read the log to distinguish them. |
+| `130` / `143` | Interrupted by `SIGHUP`/`SIGINT`, or stopped by `SIGTERM`, respectively. |
 
 A state it cannot read — Compose or `podman inspect` failing — is neither of
 those: it is retried on the next tick and alerted about after
 `MONITOR_MAX_CONSECUTIVE_UNKNOWN`, but it never tears the stack down and never
 exits.
 
-Log: `state/monitor/monitor.log` (re-bounded every tick, kept across runs —
+Log: `.monitor/monitor.log` (re-bounded every tick, kept across runs —
 including across the teardown it records the reason for). Knobs:
 [Configuration](./configuration.md#monitor-stacksh).
+
+Recovery stays pending through rate limiting or an inconclusive check. One
+missing service is degradation, not complete teardown, and a failed teardown
+keeps the monitor retrying. `.monitor/` is private and never mounted into the
+VPN containers; the log is opened by `monitor-files.py` without following links.
 
 ## `stop-stack.sh`
 
@@ -199,7 +207,7 @@ Podman's, passed through unchanged.
 ./stack-compose.sh logs --tail 100 qbittorrent
 ./stack-compose.sh logs --tail 100 trackers-sync
 ./stack-compose.sh config --quiet                              # validate the rendered file
-./stack-compose.sh pull                                        # fetch updated digests
+./stack-compose.sh pull                                        # fetch the currently pinned images
 ./stack-compose.sh restart gluetun
 ./stack-compose.sh exec gluetun cat /tmp/gluetun/forwarded_port
 ./stack-compose.sh down --remove-orphans
@@ -216,7 +224,7 @@ python3 -m unittest discover -s tests    # or: python3 tests/test_security_regre
 
 Run from the project root. The suite fakes `podman`, `curl`, `wget`, `timeout`,
 and `date` on `PATH`, so it needs no Podman machine, network, or tunnel — but
-two of its sixty tests read `.env` and `state/servers/protonvpn.json`,
+two tests read `.env` and `state/servers/protonvpn.json`,
 both git-ignored, so that pair does not pass on a fresh clone until
 `cp .env.example .env` and one `./start-stack.sh` run.
 
@@ -244,6 +252,7 @@ checking a single file reports `SC1091` for them instead.
 | `vpn-mode.sh` | A sourced table mapping mode names to the three Gluetun switches. Not executable; sourced by `start-stack.sh` and `check-connection.sh`. |
 | `env-file.sh` | The sourced `.env` reader. One parser for `start-stack.sh` and `check-connection.sh`, so the two cannot disagree about what an empty value means. |
 | `monitor-lock.sh` | The sourced stack-monitor lock: where it lives, how a monitor claims it, and whether a recorded pid is still that monitor. Used by `monitor-stack.sh`, `start-stack.sh`, and `stop-stack.sh`. |
+| `monitor-files.py` | Internal helper for private state checks, safe log opening, and rotation. Invoked by the lifecycle scripts. |
 | `qbittorrent/sync-trackers.sh` | The `trackers-sync` container entrypoint, bind-mounted read-only. It loops forever; do not run it on the host. |
 | `select-countries.py` | The curses country picker, spawned by `start-stack.sh --interactive`. |
 | `geoip-lookup.py` | A stdlib MMDB reader called by `check-connection.sh` and `update-geoip.sh`. |

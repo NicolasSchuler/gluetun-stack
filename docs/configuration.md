@@ -51,7 +51,8 @@ are honoured rather than overwritten.
 
 ## 2. Script knobs, passed on the command line
 
-The scripts read their own knobs from the environment, **not** from `.env`. Pass
+Except for `IP_CHECK_URL` and the resolved VPN selection described below,
+script knobs come from the environment, **not** from `.env`. Pass
 them inline:
 
 ```sh
@@ -139,10 +140,15 @@ Spawned automatically by `start-stack.sh` (unless `MONITOR_DISABLE=1`); all
 knobs are environment-only. See
 [Verification](./verification.md#5-continuous-watch) for the response matrix.
 
+The lock and log live in host-only `.monitor/` (directory `700`, files `600`),
+outside Gluetun's `state/` mount. The helper rejects linked or foreign-owned
+state instead of following it. Log rotation checks both a 2,000-line and 1 MiB
+threshold and retains at most the newest 1,000 lines/512 KiB in the same file.
+
 | Variable | Default | Controls |
 | --- | --- | --- |
-| `MONITOR_TICK_SECONDS` | `20` | How often the locally observable signatures are compared. Every tick is packet-free. |
-| `MONITOR_BACKSTOP_SECONDS` | `86400` | Maximum time between live checks even when nothing changed. `0` is pure event-driven operation. |
+| `MONITOR_TICK_SECONDS` | `20` | Delay between local signature observations. Observations send no external probes; a triggered live check does. |
+| `MONITOR_BACKSTOP_SECONDS` | `86400` | Base delay before a backstop check, plus jitter and tick/rate-limit delays; not a strict maximum. `0` disables the scheduled backstop. |
 | `MONITOR_BACKSTOP_JITTER_SECONDS` | `1800` | Random extra delay on the backstop, so steady-state lookups carry no metronomic fingerprint. |
 | `MONITOR_UNHEALTHY_GRACE_SECONDS` | `180` | How long a degraded stack (a container down, or Gluetun unhealthy) may recover before the monitor tears it down. The checker never runs while degraded. |
 | `MONITOR_MIN_CHECK_INTERVAL_SECONDS` | `60` | Rate limit across triggers, so a flapping event source cannot hammer the echo endpoint. |
@@ -163,6 +169,7 @@ Edit in place; there is no indirection for these.
 | Log bound | `k8s-file`, `max-size: 10mb` | Per service. |
 | `stop_grace_period` | `30m` (qbittorrent), `35s` (trackers-sync) | Read back from the container by `stop-stack.sh`, so the window stays defined here only. |
 | `qbittorrent` capabilities | `cap_drop: ALL` plus `CHOWN`, `SETUID`, `SETGID`, `KILL` | Exactly what the image's entrypoint needs to chown `/config`, re-exec as `qbtUser`, and let tini forward SIGTERM across that UID boundary. Dropping `SETUID`/`SETGID` crash-loops the container and `KILL` breaks the graceful stop; see [architecture](./architecture.md#services). |
+| `gluetun` capabilities | `cap_drop: ALL` plus `NET_ADMIN`, `NET_BIND_SERVICE`, `CHOWN`, `DAC_OVERRIDE` | Tunnel/firewall, DNS binding, and creation/rewrite of PUID/PGID-owned status files. Raw ICMP is unavailable; the pinned health checker supports a DNS fallback. |
 | `trackers-sync` user | `65534:65534` | Unprivileged, no capabilities. |
 | `trackers-sync` tmpfs | `/tmp:size=1m,mode=1777` | Its only writable path. |
 | Project name | `gluetun-stack` | Also pinned in `stack-compose.sh`; the two must agree. |

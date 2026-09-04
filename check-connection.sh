@@ -309,15 +309,21 @@ fi
 # equality that can never match, silently degrading the leak backstop to
 # always-pass. `IP_CHECK_URL` is a third party and may gain an AAAA record
 # without notice.
-host_ip=$(curl --disable --noproxy '*' -4 -fsS --connect-timeout 10 --max-time 20 \
-  "$ip_check_url" | tr -d '[:space:]')
+# Capture the transfer status before normalization: a pipeline ending in tr
+# accepts a partial address even when curl/wget timed out or rejected the body.
+host_body=$(curl --disable --noproxy '*' -4 -fsS --connect-timeout 10 --max-time 20 \
+  "$ip_check_url") ||
+  unknown "could not complete the IPv4 request from the Mac; the public-IP comparison was not made"
+host_ip=$(printf '%s' "$host_body" | tr -d '[:space:]')
 [ -n "$host_ip" ] ||
   unknown "could not reach $ip_check_url over IPv4 from the Mac; the public-IP comparison was not made"
 # Reported without the value: the Mac's public address stays behind SHOW_IPS.
 host_ip=$(canonical_ipv4 "$host_ip") ||
   unknown "$ip_check_url did not answer the Mac with an unambiguous IPv4 address; the public-IP comparison was not made"
 
-vpn_ip=$(podman exec "$gluetun_id" wget -qO- -T 20 "$ip_check_url" | tr -d '[:space:]')
+vpn_body=$(podman exec "$gluetun_id" wget -qO- -T 20 "$ip_check_url") ||
+  unknown "could not complete the IPv4 request through Gluetun; the public-IP comparison was not made"
+vpn_ip=$(printf '%s' "$vpn_body" | tr -d '[:space:]')
 [ -n "$vpn_ip" ] ||
   unknown "could not reach $ip_check_url through Gluetun; the public-IP comparison was not made"
 # Busybox wget has no `-4`, so the container side is pinned by inspection

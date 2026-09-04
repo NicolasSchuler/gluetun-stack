@@ -30,4 +30,6 @@ lookup material.
 | Run the tests | [Verification → Offline test suite](./verification.md#2-offline-test-suite) |
 | Check without starting containers | [Verification → Static preflight](./verification.md#1-static-preflight-no-containers) |
 | Understand the startup rollback | [Architecture → Transactional startup](./architecture.md#transactional-startup) |
+| Diagnose a missing monitor or an unverified handoff | [Troubleshooting → Verification](./troubleshooting.md#verification) |
+| Restore monitoring after a reboot | [Maintenance → Restart and reboot behavior](./maintenance.md#restart-and-reboot-behavior) |
 | Understand the leak shutdown | [Architecture → Leak shutdown](./architecture.md#leak-shutdown) |

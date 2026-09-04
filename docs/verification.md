@@ -1,11 +1,12 @@
 # Verification
 
-Five layers, cheapest first. The first two need no VPN and create nothing.
+Five layers, cheapest first. The first two need no VPN and start no containers;
+preflight may update local configuration, and tests create temporary fixtures.
 
 | Layer | Command | Needs |
 | --- | --- | --- |
 | [Static preflight](#1-static-preflight-no-containers) | `CHECK_ONLY=1 ./start-stack.sh` | A reachable Podman connection |
-| [Offline test suite](#2-offline-test-suite) | `python3 -m unittest discover -s tests` | Nothing (fakes `podman`/`curl`/`wget`/`timeout`/`date`) |
+| [Offline test suite](#2-offline-test-suite) | `python3 -m unittest discover -s tests` | Python and two local fixtures described below; external commands are faked |
 | [Live check](#3-live-check) | `./check-connection.sh` | A running stack |
 | [Manual spot checks](#4-manual-spot-checks) | see below | A running stack |
 | [Continuous watch](#5-continuous-watch) | automatic — spawned by `start-stack.sh` | A verified stack |
@@ -42,8 +43,8 @@ the active Podman connection`.
 
 It is not entirely side-effect free: on a fresh installation it installs the
 qBittorrent seed configuration, and it re-applies mode `600` to the live
-configuration. It rewrites `.env` only if you pass a `VPN_MODE` that differs
-from what is already in effect.
+configuration. It can also rewrite `.env` when the mode or interactive country
+selection changes. It does not refresh GeoIP or start the monitor.
 
 ## 2. Offline test suite
 
@@ -53,7 +54,7 @@ python3 -m unittest discover -s tests
 python3 tests/test_security_regressions.py
 ```
 
-Run from the project root. Sixty tests in six groups, each pinning one
+Run from the project root. Tests are grouped below, each pinning one
 fixed regression or one property that must not silently change.
 
 ### Stack and checker regressions
@@ -84,6 +85,9 @@ fixed regression or one property that must not silently change.
 | `test_unlisted_exit_address_is_reported_without_failing` | An exit address the catalog does not list is reported and still passes — it is not evidence of a leak. |
 | `test_geoip_expansion_limit_prevents_installation` | A gzip bomb aborts at the decompression limit, installs nothing, and the download used HTTPS-only with a size cap. |
 | `test_failed_startup_rolls_back_the_project` | A failing connection check rolls the project back rather than leaving it running. |
+| `test_gluetun_has_an_explicit_capability_allowlist` | Gluetun drops defaults and declares only the four capabilities needed by this WireGuard configuration. Runtime capability/functional verification remains a separate check. |
+| `test_operational_checker_failures_are_unknown_not_verdicts` | Failed Podman info/list/inspect operations or a failed preferences read return exit `2` and stop nothing, rather than triggering monitor teardown. |
+| `test_partial_ipv4_responses_are_not_successful_transfers` | A valid-looking IPv4 body from either failed transfer returns `UNKNOWN`, never a passing comparison. |
 
 ### The VPN mode table
 
@@ -106,6 +110,9 @@ installed database. The tests build synthetic MMDB files in-process.
 | `test_validation_rejects_a_non_city_database` | The gate rejects a country-level database, so it cannot be installed. |
 | `test_corrupt_database_is_rejected_without_a_traceback` | A truncated file fails as a message and exit `1`, not a crash. |
 | `test_missing_record_is_distinguished_from_a_corrupt_one` | A lookup miss reports "no GeoIP record found" rather than a database error. |
+| `test_repeated_pointers_cannot_expand_past_the_decoding_budget` | A sub-300-byte database with nested repeated pointers is rejected within the value budget. |
+| `test_metadata_and_scalar_decoding_are_also_bounded` | Metadata and cumulative scalar allocations share the same protection as location records. |
+| `test_decoding_deadline_reports_a_database_error` | Exceeding the decoding deadline reports a controlled database error. |
 
 ### Tracker synchronization
 
@@ -162,12 +169,25 @@ and never a teardown for an unmade check.
 | `test_stop_stack_stops_the_monitor_before_the_containers` | By the time the first container stop runs, the monitor is already gone — the ordering that keeps it from reacting to its own teardown. |
 | `test_a_monitor_that_did_not_start_is_reported_as_such` | A monitor that exits immediately is reported as *not* watching, with its reason kept in the log — never `PASS`. |
 | `test_start_stack_spawns_the_monitor_only_after_the_check_commits` | The monitor is spawned only after the live check passes, so a failed startup leaves no watcher; `MONITOR_DISABLE=1` leaves none either. |
+| `test_recovery_is_checked_even_when_the_signature_returns_to_normal` | Internal tunnel recovery still triggers a check when container timestamps did not change. |
+| `test_rate_limited_recovery_stays_pending` | A recovery check is retained until the rate limit permits it. |
+| `test_changes_during_later_verification_are_checked_again` | A restart during a later check cannot become an unverified baseline. |
+| `test_failed_degraded_teardown_keeps_retrying` | The prolonged-degradation path survives teardown failure and retries. |
+| `test_each_partial_removal_is_degraded_until_teardown` | Removing each service independently cannot make the monitor abandon the remaining containers. |
+| `test_monitor_state_is_private_and_outside_container_mounts` | Monitor state has restricted modes, is absent from container mounts, and ignores a planted legacy rotation link. |
+| `test_monitor_rejects_linked_state_without_touching_targets` | Linked directories/logs/locks/PID files and hard-linked logs are rejected without modifying external targets. |
+| `test_log_rotation_never_uses_a_planted_temporary_link` | Rotation bounds a large single-line log and does not touch a planted temporary-path symlink. |
 
 The suite fakes `podman`, `curl`, `wget`, `timeout`, and `date` on `PATH`, so it
 needs no Podman machine, no network, and no tunnel. Two of the tests still read
 `.env` and `state/servers/protonvpn.json`, both git-ignored, so **that pair does
 not pass on a fresh clone** until `cp .env.example .env` and one
 `./start-stack.sh` run. Everything added since builds its own fixtures.
+
+The monitor lifecycle tests use real local processes and `ps` to verify
+process identity and shutdown ordering. Run them in an environment that
+permits process inspection and signalling of their child processes; a sandbox
+that denies `ps` can produce failures despite the network commands being faked.
 
 `-t .` does not work here — `tests/` has no `__init__.py`, so
 `unittest discover -s tests -t .` fails with `Start directory is not
@@ -179,7 +199,7 @@ importable`.
 ./check-connection.sh
 ```
 
-Assertions, in the order they run:
+Checks and informational lookups, in the order they run:
 
 1. Effective Podman execution is rootless.
 2. All three containers exist.
@@ -306,8 +326,9 @@ The `1`/`2` distinction is the point. A Mac with no network path to the IP
 service says nothing about where the container's traffic is going — so it must
 not read as a verdict, must not stop the stack, and must not be reported as a
 failure of the stack itself. Examples that produce `2` include an unanswered
-Web UI probe, an unavailable public-IP lookup, a public-IP answer that is not an
-IPv4 literal, failure to inspect the IPv6 routes or to read one of the route
+Web UI probe, a failed Podman info/list/inspect operation, an unreadable
+qBittorrent API response or forwarded-port status, an unavailable public-IP
+lookup, a public-IP answer that is not an IPv4 literal, failure to inspect the IPv6 routes or to read one of the route
 lines, an IPv6 probe that fails or returns an unexpected body, or namespace
 address and socket tables that could not be read. Every check that *did* run had
 to pass to get that far.
@@ -361,17 +382,18 @@ migrate monitoring to the authenticated control API before upgrading.
 ## 5. Continuous watch
 
 `start-stack.sh` spawns `monitor-stack.sh` once the startup transaction commits,
-and `stop-stack.sh` stops it before the first container goes down — so it only
-ever observes a *verified* stack and never reacts to its own teardown. No fourth
+and `stop-stack.sh` stops it before the first container goes down, preventing
+it from reacting to the normal teardown sequence. No fourth
 container is involved: the monitor is a host-side process, which keeps
 [the namespace invariant](./architecture.md#the-shape-of-it) intact.
 
 It begins with a fresh live check and accepts its first signature only if it did
 not change during that check. `start-stack.sh` reports the monitor as watching
-only after that handoff completes. Afterward it is event-driven: everything that
-can flip egress — a container restart, a Gluetun health transition, a
-published-port change, a change of the Mac's default route — is observable
-locally, and each event is answered by the full [live check](#3-live-check).
+only after that handoff completes. Afterward it polls local signatures every
+20 seconds by default: a container restart, Gluetun health transition,
+published-port change, or Mac default-route change schedules the full
+[live check](#3-live-check). Changes between observations can be missed; this
+is not a continuous packet inspection or a guarantee of immediate detection.
 Once the handoff is complete, steady state sends no packets. A jittered backstop
 (`MONITOR_BACKSTOP_SECONDS`, default one day, `0` for pure event-driven
 operation) covers anything the events cannot see.
@@ -383,14 +405,14 @@ The response matrix reuses the checker's exit-code semantics exactly:
 | initial observation | live-check, then accept the signature only when it stayed stable; otherwise retry |
 | steady state | nothing — no checks, no packets |
 | restart, health recovery, port change, host route change, backstop due | one live check, rate-limited by `MONITOR_MIN_CHECK_INTERVAL_SECONDS` |
-| check exit `0` | heartbeat line in the log and a refreshed baseline |
+| check exit `0` | refresh the baseline only if the signature stayed stable during the check; otherwise retain a pending check |
 | check exit `1` | teardown via `./stop-stack.sh --timeout 0`; keep monitoring and retry if teardown fails |
 | check exit `2` or an unexpected checker exit | retry without accepting a baseline; alert once after `MONITOR_MAX_CONSECUTIVE_UNKNOWN` in a row — **never** a teardown |
 | check exit `3` | alert only — the checker already stopped every container |
 | check exit `4` | a confirmed leak with incomplete emergency shutdown: fall back to `stop-stack.sh` and keep monitoring if it fails |
-| degraded (not all running, or Gluetun unhealthy) for `MONITOR_UNHEALTHY_GRACE_SECONDS` | teardown via `stop-stack.sh --timeout 0`, then an alert |
+| degraded (a service missing/stopped, or Gluetun unhealthy) for `MONITOR_UNHEALTHY_GRACE_SECONDS` | alert and teardown via `stop-stack.sh --timeout 0`; keep monitoring and retry if teardown fails |
 | containers' state unreadable (Compose or `inspect` failed) | retry on the next tick; alert once after `MONITOR_MAX_CONSECUTIVE_UNKNOWN` in a row — **never** a teardown, and never an exit |
-| project containers gone (an empty listing, not a failed one) | the monitor exits quietly |
+| all three project containers gone (empty listings, not failed ones) | the monitor exits quietly |
 
 Three design notes. While degraded the checker is *never* run: its own running
 and health assertions would fail and read as a verdict about the stack, tearing
@@ -403,12 +425,17 @@ Mac waking up says nothing about where traffic is going. Read as degradation it
 would tear down a healthy stack; read as absence it would exit and leave a
 running stack unwatched.
 
-The log lives in `state/monitor/monitor.log`, re-bounded every tick and kept
+The log lives in `.monitor/monitor.log`, re-bounded every tick and kept
 across runs — including across the teardown it may be recording the reason for.
+The directory is mode `700`, its files mode `600`, and no VPN container mounts
+it. Log access rejects links, and rotation uses the same file without opening
+a temporary pathname. Recovery events survive rate limiting and remain pending
+until a stable check succeeds.
 Set `MONITOR_DISABLE=1` to start the stack without it. Knobs:
 [Configuration](./configuration.md#monitor-stacksh).
 
 `start-stack.sh` confirms both that the monitor holds its lock and that it wrote
-its readiness marker after a stable initial check. If it does not, startup warns
+its readiness marker after a stable initial check. It waits up to 45 seconds,
+separately from `STARTUP_TIMEOUT_SECONDS`. If handoff does not finish, startup warns
 and keeps the monitor log's reason; a lock alone is not evidence of continuous
 verification.

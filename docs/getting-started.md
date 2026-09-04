@@ -5,7 +5,8 @@ One-time setup, from nothing to a first verified start.
 ## Prerequisites
 
 - Podman with a rootless `podman-machine-default` machine, running.
-- `python3` on `PATH` (standard library only — nothing to install).
+- A working Compose provider for `podman compose`.
+- `python3` and `curl` on `PATH` (Python uses only the standard library).
 - An existing, writable directory for downloads.
 - A Proton VPN account able to generate a GNU/Linux WireGuard configuration.
 
@@ -100,9 +101,22 @@ PASS: stack started and passed the live connection check
 `PASS: recorded the selection in .env` appears too when the run changed the mode
 or countries.
 
-Anything short of that final line means the project was rolled back — startup is
-[transactional](./architecture.md#transactional-startup), so a partial or
-unverified stack is torn down rather than left running.
+That final line commits startup after a passing live check. Failures after
+container creation and before this commit trigger
+[rollback](./architecture.md#transactional-startup); read any rollback error,
+because teardown can itself fail. A preflight failure does not tear down an
+already running stack.
+
+Startup then waits up to 45 seconds for a separate monitor handoff:
+
+```text
+PASS: stack monitor is watching (pid …, log: …/.monitor/monitor.log)
+```
+
+A warning here leaves startup committed: the monitor may be absent or still
+trying to complete its first stable check. Read `.monitor/monitor.log` and
+[monitor troubleshooting](./troubleshooting.md#verification). `MONITOR_DISABLE=1`
+skips this handoff deliberately.
 
 The first run also downloads the DB-IP City Lite database (about 59 MiB
 compressed, 124 MiB expanded) into the ignored `geoip/` directory. If DB-IP

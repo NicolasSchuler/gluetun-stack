@@ -6,11 +6,18 @@ import argparse
 import ipaddress
 import struct
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 METADATA_MARKER = b"\xab\xcd\xefMaxMind.com"
 POINTER_OFFSETS = (0, 0, 2048, 526336, 0)
+# A depth bound alone does not stop repeated pointers expanding exponentially.
+# These limits apply independently to each metadata/record decode, with ample
+# room for a city record but bounded work and allocation for hostile databases.
+MAX_DECODE_VALUES = 10000
+MAX_DECODE_BYTES = 1024 * 1024
+MAX_DECODE_SECONDS = 1.0
 
 
 class InvalidDatabaseError(ValueError):
@@ -23,7 +30,14 @@ class Decoder:
         self.pointer_base = pointer_base
 
     def decode(self, offset: int, depth: int = 0) -> tuple[Any, int]:
-        if depth > 128 or offset >= len(self.data):
+        if depth == 0:
+            self.remaining_values = MAX_DECODE_VALUES
+            self.remaining_bytes = MAX_DECODE_BYTES
+            self.deadline = time.monotonic() + MAX_DECODE_SECONDS
+        self.remaining_values -= 1
+        if self.remaining_values < 0 or time.monotonic() > self.deadline:
+            raise InvalidDatabaseError("MMDB decoding budget exceeded")
+        if depth > 128 or offset < 0 or offset >= len(self.data):
             raise InvalidDatabaseError("invalid or cyclic MMDB data pointer")
 
         control = self.data[offset]
@@ -42,6 +56,10 @@ class Decoder:
         end = offset + size
         if end > len(self.data):
             raise InvalidDatabaseError("truncated MMDB value")
+        if data_type not in (7, 11, 14):
+            self.remaining_bytes -= size
+            if self.remaining_bytes < 0:
+                raise InvalidDatabaseError("MMDB decoded data exceeds byte budget")
 
         if data_type == 2:
             return self.data[offset:end].decode("utf-8"), end

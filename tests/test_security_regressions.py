@@ -16,6 +16,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import ClassVar, NamedTuple
+from unittest.mock import patch
 
 
 class CheckerRun(NamedTuple):
@@ -32,6 +33,12 @@ SELECT_SPEC = importlib.util.spec_from_file_location(
 assert SELECT_SPEC and SELECT_SPEC.loader
 SELECT_COUNTRIES = importlib.util.module_from_spec(SELECT_SPEC)
 SELECT_SPEC.loader.exec_module(SELECT_COUNTRIES)
+GEOIP_SPEC = importlib.util.spec_from_file_location(
+    "geoip_lookup", REPO / "geoip-lookup.py"
+)
+assert GEOIP_SPEC and GEOIP_SPEC.loader
+GEOIP = importlib.util.module_from_spec(GEOIP_SPEC)
+GEOIP_SPEC.loader.exec_module(GEOIP)
 
 
 def write_executable(path: Path, content: str) -> None:
@@ -210,9 +217,22 @@ def install_fake_podman(fake_bin: Path) -> None:
                     handle.write("x\n")
             if source:
                 state.update(json.loads(Path(source).read_text()).get(container, {}))
+            state.update(tick_state.get(container, {}))
             return state
 
         args = sys.argv[1:]
+        # A deterministic health/removal sequence, advanced once per monitor
+        # tick rather than by incidental inspect calls inside that tick.
+        tick_state = {}
+        sequence_path = os.environ.get("FAKE_MONITOR_SEQUENCE")
+        if sequence_path:
+            sequence = json.loads(Path(sequence_path).read_text())
+            counter = Path(os.environ["FAKE_MONITOR_TICK_FILE"])
+            tick = int(counter.read_text()) if counter.exists() else 0
+            if args[0] == "compose" and "ps" in args and args[-1] == "gluetun":
+                tick += 1
+                counter.write_text(str(tick))
+            tick_state = sequence[min(max(0, tick - 1), len(sequence) - 1)]
         controls = (
             "COMPOSE_FILE",
             "COMPOSE_PROJECT_NAME",
@@ -265,7 +285,9 @@ def install_fake_podman(fake_bin: Path) -> None:
                 if os.environ.get("FAKE_COMPOSE_PS_EXIT"):
                     raise SystemExit(int(os.environ["FAKE_COMPOSE_PS_EXIT"]))
                 marker = os.environ.get("FAKE_COMPOSE_DOWN_MARKER")
-                missing = os.environ.get("FAKE_PS_MISSING") or (
+                missing = (args[-1] in tick_state.get("missing", [])) or (
+                    os.environ.get("FAKE_PS_MISSING")
+                ) or (
                     marker and Path(marker).exists()
                 )
                 if not missing:
@@ -377,6 +399,7 @@ def install_fake_podman(fake_bin: Path) -> None:
                 # the checker now reads from .env as well as the environment, so
                 # the fake answers any HTTP fetch that is not the IPv6 probe.
                 print(os.environ.get("FAKE_VPN_IP", "203.0.113.20"))
+                raise SystemExit(int(os.environ.get("FAKE_VPN_IPV4_EXIT", "0")))
         ''',
     )
 
@@ -391,6 +414,7 @@ def build_start_stack_project(root: Path) -> Path:
         "stack-compose.sh",
         "env-file.sh",
         "monitor-lock.sh",
+        "monitor-files.py",
     ):
         shutil.copy2(REPO / name, project / name)
 
@@ -448,6 +472,25 @@ class ScriptTestCase(unittest.TestCase):
 
 
 class SecurityRegressionTests(ScriptTestCase):
+    def test_gluetun_has_an_explicit_capability_allowlist(self) -> None:
+        gluetun = compose_service(REPO / "compose.yaml", "gluetun")
+        self.assertEqual(gluetun["cap_drop"], ["ALL"])
+        self.assertEqual(
+            set(gluetun["cap_add"]),
+            {"NET_ADMIN", "NET_BIND_SERVICE", "CHOWN", "DAC_OVERRIDE"},
+        )
+
+    def test_partial_ipv4_responses_are_not_successful_transfers(self) -> None:
+        for failing_leg in ("FAKE_HOST_IPV4_EXIT", "FAKE_VPN_IPV4_EXIT"):
+            with self.subTest(leg=failing_leg):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080", **{failing_leg: "28"}
+                )
+                self.assertEqual(run.result.returncode, 2, run.result.stderr)
+                self.assertIn("could not complete the IPv4 request", run.result.stderr)
+                self.assertNotIn("DNS and HTTPS work", run.result.stdout)
+                self.assertNotIn("stop", [call[0] for call in run.podman_calls])
+
     def test_catalog_country_names_cannot_inject_dotenv_syntax(self) -> None:
         catalog = self.temporary_directory() / "catalog.json"
         valid_server = {"vpn": "wireguard", "country": "Switzerland"}
@@ -554,6 +597,7 @@ class SecurityRegressionTests(ScriptTestCase):
                 print("403", end="")
             else:
                 print(os.environ.get("FAKE_HOST_IP", "198.51.100.10"))
+                raise SystemExit(int(os.environ.get("FAKE_HOST_IPV4_EXIT", "0")))
             ''',
         )
         env = os.environ.copy()
@@ -1112,6 +1156,7 @@ class StackMonitorTests(ScriptTestCase):
             "stack-compose.sh",
             "vpn-mode.sh",
             "monitor-lock.sh",
+            "monitor-files.py",
         ):
             shutil.copy2(REPO / name, project / name)
         env_file = project / ".env"
@@ -1176,7 +1221,7 @@ class StackMonitorTests(ScriptTestCase):
         start time is half of the identity check, and a test that wrote its own
         would stop exercising the comparison it exists to pin.
         """
-        lock_dir = project / "state/monitor/lock"
+        lock_dir = project / ".monitor/lock"
         lock_dir.mkdir(parents=True, exist_ok=True)
         subprocess.run(
             ["/bin/sh", "-c", f". ./monitor-lock.sh && monitor_lock_record {pid}"],
@@ -1208,6 +1253,189 @@ class StackMonitorTests(ScriptTestCase):
             ''',
         )
 
+    def monitor_sequence(self, root: Path, sequence: list[dict]) -> dict[str, str]:
+        path = root / "sequence.json"
+        path.write_text(json.dumps(sequence))
+        return {
+            "FAKE_MONITOR_SEQUENCE": str(path),
+            "FAKE_MONITOR_TICK_FILE": str(root / "ticks"),
+        }
+
+    def test_recovery_is_checked_even_when_the_signature_returns_to_normal(self):
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        install_fake_podman(root / "bin")
+        sequence = self.monitor_sequence(
+            root, [{}, {"gluetun-id": {"health": "unhealthy"}}, {}, {}]
+        )
+        result = self.run_monitor(project, root / "bin", root, **sequence,
+                                  MONITOR_BACKSTOP_SECONDS="0",
+                                  MONITOR_MAX_TICKS="4")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lines(root / "check.log"), ["check", "check"])
+        self.assertIn("live check (the stack recovered",
+                      (project / ".monitor/monitor.log").read_text())
+
+    def test_rate_limited_recovery_stays_pending(self):
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        sequence = self.monitor_sequence(
+            root, [{}, {"gluetun-id": {"health": "unhealthy"}}, {}, {}, {}]
+        )
+        # The recovery at tick 3 is within the 60-second interval. Only tick 5
+        # permits a check, so clearing the event early would lose it entirely.
+        write_executable(fake_bin / "date", r'''
+            #!/usr/bin/env python3
+            import os
+            from pathlib import Path
+            tick = Path(os.environ["FAKE_MONITOR_TICK_FILE"])
+            seen = int(tick.read_text()) if tick.exists() else 0
+            print(100 if seen < 5 else 200)
+        ''')
+        result = self.run_monitor(project, fake_bin, root, **sequence,
+                                  MONITOR_MIN_CHECK_INTERVAL_SECONDS="60",
+                                  MONITOR_BACKSTOP_SECONDS="0",
+                                  MONITOR_MAX_TICKS="5")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lines(root / "check.log"), ["check", "check"])
+
+    def test_changes_during_later_verification_are_checked_again(self):
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        self.install_changing_route(fake_bin)
+        state = root / "state.json"
+        state.write_text("{}")
+        write_executable(project / "check-connection.sh", r'''
+            #!/usr/bin/env python3
+            import json, os
+            from pathlib import Path
+            log = Path(os.environ["CHECK_LOG"])
+            previous = log.read_text() if log.exists() else ""
+            log.write_text(previous + "check\n")
+            if previous == "check\n":
+                Path(os.environ["FAKE_INSPECT_STATE_FILE"]).write_text(json.dumps({
+                    "gluetun-id": {"restart_count": 1,
+                                   "started_at": "2026-09-04T12:00:00Z"}
+                }))
+        ''')
+        result = self.run_monitor(
+            project, fake_bin, root, ROUTE_COUNTER=str(root / "route.count"),
+            ROUTE_CHANGES_AFTER="3", FAKE_INSPECT_STATE_FILE=str(state),
+            MONITOR_MAX_TICKS="4", MONITOR_BACKSTOP_SECONDS="0",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lines(root / "check.log"), ["check"] * 3)
+        self.assertIn("changed during verification; retrying",
+                      (project / ".monitor/monitor.log").read_text())
+
+    def test_failed_degraded_teardown_keeps_retrying(self):
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        install_fake_podman(root / "bin")
+        sequence = self.monitor_sequence(
+            root, [{"gluetun-id": {"health": "unhealthy"}}]
+        )
+        result = self.run_monitor(
+            project, root / "bin", root, **sequence,
+            MONITOR_UNHEALTHY_GRACE_SECONDS="1", MONITOR_MAX_TICKS="4",
+            FAKE_STOP_EXIT="1",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertGreaterEqual(len(self.lines(root / "stop.log")), 2)
+        self.assertIn("reached MONITOR_MAX_TICKS=4",
+                      (project / ".monitor/monitor.log").read_text())
+
+    def test_each_partial_removal_is_degraded_until_teardown(self):
+        for missing in ("gluetun", "qbittorrent", "trackers-sync"):
+            with self.subTest(service=missing):
+                root = self.temporary_directory()
+                project = self.build_monitor_project(root)
+                install_fake_podman(root / "bin")
+                sequence = self.monitor_sequence(root, [{}, {"missing": [missing]}])
+                result = self.run_monitor(
+                    project, root / "bin", root, **sequence,
+                    MONITOR_UNHEALTHY_GRACE_SECONDS="1", MONITOR_MAX_TICKS="4",
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(self.lines(root / "check.log"), ["check"])
+                self.assertEqual(self.lines(root / "stop.log"),
+                                 ["stop-stack --timeout 0"])
+                self.assertNotIn("the project's containers are gone",
+                                 (project / ".monitor/monitor.log").read_text())
+
+    def test_monitor_state_is_private_and_outside_container_mounts(self):
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        install_fake_podman(root / "bin")
+        # A hostile legacy log/rotation link must not affect the host-only state.
+        old = project / "state/monitor"
+        old.mkdir(parents=True)
+        victim = root / "host-file"
+        victim.write_text("untouched\n")
+        (old / "monitor.log").write_text("controlled\n" * 2100)
+        (old / "monitor.log.tail").symlink_to(victim)
+        result = self.run_monitor(project, root / "bin", root, MONITOR_MAX_TICKS="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(victim.read_text(), "untouched\n")
+        self.assertEqual((project / ".monitor").stat().st_mode & 0o777, 0o700)
+        self.assertEqual((project / ".monitor/monitor.log").stat().st_mode & 0o777,
+                         0o600)
+        for service in ("gluetun", "qbittorrent", "trackers-sync"):
+            volumes = compose_service(REPO / "compose.yaml", service)["volumes"]
+            self.assertFalse(any(".monitor" in volume for volume in volumes))
+
+    def test_monitor_rejects_linked_state_without_touching_targets(self):
+        for target in ("directory", "log", "hardlink", "lock", "pid"):
+            with self.subTest(target=target):
+                root = self.temporary_directory()
+                project = self.build_monitor_project(root)
+                install_fake_podman(root / "bin")
+                external = root / "external"
+                external.mkdir()
+                victim = external / "victim"
+                victim.write_text("untouched\n")
+                state = project / ".monitor"
+                if target == "directory":
+                    state.symlink_to(external)
+                else:
+                    state.mkdir()
+                    if target == "log":
+                        (state / "monitor.log").symlink_to(victim)
+                    elif target == "hardlink":
+                        (state / "monitor.log").hardlink_to(victim)
+                    elif target == "lock":
+                        (state / "lock").symlink_to(external)
+                    else:
+                        (state / "lock").mkdir()
+                        (state / "lock/pid").symlink_to(victim)
+                result = self.run_monitor(project, root / "bin", root,
+                                          MONITOR_MAX_TICKS="1")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("could not open private monitor state", result.stderr)
+                self.assertEqual(victim.read_text(), "untouched\n")
+                self.assertEqual(self.lines(root / "check.log"), [])
+
+    def test_log_rotation_never_uses_a_planted_temporary_link(self):
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        install_fake_podman(root / "bin")
+        state = project / ".monitor"
+        state.mkdir()
+        log = state / "monitor.log"
+        log.write_text("x" * (2 * 1024 * 1024))
+        victim = root / "host-file"
+        victim.write_text("untouched\n")
+        (state / "monitor.log.tail").symlink_to(victim)
+        result = self.run_monitor(project, root / "bin", root, MONITOR_MAX_TICKS="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(victim.read_text(), "untouched\n")
+        self.assertLess(log.stat().st_size, 1024 * 1024)
+        self.assertIn("reached MONITOR_MAX_TICKS", log.read_text())
+
     def test_steady_state_runs_no_checks_and_stops_nothing(self) -> None:
         root = self.temporary_directory()
         project = self.build_monitor_project(root)
@@ -1221,7 +1449,7 @@ class StackMonitorTests(ScriptTestCase):
         # handoff gap.
         self.assertEqual(self.lines(root / "check.log"), ["check"])
         self.assertEqual(self.lines(root / "stop.log"), [])
-        log = (project / "state/monitor/monitor.log").read_text()
+        log = (project / ".monitor/monitor.log").read_text()
         self.assertIn("initial verification completed", log)
         self.assertNotIn("the stack or the host network changed", log)
 
@@ -1247,7 +1475,7 @@ class StackMonitorTests(ScriptTestCase):
         # not re-trigger on later ticks.
         self.assertEqual(len(self.lines(root / "check.log")), 2)
         self.assertEqual(self.lines(root / "stop.log"), [])
-        log = (project / "state/monitor/monitor.log").read_text()
+        log = (project / ".monitor/monitor.log").read_text()
         self.assertIn("the stack or the host network changed", log)
         self.assertIn("the live check passed", log)
 
@@ -1285,7 +1513,7 @@ class StackMonitorTests(ScriptTestCase):
         self.assertEqual(self.lines(root / "stop.log"), [])
         self.assertIn(
             "the stack or the host network changed",
-            (project / "state/monitor/monitor.log").read_text(),
+            (project / ".monitor/monitor.log").read_text(),
         )
 
     def test_a_failed_verdict_tears_the_stack_down_through_stop_stack(self) -> None:
@@ -1309,7 +1537,7 @@ class StackMonitorTests(ScriptTestCase):
         self.assertEqual(len(self.lines(root / "check.log")), 1)
         stop_calls = self.lines(root / "stop.log")
         self.assertEqual(stop_calls, ["stop-stack --timeout 0"])
-        log = (project / "state/monitor/monitor.log").read_text()
+        log = (project / ".monitor/monitor.log").read_text()
         self.assertIn("ALERT", log)
         self.assertIn("the live check failed", log)
 
@@ -1335,7 +1563,7 @@ class StackMonitorTests(ScriptTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertGreaterEqual(len(self.lines(root / "check.log")), 3)
         self.assertEqual(self.lines(root / "stop.log"), [])
-        log = (project / "state/monitor/monitor.log").read_text()
+        log = (project / ".monitor/monitor.log").read_text()
         self.assertIn("UNKNOWN", log)
         self.assertEqual(log.count("ALERT"), 1)
 
@@ -1357,7 +1585,7 @@ class StackMonitorTests(ScriptTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertGreaterEqual(len(self.lines(root / "check.log")), 2)
         self.assertEqual(self.lines(root / "stop.log"), [])
-        log = (project / "state/monitor/monitor.log").read_text()
+        log = (project / ".monitor/monitor.log").read_text()
         self.assertIn("exited unexpectedly", log)
         self.assertIn("ALERT", log)
 
@@ -1380,10 +1608,10 @@ class StackMonitorTests(ScriptTestCase):
         # only race it. The lock goes with the monitor, the log stays behind.
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(self.lines(root / "stop.log"), [])
-        log = (project / "state/monitor/monitor.log").read_text()
+        log = (project / ".monitor/monitor.log").read_text()
         self.assertIn("LEAK", log)
-        self.assertFalse((project / "state/monitor/lock").exists())
-        self.assertTrue((project / "state/monitor/monitor.log").exists())
+        self.assertFalse((project / ".monitor/lock").exists())
+        self.assertTrue((project / ".monitor/monitor.log").exists())
 
     def test_an_incomplete_leak_shutdown_falls_back_to_verified_teardown(self) -> None:
         root = self.temporary_directory()
@@ -1399,7 +1627,7 @@ class StackMonitorTests(ScriptTestCase):
         self.assertEqual(self.lines(root / "stop.log"), ["stop-stack --timeout 0"])
         self.assertIn(
             "could not stop every container",
-            (project / "state/monitor/monitor.log").read_text(),
+            (project / ".monitor/monitor.log").read_text(),
         )
 
     def test_a_failed_teardown_keeps_the_monitor_retrying(self) -> None:
@@ -1423,7 +1651,7 @@ class StackMonitorTests(ScriptTestCase):
         self.assertGreaterEqual(len(self.lines(root / "stop.log")), 2)
         self.assertIn(
             "teardown failed",
-            (project / "state/monitor/monitor.log").read_text(),
+            (project / ".monitor/monitor.log").read_text(),
         )
 
     def test_a_degraded_stack_is_never_probed(self) -> None:
@@ -1449,7 +1677,7 @@ class StackMonitorTests(ScriptTestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(self.lines(root / "check.log"), [])
         self.assertEqual(self.lines(root / "stop.log"), ["stop-stack --timeout 0"])
-        log = (project / "state/monitor/monitor.log").read_text()
+        log = (project / ".monitor/monitor.log").read_text()
         self.assertIn("degraded state", log)
         self.assertIn("stayed degraded", log)
 
@@ -1464,7 +1692,7 @@ class StackMonitorTests(ScriptTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.lines(root / "check.log"), [])
         self.assertEqual(self.lines(root / "stop.log"), [])
-        log = (project / "state/monitor/monitor.log").read_text()
+        log = (project / ".monitor/monitor.log").read_text()
         self.assertIn("the project's containers are gone", log)
 
     def test_an_unreadable_engine_never_tears_the_stack_down(self) -> None:
@@ -1491,7 +1719,7 @@ class StackMonitorTests(ScriptTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.lines(root / "stop.log"), [])
         self.assertEqual(self.lines(root / "check.log"), [])
-        log = (project / "state/monitor/monitor.log").read_text()
+        log = (project / ".monitor/monitor.log").read_text()
         self.assertIn("could not be read", log)
         self.assertNotIn("degraded state", log)
         self.assertEqual(log.count("ALERT"), 1)
@@ -1510,7 +1738,7 @@ class StackMonitorTests(ScriptTestCase):
         # containers are gone. A listing that *failed* says nothing — and
         # exiting on it would leave a running stack with no watcher at all.
         self.assertEqual(result.returncode, 0, result.stderr)
-        log = (project / "state/monitor/monitor.log").read_text()
+        log = (project / ".monitor/monitor.log").read_text()
         self.assertNotIn("the project's containers are gone", log)
         self.assertIn("could not be read", log)
 
@@ -1519,7 +1747,7 @@ class StackMonitorTests(ScriptTestCase):
         project = self.build_monitor_project(root)
         fake_bin = root / "bin"
         install_fake_podman(fake_bin)
-        monitor_log = project / "state/monitor/monitor.log"
+        monitor_log = project / ".monitor/monitor.log"
 
         def flood() -> None:
             # Appended *after* startup, so a monitor that bounds its log once
@@ -1607,7 +1835,7 @@ class StackMonitorTests(ScriptTestCase):
         )
         self.addCleanup(monitor.wait)
         self.addCleanup(monitor.kill)
-        monitor_log = project / "state/monitor/monitor.log"
+        monitor_log = project / ".monitor/monitor.log"
         for _ in range(50):
             if monitor_log.exists() and "watching" in monitor_log.read_text():
                 break
@@ -1621,8 +1849,8 @@ class StackMonitorTests(ScriptTestCase):
         # make stop-stack.sh escalate to SIGKILL on essentially every teardown
         # — taking with it the EXIT trap that releases the lock.
         self.assertEqual(monitor.wait(timeout=15), 143)
-        self.assertFalse((project / "state/monitor/lock").exists())
-        self.assertTrue((project / "state/monitor/monitor.log").exists())
+        self.assertFalse((project / ".monitor/lock").exists())
+        self.assertTrue((project / ".monitor/monitor.log").exists())
 
     def test_stop_stack_keeps_the_log_that_records_the_teardown(self) -> None:
         root = self.temporary_directory()
@@ -1631,7 +1859,7 @@ class StackMonitorTests(ScriptTestCase):
         install_fake_podman(fake_bin)
         shutil.copy2(REPO / "stop-stack.sh", project / "stop-stack.sh")
         write_executable(fake_bin / "curl", "#!/bin/sh\nexit 7\n")
-        monitor_log = project / "state/monitor/monitor.log"
+        monitor_log = project / ".monitor/monitor.log"
         monitor_log.parent.mkdir(parents=True)
         monitor_log.write_text("ALERT: the live check failed\n")
 
@@ -1671,7 +1899,7 @@ class StackMonitorTests(ScriptTestCase):
         # — but whose start time is not the one the lock recorded.
         write_executable(project / "monitor-stack.sh", "#!/bin/sh\nsleep 30\n")
         impostor = self.spawn_stand_in(project / "monitor-stack.sh")
-        lock_dir = project / "state/monitor/lock"
+        lock_dir = project / ".monitor/lock"
         lock_dir.mkdir(parents=True)
         (lock_dir / "pid").write_text(f"{impostor.pid}\n")
         (lock_dir / "started").write_text("Thu Jan  1 00:00:00 1970\n")
@@ -1736,7 +1964,7 @@ class StackMonitorTests(ScriptTestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("it stops itself", result.stdout)
         self.assertIsNone(monitor.poll(), "the calling monitor was killed")
-        self.assertTrue((project / "state/monitor/lock").exists())
+        self.assertTrue((project / ".monitor/lock").exists())
 
     def test_stop_stack_stops_the_monitor_before_the_containers(self) -> None:
         root = self.temporary_directory()
@@ -1775,7 +2003,7 @@ class StackMonitorTests(ScriptTestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("the stack monitor is stopped", result.stdout)
         monitor.wait(timeout=10)
-        self.assertFalse((project / "state/monitor/lock").exists())
+        self.assertFalse((project / ".monitor/lock").exists())
         # The ordering this test exists for: by the time the first container
         # stop ran, the monitor was already gone.
         entries = read_json_lines(root / "podman.jsonl")
@@ -1875,7 +2103,7 @@ class StackMonitorTests(ScriptTestCase):
         # operator can act on it.
         self.assertIn(
             "MONITOR_TICK_SECONDS",
-            (project / "state/monitor/monitor.log").read_text(),
+            (project / ".monitor/monitor.log").read_text(),
         )
 
     def test_start_stack_spawns_the_monitor_only_after_the_check_commits(self) -> None:
@@ -2051,6 +2279,46 @@ class GeoIpReaderTests(ScriptTestCase):
         "country": {"names": {"en": "Testland"}},
         "location": {"latitude": 1.5, "longitude": 2.5},
     }
+
+    def test_repeated_pointers_cannot_expand_past_the_decoding_budget(self):
+        data = bytearray(mmdb_encode("x"))
+        previous = 0
+        for _ in range(16):
+            offset = len(data)
+            pointer = bytes([0x20 | (previous >> 8), previous & 255])
+            data.extend(mmdb_control(11, 2) + pointer + pointer)
+            previous = offset
+        record_offset = len(data)
+        data.extend(mmdb_control(7, 1) + mmdb_encode("unused")
+                    + bytes([0x20 | (previous >> 8), previous & 255]))
+        metadata = {"node_count": 1, "record_size": 24, "ip_version": 4,
+                    "database_type": "DB-IP-City-Lite"}
+        blob = ((17 + record_offset).to_bytes(3, "big") * 2 + b"\0" * 16
+                + data + MMDB_METADATA_MARKER + mmdb_encode(metadata))
+        self.assertLess(len(blob), 300)
+        result = self.run_lookup(self.write_database(blob), "198.51.100.7")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("decoding budget exceeded", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_metadata_and_scalar_decoding_are_also_bounded(self):
+        with (
+            patch.object(GEOIP, "MAX_DECODE_VALUES", 5),
+            self.assertRaisesRegex(GEOIP.InvalidDatabaseError, "decoding budget"),
+        ):
+            GEOIP.MmdbReader(self.write_database(build_mmdb(self.CITY_RECORD)))
+        with (
+            patch.object(GEOIP, "MAX_DECODE_BYTES", 10),
+            self.assertRaisesRegex(GEOIP.InvalidDatabaseError, "byte budget"),
+        ):
+            GEOIP.Decoder(mmdb_encode(["123456", "123456"]), 0).decode(0)
+
+    def test_decoding_deadline_reports_a_database_error(self):
+        with (
+            patch.object(GEOIP.time, "monotonic", side_effect=[0, 2]),
+            self.assertRaisesRegex(GEOIP.InvalidDatabaseError, "decoding budget"),
+        ):
+            GEOIP.Decoder(mmdb_encode("x"), 0).decode(0)
 
     def write_database(self, content: bytes) -> Path:
         database = self.temporary_directory() / "test.mmdb"
