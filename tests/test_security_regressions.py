@@ -318,6 +318,18 @@ def install_fake_podman(fake_bin: Path) -> None:
             elif "RestartCount" in template:
                 # The monitor's signature template; must precede the
                 # .State.Running branch because it contains that substring.
+                # Podman keeps the restart counter at the top level of the
+                # inspect document, and a real engine rejects a template that
+                # looks for it under .State. Mirror that rejection so the suite
+                # cannot pass on a signature the live monitor cannot compute.
+                if ".State.RestartCount" in template:
+                    print(
+                        "Error: template: inspect:1:19: executing \"inspect\" at"
+                        " <.State.RestartCount>: can't evaluate field RestartCount"
+                        " in type *define.InspectContainerState",
+                        file=sys.stderr,
+                    )
+                    raise SystemExit(125)
                 state = inspect_state(args[-1])
                 fields = [
                     str(state["restart_count"]),

@@ -174,16 +174,19 @@ host_network_signature() {
 stack_signature() {
   # RestartCount and StartedAt move on every restart; Running and health catch
   # a wedge; the port set catches a recreation with drifted configuration. The
+  # restart counter is a top-level inspect field, not a .State one: asking for
+  # .State.RestartCount makes every inspect fail, and a signature made of three
+  # constant "inspect-failed" strings can no longer see a restart at all. The
   # tracker synchronizer and qBittorrent have no healthcheck, so only Gluetun's
   # signature carries one — inspecting .State.Health on a nil Health errors.
   stack_gluetun=$(podman inspect --format \
-    '{{.State.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}|{{.State.Health.Status}}' \
+    '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}|{{.State.Health.Status}}' \
     "$gluetun_id" 2>/dev/null) || stack_gluetun='inspect-failed'
   stack_qbittorrent=$(podman inspect --format \
-    '{{.State.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}' \
+    '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}' \
     "$qbt_id" 2>/dev/null) || stack_qbittorrent='inspect-failed'
   stack_trackers=$(podman inspect --format \
-    '{{.State.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}' \
+    '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}' \
     "$sync_id" 2>/dev/null) || stack_trackers='inspect-failed'
   stack_ports=$(podman port "$gluetun_id" 2>/dev/null || :)
   printf 'gluetun=%s\nqbittorrent=%s\ntrackers=%s\nports=%s\nhost=%s\n' \
