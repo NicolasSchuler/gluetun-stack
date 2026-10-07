@@ -4,11 +4,16 @@ One-time setup, from nothing to a first verified start.
 
 ## Prerequisites
 
+- macOS. The scripts rely on macOS tools (`stat -f`, `route -n get`,
+  `osascript`) and on Podman's macOS VM.
 - Podman with a rootless `podman-machine-default` machine, running.
-- A working Compose provider for `podman compose`.
-- `python3` and `curl` on `PATH` (Python uses only the standard library).
+- A working Compose provider for `podman compose` (`docker-compose` or
+  `podman-compose`).
+- Python 3.11 or newer as `python3`, and `curl`, on `PATH` (Python uses only
+  the standard library).
 - An existing, writable directory for downloads.
-- A Proton VPN account able to generate a GNU/Linux WireGuard configuration.
+- A paid Proton VPN plan able to generate a GNU/Linux WireGuard configuration.
+  Port forwarding (P2P servers) and Secure Core are not on the free plan.
 
 ## 1. Select rootless Podman
 
@@ -47,12 +52,14 @@ unless sharing is intentional. Mode `600` on `.env` is enforced at startup.
 
 In Proton VPN, generate a GNU/Linux WireGuard configuration. Enable **NAT-PMP
 (Port Forwarding)** under the VPN options if you intend to use port-forwarding
-mode. Copy only the `PrivateKey` value from its `[Interface]` section:
+mode. Copy only the `PrivateKey` value from its `[Interface]` section to the
+clipboard, then write it from there — typing or pasting the key into a command
+line would leave it in your shell history:
 
 ```sh
-mkdir -p secrets
-chmod 700 secrets
-printf '%s\n' 'the-exact-PrivateKey-value' > secrets/wireguard_private_key
+mkdir -p secrets && chmod 700 secrets
+(umask 077 && pbpaste > secrets/wireguard_private_key)
+pbcopy < /dev/null                      # clear the clipboard
 chmod 600 secrets/wireguard_private_key
 ```
 
@@ -87,7 +94,7 @@ PASS: local secret permissions are restricted
 PASS: tracker synchronization script passed static validation
 PASS: qBittorrent privacy and port-sync prerequisites are present
 PASS: selected VPN mode: port-forwarding
-PASS: selected VPN countries: Switzerland,Chile,...
+PASS: selected VPN countries: Switzerland,Chile,Japan,...
 PASS: local DB-IP City Lite database is current
 ...
 Allowing up to 180 seconds for the stack to settle...
@@ -172,15 +179,15 @@ provides:
 - required peer encryption — unencrypted peer connections are neither offered
   nor accepted.
 
-Eleven of those settings are re-checked on every start; see
-[Configuration](./configuration.md#6-qbittorrent-configuration) before changing
-anything in the Web UI.
+Those settings are re-checked on every start, and the running values on every
+live check; see [Configuration](./configuration.md#6-qbittorrent-configuration)
+before changing anything in the Web UI — including **Run external program**,
+which must stay off.
 
 > **Do not add another container to this namespace.** Only Gluetun, qBittorrent,
 > and the tracked `trackers-sync` service should share it. Anything else would
-> receive the same unauthenticated Web API access, plus Gluetun's control server
-> on `127.0.0.1:8000`, whose public routes report the exit address and can stop
-> the VPN without credentials.
+> receive the same unauthenticated qBittorrent Web API access, which includes
+> settings that run programs inside the qBittorrent container.
 
 ## 7. Verify and stop
 

@@ -6,8 +6,8 @@
 #   ruff check .
 #   ruff check --fix .
 #
-# The Python embedded in the shell scripts' heredocs is not covered — only
-# env-file.py, geoip-lookup.py, select-countries.py, monitor-files.py, and tests are.
+# Every line of Python is covered: the shell scripts embed none and call
+# lib/stack_helpers.py subcommands instead (see AGENTS.md).
 
 line-length = 88
 target-version = "py311"

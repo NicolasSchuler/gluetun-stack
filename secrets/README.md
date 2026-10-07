@@ -4,10 +4,13 @@ Create `wireguard_private_key` in this directory with only the `PrivateKey` valu
 
 For the default port-forwarding mode, enable **NAT-PMP (Port Forwarding)**
 when generating that configuration. The other supported modes do not request
-a forwarded port. Protect the local files with:
+a forwarded port. Write it from the clipboard so it never appears in shell
+history, and protect the local files:
 
 ```sh
 chmod 700 secrets
+(umask 077 && pbpaste > secrets/wireguard_private_key)
+pbcopy < /dev/null
 chmod 600 secrets/wireguard_private_key
 ```
 

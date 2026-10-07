@@ -16,7 +16,7 @@ kill switch: if the tunnel is down, there is nowhere for their traffic to go.
 │ network namespace, owned by  gluetun             │
 │                                                  │
 │   gluetun ──── WireGuard tun0 ────► Proton VPN   │
-│     ├── control server  127.0.0.1:8000           │
+│     ├── control server  127.0.0.1:8000 (closed)  │
 │     │                                            │
 │   qbittorrent      ── network_mode: service:gluetun
 │     └── Web UI     127.0.0.1:8080                │
@@ -33,7 +33,7 @@ the Mac.
 
 | Service | Image | Network | Capabilities | Filesystem | Waits for |
 | --- | --- | --- | --- | --- | --- |
-| `gluetun` | `qmcgaw/gluetun` (pinned) | owns the namespace | `cap_drop: ALL` plus `NET_ADMIN`, `NET_BIND_SERVICE`, `CHOWN`, `DAC_OVERRIDE`; `no-new-privileges` | `./state` mounted at `/gluetun` | — |
+| `gluetun` | `qmcgaw/gluetun` (pinned) | owns the namespace | `cap_drop: ALL` plus `NET_ADMIN`, `NET_BIND_SERVICE`, `CHOWN`, `DAC_OVERRIDE`; `no-new-privileges` | `./state` mounted at `/gluetun`; `./gluetun` read-only at `/gluetun-control` | — |
 | `qbittorrent` | `qbittorrent-nox` (pinned) | `service:gluetun` | `cap_drop: ALL` plus `CHOWN`, `SETUID`, `SETGID`, `KILL`, `no-new-privileges` | read-only root, tmpfs `/tmp`, umask `077` | `gluetun` healthy |
 | `trackers-sync` | same pinned Gluetun image | `service:gluetun` | `cap_drop: ALL`, `no-new-privileges`, UID/GID `65534` | read-only root, 1 MiB tmpfs `/tmp` | `gluetun` healthy + `qbittorrent` started |
 
@@ -70,11 +70,13 @@ Proton handshake rather than a typical one.
   `SETGID`, `KILL`) and none that the daemon itself uses.
 - qBittorrent has a read-only root filesystem, a temporary `/tmp`, a restrictive
   `077` process umask, and a 30-minute graceful-stop window.
-- Gluetun's control server is bound to `127.0.0.1:8000` inside the namespace.
-  Its public routes report the exit address without credentials, so it is kept
-  away from the Podman bridge; only namespace members can reach it. On v3.41.3
-  its settings routes require authentication, but `GET /v1/publicip/ip`,
-  `GET /v1/vpn/status`, and `PUT /v1/vpn/status` do not.
+- Gluetun's control server is bound to `127.0.0.1:8000` inside the namespace,
+  away from the Podman bridge, and closed even there. Out of the box, v3.41.3
+  serves `GET /v1/publicip/ip`, `GET /v1/vpn/status`, and `PUT /v1/vpn/status`
+  (stop the VPN) without credentials to anything in the namespace. The
+  read-only `gluetun/control-server-auth.toml` defines one role covering no
+  route, which replaces that public default, so every route answers `401`.
+  Nothing in the stack uses the control server.
 - The tracker synchronizer runs as an unprivileged user with no capabilities and
   a read-only root filesystem. It shares Gluetun's complete network namespace,
   including VPN egress and access to every namespace-local listener, but has no
@@ -130,14 +132,16 @@ the wrong project would report a still-running stack as stopped.
 
 ```
 ./start-stack.sh [--interactive]
-  ├─ source vpn-mode.sh, stack-compose.sh
+  ├─ source lib/vpn-mode.sh, stack-compose.sh, lib/monitor-lock.sh
   ├─ preflight: rootless · .env 600 · secrets 700/600 · DOWNLOADS_PATH
-  │             · sh -n sync-trackers.sh · 11 qBittorrent settings · port/timeout
-  ├─ resolve mode + countries  (--interactive → select-countries.py)
+  │             · sh -n sync-trackers.sh · qBittorrent settings · port/timeout
+  ├─ resolve mode + countries  (--interactive → lib/select-countries.py)
+  ├─ countries offered in the mode?  (Gluetun's catalog, once it exists)
   ├─ rewrite .env               (only if the selection changed)
   ├─ compose config --quiet
   ├─ CHECK_ONLY=1 → exit 0 here
   ├─ ./update-geoip.sh          (non-fatal; a failure is only a WARN)
+  ├─ fresh start: 127.0.0.1:8080 must be free
   ├─ stop any previous monitor and its checker (before container changes)
   │
   ══ transaction opens ═════════════════════════════════════════════
@@ -147,7 +151,7 @@ the wrong project would report a still-running stack as stopped.
   ├─ ./check-connection.sh               (retry until the deadline)
   ══ commit ════════════════════════════════════════════════════════
   ├─ PASS: stack started and passed the live connection check
-  └─ nohup python3 ./monitor-files.py … run  (unless MONITOR_DISABLE=1)
+  └─ nohup python3 ./lib/monitor-files.py … run  (unless MONITOR_DISABLE=1)
      ├─ safely open log, then exec monitor-stack.sh
      └─ fresh live check + stable signature, then a readiness marker before PASS
 ```
@@ -181,8 +185,8 @@ Waiting on the container's health status before running the check keeps
 the script from repeatedly issuing the check's two public-IP requests while the
 tunnel is still coming up.
 
-`check-connection.sh` exits `1` and `2` are retried until the deadline and then
-reported separately. Exit `3` aborts immediately because the checker stopped
+`check-connection.sh` exits `1`, `2`, and `5` are retried until the deadline
+and then reported separately. Exit `3` aborts immediately because the checker stopped
 everything; exit `4` also aborts immediately, but the still-active transaction
 runs `stop-stack.sh --timeout 0` because its emergency shutdown was incomplete.
 
@@ -206,7 +210,10 @@ while a failed probe or a non-IPv6 body is inconclusive and reports exit `2`.
 
 Neither trigger fires on a qBittorrent binding fault. If the listen port is
 observed bound outside `tun0`, the firewall still blocks `eth0` egress, so that
-is a failed check (exit `1`), not a leak.
+is a failed check (exit `1`), not a leak. A binding that is merely *absent* —
+qBittorrent parked on `lo` during a reconnect, no listener yet, `tun0` being
+recreated — is not even that: it carries no traffic, so it reports not ready
+(exit `5`), which the monitor gives a grace window.
 
 ```
 LEAK: the VPN exit address equals the Mac's public address (203.0.113.7)
@@ -273,7 +280,13 @@ attempt has a five-second total timeout, including response transfer. An observe
 leftover network remains a warning, distinct from a sweep that could not run.
 
 Failures are recorded rather than raised immediately, so one leftover cannot
-hide another.
+hide another — and a service whose stop fails does not keep the remaining
+services running.
+
+Compose normally maps services to containers. When it cannot render the project
+at all — a missing or broken `.env` — the containers are found by their Compose
+project and service labels instead and removed directly, so a configuration
+mistake cannot make a running stack impossible to stop.
 
 ## File map
 
@@ -281,23 +294,26 @@ hide another.
 | --- | --- |
 | `compose.yaml` | The three services, images, capabilities, mounts, healthcheck. |
 | `stack-compose.sh` | Compose boundary — sourced by every script, executable directly. |
-| `vpn-mode.sh` | Sourced mode ↔ switches table. Not executable. |
-| `env-file.sh` / `env-file.py` | Sourced wrapper and stdlib dotenv reader for script-only settings. Compose resolves service configuration. |
-| `monitor-lock.sh` | Shared monitor process identification and shutdown, used by startup and teardown. Not executable. |
-| `monitor-files.py` | Host-only process lock, state validation, safe log opening, and bounded rotation. |
+| `lib/stack_helpers.py` | Every parser and rule table the shell scripts share, as subcommands; the single source of the country grammar and the qBittorrent settings table. |
+| `lib/vpn-mode.sh` | Sourced mode ↔ switches table. Not executable. |
+| `lib/monitor-lock.sh` | Shared monitor process identification and shutdown, used by startup and teardown. Not executable. |
+| `lib/monitor-files.py` | Host-only process lock, state validation, safe log opening, and bounded rotation. |
 | `start-stack.sh` | Preflight, selection, transactional startup. |
 | `check-connection.sh` | Live verification and leak shutdown. |
 | `stop-stack.sh` | Ordered, verified teardown; stops the stack monitor first. |
 | `monitor-stack.sh` | Event-driven watch over a verified stack — spawned by `start-stack.sh`, stopped by `stop-stack.sh`. |
 | `update-geoip.sh` | Bounded DB-IP City Lite download and install. |
-| `select-countries.py` | Curses country picker (`--interactive` only). |
-| `geoip-lookup.py` | Stdlib MMDB reader; no third-party geolocation call. |
+| `lib/select-countries.py` | Curses country picker (`--interactive` only). |
+| `lib/geoip-lookup.py` | Stdlib MMDB reader; no third-party geolocation call. |
+| `gluetun/control-server-auth.toml` | Read-only control-server auth: every route closed. |
+| `contrib/launchd/` | Optional launch agent that starts the monitor at login. |
 | `qbittorrent/sync-trackers.sh` | `trackers-sync` entrypoint, bind-mounted read-only. |
 | `qbittorrent/defaults/qBittorrent.conf` | Tracked sanitized seed configuration. |
-| `tests/` | Offline regression suite with disposable configuration and process fixtures. |
-| `ruff.toml` | Lint selection for the Python helpers. |
+| `tests/` | Offline regression suite; shared fakes in `tests/support.py`, one file per subject. |
+| `ruff.toml` | Lint selection for the Python helpers and tests. |
 | `AGENTS.md` | Contributor guidance and safety invariants. |
-| `.github/dependabot.yml` | Opens pull requests when a pinned image digest moves. |
+| `.github/workflows/ci.yml` | Lint and regression suite on macOS for every push and pull request. |
+| `.github/dependabot.yml` | Opens pull requests when a pinned image digest or CI action moves. |
 | `state/` | Gluetun's downloaded server catalogs (git-ignored). |
 | `.monitor/` | Private host monitor lock and log, never mounted into Gluetun (git-ignored). |
 | `geoip/` | Local GeoIP database (git-ignored). |

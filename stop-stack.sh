@@ -82,6 +82,21 @@ container_project() {
   return 1
 }
 
+# The fallback when Compose cannot render the project at all — a missing or
+# broken .env must not make a running stack impossible to stop. Both label
+# families are asked, as in the sweeps below.
+labelled_service_containers() {
+  service_ids=''
+  for key in $project_label_keys; do
+    prefix=${key%.project}
+    label_result=$(podman ps -a --filter "label=$prefix.project=$declared_project" \
+      --filter "label=$prefix.service=$1" --format '{{.ID}}' 2>/dev/null) || return 1
+    service_ids="$service_ids
+$label_result"
+  done
+  printf '%s\n' "$service_ids" | sed '/^$/d' | sort -u
+}
+
 labelled_containers() {
   labelled_ids=''
   for key in $project_label_keys; do
@@ -132,8 +147,12 @@ stop_service() {
   fi
 
   printf 'Stopping %s (up to %ss for a graceful exit)...\n' "$service" "$grace"
-  podman stop --time "$grace" "$id" >/dev/null ||
-    fail "could not stop $service; retry with \`./stop-stack.sh --timeout 0\`"
+  # Recorded rather than raised: the remaining services still have to be
+  # stopped, and an abandoned teardown would leave the tunnel up for nothing.
+  if ! podman stop --time "$grace" "$id" >/dev/null; then
+    check_failed "could not stop $service; retry with \`./stop-stack.sh --timeout 0\`"
+    return 0
+  fi
 
   status=$(podman inspect --format '{{.State.ExitCode}}' "$id" 2>/dev/null) || status=''
   case "$status" in
@@ -157,8 +176,11 @@ stop_service() {
 }
 
 verify_containers_removed() {
-  remaining=$(compose_ids) ||
-    fail "Compose could not confirm the teardown; inspect \`podman ps -a\`"
+  remaining=''
+  if [ "$compose_usable" -eq 1 ]; then
+    remaining=$(compose_ids) ||
+      fail "Compose could not confirm the teardown; inspect \`podman ps -a\`"
+  fi
   stragglers=''
   if [ -n "$project_name" ]; then
     stragglers=$(labelled_containers "$project_name") || {
@@ -260,8 +282,9 @@ done
 command -v podman >/dev/null 2>&1 || fail "podman is not installed or is not on PATH"
 [ -r ./stack-compose.sh ] || fail "./stack-compose.sh is missing or unreadable"
 . ./stack-compose.sh
-[ -r ./monitor-lock.sh ] || fail "./monitor-lock.sh is missing or unreadable"
-. ./monitor-lock.sh
+[ -r ./lib/monitor-lock.sh ] || fail "./lib/monitor-lock.sh is missing or unreadable"
+# shellcheck source=lib/monitor-lock.sh
+. ./lib/monitor-lock.sh
 
 # A rootful connection would inspect a different Podman engine, find nothing,
 # and report a rootless stack that is still running as stopped.
@@ -276,17 +299,30 @@ pass "active Podman connection is rootless"
 # goes down before the first container does. The lock is only a hint: the
 # recorded pid is confirmed to still be *that* monitor before anything is
 # signalled, so a recycled pid belonging to an unrelated process is left alone.
-# Compose must be readable before the monitor goes down. Otherwise a transient
-# engine failure could turn a running stack into an unwatched one.
+# The containers must be enumerable — through Compose, or through their labels
+# when Compose cannot render the project — before the monitor goes down.
+# Otherwise a transient engine failure could turn a running stack into an
+# unwatched one.
+declared_project=$(sed -n 's/^name:[[:space:]]*\([^[:space:]#]*\).*/\1/p' compose.yaml | head -1)
+compose_usable=1
 for service in $services; do
-  id=$(compose_ids "$service") ||
-    fail "Compose could not read this project; check compose.yaml and .env"
-  if [ -z "$id" ]; then
+  if [ "$compose_usable" -eq 1 ] && ! ids=$(compose_ids "$service"); then
+    warn "Compose could not render this project (check compose.yaml and .env); finding its containers by label instead"
+    compose_usable=0
+  fi
+  if [ "$compose_usable" -eq 0 ]; then
+    [ -n "$declared_project" ] || fail "compose.yaml declares no project name to search labels for"
+    ids=$(labelled_service_containers "$service") ||
+      fail "neither Compose nor the project labels could be read; is the Podman machine running?"
+  fi
+  if [ -z "$ids" ]; then
     pass "$service has no container"
     continue
   fi
-  captured="$captured $service:$id"
-  [ -n "$project_name" ] || project_name=$(container_project "$id") || project_name=''
+  for id in $ids; do
+    captured="$captured $service:$id"
+    [ -n "$project_name" ] || project_name=$(container_project "$id") || project_name=''
+  done
 done
 
 monitor_stop || fail "could not stop the stack monitor before teardown"
@@ -297,12 +333,12 @@ done
 
 # With nothing left running there is no container label to read the project name
 # from, so fall back to the name compose.yaml declares.
-[ -n "$project_name" ] ||
-  project_name=$(sed -n 's/^name:[[:space:]]*\([^[:space:]#]*\).*/\1/p' compose.yaml | head -1)
+[ -n "$project_name" ] || project_name=$declared_project
 
 printf '\nRemoving the stack containers and network...\n'
-if ! stack_compose "$project_dir/.env" down --remove-orphans; then
-  warn "Compose removal did not complete; removing the stopped containers directly"
+if [ "$compose_usable" -eq 0 ] ||
+  ! stack_compose "$project_dir/.env" down --remove-orphans; then
+  warn "Compose removal is unavailable or did not complete; removing the stopped containers directly"
   for pair in $captured; do
     podman rm --force "${pair#*:}" >/dev/null 2>&1 ||
       check_failed "could not remove the ${pair%%:*} container"

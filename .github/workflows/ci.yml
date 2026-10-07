@@ -1,0 +1,60 @@
+# The offline checks from AGENTS.md: lint everything, run the regression
+# suite. No job here touches Podman, a VPN, or the network beyond installing
+# the linters; the suite fakes podman, curl, wget, timeout, and date.
+#
+# macOS runners, because the stack and its process tests are macOS-specific
+# (`stat -f`, `ps -o lstart`, `route -n get`). Actions are pinned to commit
+# SHAs; Dependabot proposes updates (.github/dependabot.yml).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+      - name: Install linters
+        run: |
+          python -m pip install --disable-pip-version-check ruff==0.16.10
+          brew install shellcheck
+      - name: ruff
+        run: ruff check .
+      - name: shellcheck
+        run: shellcheck -s sh ./*.sh lib/*.sh qbittorrent/sync-trackers.sh
+
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.11 is the floor (ruff.toml target, tomllib); the newest catches
+        # deprecations early.
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Regression suite
+        # The scripts call `python3` from PATH, which setup-python provides.
+        run: python3 -m unittest discover -s tests -v

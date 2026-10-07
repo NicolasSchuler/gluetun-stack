@@ -6,81 +6,20 @@ from __future__ import annotations
 
 import argparse
 import curses
-import json
-import re
 import sys
 from pathlib import Path
+
+from stack_helpers import (
+    CatalogError,
+    countries_from_catalog,
+    split_countries,
+)
 
 MODE_LABELS = {
     "port-forwarding": "Port forwarding",
     "secure-core": "Secure Core",
     "port-forwarding-off": "Port forwarding off",
 }
-COUNTRY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .()'&-]{0,79}\Z")
-
-
-class CatalogError(Exception):
-    """The Gluetun server catalog is missing or unusable."""
-
-
-def is_safe_country_name(value: str) -> bool:
-    """Accepts country labels that are safe in the comma-separated dotenv value."""
-    return value == value.strip() and COUNTRY_NAME.fullmatch(value) is not None
-
-
-def is_compatible(server: dict[str, object], mode: str) -> bool:
-    if server.get("vpn") != "wireguard":
-        return False
-    if mode == "port-forwarding":
-        return server.get("port_forward") is True
-    if mode == "secure-core":
-        return server.get("secure_core") is True
-    return True
-
-
-def countries_from_catalog(catalog_path: Path, mode: str) -> list[str]:
-    """Reads the countries Gluetun can currently reach in the requested mode.
-
-    The catalog is the only source of truth here on purpose: a hardcoded copy
-    silently goes stale as Proton's fleet changes, and offering a country that
-    Gluetun cannot match produces a stack that never connects.
-    """
-    try:
-        raw = catalog_path.read_text()
-    except FileNotFoundError:
-        raise CatalogError(
-            f"{catalog_path} does not exist yet. Gluetun writes it on startup; "
-            "run ./start-stack.sh once without --interactive, then retry."
-        ) from None
-    except OSError as exc:
-        raise CatalogError(f"{catalog_path} could not be read: {exc}") from None
-
-    try:
-        servers = json.loads(raw)["servers"]
-    except (KeyError, TypeError, ValueError) as exc:
-        raise CatalogError(
-            f"{catalog_path} is not a Gluetun server catalog: {exc}"
-        ) from None
-    if not isinstance(servers, list):
-        raise CatalogError(f"{catalog_path} contains no server list")
-
-    countries = set()
-    for server in servers:
-        if not isinstance(server, dict) or not is_compatible(server, mode):
-            continue
-        country = server.get("country")
-        if not isinstance(country, str) or not country:
-            continue
-        if not is_safe_country_name(country):
-            raise CatalogError(f"{catalog_path} contains an invalid country name")
-        countries.add(country)
-
-    if not countries:
-        raise CatalogError(
-            f"{catalog_path} lists no WireGuard server compatible with "
-            f"{MODE_LABELS[mode]} mode"
-        )
-    return sorted(countries)
 
 
 def ordered_choices(available: list[str], configured: list[str]) -> list[str]:
@@ -204,14 +143,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--catalog", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     return parser.parse_args()
-
-
-def split_countries(value: str) -> list[str]:
-    return list(
-        dict.fromkeys(
-            country.strip() for country in value.split(",") if country.strip()
-        )
-    )
 
 
 def main() -> int:

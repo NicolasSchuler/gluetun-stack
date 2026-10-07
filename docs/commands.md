@@ -28,6 +28,10 @@ become healthy, then runs `check-connection.sh` until it passes. Startup is
 [transactional](./architecture.md#transactional-startup): anything short of a
 passing check tears the project back down.
 
+Before creating anything it also refuses country lists that offer no server in
+the selected mode (once Gluetun's catalog exists) and, on a fresh start, a
+`127.0.0.1:8080` that another program already holds.
+
 | Flag | Meaning |
 | --- | --- |
 | `--interactive` | Pick the VPN mode and exit countries from a terminal menu. May be given only once. Requires a TTY, and requires one plain run first so Gluetun has written `state/servers/protonvpn.json`. |
@@ -65,9 +69,10 @@ address. See [Verification](./verification.md#3-live-check) for the full
 assertion list.
 
 Environment knobs: `IP_CHECK_URL`, `IPV6_CHECK_URL`, `SHOW_IPS`,
-`GEOIP_DB_PATH`, `PROTON_CATALOG_PATH`, `VPN_MODE` — see
-[Configuration](./configuration.md#check-connectionsh). `IP_CHECK_URL` is also
-read from `.env` when the environment is silent about it.
+`GEOIP_DB_PATH`, `PROTON_CATALOG_PATH`, `LISTEN_RECHECK_SECONDS`, `VPN_MODE` —
+see [Configuration](./configuration.md#check-connectionsh). `IP_CHECK_URL` is
+also read from `.env` when the environment is silent about it. Both URLs must
+be `https://`.
 
 | Exit | Meaning | Stack touched? |
 | --- | --- | --- |
@@ -76,9 +81,10 @@ read from `.env` when the environment is silent about it.
 | `2` | **Unmade check** — it could not be run, so there is no verdict. | no |
 | `3` | Leak detected; every service stopped. | yes |
 | `4` | Leak detected; at least one container could not be stopped. | yes |
+| `5` | **Not ready** — fail-closed or mid-transition (qBittorrent parked on `lo`, forwarded port not yet applied, `tun0` missing, a container restarting). No verdict. | no |
 
-The `1` vs `2` split is the least obvious thing in this repo — read
-[Exit codes](./verification.md#exit-codes) before acting on either.
+The `1` / `2` / `5` split is the least obvious thing in this repo — read
+[Exit codes](./verification.md#exit-codes) before acting on any of them.
 
 ```sh
 ./check-connection.sh
@@ -99,13 +105,15 @@ and accepts a signature only if it stayed stable throughout the check; it is sil
 packet-free after that handoff until a locally observable change (container
 restart, health transition, published-port change, or Mac default route) or a
 jittered daily backstop. Exit `1` or `4` invokes `stop-stack.sh --timeout 0`;
-exit `2` and unexpected checker errors remain unmade checks, never teardowns.
+exit `5` is re-checked and only torn down once it outlasts
+`MONITOR_UNHEALTHY_GRACE_SECONDS`; exit `2` and unexpected checker errors remain
+unmade checks, never teardowns.
 See [Verification](./verification.md#5-continuous-watch) for the response matrix.
 
 | Exit | Meaning |
 | --- | --- |
 | `0` | All three project containers are gone (empty listings, not failed ones), another monitor already holds the lock, or `MONITOR_MAX_TICKS` was reached. |
-| `1` | A verdict or prolonged degradation tore the stack down, or monitor setup/configuration failed. Read the log to distinguish them. |
+| `1` | A verdict, a prolonged not-ready state, or prolonged degradation tore the stack down, or monitor setup/configuration failed. Read the log to distinguish them. |
 | `130` / `143` | Interrupted by `SIGHUP`/`SIGINT`, or stopped by `SIGTERM`, respectively. |
 
 A state it cannot read — Compose or `podman inspect` failing — is neither of
@@ -139,6 +147,12 @@ it does not affect the exit status. Safe to run against an already stopped stack
 An unavailable label sweep or inconclusive port probe fails verification instead
 of reporting the stack as verified. Each HTTP attempt has a five-second total
 timeout. Stopping does not require a writable monitor log.
+
+A service that cannot be stopped is recorded and the remaining services are
+still stopped, so one stuck container cannot leave the rest running. If Compose
+cannot render the project at all — a missing or broken `.env` — the containers
+are found by their Compose project and service labels instead and removed with
+`podman rm --force`.
 
 It removes the monitor's lock and keeps its log. Set `STACK_MONITOR_PID` to the
 pid of a monitor that is *calling* this script and it will leave that process
@@ -227,9 +241,10 @@ python3 -m unittest discover -s tests
 ```
 
 Run from the project root. The suite fakes `podman`, `curl`, `wget`, `timeout`,
-and `date` on `PATH`, so it needs no Podman machine, external network, or tunnel.
-All configuration and catalog fixtures are disposable. Process tests require
-local process inspection; one HTTP timeout test uses an ephemeral loopback port.
+`date`, and `route` on `PATH`, so it needs no Podman machine, external network,
+or tunnel. All configuration and catalog fixtures are disposable. Process tests
+require local process inspection; a few tests use ephemeral loopback ports. CI
+runs it on macOS for every push and pull request.
 
 `python3 -m unittest discover -s tests -t .` does **not** work: `tests/` has no
 `__init__.py`, so unittest rejects it as a top-level start directory.
@@ -241,21 +256,21 @@ pins.
 
 ```sh
 ruff check .                                        # config in ruff.toml
-shellcheck -s sh *.sh qbittorrent/sync-trackers.sh
+shellcheck -s sh ./*.sh lib/*.sh qbittorrent/sync-trackers.sh
 ```
 
-Pass the whole script set to `shellcheck` in one invocation. The sourced
-`vpn-mode.sh` and `stack-compose.sh` are resolved from the argument list, so
-checking a single file reports `SC1091` for them instead.
+Pass the whole script set to `shellcheck` in one invocation, so the sourced
+helpers in `lib/` resolve.
 
 ## Not commands
 
 | File | What it actually is |
 | --- | --- |
-| `vpn-mode.sh` | A sourced table mapping mode names to the three Gluetun switches. Not executable; sourced by `start-stack.sh` and `check-connection.sh`. |
-| `env-file.sh` / `env-file.py` | Sourced wrapper and dotenv parser for script-only settings; service settings are resolved through Compose. |
-| `monitor-lock.sh` | The sourced stack-monitor lock: where it lives, how a monitor claims it, and whether a recorded pid is still that monitor. Used by `monitor-stack.sh`, `start-stack.sh`, and `stop-stack.sh`. |
-| `monitor-files.py` | Internal helper for the OS process lock, private state checks, safe log opening, and rotation. Invoked by the lifecycle scripts. |
+| `lib/stack_helpers.py` | Every parser and rule table the shell scripts share, as subcommands: compose settings, the managed `.env` block, the dotenv reader, country grammar and catalog checks, the qBittorrent settings table, route/socket parsers, GeoIP download support. |
+| `lib/vpn-mode.sh` | A sourced table mapping mode names to the three Gluetun switches. Sourced by `start-stack.sh` and `check-connection.sh`. |
+| `lib/monitor-lock.sh` | The sourced stack-monitor lock: where it lives, how a monitor claims it, and whether a recorded pid is still that monitor. Used by `monitor-stack.sh`, `start-stack.sh`, and `stop-stack.sh`. |
+| `lib/monitor-files.py` | Internal helper for the OS process lock, private state checks, safe log opening, and rotation. Invoked by the lifecycle scripts. |
+| `lib/select-countries.py` | The curses country picker, spawned by `start-stack.sh --interactive`. |
+| `lib/geoip-lookup.py` | A stdlib MMDB reader called by `check-connection.sh` and `update-geoip.sh`. |
 | `qbittorrent/sync-trackers.sh` | The `trackers-sync` container entrypoint, bind-mounted read-only. It loops forever; do not run it on the host. |
-| `select-countries.py` | The curses country picker, spawned by `start-stack.sh --interactive`. |
-| `geoip-lookup.py` | A stdlib MMDB reader called by `check-connection.sh` and `update-geoip.sh`. |
+| `contrib/launchd/` | An optional launch agent that starts the monitor at login; see [Maintenance](./maintenance.md#monitor-at-login). |

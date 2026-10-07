@@ -53,6 +53,25 @@ its image needs to drop privileges. It must keep `CHOWN`, `SETUID`, `SETGID`,
 and `KILL` through `cap_drop: ALL` — see
 [`compose.yaml` constants](./configuration.md#3-composeyaml-constants).
 
+**`FAIL: none of the selected countries offers a secure-core server`** (or
+another mode)
+The recorded country list has no server in the mode you selected — typically
+after switching to Secure Core with `VPN_MODE=` instead of the menu. Pick
+countries the mode offers:
+
+```sh
+./start-stack.sh --interactive     # the picker only lists compatible countries
+```
+
+**`FAIL: 127.0.0.1:8080 is already in use by another program`**
+Something other than this stack answers on the Web UI port, so a fresh start
+would publish qBittorrent behind it and teardown could never verify the port
+was released. Find and stop it:
+
+```sh
+lsof -nP -iTCP:8080 -sTCP:LISTEN
+```
+
 **`FAIL: required qBittorrent setting is missing: …`**
 or **`FAIL: qBittorrent must be bound to lo or tun0 before startup`**
 A required setting was changed in the Web UI. Compare the live configuration
@@ -64,7 +83,7 @@ diff qbittorrent/defaults/qBittorrent.conf \
 ```
 
 The two files legitimately diverge — the live one gains a password hash, the
-session port, and the tracker list — so look only at the [eleven enforced
+session port, and the tracker list — so look only at the [enforced
 settings](./configuration.md#6-qbittorrent-configuration). Do not overwrite live
 state without a backup.
 
@@ -94,8 +113,9 @@ applies to that run only, so set it in `.env` directly if it needs to stick.
 
 **`check-connection.sh` exited `2`**
 Nothing is necessarily wrong with the stack. Exit `2` is an *unmade* check, not
-a failed one: the Mac could not reach `IP_CHECK_URL`, the lookup answered with
-something that is not an IPv4 address, the Web UI probe returned no status, the
+a failed one: the Mac could not reach `IP_CHECK_URL`, it is not an `https://`
+URL, the lookup answered with something that is not an IPv4 address, the Web UI
+probe returned no status, the
 IPv6 route/probe check was inconclusive, Podman info/list/inspect failed, or
 the namespace tables or qBittorrent preferences could not be read. Later
 checks may not have run; there is no complete verdict. Retry, or point the
@@ -105,16 +125,36 @@ lookup elsewhere:
 IP_CHECK_URL=https://ifconfig.me/ip ./check-connection.sh
 ```
 
-The service must return the bare address as plain text over IPv4. Some return
-HTML to clients they do not recognize, and the in-namespace lookup uses busybox
-`wget`, which cannot be pinned to IPv4 with a flag — so both answers are checked
-for being IPv4 literals. An HTML body or an IPv6 address is reported as an
-unmade check rather than compared, which would otherwise be a comparison that
-can never match.
+The service must return the bare address as plain text over HTTPS and IPv4.
+Some return HTML to clients they do not recognize, so both answers are checked
+for being IPv4 literals; an HTML body is reported as an unmade check rather than
+compared.
+
+**`check-connection.sh` exited `5` — `NOT READY:`**
+The stack is fail-closed or between two states, and nothing is leaving where it
+should not: qBittorrent is parked on `lo` (the port-forward down command does
+this while Gluetun reconnects), Gluetun has not been assigned a forwarded port
+or qBittorrent has not applied it yet, `tun0` is missing, nothing listens on
+the torrent port yet, or a container is restarting. Wait a minute and run the
+check again. The monitor does the same, and only tears the stack down if the
+state outlasts `MONITOR_UNHEALTHY_GRACE_SECONDS`. If it persists:
+
+```sh
+./stack-compose.sh logs --tail 100 gluetun     # reconnect loop? port forwarding errors?
+./stack-compose.sh restart qbittorrent         # rebinds against a healthy tunnel
+./check-connection.sh
+```
+
+**`FAIL: qBittorrent preference … is …, expected …`**
+A safety setting was changed in the Web UI, which applies immediately — for
+example "Run external program" or a subnet authentication whitelist. Change it
+back under **Tools → Options**; the [enforced
+settings](./configuration.md#6-qbittorrent-configuration) list what each must
+be.
 
 **`FAIL: qBittorrent's listen port … is bound on …, not tun0`**
-or **`FAIL: tun0 does not exist in Gluetun's namespace`**
-or **`FAIL: nothing in Gluetun's namespace listens on qBittorrent's port …`**
+or **`NOT READY: tun0 does not exist in Gluetun's namespace`**
+or **`NOT READY: nothing in Gluetun's namespace listens on qBittorrent's port …`**
 The preference says `tun0`, but the socket observed in the namespace disagrees.
 libtorrent binds every interface when the configured one is missing as the
 session starts, so this usually means qBittorrent came up while `tun0` was gone
@@ -268,7 +308,8 @@ down command set the port to `0` without a subsequent up.
 
 **No server found in Secure Core mode**
 The configured country list contains no currently available Secure Core exit —
-Proton offers them in only six of the thirteen shipped countries. Broaden the
+Proton offers them in seven of the thirteen shipped countries. Startup catches
+this before creating containers once Gluetun has written its catalog. Broaden the
 list with `./start-stack.sh --interactive` (`D` restores the full template, and
 the picker only shows countries the mode actually offers), or inspect Gluetun's
 server list.
@@ -308,9 +349,14 @@ Unrelated but adjacent in the same log: `ERROR [port forwarding] … URL:http://
 [0/0] -> "-" [1]` at *startup* is `wget -nv` reporting **success** on stderr,
 which Gluetun tags as `ERROR`. The port was applied.
 
+**`WARN: Compose could not render this project … finding its containers by label instead`**
+`.env` is missing or broken, or `compose.yaml` does not render. Teardown still
+works: the containers are found by their Compose labels and removed directly.
+Fix `.env` before the next start.
+
 **`./stop-stack.sh` exited `1`**
-Teardown is incomplete: a container still exists, or something still answers on
-`127.0.0.1:8080`.
+Teardown is incomplete: a container could not be stopped or still exists, or
+something still answers on `127.0.0.1:8080`.
 
 ```sh
 podman ps -a --filter label=com.docker.compose.project=gluetun-stack

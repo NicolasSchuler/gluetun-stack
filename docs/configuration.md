@@ -10,7 +10,7 @@ The layers, outermost first:
 3. [`compose.yaml` constants](#3-composeyaml-constants) — edit in place.
 4. [Upstream pass-through](#4-upstream-pass-through) — set deliberately; changing them has security consequences.
 5. [Not knobs](#5-not-knobs-but-tunable-if-you-edit-code) — hardcoded, but findable.
-6. [qBittorrent config](#6-qbittorrent-configuration) — the seed and the eleven enforced settings.
+6. [qBittorrent config](#6-qbittorrent-configuration) — the seed and the enforced settings.
 
 ## 1. `.env`
 
@@ -47,7 +47,9 @@ editing that line alone changes nothing. To change modes, run the script with
 whole block.
 
 A run that selects nothing new leaves `.env` alone, so values set there by hand
-are honoured rather than overwritten.
+are honoured rather than overwritten. A `SERVER_COUNTRIES` passed on the command
+line is never written into the block — not even when the same run changes the
+mode, which records the countries `.env` already held.
 
 ## 2. Script knobs, passed on the command line
 
@@ -66,7 +68,7 @@ GEOIP_DB_MAX_AGE_DAYS=35 ./update-geoip.sh
 | Variable | Default | Controls |
 | --- | --- | --- |
 | `VPN_MODE` | keep whatever is in effect | `port-forwarding`, `secure-core`, or `port-forwarding-off`. The interactive menu also accepts `1`/`2`/`3`. See [VPN modes](./vpn-modes.md). |
-| `SERVER_COUNTRIES` | resolved from `.env`, else the `compose.yaml` default | Comma-separated exit countries, as a **one-run override** — it is not recorded. Durable changes come from `--interactive` or from editing `.env`. Each label is re-validated against a narrow grammar before it can be written anywhere. |
+| `SERVER_COUNTRIES` | resolved from `.env`, else the `compose.yaml` default | Comma-separated exit countries, as a **one-run override** — it is not recorded. Durable changes come from `--interactive` or from editing `.env`. Each label is re-validated against the grammar in `lib/stack_helpers.py` before it can be written anywhere, and the list is checked against Gluetun's catalog for the selected mode once that catalog exists. |
 | `QBT_UNFORWARDED_PORT` | `6881` | qBittorrent's listen port when port forwarding is off. Must be 1–65535. |
 | `STARTUP_TIMEOUT_SECONDS` | `180` | One shared budget covering the health wait, the qBittorrent binding, and the connection-check retries. Positive integer. |
 | `CHECK_ONLY` | `0` | `1` runs the static preflight and exits `0` before creating any container. See [Verification](./verification.md#1-static-preflight-no-containers). |
@@ -74,36 +76,34 @@ GEOIP_DB_MAX_AGE_DAYS=35 ./update-geoip.sh
 
 ### `check-connection.sh`
 
-For script-only dotenv settings, the reader supports single-line assignments,
-inline comments, single/double quotes, and last-definition-wins. Unquoted and
-double-quoted values expand `$NAME`, `${NAME}`, and the `-`, `:-`, `+`, `:+`, `?`,
-and `:?` forms; exported variables take precedence during expansion. Single
-quotes are literal. Multiline or malformed assignments are rejected explicitly.
-Compose resolves service settings independently, including the `/downloads`
-bind source that startup validates.
+`IP_CHECK_URL` is the one script setting also read from `.env`. That reader
+takes literal values only: single-line assignments, an optional `export`,
+inline comments, single or double quotes, last definition wins. It does **not**
+interpolate — a `$` (or a backslash inside double quotes) in `IP_CHECK_URL`
+reports an unmade check instead of probing a URL it guessed at; single-quoted
+values are taken literally. Other keys may use interpolation freely, because
+Compose resolves service settings itself, including the `/downloads` bind
+source that startup validates.
 
 | Variable | Default | Controls |
 | --- | --- | --- |
-| `IP_CHECK_URL` | `https://api.ipify.org` | The public-IP service used for both lookups; must answer over **IPv4**. May be recorded in `.env`; an exported value wins. The default applies only when absent. Empty values or malformed configuration return `UNKNOWN` (exit `2`) without a probe. |
-| `IPV6_CHECK_URL` | `https://api6.ipify.org` | An **IPv6-only** service — it has no `A` record, so it can only be reached over IPv6, which is what makes an answer meaningful. Set it **empty** to skip the IPv6 egress assertion entirely. |
+| `IP_CHECK_URL` | `https://api.ipify.org` | The public-IP service used for both lookups; must be **`https://`** and answer over **IPv4** with the bare address. May be recorded in `.env`; an exported value wins. The default applies only when absent. Empty, non-HTTPS, or malformed configuration returns `UNKNOWN` (exit `2`) without a probe. |
+| `IPV6_CHECK_URL` | `https://api6.ipify.org` | An **IPv6-only** service over **`https://`** — it has no `A` record, so it can only be reached over IPv6, which is what makes an answer meaningful. Set it **empty** to skip the IPv6 egress assertion entirely. |
 | `SHOW_IPS` | `0` | `1` also prints the Mac's public IP in the report. |
 | `GEOIP_DB_PATH` | `geoip/dbip-city-lite.mmdb` | MMDB used for the approximate-location line. |
 | `PROTON_CATALOG_PATH` | `state/servers/protonvpn.json` | Gluetun's Proton catalog, used to identify the exit address and name the server. Missing or unreadable is fine — the identification is skipped and nothing fails. |
-| `LISTEN_RECHECK_SECONDS` | `2` | Wait between re-observations of an *absent* listen socket. `tun0` is recreated on every reconnect and libtorrent re-binds a moment later, so that one fault is observed three times before it becomes a verdict. A socket on the wrong interface is never retried. |
+| `LISTEN_RECHECK_SECONDS` | `2` | Wait between re-observations of an *absent* listen socket. `tun0` is recreated on every reconnect and libtorrent re-binds a moment later, so that state is observed three times before it is reported as not ready (exit `5`). A socket on the wrong interface is never retried. |
 | `VPN_MODE` | unset | If set, asserts the running stack is in that mode and fails otherwise. `start-stack.sh` sets it when it calls the checker. |
 
 Replacing `IPV6_CHECK_URL` with a dual-stack address defeats the assertion: the
 probe would succeed over IPv4 and the answer would not be an IPv6 literal, which
 reports an unmade check rather than a pass.
 
-`IP_CHECK_URL` has the mirror-image requirement, and it is checked rather than
-assumed. The host lookup is pinned with `curl -4`; the container's busybox
-`wget` has no such flag, so both answers are instead validated as IPv4 literals.
-A dual-stack service would let a dual-stack Mac report its IPv6 address while
-the container — which has no IPv6 route — reports IPv4, and the equality behind
-the [leak backstop](./verification.md#3-live-check) could then never match. Such
-a run reports exit `2` instead of a hollow pass. `api.ipify.org` is A-only
-today, but that is a third party's property, not a guarantee.
+`IP_CHECK_URL` has the mirror-image requirement. Both lookups are pinned to
+IPv4 — `curl -4` on the Mac, Gluetun's GNU `wget -4` in the namespace — and both
+answers are still validated as IPv4 literals, so a service that answers with
+anything else reports exit `2` instead of feeding the [leak
+backstop](./verification.md#3-live-check) an equality that could never match.
 
 ### `update-geoip.sh`
 
@@ -158,12 +158,13 @@ threshold and retains at most the newest 1,000 lines/512 KiB in the same file.
 | `MONITOR_TICK_SECONDS` | `20` | Delay between local signature observations. Observations send no external probes; a triggered live check does. |
 | `MONITOR_BACKSTOP_SECONDS` | `86400` | Base delay before a backstop check, plus jitter and tick/rate-limit delays; not a strict maximum. `0` disables the scheduled backstop. |
 | `MONITOR_BACKSTOP_JITTER_SECONDS` | `1800` | Random extra delay on the backstop, so steady-state lookups carry no metronomic fingerprint. |
-| `MONITOR_UNHEALTHY_GRACE_SECONDS` | `180` | How long a degraded stack (a container down, or Gluetun unhealthy) may recover before the monitor tears it down. The checker never runs while degraded. |
+| `MONITOR_UNHEALTHY_GRACE_SECONDS` | `180` | How long a degraded stack (a container down, or Gluetun unhealthy) or a not-ready one (checker exit `5`) may recover before the monitor tears it down. The checker never runs while degraded. |
 | `MONITOR_MIN_CHECK_INTERVAL_SECONDS` | `60` | Rate limit across triggers, so a flapping event source cannot hammer the echo endpoint. |
 | `MONITOR_MAX_CONSECUTIVE_UNKNOWN` | `4` | How many unmade checks (exit `2`) in a row before the operator is alerted that the stack runs unverified. Never a teardown. |
 | `MONITOR_ALERT_COMMAND` | *(macOS notification)* | `sh -c` command run with the message as `$1`. |
 | `MONITOR_MAX_TICKS` | *(unbounded)* | Test/benchmark knob: exit `0` after N ticks. |
 | `MONITOR_DISABLE` | `0` | `1` makes `start-stack.sh` skip spawning the monitor entirely. |
+
 ## 3. `compose.yaml` constants
 
 Edit in place; there is no indirection for these.
@@ -181,6 +182,8 @@ Edit in place; there is no indirection for these.
 | `trackers-sync` user | `65534:65534` | Unprivileged, no capabilities. |
 | `trackers-sync` tmpfs | `/tmp:size=1m,mode=1777` | Its only writable path. |
 | Project name | `gluetun-stack` | Also pinned in `stack-compose.sh`; the two must agree. |
+| Control-server auth | `./gluetun` mounted read-only at `/gluetun-control` | Holds `control-server-auth.toml`, which closes every route; see below. |
+| Default `SERVER_COUNTRIES` | thirteen countries | From the [country ranking](./proton-country-privacy-ranking.md); `D` in the picker restores it. |
 
 ## 4. Upstream pass-through
 
@@ -192,7 +195,8 @@ Set deliberately. Each is a security or correctness decision, not a preference.
 | `VPN_INTERFACE` | `tun0` | `check-connection.sh` asserts qBittorrent is bound to it. |
 | `VPN_PORT_FORWARDING_UP_COMMAND` | posts `listen_port` + `tun0` to qBittorrent | Gluetun's official port-sync integration. Also disables random-port and UPnP. Retries on a refused connection, because Gluetun can hold a port before qBittorrent's Web API is listening. |
 | `VPN_PORT_FORWARDING_DOWN_COMMAND` | posts port `0` + `lo` | Fails closed on disconnect and during reconnects. No `--retry-connrefused`, unlike the up command: at teardown qBittorrent is already stopped, wget never retries a refused connection on its own, and the two `--tries=2 --timeout=2` attempts cover a mid-session hang while staying inside Gluetun's fixed 5s shutdown budget — see [Teardown](./troubleshooting.md#teardown). |
-| `HTTP_CONTROL_SERVER_ADDRESS` | `127.0.0.1:8000` | Namespace loopback only. Its public routes report the exit address and can stop the VPN without credentials — do not move it off loopback without per-route authentication and TLS. |
+| `HTTP_CONTROL_SERVER_ADDRESS` | `127.0.0.1:8000` | Namespace loopback only. Do not move it off loopback without per-route authentication and TLS. |
+| `HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH` | `/gluetun-control/control-server-auth.toml` | One role covering no route, so every route answers `401`. Nothing in the stack uses the control server. An *empty* file would not do: with no role configured, v3.41.3 falls back to a public role that leaves `GET /v1/publicip/ip` and `PUT /v1/vpn/status` (stop the VPN) open. To use a route, add an `apikey` role for exactly that route. |
 | `DNS_UPSTREAM_RESOLVER_TYPE` / `DNS_UPSTREAM_RESOLVERS` | `dot` / `cloudflare,google` | DNS over TLS through the tunnel. See [Maintenance → DNS privacy](./maintenance.md#dns-privacy). |
 | `DNS_CACHING` / `DNS_UPSTREAM_IPV6` | `on` / `off` | |
 | `BLOCK_MALICIOUS` | `on` | Ad and surveillance blocklists stay off — they break trackers and web seeds. |
@@ -209,12 +213,13 @@ they can be changed casually.
 
 | Where | What |
 | --- | --- |
-| `start-stack.sh` | Country-label grammar (duplicated in `select-countries.py`), poll intervals inside the startup budget, the `wget` timeout for the qBittorrent binding POST. |
-| `check-connection.sh` | `expected_ports` — the exact published-port set; curl and wget timeouts; the tracker-count ceiling of 200, which **duplicates** `MAX_TRACKERS` but is not derived from it, so raising one requires raising the other. |
+| `lib/stack_helpers.py` | The country-label grammar and the qBittorrent settings table (`QBT_SETTINGS`), each used by more than one script and defined only here. |
+| `start-stack.sh` | Poll intervals inside the startup budget, the `wget` timeout for the qBittorrent binding POST, the 45-second monitor handoff. |
+| `check-connection.sh` | `expected_ports` — the exact published-port set; curl and wget timeouts. |
 | `stop-stack.sh` | The stop order `trackers-sync qbittorrent gluetun`; the Web UI probe target `127.0.0.1:8080`; the fallback grace of 10s when `StopTimeout` is unreadable; the 5-attempt port-release retry. |
 | `update-geoip.sh` | The DB-IP URL template; `--retry`/`--connect-timeout`/`--max-time`; the current-then-previous-month release candidates. |
 | `sync-trackers.sh` | The tracker URL grammar and 2048-character limit; download and API timeouts. |
-| `vpn-mode.sh` | The mode table itself — the single source of truth for mode ↔ switches. |
+| `lib/vpn-mode.sh` | The mode table itself — the single source of truth for mode ↔ switches. |
 
 ## 6. qBittorrent configuration
 
@@ -229,22 +234,32 @@ It never overwrites an existing configuration, and re-applies mode `600` on
 every run. The live file diverges over time — it gains a password hash, the
 session port, and the synchronized tracker list.
 
-Eleven settings are re-asserted on **every** start. Changing any of them in the
-Web UI will make the next startup fail:
+One table, `QBT_SETTINGS` in `lib/stack_helpers.py`, drives two checks:
 
-```
-Session\AnonymousModeEnabled=true
-Session\LSDEnabled=false
-Session\Encryption=1
-Connection\NAT-PMP=false
-Connection\UPnP=false
-WebUI\CSRFProtection=true
-WebUI\ClickjackingProtection=true
-WebUI\HostHeaderValidation=true
-WebUI\LocalHostAuth=false
-WebUI\AuthSubnetWhitelistEnabled=false
-Session\Interface=lo  or  Session\Interface=tun0
-```
+- **Every start** requires these lines in the configuration file:
+
+  ```
+  Session\AnonymousModeEnabled=true
+  Session\LSDEnabled=false
+  Session\Encryption=1
+  Connection\NAT-PMP=false
+  Connection\UPnP=false
+  WebUI\CSRFProtection=true
+  WebUI\ClickjackingProtection=true
+  WebUI\HostHeaderValidation=true
+  WebUI\LocalHostAuth=false
+  WebUI\AuthSubnetWhitelistEnabled=false
+  Session\Interface=lo  or  Session\Interface=tun0
+  ```
+
+- **Every live check** reads the running preferences over the Web API and
+  requires the same safety values, plus four whose safe defaults the seed does
+  not spell out: random port off, WebUI UPnP off, and both "run external
+  program" triggers (on torrent added, on completion) off. A Web UI change
+  applies immediately, so this is what catches it before the next start.
+
+Changing any of them in the Web UI fails the next live check (exit `1`) and the
+next startup.
 
 `WebUI\LocalHostAuth=false` is the localhost authentication bypass that Gluetun's
 port-forward hook and the tracker synchronizer depend on.

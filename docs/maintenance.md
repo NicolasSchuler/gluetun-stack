@@ -38,6 +38,13 @@ render only checks configuration syntax: after recreating the stack, inspect
 verify DNS, a reconnect, and at least two port/status-file updates. This catches
 permissions that allow first creation but prevent rewriting an existing file.
 
+Also confirm the control server is still closed after a Gluetun upgrade — the
+auth file format and the built-in public role are upstream behaviour:
+
+```sh
+./stack-compose.sh exec gluetun wget -t 1 -qSO- http://127.0.0.1:8000/v1/publicip/ip   # expect 401
+```
+
 A future stable Gluetun release may include
 `UPDATER_PREFER_DIRECT_DOWNLOAD=yes`, which can refresh server data without
 Proton credentials. Do not enable it while pinned to v3.41.3, where it does not
@@ -145,10 +152,35 @@ after a Podman VM reboot additionally requires the rootless user
 `podman-restart.service`, and starting the VM after macOS login is a separate
 host policy. Enable those only if automatic boot-time torrenting is desired.
 
-The host monitor is a detached process, not a macOS login service. Container
-restart policies do not launch it after a host reboot. Use `./start-stack.sh`
-after restoring the VM to verify the stack and establish monitoring again;
-look for the separate `PASS: stack monitor is watching` line.
+The host monitor is a detached process. Container restart policies do not
+launch it after a host reboot, so a stack restored by `podman-restart.service`
+runs unverified and unwatched until something starts the monitor. Either run
+`./start-stack.sh` after restoring the VM — look for the separate `PASS: stack
+monitor is watching` line — or install the launch agent below.
+
+### Monitor at login
+
+`contrib/launchd/gluetun-stack-monitor.plist.example` starts the monitor once
+per login. If a stack is running, the monitor runs a full live check before
+accepting it and tears it down on a failed verdict, exactly as after
+`./start-stack.sh`; if none is running, it exits quietly. It is not kept alive:
+`start-stack.sh` and `stop-stack.sh` stop the monitor deliberately, and launchd
+must not restart it behind their backs.
+
+```sh
+agent=~/Library/LaunchAgents/local.gluetun-stack.monitor.plist
+sed "s#__PROJECT_DIR__#$PWD#g" contrib/launchd/gluetun-stack-monitor.plist.example > "$agent"
+plutil -lint "$agent"
+launchctl bootstrap "gui/$(id -u)" "$agent"
+```
+
+Remove it with `launchctl bootout "gui/$(id -u)" "$agent" && rm "$agent"`.
+
+Until Podman answers, the monitor treats the engine as unreadable: it waits,
+and alerts once after `MONITOR_MAX_CONSECUTIVE_UNKNOWN` ticks that the stack is
+unwatched. Start the Podman machine at login too, or expect that notification.
+`PATH` in the plist must reach `podman`, `python3`, and `curl`; adjust it if
+they are not under `/opt/homebrew/bin` or `/usr/local/bin`.
 
 After a manual Compose restart, re-run `./check-connection.sh` and confirm the
 monitor is still running. A one-off check does not start it.

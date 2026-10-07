@@ -29,6 +29,9 @@ services:
       - 127.0.0.1:8080:8080/tcp
     volumes:
       - ./state:/gluetun
+      # Read-only and outside the writable ./state mount, so nothing in the
+      # namespace can rewrite its own access rules.
+      - ./gluetun:/gluetun-control:ro
     secrets:
       - wireguard_private_key
     healthcheck:
@@ -67,12 +70,16 @@ services:
         /bin/sh -c 'wget -O- -nv --tries=2 --timeout=2 --post-data "json={\"listen_port\":0,\"current_network_interface\":\"lo\"}" http://127.0.0.1:8080/api/v2/app/setPreferences'
       PORT_FORWARD_ONLY: "${PORT_FORWARD_ONLY:-on}"
       SECURE_CORE_ONLY: "${SECURE_CORE_ONLY:-off}"
-      SERVER_COUNTRIES: "${SERVER_COUNTRIES:-Switzerland,Chile,Costa Rica,Taiwan,Mauritius,Argentina,Mongolia,Korea,Panama,South Africa,Brazil,Ghana,Senegal}"
+      SERVER_COUNTRIES: "${SERVER_COUNTRIES:-Switzerland,Chile,Japan,Costa Rica,Mauritius,Argentina,Mongolia,Taiwan,Panama,South Africa,Korea,Brazil,Ghana}"
       # Bound to the namespace loopback so the control server is not reachable
-      # from the Podman bridge. Its public routes need no credentials and report
-      # the exit address, so the only clients that should reach it are the ones
-      # already inside this namespace.
+      # from the Podman bridge, and closed to the namespace itself by the auth
+      # file below: its default routes report the exit address and can stop
+      # the VPN without credentials.
       HTTP_CONTROL_SERVER_ADDRESS: 127.0.0.1:8000
+      # Nothing in this stack calls the control server, so every route is
+      # closed; see gluetun/control-server-auth.toml for why that file cannot
+      # simply be empty.
+      HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH: /gluetun-control/control-server-auth.toml
       DNS_UPSTREAM_RESOLVER_TYPE: dot
       DNS_UPSTREAM_RESOLVERS: cloudflare,google
       DNS_CACHING: "on"

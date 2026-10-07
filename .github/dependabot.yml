@@ -1,9 +1,9 @@
 # Both images in compose.yaml are pinned to a release tag *and* a
-# multi-architecture digest. Pinning is deliberate — it is also why nothing
-# changes on its own, so this exists to make staleness visible rather than to
-# apply updates.
+# multi-architecture digest, and the CI actions to commit SHAs. Pinning is
+# deliberate — it is also why nothing changes on its own, so this exists to make
+# staleness visible rather than to apply updates.
 #
-# A pull request here is a notification, not a deployment. The manual upgrade
+# An image pull request is a notification, not a deployment. The manual upgrade
 # steps still apply after merging: read the release notes, then
 # `./stack-compose.sh pull` and `./start-stack.sh`. See docs/maintenance.md.
 #
@@ -20,6 +20,17 @@ updates:
       include: scope
     labels:
       - dependencies
-    # One image at a time: the two have unrelated release notes, and each
-    # upgrade is verified by a real `./start-stack.sh` run.
+    # Each image arrives in its own pull request: the two have unrelated
+    # release notes, and each upgrade is verified by a real ./start-stack.sh
+    # run before merging.
     open-pull-requests-limit: 3
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: chore
+      include: scope
+    labels:
+      - dependencies

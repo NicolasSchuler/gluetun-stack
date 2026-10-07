@@ -131,7 +131,7 @@ def main() -> int:
                     os.dup2(descriptor, 2)
                     environment = os.environ.copy()
                     environment["STACK_MONITOR_LOGGED_PID"] = str(os.getpid())
-                    script = Path(__file__).resolve().with_name("monitor-stack.sh")
+                    script = Path(__file__).resolve().parents[1] / "monitor-stack.sh"
                     # Fixed repository script; no command text from log/state.
                     os.execve("/bin/sh", ["sh", str(script)], environment)  # noqa: S606
             finally:

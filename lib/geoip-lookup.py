@@ -10,6 +10,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from stack_helpers import printable
+
 METADATA_MARKER = b"\xab\xcd\xefMaxMind.com"
 POINTER_OFFSETS = (0, 0, 2048, 526336, 0)
 # A depth bound alone does not stop repeated pointers expanding exponentially.
@@ -212,7 +214,8 @@ def english_name(value: Any) -> str:
     if not isinstance(names, dict):
         return ""
     name = names.get("en")
-    return name if isinstance(name, str) else ""
+    # Downloaded text reaches the terminal; control characters do not.
+    return printable(name) if isinstance(name, str) else ""
 
 
 def subdivision_name(record: dict[str, Any]) -> str:

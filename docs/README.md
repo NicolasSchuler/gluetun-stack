@@ -32,4 +32,7 @@ lookup material.
 | Understand the startup rollback | [Architecture → Transactional startup](./architecture.md#transactional-startup) |
 | Diagnose a missing monitor or an unverified handoff | [Troubleshooting → Verification](./troubleshooting.md#verification) |
 | Restore monitoring after a reboot | [Maintenance → Restart and reboot behavior](./maintenance.md#restart-and-reboot-behavior) |
+| Start the monitor at login | [Maintenance → Monitor at login](./maintenance.md#monitor-at-login) |
 | Understand the leak shutdown | [Architecture → Leak shutdown](./architecture.md#leak-shutdown) |
+| Understand a `NOT READY` (exit `5`) | [Verification → Exit codes](./verification.md#exit-codes) |
+| Report a security problem | [SECURITY.md](../SECURITY.md) |

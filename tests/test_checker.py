@@ -1,0 +1,554 @@
+"""check-connection.sh: verdicts, unmade checks, leak shutdown."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from typing import ClassVar
+
+from support import (
+    CheckerFixture,
+    CheckerRun,
+    copy_project_files,
+)
+
+
+class CheckerTests(CheckerFixture):
+    def test_partial_ipv4_responses_are_not_successful_transfers(self) -> None:
+        for failing_leg in ("FAKE_HOST_IPV4_EXIT", "FAKE_VPN_IPV4_EXIT"):
+            with self.subTest(leg=failing_leg):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080", **{failing_leg: "28"}
+                )
+                self.assertEqual(run.result.returncode, 2, run.result.stderr)
+                self.assertIn("could not complete the IPv4 request", run.result.stderr)
+                self.assertNotIn("DNS and HTTPS work", run.result.stdout)
+                self.assertNotIn("stop", [call[0] for call in run.podman_calls])
+
+    def test_connection_checker_bypasses_host_curl_configuration(self) -> None:
+        run = self.run_connection_checker("8080/tcp -> 127.0.0.1:8080")
+        self.assertEqual(run.result.returncode, 0, run.result.stderr)
+        self.assertEqual(len(run.curl_calls), 2)
+        for args in run.curl_calls:
+            self.assertEqual(args[0], "--disable")
+            self.assertEqual(args[args.index("--noproxy") + 1], "*")
+        # The public-IP lookup is also pinned to IPv4, so a dual-stack Mac
+        # cannot answer with an address the container could never match.
+        public_ip_call = next(args for args in run.curl_calls if "-w" not in args)
+        self.assertIn("-4", public_ip_call)
+
+    def test_connection_checker_rejects_any_extra_published_port(self) -> None:
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080\n9000/tcp -> 127.0.0.1:9000"
+        )
+        self.assertEqual(run.result.returncode, 1)
+        self.assertIn("unexpected published-port set", run.result.stderr)
+        self.assertEqual(run.curl_calls, [])
+
+    def test_matching_public_address_stops_every_container(self) -> None:
+        # The exit address equalling the Mac's is the one positive leak verdict:
+        # traffic is leaving through the host connection rather than the tunnel.
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_HOST_IP="198.51.100.10",
+            FAKE_VPN_IP="198.51.100.10",
+        )
+        self.assert_emergency_shutdown(run)
+        self.assertIn("LEAK", run.result.stderr)
+
+    def test_ipv6_egress_stops_every_container(self) -> None:
+        # Proton's WireGuard tunnel carries no IPv6, so an answer over IPv6 is
+        # the namespace reaching the internet outside the tunnel.
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_IPV6_ROUTES="default via fe80::1 dev eth0",
+            FAKE_VPN_IPV6="2001:db8::1",
+        )
+        self.assert_emergency_shutdown(run)
+        self.assertIn("outside the tunnel", run.result.stderr)
+
+    def test_a_global_ipv6_route_without_a_default_entry_is_probed(self) -> None:
+        # `ip -6 route show default` prints nothing for a more specific route
+        # that still covers global unicast space, which reads exactly like the
+        # normal passing state while leaving the probe unrun.
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_IPV6_ROUTES="2000::/3 dev eth0 metric 1024 pref medium",
+            FAKE_VPN_IPV6="2001:db8::1",
+        )
+        self.assert_emergency_shutdown(run)
+        self.assertIn("outside the tunnel", run.result.stderr)
+
+    def test_ipv6_without_a_global_route_passes(self) -> None:
+        # The default fake serves the link-local route a plain Podman container
+        # carries. It reaches nothing off the machine, so it must pass rather
+        # than probe on every healthy run.
+        run = self.run_connection_checker("8080/tcp -> 127.0.0.1:8080")
+        self.assertEqual(run.result.returncode, 0, run.result.stderr)
+        self.assertIn("no IPv6 route to the global internet", run.result.stdout)
+
+    def test_failed_ipv6_probe_is_not_route_absence(self) -> None:
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_IPV6_ROUTES="default via fe80::1 dev eth0",
+            FAKE_VPN_IPV6_WGET_EXIT="4",
+        )
+        self.assertEqual(run.result.returncode, 2)
+        self.assertIn("UNKNOWN", run.result.stderr)
+        self.assertIn("despite an IPv6 route to the global internet", run.result.stderr)
+        self.assertNotIn("no IPv6 route to the global internet", run.result.stdout)
+        self.assertNotIn(
+            "stop", [call[0] for call in run.podman_calls if call]
+        )
+
+    def test_an_ipv6_leak_is_not_masked_by_a_non_ipv4_answer(self) -> None:
+        # An echo service that answers the IPv4 probe with an IPv6 address is
+        # an unmade check. With an IPv6 path out of the namespace, that must
+        # not hide the leak itself: the IPv6 assertion runs first and decides.
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_IPV6_ROUTES="default via fe80::1 dev eth0",
+            FAKE_VPN_IP="2001:db8::1",
+            FAKE_VPN_IPV6="2001:db8::1",
+        )
+        self.assert_emergency_shutdown(run)
+        self.assertIn("outside the tunnel", run.result.stderr)
+
+    def test_a_route_type_prefix_is_read_or_reported_never_dropped(self) -> None:
+        # `ip` may prefix a route with its type. Dropping a line the parser
+        # cannot read produces an empty result, which is indistinguishable from
+        # the normal passing state — so a known forwarding type is read, and
+        # anything else reports an unmade check.
+        probed = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_IPV6_ROUTES="unicast 2000::/3 via fe80::1 dev eth0",
+            FAKE_VPN_IPV6="2001:db8::1",
+        )
+        self.assert_emergency_shutdown(probed)
+
+        unreadable = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_IPV6_ROUTES="wormhole 2000::/3 via fe80::1 dev eth0",
+        )
+        self.assertEqual(unreadable.result.returncode, 2)
+        self.assertIn("UNKNOWN", unreadable.result.stderr)
+        self.assertNotIn(
+            "no IPv6 route to the global internet", unreadable.result.stdout
+        )
+        self.assertNotIn(
+            "stop", [call[0] for call in unreadable.podman_calls if call]
+        )
+
+    def test_unexpected_ipv6_body_is_not_a_verdict(self) -> None:
+        # A non-address answer — even colon-bearing error text — says nothing
+        # about IPv6 egress, so it must report an unmade check rather than tear
+        # the stack down.
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_IPV6_ROUTES="default via fe80::1 dev eth0",
+            FAKE_VPN_IPV6="error: denied",
+        )
+        self.assertEqual(run.result.returncode, 2)
+        self.assertIn("UNKNOWN", run.result.stderr)
+        self.assertNotIn(
+            "stop", [call[0] for call in run.podman_calls if call]
+        )
+
+    def test_a_tun0_preference_does_not_stand_in_for_the_bound_socket(self) -> None:
+        # `current_network_interface` is what qBittorrent was told to bind, not
+        # what libtorrent bound. With the interface missing as the session
+        # starts, the pinned image binds nothing at all and other builds bind
+        # every interface — while the preference reads back "tun0" either way,
+        # so the socket has to be observed rather than inferred.
+        # A socket elsewhere is a verdict (exit 1); no socket, or no tun0, is
+        # the absence of traffic and reports not ready (exit 5).
+        cases = (
+            ({"FAKE_BT_LISTEN_ADDRESS": "0.0.0.0"}, "bound on 0.0.0.0, not tun0", 1),
+            ({"FAKE_BT_LISTEN_ADDRESS": ""}, "listens on qBittorrent's port 6881", 5),
+            ({"FAKE_TUN0_ADDRESS": ""}, "tun0 does not exist", 5),
+        )
+        for overrides, expected, status in cases:
+            with self.subTest(**overrides):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080",
+                    LISTEN_RECHECK_SECONDS="0",
+                    **overrides,
+                )
+                self.assertEqual(
+                    run.result.returncode, status, run.result.stdout + run.result.stderr
+                )
+                self.assertIn(expected, run.result.stderr)
+                # A binding fault is not a leak verdict: the firewall still
+                # blocks eth0 egress, so nothing is torn down over it.
+                self.assertNotIn(
+                    "stop", [call[0] for call in run.podman_calls if call]
+                )
+
+    def test_an_unread_socket_table_is_not_an_absent_one(self) -> None:
+        # Both come back as no IPv6 sockets, and only one of them is an answer.
+        # A kernel with IPv6 compiled out has no socket that could disagree
+        # with the IPv4 ones; a read that did not happen would hide a `::`
+        # wildcard bind — the exact fault this assertion exists to catch —
+        # behind the same empty result.
+        absent = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", FAKE_NO_TCP6="1"
+        )
+        self.assertEqual(absent.result.returncode, 0, absent.result.stderr)
+        self.assertIn("is bound on tun0", absent.result.stdout)
+
+        unread = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", FAKE_SOCKETS_EXIT="1"
+        )
+        self.assertEqual(unread.result.returncode, 2)
+        self.assertIn("socket tables", unread.result.stderr)
+        self.assertNotIn("is bound on tun0", unread.result.stdout)
+
+    def test_an_absent_listener_is_re_observed_before_it_is_a_verdict(self) -> None:
+        # tun0 is recreated on every Gluetun reconnect and libtorrent re-binds
+        # a moment later. Under the stack monitor a verdict tears the whole
+        # stack down, which is a heavy answer to a socket that is one second
+        # from existing — and to the absence of any traffic at all.
+        root = self.temporary_directory()
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_BT_LISTEN_AFTER="1",
+            FAKE_BT_COUNTER=str(root / "listen.count"),
+            LISTEN_RECHECK_SECONDS="0",
+        )
+        self.assertEqual(run.result.returncode, 0, run.result.stderr)
+        self.assertIn("is bound on tun0", run.result.stdout)
+        # The first observation really did see nothing, so this cannot pass by
+        # never having had anything to re-observe.
+        self.assertEqual(len(self.lines(root / "listen.count")), 2)
+
+    def test_the_observed_socket_is_reported_on_the_passing_path(self) -> None:
+        # Without this the assertion above could pass by never observing
+        # anything at all. The fixture binds tun0's link-local IPv6 alongside
+        # its IPv4, the way libtorrent does, so it also pins that both families
+        # of a tunnel address count as the tunnel.
+        run = self.run_connection_checker("8080/tcp -> 127.0.0.1:8080")
+        self.assertEqual(run.result.returncode, 0, run.result.stderr)
+        self.assertIn(
+            "listen port 6881 is bound on tun0 "
+            "(10.2.0.2, fe80::2056:a4ff:fe03:1d)",
+            run.result.stdout,
+        )
+
+    def test_noncanonical_or_non_ipv4_public_addresses_are_not_compared(self) -> None:
+        # The equality backstop only means something while both sides are the
+        # same family *and* each spelling has one unambiguous interpretation.
+        # An IPv6 answer or a leading-zero IPv4 form must report an unmade check
+        # rather than a mismatch that can never fire.
+        for side, value in (
+            ("FAKE_HOST_IP", "2001:db8::1"),
+            ("FAKE_HOST_IP", "198.051.100.010"),
+            ("FAKE_VPN_IP", "2001:db8::1"),
+            ("FAKE_VPN_IP", "203.000.113.020"),
+        ):
+            with self.subTest(side=side, value=value):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080", **{side: value}
+                )
+                self.assertEqual(run.result.returncode, 2)
+                self.assertIn("IPv4 address", run.result.stderr)
+                # The Mac's public address stays behind SHOW_IPS even while
+                # refusing it, and a malformed result never stops the stack.
+                self.assertNotIn(value, run.result.stdout + run.result.stderr)
+                self.assertNotIn(
+                    "stop", [call[0] for call in run.podman_calls if call]
+                )
+
+    def test_operational_checker_failures_are_unknown_not_verdicts(self) -> None:
+        # An engine/API failure did not observe a bad stack value. Under the
+        # monitor it must remain exit 2, otherwise transient Podman failures
+        # become destructive teardowns.
+        for overrides in (
+            {"FAKE_INFO_EXIT": "1"},
+            {"FAKE_COMPOSE_PS_EXIT": "1"},
+            {"FAKE_INSPECT_EXIT": "1"},
+            {"FAKE_PREFERENCES_EXIT": "1"},
+        ):
+            with self.subTest(**overrides):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080", **overrides
+                )
+                self.assertEqual(run.result.returncode, 2, run.result.stderr)
+                self.assertIn("UNKNOWN", run.result.stderr)
+                self.assertNotIn(
+                    "stop", [call[0] for call in run.podman_calls if call]
+                )
+
+    def test_env_file_ip_check_url_sticks_and_an_export_wins(self) -> None:
+        # IP_CHECK_URL recorded in .env applies to every run without a prefix,
+        # while an exported variable still wins for one invocation — the same
+        # precedence Compose gives the shell over .env. The built-in default
+        # holds when neither has it.
+        project = self.temporary_directory() / "project"
+        project.mkdir()
+        copy_project_files(project, "check-connection.sh", "stack-compose.sh")
+        env_file = project / ".env"
+        env_file.write_text("IP_CHECK_URL=https://from-env-file.example/ip\n")
+
+        def public_ip_call(run: CheckerRun) -> str:
+            (call,) = (args for args in run.curl_calls if "-w" not in args)
+            return " ".join(call)
+
+        stuck = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", project=project
+        )
+        self.assertEqual(stuck.result.returncode, 0, stuck.result.stderr)
+        self.assertIn("https://from-env-file.example/ip", public_ip_call(stuck))
+
+        exported = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            project=project,
+            IP_CHECK_URL="https://exported.example/ip",
+        )
+        self.assertEqual(exported.result.returncode, 0, exported.result.stderr)
+        exported_call = public_ip_call(exported)
+        self.assertIn("https://exported.example/ip", exported_call)
+        self.assertNotIn("from-env-file", exported_call)
+
+        env_file.write_text("TZ=Europe/Berlin\n")
+        defaulted = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", project=project
+        )
+        self.assertEqual(defaulted.result.returncode, 0, defaulted.result.stderr)
+        self.assertIn("https://api.ipify.org", public_ip_call(defaulted))
+
+    def test_exit_address_is_identified_against_the_proton_catalog(self) -> None:
+        catalog = self.temporary_directory() / "protonvpn.json"
+        catalog.write_text(
+            json.dumps(
+                {
+                    "servers": [
+                        {
+                            "vpn": "wireguard",
+                            "country": "Switzerland",
+                            "server_name": "CH#1",
+                            "ips": ["203.0.113.20"],
+                        }
+                    ]
+                }
+            )
+        )
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            PROTON_CATALOG_PATH=str(catalog),
+        )
+        self.assertEqual(run.result.returncode, 0, run.result.stderr)
+        self.assertIn("Proton server CH#1 in Switzerland", run.result.stdout)
+        self.assertIn("Proton server:     CH#1 (Switzerland)", run.result.stdout)
+
+    def test_unlisted_exit_address_is_reported_without_failing(self) -> None:
+        # The catalog records the addresses Gluetun connects to, which need not
+        # be the address it exits from. That is not a leak and must not fail.
+        catalog = self.temporary_directory() / "protonvpn.json"
+        catalog.write_text(
+            json.dumps({"servers": [{"country": "Chile", "ips": ["192.0.2.7"]}]})
+        )
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            PROTON_CATALOG_PATH=str(catalog),
+        )
+        self.assertEqual(run.result.returncode, 0, run.result.stderr)
+        self.assertIn("does not list the exit address", run.result.stdout)
+
+    def test_explicitly_empty_echo_url_is_unknown(self):
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", IP_CHECK_URL="",
+        )
+        self.assertEqual(run.result.returncode, 2, run.result.stderr)
+        self.assertEqual(run.curl_calls, [])
+
+
+    # --- not ready (exit 5): fail-closed or mid-transition, never a verdict --
+
+    def assert_not_ready(self, run: CheckerRun, expected: str) -> None:
+        output = run.result.stdout + run.result.stderr
+        self.assertEqual(run.result.returncode, 5, output)
+        self.assertIn("NOT READY", run.result.stderr)
+        self.assertIn(expected, run.result.stderr)
+        self.assertNotIn("stop", [call[0] for call in run.podman_calls if call])
+
+    def test_a_qbittorrent_parked_on_lo_is_not_ready(self) -> None:
+        # The port-forward down command parks qBittorrent on lo, port 0, while
+        # Gluetun reconnects. Under the monitor an exit 1 here tore down a
+        # stack that was fail-closed and seconds from recovering.
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_PREFERENCES=json.dumps(
+                {"current_network_interface": "lo", "listen_port": 0}
+            ),
+        )
+        self.assert_not_ready(run, "parked on lo")
+
+    def test_an_unhealthy_or_stopped_gluetun_is_not_ready(self) -> None:
+        state = self.temporary_directory() / "state.json"
+        for container_state, expected in (
+            ({"health": "starting"}, "Gluetun health is 'starting'"),
+            ({"running": False}, "container gluetun-id is not running"),
+        ):
+            with self.subTest(**container_state):
+                state.write_text(json.dumps({"gluetun-id": container_state}))
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080",
+                    FAKE_INSPECT_STATE_FILE=str(state),
+                )
+                self.assert_not_ready(run, expected)
+
+    def test_another_interface_is_still_a_failed_check(self) -> None:
+        # Only lo is the fail-closed parking spot; an empty interface means
+        # "any", and eth0 is the path the kill switch exists to close.
+        for interface in ("", "eth0"):
+            with self.subTest(interface=interface):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080",
+                    FAKE_PREFERENCES=json.dumps(
+                        {"current_network_interface": interface}
+                    ),
+                )
+                self.assertEqual(run.result.returncode, 1, run.result.stderr)
+                self.assertIn("expected 'tun0'", run.result.stderr)
+
+    # --- port-forwarding mode, the default ------------------------------------
+
+    PORT_FORWARDING_ENV: ClassVar[str] = json.dumps({
+        "VPN_PORT_FORWARDING": "on",
+        "PORT_FORWARD_ONLY": "on",
+        "SECURE_CORE_ONLY": "off",
+    })
+
+    def test_port_forwarding_mode_passes_when_the_ports_agree(self) -> None:
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_GLUETUN_ENV=self.PORT_FORWARDING_ENV,
+            FAKE_FORWARDED_PORT="6881\n",
+            VPN_MODE="port-forwarding",
+        )
+        self.assertEqual(run.result.returncode, 0, run.result.stderr)
+        self.assertIn("synchronized to Proton's forwarded port", run.result.stdout)
+
+    def test_an_unapplied_forwarded_port_is_not_ready(self) -> None:
+        for forwarded, expected in (
+            ("51413", "Gluetun forwards 51413"),
+            ("0", "not been assigned a forwarded port"),
+            ("", "not been assigned a forwarded port"),
+        ):
+            with self.subTest(forwarded=forwarded):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080",
+                    FAKE_GLUETUN_ENV=self.PORT_FORWARDING_ENV,
+                    FAKE_FORWARDED_PORT=forwarded,
+                )
+                self.assert_not_ready(run, expected)
+
+    def test_the_mode_assertion_rejects_a_different_running_mode(self) -> None:
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", VPN_MODE="port-forwarding"
+        )
+        self.assertEqual(run.result.returncode, 1, run.result.stderr)
+        self.assertIn("expected port-forwarding", run.result.stderr)
+
+    def test_an_exit_country_outside_the_selection_is_warned_about(self) -> None:
+        catalog = self.temporary_directory() / "protonvpn.json"
+        catalog.write_text(json.dumps({"servers": [{
+            "country": "Chile", "server_name": "CL#3", "ips": ["203.0.113.20"],
+        }]}))
+        for mode_env, expected in (
+            ({}, "WARN: the exit server is in Chile"),
+            ({"SECURE_CORE_ONLY": "on"}, "expected in Secure Core"),
+        ):
+            with self.subTest(**mode_env):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080",
+                    PROTON_CATALOG_PATH=str(catalog),
+                    FAKE_GLUETUN_ENV=json.dumps(
+                        {"SERVER_COUNTRIES": "Switzerland, Japan", **mode_env}
+                    ),
+                )
+                self.assertEqual(run.result.returncode, 0, run.result.stderr)
+                self.assertIn(expected, run.result.stderr)
+
+    # --- qBittorrent's running safety settings --------------------------------
+
+    def test_a_dangerous_runtime_preference_fails_the_check(self) -> None:
+        # Changed in the Web UI these apply at once; the config-file check at
+        # startup would only notice on the next start.
+        for key, value in (
+            ("autorun_enabled", True),
+            ("autorun_on_torrent_added_enabled", True),
+            ("bypass_auth_subnet_whitelist_enabled", True),
+            ("anonymous_mode", False),
+            ("lsd", True),
+            ("encryption", 0),
+            ("upnp", True),
+        ):
+            with self.subTest(key=key):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080",
+                    FAKE_PREFERENCES=json.dumps({key: value}),
+                )
+                self.assertEqual(run.result.returncode, 1, run.result.stderr)
+                self.assertIn(f"qBittorrent preference {key}", run.result.stderr)
+                self.assertNotIn(
+                    "stop", [call[0] for call in run.podman_calls if call]
+                )
+
+    def test_a_missing_safety_preference_is_an_unmade_check(self) -> None:
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_PREFERENCES=json.dumps({"autorun_enabled": None}),
+        )
+        self.assertEqual(run.result.returncode, 2, run.result.stderr)
+
+    def test_an_empty_tracker_list_is_a_warning_not_a_verdict(self) -> None:
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_PREFERENCES=json.dumps({"add_trackers": ""}),
+        )
+        self.assertEqual(run.result.returncode, 0, run.result.stderr)
+        self.assertIn("no automatic tracker list yet", run.result.stderr)
+
+    # --- transport ------------------------------------------------------------
+
+    def test_plain_http_echo_services_are_refused_before_any_probe(self) -> None:
+        for variable in ("IP_CHECK_URL", "IPV6_CHECK_URL"):
+            with self.subTest(variable=variable):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080",
+                    **{variable: "http://ip.example/"},
+                )
+                self.assertEqual(run.result.returncode, 2, run.result.stderr)
+                self.assertIn("must be an https:// URL", run.result.stderr)
+                self.assertEqual(run.curl_calls, [])
+
+    def test_every_probe_is_bounded_and_pinned_to_its_family(self) -> None:
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_IPV6_ROUTES="default via fe80::1 dev eth0",
+            FAKE_VPN_IPV6="error: no answer",
+        )
+        self.assertEqual(run.result.returncode, 2, run.result.stderr)
+        wget_calls = [call for call in run.podman_calls if "wget" in call]
+        self.assertTrue(wget_calls)
+        for call in wget_calls:
+            # GNU wget retries twenty times by default.
+            self.assertIn("-t", call)
+            self.assertEqual(call[call.index("-t") + 1], "1")
+            self.assertIn("--max-redirect=0", call)
+        self.assertIn("-6", wget_calls[0])
+
+        passing = self.run_connection_checker("8080/tcp -> 127.0.0.1:8080")
+        passing_wget = [c for c in passing.podman_calls if "wget" in c]
+        for call in passing_wget:
+            self.assertEqual(call[call.index("-t") + 1], "1")
+        ipv4 = [c for c in passing_wget if c[-1].startswith("https")]
+        self.assertEqual(len(ipv4), 1)
+        self.assertIn("-4", ipv4[0])
+        host = next(args for args in passing.curl_calls if "-w" not in args)
+        self.assertEqual(host[host.index("--proto") + 1], "=https")
+        self.assertEqual(host[host.index("--proto-redir") + 1], "=https")
+
+if __name__ == "__main__":
+    unittest.main()

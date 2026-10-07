@@ -33,19 +33,13 @@ esac
 command -v curl >/dev/null 2>&1 || fail "curl is not installed or is not on PATH"
 command -v python3 >/dev/null 2>&1 || fail "python3 is not installed or is not on PATH"
 
-is_fresh=0
-if [ -r "$db_path" ] && python3 ./geoip-lookup.py --validate "$db_path"; then
-  if python3 - "$db_path" "$max_age_days" <<'PY'
-import os
-import sys
-import time
+helpers=./lib/stack_helpers.py
+geoip_lookup=./lib/geoip-lookup.py
 
-age_seconds = max(0, time.time() - os.stat(sys.argv[1]).st_mtime)
-raise SystemExit(0 if age_seconds <= int(sys.argv[2]) * 86400 else 1)
-PY
-  then
-    is_fresh=1
-  fi
+is_fresh=0
+if [ -r "$db_path" ] && python3 "$geoip_lookup" --validate "$db_path" &&
+  python3 "$helpers" geoip-fresh "$db_path" "$max_age_days"; then
+  is_fresh=1
 fi
 
 if [ "$is_fresh" = "1" ]; then
@@ -68,41 +62,12 @@ cleanup() {
 trap cleanup EXIT
 trap 'cleanup; exit 130' HUP INT TERM
 
-releases=$(python3 - <<'PY'
-from datetime import date
-
-today = date.today()
-print(f"{today.year:04d}-{today.month:02d}")
-if today.month == 1:
-    print(f"{today.year - 1:04d}-12")
-else:
-    print(f"{today.year:04d}-{today.month - 1:02d}")
-PY
-)
+# The current month's release, then the previous one for the first days of a
+# month before DB-IP has published.
+releases=$(python3 "$helpers" geoip-releases)
 
 decompress_bounded() {
-  python3 - "$1" "$2" "$database_max_bytes" <<'PY'
-import gzip
-import sys
-from pathlib import Path
-
-source = Path(sys.argv[1])
-destination = Path(sys.argv[2])
-limit = int(sys.argv[3])
-written = 0
-
-try:
-    with gzip.open(source, "rb") as compressed, destination.open("xb") as output:
-        while chunk := compressed.read(1024 * 1024):
-            written += len(chunk)
-            if written > limit:
-                raise ValueError(f"expanded database exceeds {limit} bytes")
-            output.write(chunk)
-except (EOFError, OSError, ValueError) as exc:
-    destination.unlink(missing_ok=True)
-    print(f"invalid DB-IP archive: {exc}", file=sys.stderr)
-    raise SystemExit(1)
-PY
+  python3 "$helpers" gunzip-bounded "$1" "$2" "$database_max_bytes"
 }
 
 for release in $releases; do
@@ -114,7 +79,7 @@ for release in $releases; do
     --retry 2 --connect-timeout 15 --max-time 300 \
     --max-filesize "$archive_max_bytes" -o "$archive" "$url" &&
     decompress_bounded "$archive" "$candidate" &&
-    python3 ./geoip-lookup.py --validate "$candidate"
+    python3 "$geoip_lookup" --validate "$candidate"
   then
     install -m 644 "$candidate" "$destination_tmp"
     mv -f "$destination_tmp" "$db_path"
@@ -123,7 +88,7 @@ for release in $releases; do
   fi
 done
 
-if [ -r "$db_path" ] && python3 ./geoip-lookup.py --validate "$db_path"; then
+if [ -r "$db_path" ] && python3 "$geoip_lookup" --validate "$db_path"; then
   printf 'WARN: GeoIP refresh failed; using the existing stale database at %s\n' "$db_path" >&2
   exit 0
 fi

@@ -7,6 +7,8 @@ project_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 cd "$project_dir"
 
 env_file=.env
+helpers="$project_dir/lib/stack_helpers.py"
+catalog_path=state/servers/protonvpn.json
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
@@ -32,9 +34,8 @@ file_mode() {
   esac
 }
 
-require_config_line() {
-  grep -Fqx "$1" "$qbt_config" ||
-    fail "required qBittorrent setting is missing: $1"
+helper() {
+  python3 "$helpers" "$@"
 }
 
 # Reads what Compose would actually use right now, which is .env layered over
@@ -43,24 +44,8 @@ require_config_line() {
 resolve_compose_settings() {
   compose_json=$(stack_compose "$project_dir/$env_file" config --format json) ||
     fail "podman compose config failed; check compose.yaml and $env_file"
-  compose_settings=$(printf '%s' "$compose_json" | python3 -c '
-import json, sys
-
-services = json.load(sys.stdin)["services"]
-environment = services["gluetun"]["environment"]
-for key in (
-    "VPN_PORT_FORWARDING",
-    "PORT_FORWARD_ONLY",
-    "SECURE_CORE_ONLY",
-    "SERVER_COUNTRIES",
-):
-    print(environment.get(key, ""))
-downloads = [volume["source"] for volume in services["qbittorrent"]["volumes"]
-             if volume.get("type") == "bind" and volume.get("target") == "/downloads"]
-if len(downloads) != 1 or "\n" in downloads[0]:
-    raise SystemExit("expected one line-oriented downloads bind mount")
-print(downloads[0])
-') || fail "could not read Gluetun settings from the resolved Compose configuration"
+  compose_settings=$(printf '%s' "$compose_json" | helper compose-settings) ||
+    fail "could not read Gluetun settings from the resolved Compose configuration"
 
   effective_vpn_port_forwarding=$(printf '%s\n' "$compose_settings" | sed -n 1p)
   effective_port_forward_only=$(printf '%s\n' "$compose_settings" | sed -n 2p)
@@ -110,19 +95,30 @@ default_server_countries() {
   default_json=$(SERVER_COUNTRIES='' VPN_PORT_FORWARDING='' PORT_FORWARD_ONLY='' \
     SECURE_CORE_ONLY='' DOWNLOADS_PATH="$downloads_path" \
     stack_compose /dev/null config --format json) || return 1
-  printf '%s' "$default_json" | python3 -c '
-import json, sys
+  printf '%s' "$default_json" | helper compose-countries
+}
 
-environment = json.load(sys.stdin)["services"]["gluetun"]["environment"]
-print(environment.get("SERVER_COUNTRIES", ""))
-'
+# What .env (or the compose.yaml default) records, which differs from the
+# effective value only when SERVER_COUNTRIES is set in the shell. That is a
+# one-run override, so it must never be what a mode change writes back.
+recorded_server_countries() {
+  if [ -z "${SERVER_COUNTRIES+x}" ]; then
+    printf '%s\n' "$effective_server_countries"
+    return 0
+  fi
+  recorded_json=$(unset SERVER_COUNTRIES
+    stack_compose "$project_dir/$env_file" config --format json) || return 1
+  printf '%s' "$recorded_json" | helper compose-countries
 }
 
 select_server_countries() {
   server_countries=$effective_server_countries
+  recorded_countries=$(recorded_server_countries) ||
+    fail "could not resolve the SERVER_COUNTRIES recorded in $env_file"
+  persisted_countries=$recorded_countries
 
   if [ "$interactive" -eq 1 ]; then
-    country_selector=./select-countries.py
+    country_selector=./lib/select-countries.py
     [ -r "$country_selector" ] || fail "$country_selector is missing or unreadable"
     recommended_countries=$(default_server_countries) || recommended_countries=""
     country_selection_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-country-selection.XXXXXX")
@@ -134,7 +130,7 @@ select_server_countries() {
       --mode "$vpn_mode" \
       --selected "$server_countries" \
       --recommended "$recommended_countries" \
-      --catalog state/servers/protonvpn.json \
+      --catalog "$catalog_path" \
       --output "$country_selection_file" || selector_status=$?
     case "$selector_status" in
       0) ;;
@@ -145,74 +141,62 @@ select_server_countries() {
     server_countries=$(cat "$country_selection_file")
     rm -f "$country_selection_file"
     trap - EXIT HUP INT TERM
+    persisted_countries=$server_countries
   fi
 
   [ -n "$server_countries" ] || fail "no VPN countries are selected"
-  [ "$server_countries" = "$effective_server_countries" ] || settings_changed=1
-  validate_server_countries
+  [ "$persisted_countries" = "$recorded_countries" ] || settings_changed=1
+  validate_server_countries "$server_countries"
+  validate_server_countries "$persisted_countries"
+  check_countries_offered
   pass "selected VPN countries: $server_countries"
 }
 
 # Keep the persisted dotenv value line-oriented and inert regardless of whether
-# it came from the Gluetun catalog, .env, or a shell override. This repeats the
-# picker's narrow country-label grammar at the final write/use boundary.
+# it came from the Gluetun catalog, .env, or a shell override. The grammar is
+# the one the picker uses, defined once in lib/stack_helpers.py.
 validate_server_countries() {
-  python3 - "$server_countries" <<'PY' ||
-import re
-import sys
-
-country_name = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .()'&-]{0,79}\Z")
-countries = sys.argv[1].split(",")
-raise SystemExit(0 if countries and all(country_name.fullmatch(c) for c in countries) else 1)
-PY
+  helper validate-countries "$1" ||
     fail "SERVER_COUNTRIES contains an unsafe or unsupported country label"
+}
+
+# A mode switch without --interactive keeps the old country list, which may
+# offer no server at all in the new mode — Secure Core exits exist in far fewer
+# countries than P2P servers. Gluetun would only fail after the full startup
+# timeout, so the catalog is consulted first. Before Gluetun has written a
+# catalog there is nothing to consult, and the check is skipped.
+check_countries_offered() {
+  offered_status=0
+  unavailable=$(helper countries-for-mode --catalog "$catalog_path" \
+    --mode "$vpn_mode" --selected "$server_countries" 2>/dev/null) ||
+    offered_status=$?
+  case "$offered_status" in
+    0)
+      [ -z "$unavailable" ] ||
+        printf 'WARN: no %s server in %s; Gluetun will use the other selected countries\n' \
+          "$vpn_mode" "$unavailable" >&2
+      ;;
+    3)
+      printf 'NOTE: %s is missing or unusable, so the countries were not checked against %s mode\n' \
+        "$catalog_path" "$vpn_mode"
+      ;;
+    *)
+      fail "none of the selected countries offers a $vpn_mode server; choose others with ./start-stack.sh --interactive"
+      ;;
+  esac
 }
 
 # Compose reads .env, so recording the selection there makes later Compose
 # rendering reproduce this run instead of quietly falling back to the defaults
-# in compose.yaml.
+# in compose.yaml. The file is replaced atomically at mode 600.
 persist_settings() {
-  python3 - "$env_file" "$vpn_mode" "$vpn_port_forwarding" "$port_forward_only" \
-    "$secure_core_only" "$server_countries" <<'PY'
-import os
-import sys
-from pathlib import Path
-
-env_path = Path(sys.argv[1])
-managed = {
-    "VPN_MODE": sys.argv[2],
-    "VPN_PORT_FORWARDING": sys.argv[3],
-    "PORT_FORWARD_ONLY": sys.argv[4],
-    "SECURE_CORE_ONLY": sys.argv[5],
-    "SERVER_COUNTRIES": sys.argv[6],
-}
-banner = [
-    "# Written by start-stack.sh. VPN_MODE and SERVER_COUNTRIES are the",
-    "# selection; the three Gluetun switches are derived from VPN_MODE.",
-]
-
-kept = []
-for raw_line in env_path.read_text().splitlines():
-    stripped = raw_line.strip()
-    name = stripped.split("=", 1)[0].strip() if "=" in stripped else ""
-    if name in managed or stripped in banner:
-        continue
-    kept.append(raw_line)
-while kept and not kept[-1].strip():
-    kept.pop()
-
-block = banner + [f"{key}={value}" for key, value in managed.items()]
-content = "\n".join(kept + [""] + block) + "\n"
-
-# Write through a fresh restricted temp file so .env is replaced atomically and
-# is never briefly readable by anyone else.
-tmp_path = env_path.with_name(env_path.name + ".tmp")
-tmp_path.unlink(missing_ok=True)
-descriptor = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-with os.fdopen(descriptor, "w") as handle:
-    handle.write(content)
-os.replace(tmp_path, env_path)
-PY
+  helper write-env "$env_file" \
+    "VPN_MODE=$vpn_mode" \
+    "VPN_PORT_FORWARDING=$vpn_port_forwarding" \
+    "PORT_FORWARD_ONLY=$port_forward_only" \
+    "SECURE_CORE_ONLY=$secure_core_only" \
+    "SERVER_COUNTRIES=$persisted_countries" ||
+    fail "could not record the selection in $env_file"
   pass "recorded the selection in $env_file"
 }
 
@@ -279,7 +263,8 @@ wait_for_gluetun_health() {
 
 configure_unforwarded_qbittorrent() {
   printf 'Waiting for qBittorrent to apply the non-forwarded VPN binding...\n'
-  while ! podman exec "$gluetun_id" wget -qO- -T 10 \
+  # GNU wget defaults to twenty tries; this loop is the retry.
+  while ! podman exec "$gluetun_id" wget -t 1 -qO- -T 10 \
     --post-data "json={\"listen_port\":${torrent_port},\"current_network_interface\":\"tun0\",\"random_port\":false,\"upnp\":false}" \
     http://127.0.0.1:8080/api/v2/app/setPreferences >/dev/null 2>&1
   do
@@ -296,12 +281,12 @@ configure_unforwarded_qbittorrent() {
 # and the monitor's first observation, where a restart or route change could
 # otherwise become an unverified baseline.
 start_stack_monitor() {
-  if ! python3 ./monitor-files.py "$monitor_state_dir" prepare; then
+  if ! python3 ./lib/monitor-files.py "$monitor_state_dir" prepare; then
     printf 'WARN: the stack monitor did not start; its private state is unsafe or unavailable\n' >&2
     return 0
   fi
   # The helper safely opens the log before exec, including for early failures.
-  VPN_MODE="$vpn_mode" nohup python3 ./monitor-files.py "$monitor_state_dir" run </dev/null >/dev/null 2>&1 &
+  VPN_MODE="$vpn_mode" nohup python3 ./lib/monitor-files.py "$monitor_state_dir" run </dev/null >/dev/null 2>&1 &
 
   monitor_wait=0
   while [ "$monitor_wait" -lt 45 ]; do
@@ -354,6 +339,11 @@ run_connection_check() {
       if [ "$check_status" -eq 2 ]; then
         fail "the live connection check could not be completed within ${startup_timeout_seconds}s"
       fi
+      # Status 5 is a stack still parked fail-closed or mid-transition: safe,
+      # but not the verified stack startup promises.
+      if [ "$check_status" -eq 5 ]; then
+        fail "the stack did not become ready within ${startup_timeout_seconds}s"
+      fi
       fail "stack did not pass the live connection check within ${startup_timeout_seconds}s"
     fi
     sleep 5
@@ -387,14 +377,16 @@ fi
 command -v podman >/dev/null 2>&1 || fail "podman is not installed or is not on PATH"
 command -v python3 >/dev/null 2>&1 || fail "python3 is not installed or is not on PATH"
 
-[ -r ./vpn-mode.sh ] || fail "./vpn-mode.sh is missing or unreadable"
-. ./vpn-mode.sh
+[ -r "$helpers" ] || fail "$helpers is missing or unreadable"
+[ -r ./lib/vpn-mode.sh ] || fail "./lib/vpn-mode.sh is missing or unreadable"
+# shellcheck source=lib/vpn-mode.sh
+. ./lib/vpn-mode.sh
 [ -r ./stack-compose.sh ] || fail "./stack-compose.sh is missing or unreadable"
+# shellcheck source=stack-compose.sh
 . ./stack-compose.sh
-[ -r ./env-file.sh ] || fail "./env-file.sh is missing or unreadable"
-. ./env-file.sh
-[ -r ./monitor-lock.sh ] || fail "./monitor-lock.sh is missing or unreadable"
-. ./monitor-lock.sh
+[ -r ./lib/monitor-lock.sh ] || fail "./lib/monitor-lock.sh is missing or unreadable"
+# shellcheck source=lib/monitor-lock.sh
+. ./lib/monitor-lock.sh
 
 rootless=$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null) ||
   fail "could not inspect the active Podman connection"
@@ -435,20 +427,12 @@ if [ ! -f "$qbt_config" ]; then
 fi
 chmod 600 "$qbt_config"
 
-require_config_line 'Session\AnonymousModeEnabled=true'
-require_config_line 'Session\LSDEnabled=false'
-require_config_line 'Session\Encryption=1'
-require_config_line 'Connection\NAT-PMP=false'
-require_config_line 'Connection\UPnP=false'
-require_config_line 'WebUI\CSRFProtection=true'
-require_config_line 'WebUI\ClickjackingProtection=true'
-require_config_line 'WebUI\HostHeaderValidation=true'
-require_config_line 'WebUI\LocalHostAuth=false'
-# The namespace-local bypass above is deliberate; a subnet whitelist would
-# extend the same unauthenticated access to whatever that subnet covers.
-require_config_line 'WebUI\AuthSubnetWhitelistEnabled=false'
-grep -Eq '^Session\\Interface=(lo|tun0)$' "$qbt_config" ||
-  fail "qBittorrent must be bound to lo or tun0 before startup"
+# The required lines come from the same table check-connection.sh holds the
+# running qBittorrent to (QBT_SETTINGS in lib/stack_helpers.py).
+qbt_problems=$(helper qbt-config "$qbt_config" 2>&1) || {
+  printf '%s\n' "$qbt_problems" | sed 's/^/FAIL: /' >&2
+  fail "qBittorrent's configuration does not meet the stack's safety settings"
+}
 pass "qBittorrent privacy and port-sync prerequisites are present"
 
 torrent_port=${QBT_UNFORWARDED_PORT:-6881}
@@ -491,8 +475,15 @@ stop_stack_script=./stop-stack.sh
 # A previous watcher carries the previous mode and must not react to the
 # container transitions this startup is about to perform. CHECK_ONLY never
 # reaches this point. Keep monitoring intact if the project cannot be listed.
-stack_compose "$project_dir/$env_file" ps -aq >/dev/null ||
+existing_containers=$(stack_compose "$project_dir/$env_file" ps -aq) ||
   fail "could not inspect the project before replacing its monitor"
+
+# A fresh start publishes 127.0.0.1:8080. If another program already answers
+# there, the Web UI the operator opens is not qBittorrent's, and stop-stack.sh
+# could never verify the port was released. A running stack is that listener.
+if [ -z "$existing_containers" ] && helper port-in-use 8080; then
+  fail "127.0.0.1:8080 is already in use by another program; stop it before starting the stack"
+fi
 monitor_stop || fail "could not stop the previous monitor before startup"
 
 startup_transaction_active=1

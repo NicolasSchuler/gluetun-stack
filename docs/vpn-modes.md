@@ -54,6 +54,13 @@ VPN_MODE=port-forwarding-off ./start-stack.sh
 
 With `VPN_MODE` unset, the current selection is kept.
 
+A mode change keeps the recorded countries, which may offer no server in the
+new mode — Secure Core exits exist in far fewer countries than P2P servers.
+Once Gluetun has written its catalog, startup checks this before creating
+anything: it fails if none of the countries offers a server in the mode, and
+warns about the ones that do not. Before the first run there is no catalog to
+check against, and Gluetun would only fail after the startup timeout.
+
 ## Country selection
 
 **`--interactive` is how you change the country list.** A selection made in the
@@ -65,8 +72,8 @@ you change it again.
 ```
 
 A `SERVER_COUNTRIES=` variable on the command line is a **one-run override**. It
-applies to that start and is not recorded, so the next plain run goes back to
-whatever is in `.env`:
+applies to that start and is not recorded — not even when the same run changes
+`VPN_MODE` — so the next plain run goes back to whatever is in `.env`:
 
 ```sh
 SERVER_COUNTRIES='Switzerland,Chile' ./start-stack.sh    # this run only
@@ -97,11 +104,12 @@ Countries currently in effect are preselected and shown first.
 
 ### The default template
 
-`D` restores a fixed thirteen-country template, ordered by the [country privacy
-ranking](./proton-country-privacy-ranking.md):
+`D` restores a fixed thirteen-country template: the highest-scoring locations
+in the [country privacy ranking](./proton-country-privacy-ranking.md), Five Eyes
+members excluded, in ranking order:
 
 ```text
-Switzerland,Chile,Costa Rica,Taiwan,Mauritius,Argentina,Mongolia,Korea,Panama,South Africa,Brazil,Ghana,Senegal
+Switzerland,Chile,Japan,Costa Rica,Mauritius,Argentina,Mongolia,Taiwan,Panama,South Africa,Korea,Brazil,Ghana
 ```
 
 It prioritizes jurisdiction over latency and does not select the fastest
@@ -116,7 +124,7 @@ re-pick whatever you last saved. Changing it means editing the
 `SERVER_COUNTRIES` default in `compose.yaml`.
 
 In a mode that does not offer all thirteen — Proton runs Secure Core exits in
-six of them — `D` selects those it can and reports how many it withheld. If the
+seven of them — `D` selects those it can and reports how many it withheld. If the
 mode offers none of them, the `D` control is hidden entirely.
 
 In Secure Core mode this remains an **exit**-country filter: only listed
@@ -138,10 +146,10 @@ only, and that editing it alone changes nothing.
 
 A run that selects nothing new leaves `.env` untouched.
 
-What counts as "new" is measured against the configuration Compose resolves,
-which already includes any shell variable you passed. That is what makes a
-`SERVER_COUNTRIES=` override a one-run affair while a menu selection persists:
-the menu writes a value the resolved configuration did not already have.
+What counts as "new" is measured against what `.env` (or the `compose.yaml`
+default) records, resolved without any `SERVER_COUNTRIES` you passed in the
+shell. That is what makes a `SERVER_COUNTRIES=` override a one-run affair while
+a menu selection persists.
 
 ## Notes
 

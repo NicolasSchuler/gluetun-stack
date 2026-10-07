@@ -25,17 +25,17 @@ cd "$project_dir"
 }
 # shellcheck source=stack-compose.sh
 . ./stack-compose.sh
-[ -r ./monitor-lock.sh ] || {
-  printf 'FAIL: ./monitor-lock.sh is missing or unreadable\n' >&2
+[ -r ./lib/monitor-lock.sh ] || {
+  printf 'FAIL: ./lib/monitor-lock.sh is missing or unreadable\n' >&2
   exit 1
 }
-# shellcheck source=monitor-lock.sh
-. ./monitor-lock.sh
+# shellcheck source=lib/monitor-lock.sh
+. ./lib/monitor-lock.sh
 
 # The helper opens the private log with O_NOFOLLOW before execing this script.
 # Exec preserves the PID, including the one start-stack.sh is waiting for.
 if [ "${STACK_MONITOR_LOGGED_PID:-}" != "$$" ]; then
-  exec python3 ./monitor-files.py "$monitor_state_dir" run
+  exec python3 ./lib/monitor-files.py "$monitor_state_dir" run
 fi
 unset STACK_MONITOR_LOGGED_PID
 umask 077
@@ -102,9 +102,9 @@ monitor_cleanup() {
   # The checker is a child that can still be in a network probe when teardown
   # signals us. Stop and reap it before releasing the lock or touching the
   # containers, so it cannot outlive this monitor and race the teardown.
-  if monitor_checker_holder >/dev/null; then
-    kill "$checker_pid" 2>/dev/null || :
-    wait "$checker_pid" 2>/dev/null || :
+  if active_checker=$(monitor_checker_holder); then
+    kill "$active_checker" 2>/dev/null || :
+    wait "$active_checker" 2>/dev/null || :
   fi
   # Never remove records owned by another process (including a legacy monitor).
   [ "$(cat "$monitor_pid_file" 2>/dev/null)" = "$$" ] || return 0
@@ -129,7 +129,7 @@ monitor_lock_record "$$"
 # live for days, and a flapping stack writes several lines a tick plus a full
 # checker transcript per triggered check.
 bound_log() {
-  python3 ./monitor-files.py "$monitor_state_dir" rotate
+  python3 ./lib/monitor-files.py "$monitor_state_dir" rotate
 }
 bound_log
 
@@ -145,8 +145,10 @@ alert() {
       log "WARN: MONITOR_ALERT_COMMAND failed"
     fi
   elif command -v osascript >/dev/null 2>&1; then
-    osascript -e "display notification \"stack monitor: $*\"" \
-      >/dev/null 2>&1 || :
+    # The message travels as an argument, never as AppleScript source, so no
+    # character in it can change what the script does.
+    osascript -e 'on run argv' -e 'display notification (item 1 of argv)' \
+      -e 'end run' "stack monitor: $*" >/dev/null 2>&1 || :
   fi
 }
 
@@ -201,6 +203,7 @@ random_jitter() {
 
 consecutive_unknown=0
 unknown_alerted=0
+not_ready_since_epoch=0
 consecutive_unreadable=0
 unreadable_alerted=0
 last_check_epoch=0
@@ -252,6 +255,7 @@ run_check() {
     0)
       consecutive_unknown=0
       unknown_alerted=0
+      not_ready_since_epoch=0
       log "the live check passed"
       return 0
       ;;
@@ -276,6 +280,21 @@ run_check() {
       # incomplete. Fall back to the verified path and keep monitoring on error.
       teardown_stack "LEAK: the checker detected a leak but could not stop every container" ||
         record_unknown "the leaked stack could not be torn down"
+      return 1
+      ;;
+    5)
+      # Not ready: fail-closed or mid-transition (qBittorrent parked on lo
+      # during a reconnect, a forwarded port not yet applied, tun0 being
+      # recreated). Not a verdict, so it gets the same grace window as a
+      # degraded container; the event stays pending and is re-checked.
+      [ "$not_ready_since_epoch" -ne 0 ] || not_ready_since_epoch=$last_check_epoch
+      not_ready_seconds=$(( $(date +%s) - not_ready_since_epoch ))
+      if [ "$not_ready_seconds" -ge "$unhealthy_grace_seconds" ]; then
+        teardown_stack "the stack stayed not ready for over ${unhealthy_grace_seconds}s" ||
+          record_unknown "the not-ready stack could not be torn down"
+      else
+        log "NOT READY: the stack is fail-closed or mid-transition; re-checking (${not_ready_seconds}s of ${unhealthy_grace_seconds}s grace)"
+      fi
       return 1
       ;;
     *)
