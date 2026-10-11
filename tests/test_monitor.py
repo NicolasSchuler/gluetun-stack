@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import subprocess
@@ -15,6 +16,7 @@ from support import (
     compose_service,
     install_fake_podman,
     monitor_environment,
+    read_json_lines,
     write_executable,
 )
 
@@ -290,12 +292,16 @@ class MonitorTests(MonitorFixture):
             ROUTE_COUNTER=str(root / "route.count"),
         )
 
-        # Exit 1 is a verdict about the stack, so it comes down — through the
-        # verified teardown, never a stop sequence of the monitor's own.
+        # Exit 1 is a verdict about the stack, so it comes down: stopped at once
+        # with the checker's leak-path stop, then removed through the verified
+        # teardown rather than any removal sequence of the monitor's own.
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(len(self.lines(root / "check.log")), 1)
         stop_calls = self.lines(root / "stop.log")
         self.assertEqual(stop_calls, ["stop-stack --timeout 0"])
+        self.assertEqual(
+            self.engine_stops(root), [["0", "qbt-id", "sync-id", "gluetun-id"]]
+        )
         log = (project / ".monitor/monitor.log").read_text()
         self.assertIn("ALERT", log)
         self.assertIn("the live check failed", log)
@@ -347,6 +353,60 @@ class MonitorTests(MonitorFixture):
         log = (project / ".monitor/monitor.log").read_text()
         self.assertIn("exited unexpectedly", log)
         self.assertIn("ALERT", log)
+
+    def engine_stops(self, root) -> list[list[str]]:
+        """Engine stop calls, without the engine-specific timeout option."""
+        return [
+            entry["argv"][2:]
+            for entry in read_json_lines(root / "podman.jsonl")
+            if entry["argv"] and entry["argv"][0] == "stop"
+        ]
+
+    def test_a_teardown_verdict_does_not_wait_for_the_lifecycle_lock(self) -> None:
+        # An operator's Compose command (restart, pull, an interactive exec)
+        # holds lifecycle.guard for as long as it runs, and stop-stack.sh
+        # refuses while it does. A failed verdict must still stop the
+        # containers at once, and the verified removal keeps being retried.
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        # The stub teardown takes the guard exactly as stop-stack.sh does.
+        write_executable(
+            project / "stop-stack.sh",
+            """
+            #!/bin/sh
+            set -eu
+            project_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+            . "$project_dir/lib/container-runtime.sh"
+            stack_lifecycle_lock "$@" || exit 1
+            printf 'stop-stack %s\\n' "$*" >>"$STOP_LOG"
+            """,
+        )
+        monitor_dir = project / ".monitor"
+        monitor_dir.mkdir(mode=0o700)
+        guard = os.open(monitor_dir / "lifecycle.guard", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.run_monitor(
+                project,
+                fake_bin,
+                root,
+                FAKE_CHECK_EXIT="1",
+                MONITOR_MAX_TICKS="2",
+                MONITOR_ALERT_COMMAND=":",
+            )
+        finally:
+            os.close(guard)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lines(root / "stop.log"), [])
+        stops = self.engine_stops(root)
+        self.assertGreaterEqual(len(stops), 1)
+        self.assertEqual(stops[0], ["0", "qbt-id", "sync-id", "gluetun-id"])
+        log = (project / ".monitor/monitor.log").read_text()
+        self.assertIn("stopped the project's containers immediately", log)
+        self.assertIn("teardown failed", log)
 
     def test_a_leak_verdict_alerts_without_touching_the_stack(self) -> None:
         root = self.temporary_directory()
@@ -739,11 +799,14 @@ class MonitorTests(MonitorFixture):
         self.assertIn("initial verification completed", log)
 
     def test_a_stack_that_stays_not_ready_is_torn_down_after_the_grace(self):
+        # Each check outlasts the grace on purpose: the window opens when the
+        # first not-ready result arrives, so teardown always needs a second
+        # observation, however long one check takes.
         root = self.temporary_directory()
         project = self.build_monitor_project(root)
         install_fake_podman(root / "bin")
         result = self.run_monitor(
-            project, root / "bin", root, FAKE_CHECK_EXIT="5",
+            project, root / "bin", root, FAKE_CHECK_EXIT="5", FAKE_CHECK_SLEEP="2",
             MONITOR_UNHEALTHY_GRACE_SECONDS="1", MONITOR_MAX_TICKS="5",
         )
         self.assertEqual(result.returncode, 1, result.stderr)

@@ -6,6 +6,13 @@ CDPATH=
 project_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 cd "$project_dir"
 
+# shellcheck source=lib/container-runtime.sh
+. ./lib/container-runtime.sh
+case "${1:-}" in
+  -h|--help) ;;
+  *) stack_lifecycle_lock "$@" || exit 1 ;;
+esac
+
 # The single host port compose.yaml publishes. check-connection.sh asserts it
 # stays loopback-only while the stack runs; a stopped stack has to give it back.
 webui_address=127.0.0.1:8080
@@ -52,9 +59,11 @@ unclean() {
 }
 
 usage() {
-  printf 'Usage: %s [--timeout SECONDS]\n' "${0##*/}"
+  printf 'Usage: %s [--timeout SECONDS] [--runtime docker --context NAME | --runtime podman [--connection NAME]]\n' "${0##*/}"
   printf '  --timeout SECONDS  graceful window per service, overriding the\n'
   printf '                     stop_grace_period in compose.yaml\n'
+  printf '  --runtime ...      only when .runtime.json is missing: the target the\n'
+  printf '                     stack was started on; must match a saved record\n'
 }
 
 # Compose owns the mapping from service name to container. `-a` keeps already
@@ -69,7 +78,7 @@ compose_ids() {
 # was carrying.
 container_project() {
   for key in $project_label_keys; do
-    value=$(podman inspect --format "{{index .Config.Labels \"$key\"}}" "$1" 2>/dev/null) ||
+    value=$(stack_engine inspect --format "{{index .Config.Labels \"$key\"}}" "$1" 2>/dev/null) ||
       value=''
     case "$value" in
       ''|'<no value>') ;;
@@ -89,7 +98,7 @@ labelled_service_containers() {
   service_ids=''
   for key in $project_label_keys; do
     prefix=${key%.project}
-    label_result=$(podman ps -a --filter "label=$prefix.project=$declared_project" \
+    label_result=$(stack_engine ps -a --filter "label=$prefix.project=$declared_project" \
       --filter "label=$prefix.service=$1" --format '{{.ID}}' 2>/dev/null) || return 1
     service_ids="$service_ids
 $label_result"
@@ -100,7 +109,7 @@ $label_result"
 labelled_containers() {
   labelled_ids=''
   for key in $project_label_keys; do
-    label_result=$(podman ps -a --filter "label=$key=$1" --format '{{.ID}}' 2>/dev/null) || return 1
+    label_result=$(stack_engine ps -a --filter "label=$key=$1" --format '{{.ID}}' 2>/dev/null) || return 1
     labelled_ids="$labelled_ids
 $label_result"
   done
@@ -110,17 +119,17 @@ $label_result"
 labelled_networks() {
   labelled_names=''
   for key in $project_label_keys; do
-    label_result=$(podman network ls --filter "label=$key=$1" --format '{{.Name}}' 2>/dev/null) || return 1
+    label_result=$(stack_engine network ls --filter "label=$key=$1" --format '{{.Name}}' 2>/dev/null) || return 1
     labelled_names="$labelled_names
 $label_result"
   done
   printf '%s\n' "$labelled_names" | sed '/^$/d' | sort -u
 }
 
-# `podman compose down` takes the container logs with it, so whatever explains
+# Compose down takes the container logs with it, so whatever explains
 # an unexpected exit has to be shown before that happens.
 show_final_logs() {
-  logs=$(podman logs --tail 20 "$2" 2>&1) || logs=''
+  logs=$(stack_engine logs --tail 20 "$2" 2>&1) || logs=''
   [ -n "$logs" ] || return 0
   printf 'Last log lines from %s:\n' "$1" >&2
   printf '%s\n' "$logs" | sed 's/^/  /' >&2
@@ -130,9 +139,16 @@ stop_service() {
   service=$1
   id=$2
 
-  state=$(podman inspect --format '{{.State.Status}}' "$id" 2>/dev/null) || state=unknown
+  state=$(stack_engine inspect --format '{{.State.Status}}' "$id" 2>/dev/null) || state=unknown
   if [ "$state" != "running" ]; then
     pass "$service was already stopped"
+    # Whatever stopped it — a crash, or the monitor's immediate stop before
+    # this teardown — Compose down below still takes the logs with it.
+    status=$(stack_engine inspect --format '{{.State.ExitCode}}' "$id" 2>/dev/null) || status=''
+    case "$status" in
+      ''|0|143) ;;
+      *) show_final_logs "$service" "$id" ;;
+    esac
     return 0
   fi
 
@@ -140,7 +156,7 @@ stop_service() {
   if [ -z "$grace" ]; then
     # Compose writes each service's stop_grace_period onto its container, so
     # asking the container keeps that window defined in compose.yaml alone.
-    grace=$(podman inspect --format '{{.Config.StopTimeout}}' "$id" 2>/dev/null) || grace=''
+    grace=$(stack_engine inspect --format '{{.Config.StopTimeout}}' "$id" 2>/dev/null) || grace=''
     case "$grace" in
       ''|*[!0-9]*) grace=10 ;;
     esac
@@ -149,12 +165,12 @@ stop_service() {
   printf 'Stopping %s (up to %ss for a graceful exit)...\n' "$service" "$grace"
   # Recorded rather than raised: the remaining services still have to be
   # stopped, and an abandoned teardown would leave the tunnel up for nothing.
-  if ! podman stop --time "$grace" "$id" >/dev/null; then
+  if ! stack_stop "$grace" "$id" >/dev/null; then
     check_failed "could not stop $service; retry with \`./stop-stack.sh --timeout 0\`"
     return 0
   fi
 
-  status=$(podman inspect --format '{{.State.ExitCode}}' "$id" 2>/dev/null) || status=''
+  status=$(stack_engine inspect --format '{{.State.ExitCode}}' "$id" 2>/dev/null) || status=''
   case "$status" in
     0|143)
       # 143 is the conventional 128+SIGTERM status; the tracker synchronizer
@@ -179,7 +195,7 @@ verify_containers_removed() {
   remaining=''
   if [ "$compose_usable" -eq 1 ]; then
     remaining=$(compose_ids) ||
-      fail "Compose could not confirm the teardown; inspect \`podman ps -a\`"
+      fail "Compose could not confirm the teardown; inspect \`./stack-compose.sh ps -a\`"
   fi
   stragglers=''
   if [ -n "$project_name" ]; then
@@ -191,7 +207,7 @@ verify_containers_removed() {
 
   leftovers=$(printf '%s\n%s\n' "$remaining" "$stragglers" | sed '/^[[:space:]]*$/d' | sort -u)
   if [ -n "$leftovers" ]; then
-    check_failed "containers from this project still exist; remove them with \`podman rm --force\`"
+    check_failed "containers from this project still exist; retry \`./stop-stack.sh --timeout 0\`"
     printf '%s\n' "$leftovers" | sed 's/^/  /' >&2
     return 0
   fi
@@ -255,6 +271,9 @@ validate_timeout() {
 }
 
 stop_timeout=''
+requested_runtime=''
+requested_context=''
+requested_connection=''
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --timeout)
@@ -262,6 +281,24 @@ while [ "$#" -gt 0 ]; do
       shift
       validate_timeout "$1"
       stop_timeout=$1
+      ;;
+    --runtime|--context|--connection)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || fail "$1 requires a value"
+      case "$1" in
+        --runtime)
+          [ -z "$requested_runtime" ] || fail '--runtime may only be specified once'
+          requested_runtime=$2
+          ;;
+        --context)
+          [ -z "$requested_context" ] || fail '--context may only be specified once'
+          requested_context=$2
+          ;;
+        --connection)
+          [ -z "$requested_connection" ] || fail '--connection may only be specified once'
+          requested_connection=$2
+          ;;
+      esac
+      shift
       ;;
     --timeout=*)
       validate_timeout "${1#--timeout=}"
@@ -279,20 +316,27 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-command -v podman >/dev/null 2>&1 || fail "podman is not installed or is not on PATH"
 [ -r ./stack-compose.sh ] || fail "./stack-compose.sh is missing or unreadable"
 . ./stack-compose.sh
 [ -r ./lib/monitor-lock.sh ] || fail "./lib/monitor-lock.sh is missing or unreadable"
 # shellcheck source=lib/monitor-lock.sh
 . ./lib/monitor-lock.sh
 
-# A rootful connection would inspect a different Podman engine, find nothing,
-# and report a rootless stack that is still running as stopped.
-rootless=$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null) ||
-  fail "could not inspect the active Podman connection; is the Podman machine running?"
-[ "$rootless" = "true" ] ||
-  fail "the active Podman connection is rootful; select podman-machine-default"
-pass "active Podman connection is rootless"
+# Target selection is independent of .env and must be known before shutdown.
+# An explicit target only replaces a lost record. It is never saved, and it may
+# not redirect a stop away from a saved target, which would report a stack
+# still running there as stopped.
+stack_runtime_request_name "$requested_runtime" "$requested_context" "$requested_connection" ||
+  fail 'invalid runtime selection'
+stack_runtime_init "$requested_runtime" "$stack_request_name" ||
+  fail 'could not resolve the saved container runtime'
+if [ -n "$requested_runtime" ]; then
+  [ -z "$stack_runtime_previous" ] || [ "$stack_runtime_previous" = "$stack_runtime_json" ] ||
+    fail 'the explicit target differs from the saved .runtime.json; omit --runtime to stop the saved target'
+  [ -n "$stack_runtime_previous" ] ||
+    warn "no saved runtime record; stopping the explicitly selected $stack_runtime_engine target $stack_runtime_name"
+fi
+stack_runtime_preflight || fail 'could not validate the selected container runtime'
 
 # The stack monitor reacts to container events by running the live check, so it
 # must not observe — or react to — the half-torn-down states produced below. It
@@ -313,7 +357,7 @@ for service in $services; do
   if [ "$compose_usable" -eq 0 ]; then
     [ -n "$declared_project" ] || fail "compose.yaml declares no project name to search labels for"
     ids=$(labelled_service_containers "$service") ||
-      fail "neither Compose nor the project labels could be read; is the Podman machine running?"
+      fail "neither Compose nor the project labels could be read; is the selected container runtime running?"
   fi
   if [ -z "$ids" ]; then
     pass "$service has no container"
@@ -340,7 +384,7 @@ if [ "$compose_usable" -eq 0 ] ||
   ! stack_compose "$project_dir/.env" down --remove-orphans; then
   warn "Compose removal is unavailable or did not complete; removing the stopped containers directly"
   for pair in $captured; do
-    podman rm --force "${pair#*:}" >/dev/null 2>&1 ||
+    stack_engine rm --force "${pair#*:}" >/dev/null 2>&1 ||
       check_failed "could not remove the ${pair%%:*} container"
   done
 fi

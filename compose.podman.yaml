@@ -1,0 +1,23 @@
+# Selected explicitly by stack-compose.sh.
+services:
+  gluetun:
+    logging:
+      driver: k8s-file
+      options:
+        max-size: 10mb
+    security_opt:
+      - label=disable
+  qbittorrent:
+    logging:
+      driver: k8s-file
+      options:
+        max-size: 10mb
+    security_opt:
+      - label=disable
+  trackers-sync:
+    logging:
+      driver: k8s-file
+      options:
+        max-size: 10mb
+    security_opt:
+      - label=disable

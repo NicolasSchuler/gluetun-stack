@@ -1,15 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   Optional: start the stack monitor when you log in, for setups where the
-  Podman machine and `podman-restart.service` bring the stack back after a
-  reboot. Without it, a restored stack runs unverified and unwatched until the
-  next ./start-stack.sh. Installation: docs/maintenance.md#monitor-at-login.
+  selected local runtime restores containers after a reboot. That is rootless
+  Podman with podman-restart.service. Docker never restores the stack (its
+  overlay sets restart: "no"), so on Docker run ./start-stack.sh instead.
+  Without this agent, a restored Podman stack runs unverified and unwatched
+  until the next ./start-stack.sh. Installation:
+  docs/maintenance.md#monitor-at-login.
 
   Replace __PROJECT_DIR__ with the absolute path of this checkout. The monitor
   runs once per login (no KeepAlive): start-stack.sh and stop-stack.sh stop it
   deliberately, and launchd must not restart it behind their backs.
 
-  On login the monitor first waits for Podman. If no stack is running it exits
+  On login the monitor first waits for the target saved in .runtime.json. If no stack is running it exits
   quietly; otherwise it runs a full live check before accepting the stack, and
   tears it down on a failed verdict exactly as it does after ./start-stack.sh.
 -->
@@ -30,7 +33,7 @@
   <string>__PROJECT_DIR__</string>
   <key>EnvironmentVariables</key>
   <dict>
-    <!-- podman, python3, and curl must resolve; Homebrew paths first. -->
+    <!-- Selected engine and Compose provider, python3, and curl must resolve. -->
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>

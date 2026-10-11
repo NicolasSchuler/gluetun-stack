@@ -56,6 +56,124 @@ class CheckerTests(CheckerFixture):
         self.assert_emergency_shutdown(run)
         self.assertIn("LEAK", run.result.stderr)
 
+    def test_matching_vm_address_stops_every_container(self) -> None:
+        # A VM attached straight to the LAN (Colima's bridged network address)
+        # bypasses a host VPN: the Mac then reports the host VPN's address, and
+        # only the VM-side baseline can recognise a leak out of the VM.
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_HOST_IP="198.51.100.10",
+            FAKE_ENGINE_IP="192.0.2.44",
+            FAKE_VPN_IP="192.0.2.44",
+        )
+        self.assert_emergency_shutdown(run)
+        self.assertIn("container VM's own public address", run.result.stderr)
+
+    def test_the_vm_baseline_is_an_isolated_throwaway_container(self) -> None:
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_HOST_IP="198.51.100.10",
+            FAKE_ENGINE_IP="192.0.2.44",
+        )
+        self.assertEqual(run.result.returncode, 0, run.result.stderr)
+        self.assertIn("differs from the container VM", run.result.stdout)
+        runs = [call for call in run.podman_calls if call and call[0] == "run"]
+        self.assertEqual(len(runs), 1, run.podman_calls)
+        call = runs[0]
+        # The running Gluetun image, never a pull, and nothing the stack has:
+        # no capabilities, mounts, network override, or Compose labels.
+        image = call.index("sha256:fake-gluetun")
+        options = call[:image]
+        for expected in ("--rm", "--pull=never", "--read-only"):
+            self.assertIn(expected, options)
+        self.assertEqual(options[options.index("--cap-drop") + 1], "ALL")
+        self.assertEqual(
+            options[options.index("--security-opt") + 1], "no-new-privileges"
+        )
+        self.assertEqual(options[options.index("--user") + 1], "65534:65534")
+        self.assertEqual(options[options.index("--entrypoint") + 1], "wget")
+        for absent in (
+            "--network",
+            "--net",
+            "-v",
+            "--volume",
+            "--mount",
+            "--label",
+            "-l",
+            "--privileged",
+            "--cap-add",
+        ):
+            self.assertNotIn(absent, options)
+        probe = call[image + 1 :]
+        self.assertIn("-4", probe)
+        self.assertEqual(probe[probe.index("-t") + 1], "1")
+        self.assertIn("--max-redirect=0", probe)
+        self.assertEqual(probe[-1], "https://api.ipify.org")
+        # The VM's address stays behind SHOW_IPS like the Mac's.
+        self.assertNotIn("192.0.2.44", run.result.stdout + run.result.stderr)
+        shown = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", FAKE_ENGINE_IP="192.0.2.44", SHOW_IPS="1"
+        )
+        self.assertIn("VM public IP:      192.0.2.44", shown.result.stdout)
+
+    def test_an_unmeasured_vm_address_is_an_unmade_check(self) -> None:
+        for extra in (
+            {"FAKE_ENGINE_IPV4_EXIT": "1"},
+            {"FAKE_ENGINE_IP": "2001:db8::1"},
+            {"FAKE_ENGINE_IP": "192.000.2.44"},
+            {"FAKE_GLUETUN_IMAGE": ""},
+        ):
+            with self.subTest(**extra):
+                run = self.run_connection_checker("8080/tcp -> 127.0.0.1:8080", **extra)
+                self.assertEqual(run.result.returncode, 2, run.result.stderr)
+                self.assertIn("container VM", run.result.stderr)
+                self.assertNotIn("stop", [call[0] for call in run.podman_calls if call])
+        # The baseline runs after the Mac comparison, so failing to measure it
+        # never hides a leak that comparison already proves.
+        leak = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_HOST_IP="198.51.100.10",
+            FAKE_VPN_IP="198.51.100.10",
+            FAKE_ENGINE_IPV4_EXIT="1",
+        )
+        self.assert_emergency_shutdown(leak)
+
+    def test_emergency_stop_survives_a_failed_endpoint_recheck(self) -> None:
+        # The IDs come from the verified engine moments earlier; a metadata
+        # failure at the moment of the leak verdict must not leave it running.
+        marker = self.temporary_directory() / "metadata-broken"
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_HOST_IP="198.51.100.10",
+            FAKE_VPN_IP="198.51.100.10",
+            FAKE_METADATA_FAILS_AFTER_ECHO=str(marker),
+        )
+        output = run.result.stdout + run.result.stderr
+        self.assertEqual(run.result.returncode, 3, output)
+        self.assertIn("STOPPED", run.result.stderr)
+        stops = [call for call in run.podman_calls if call and call[0] == "stop"]
+        self.assertEqual(len(stops), 1, run.podman_calls)
+        self.assertEqual(stops[0][-4:], ["0", "qbt-id", "sync-id", "gluetun-id"])
+        # Compose removal still re-verifies the endpoint and is only warned
+        # about; the containers are already stopped.
+        self.assertIn("Compose removal did not complete", run.result.stderr)
+
+    def test_a_leak_that_cannot_be_stopped_exits_4(self) -> None:
+        # Both the verified stop and its pinned retry fail: the verdict stands,
+        # and the caller (startup or the monitor) must fall back to teardown.
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_HOST_IP="198.51.100.10",
+            FAKE_VPN_IP="198.51.100.10",
+            FAKE_STOP_FAIL_ID="qbt-id",
+        )
+        self.assertEqual(run.result.returncode, 4, run.result.stderr)
+        self.assertIn("LEAK", run.result.stderr)
+        self.assertIn("could not stop every container", run.result.stderr)
+        stops = [call for call in run.podman_calls if call and call[0] == "stop"]
+        self.assertEqual(len(stops), 2, run.podman_calls)
+        self.assertFalse(any("down" in call for call in run.podman_calls))
+
     def test_ipv6_egress_stops_every_container(self) -> None:
         # Proton's WireGuard tunnel carries no IPv6, so an answer over IPv6 is
         # the namespace reaching the internet outside the tunnel.
@@ -373,15 +491,48 @@ class CheckerTests(CheckerFixture):
 
     def test_a_qbittorrent_parked_on_lo_is_not_ready(self) -> None:
         # The port-forward down command parks qBittorrent on lo, port 0, while
-        # Gluetun reconnects. Under the monitor an exit 1 here tore down a
-        # stack that was fail-closed and seconds from recovering.
+        # Gluetun reconnects, and qBittorrent then reports random_port=true
+        # (its API derives that from port 0), as the 2026-10-11 Colima run saw.
+        # Under the monitor an exit 1 here tore down a stack that was
+        # fail-closed and seconds from recovering.
         run = self.run_connection_checker(
             "8080/tcp -> 127.0.0.1:8080",
             FAKE_PREFERENCES=json.dumps(
-                {"current_network_interface": "lo", "listen_port": 0}
+                {
+                    "current_network_interface": "lo",
+                    "listen_port": 0,
+                    "random_port": True,
+                }
             ),
         )
         self.assert_not_ready(run, "parked on lo")
+
+    def test_parking_excuses_only_the_random_port_it_implies(self) -> None:
+        for overrides, expected in (
+            # Another unsafe setting while parked is still a verdict.
+            (
+                {
+                    "current_network_interface": "lo",
+                    "listen_port": 0,
+                    "random_port": True,
+                    "upnp": True,
+                },
+                "qBittorrent preference upnp",
+            ),
+            # Random-port operation on the tunnel is not parking.
+            (
+                {"listen_port": 0, "random_port": True},
+                "qBittorrent preference random_port",
+            ),
+        ):
+            with self.subTest(**overrides):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080",
+                    FAKE_PREFERENCES=json.dumps(overrides),
+                )
+                self.assertEqual(run.result.returncode, 1, run.result.stderr)
+                self.assertIn(expected, run.result.stderr)
+                self.assertNotIn("NOT READY", run.result.stderr)
 
     def test_an_unhealthy_or_stopped_gluetun_is_not_ready(self) -> None:
         state = self.temporary_directory() / "state.json"
@@ -543,7 +694,10 @@ class CheckerTests(CheckerFixture):
         passing_wget = [c for c in passing.podman_calls if "wget" in c]
         for call in passing_wget:
             self.assertEqual(call[call.index("-t") + 1], "1")
-        ipv4 = [c for c in passing_wget if c[-1].startswith("https")]
+        # The namespace's probe; the VM-side baseline is a separate `run`.
+        ipv4 = [
+            c for c in passing_wget if c[0] == "exec" and c[-1].startswith("https")
+        ]
         self.assertEqual(len(ipv4), 1)
         self.assertIn("-4", ipv4[0])
         host = next(args for args in passing.curl_calls if "-w" not in args)

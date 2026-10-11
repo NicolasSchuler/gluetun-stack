@@ -12,6 +12,16 @@ The layers, outermost first:
 5. [Not knobs](#5-not-knobs-but-tunable-if-you-edit-code) — hardcoded, but findable.
 6. [qBittorrent config](#6-qbittorrent-configuration) — the seed and the enforced settings.
 
+Runtime selection is independent of these layers. Startup's `--runtime` and
+`--connection`/`--context` flags validate a local target. A real start records
+its engine, name, and endpoint in ignored `.runtime.json` just before creation;
+check-only does not save it, and stop retains it. All later commands pin that
+target without changing global defaults. Do not put runtime selection in `.env`
+or delete the record to bypass a switch. See
+[Changing runtimes](./getting-started.md#changing-runtimes). Runtime-specific
+logging, the restart policy, and Podman's SELinux workaround live in explicitly
+selected overlays.
+
 ## 1. `.env`
 
 Mode `600`, git-ignored, created from `.env.example`. Compose interpolates it
@@ -87,9 +97,9 @@ source that startup validates.
 
 | Variable | Default | Controls |
 | --- | --- | --- |
-| `IP_CHECK_URL` | `https://api.ipify.org` | The public-IP service used for both lookups; must be **`https://`** and answer over **IPv4** with the bare address. May be recorded in `.env`; an exported value wins. The default applies only when absent. Empty, non-HTTPS, or malformed configuration returns `UNKNOWN` (exit `2`) without a probe. |
+| `IP_CHECK_URL` | `https://api.ipify.org` | The public-IP service used for all three lookups (the Mac, the container VM, and the namespace); must be **`https://`** and answer over **IPv4** with the bare address. May be recorded in `.env`; an exported value wins. The default applies only when absent. Empty, non-HTTPS, or malformed configuration returns `UNKNOWN` (exit `2`) without a probe. |
 | `IPV6_CHECK_URL` | `https://api6.ipify.org` | An **IPv6-only** service over **`https://`** — it has no `A` record, so it can only be reached over IPv6, which is what makes an answer meaningful. Set it **empty** to skip the IPv6 egress assertion entirely. |
-| `SHOW_IPS` | `0` | `1` also prints the Mac's public IP in the report. |
+| `SHOW_IPS` | `0` | `1` also prints the Mac's public IP (`Host public IP:`) and the container VM's own public IP (`VM public IP:`) in the report. The VM address is not printed otherwise. |
 | `GEOIP_DB_PATH` | `geoip/dbip-city-lite.mmdb` | MMDB used for the approximate-location line. |
 | `PROTON_CATALOG_PATH` | `state/servers/protonvpn.json` | Gluetun's Proton catalog, used to identify the exit address and name the server. Missing or unreadable is fine — the identification is skipped and nothing fails. |
 | `LISTEN_RECHECK_SECONDS` | `2` | Wait between re-observations of an *absent* listen socket. `tun0` is recreated on every reconnect and libtorrent re-binds a moment later, so that state is observed three times before it is reported as not ready (exit `5`). A socket on the wrong interface is never retried. |
@@ -99,11 +109,15 @@ Replacing `IPV6_CHECK_URL` with a dual-stack address defeats the assertion: the
 probe would succeed over IPv4 and the answer would not be an IPv6 literal, which
 reports an unmade check rather than a pass.
 
-`IP_CHECK_URL` has the mirror-image requirement. Both lookups are pinned to
-IPv4 — `curl -4` on the Mac, Gluetun's GNU `wget -4` in the namespace — and both
-answers are still validated as IPv4 literals, so a service that answers with
+`IP_CHECK_URL` has the mirror-image requirement. All lookups are pinned to
+IPv4 — `curl -4` on the Mac, Gluetun's GNU `wget -4` in the namespace and in the
+throwaway container that measures the container VM's own address — and every
+answer is still validated as an IPv4 literal, so a service that answers with
 anything else reports exit `2` instead of feeding the [leak
 backstop](./verification.md#3-live-check) an equality that could never match.
+The VM-side lookup runs a container on the selected engine, so the engine must
+be able to start one from the already-present Gluetun image; an echo service
+that rate-limits repeated requests can also make it fail.
 
 ### `update-geoip.sh`
 
@@ -175,7 +189,9 @@ Edit in place; there is no indirection for these.
 | qBittorrent image | `qbittorrentofficial/qbittorrent-nox:5.2.3-1` + digest | |
 | Published port | `127.0.0.1:8080:8080/tcp` | The only host-published port. `check-connection.sh` fails if the set differs at all. |
 | Gluetun healthcheck | `interval: 5s`, `timeout: 5s`, `start_period: 60s`, `retries: 3` | Raise `start_period`, not `STARTUP_TIMEOUT_SECONDS`, when the first Proton handshake is slow — Compose aborts the whole `up` once a dependency reports unhealthy. |
-| Log bound | `k8s-file`, `max-size: 10mb` | Per service. |
+| Log bound | Podman: `k8s-file`, `max-size: 10mb`; Docker: `local`, `max-size: 10m`, `max-file: 3` | Per service, set by the runtime overlay. |
+| `restart` | `unless-stopped` in `compose.yaml` (Podman); `"no"` in `compose.docker.yaml` | Docker's daemon restores `unless-stopped` containers whenever it starts, skipping health ordering, startup verification, and the monitor. With `"no"` a Docker stack only comes up through `./start-stack.sh`. See [Restart and reboot behavior](./maintenance.md#restart-and-reboot-behavior). |
+| Docker Gluetun `dns` | `[1.1.1.1]` | Prevents Docker's embedded resolver from forwarding through the daemon outside the VPN namespace. The checker requires this exact upstream; see [DNS privacy](./maintenance.md#dns-privacy). |
 | `stop_grace_period` | `30m` (qbittorrent), `35s` (trackers-sync) | Read back from the container by `stop-stack.sh`, so the window stays defined here only. |
 | `qbittorrent` capabilities | `cap_drop: ALL` plus `CHOWN`, `SETUID`, `SETGID`, `KILL` | Exactly what the image's entrypoint needs to chown `/config`, re-exec as `qbtUser`, and let tini forward SIGTERM across that UID boundary. Dropping `SETUID`/`SETGID` crash-loops the container and `KILL` breaks the graceful stop; see [architecture](./architecture.md#services). |
 | `gluetun` capabilities | `cap_drop: ALL` plus `NET_ADMIN`, `NET_BIND_SERVICE`, `CHOWN`, `DAC_OVERRIDE` | Tunnel/firewall, DNS binding, and creation/rewrite of PUID/PGID-owned status files. Raw ICMP is unavailable; the pinned health checker supports a DNS fallback. |

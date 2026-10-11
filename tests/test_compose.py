@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 import tomllib
 import unittest
@@ -14,12 +13,41 @@ from support import (
     ScriptTestCase,
     compose_environment,
     compose_service,
+    compose_service_block,
+    copy_project_files,
     install_fake_podman,
     read_json_lines,
 )
 
 
 class ComposeTests(ScriptTestCase):
+    def test_docker_dns_does_not_inherit_daemon_upstreams(self):
+        docker = compose_service(REPO / "compose.docker.yaml", "gluetun")
+        self.assertEqual(docker["dns"], ["1.1.1.1"])
+        for engine in ("docker", "podman"):
+            for service in ("qbittorrent", "trackers-sync"):
+                overlay = compose_service(REPO / f"compose.{engine}.yaml", service)
+                self.assertNotIn("dns", overlay)
+        self.assertNotIn("dns", compose_service(REPO / "compose.yaml", "gluetun"))
+        self.assertNotIn(
+            "dns", compose_service(REPO / "compose.podman.yaml", "gluetun")
+        )
+
+    def test_docker_never_restores_the_stack_on_its_own(self):
+        # Docker's daemon restores `unless-stopped` containers when it starts
+        # (`colima start`, Docker Desktop at login), skipping service_healthy
+        # ordering, verification, and the monitor. Podman keeps the shared
+        # policy: restoring after a VM reboot needs podman-restart.service.
+        for name in ("gluetun", "qbittorrent", "trackers-sync"):
+            with self.subTest(service=name):
+                common = compose_service(REPO / "compose.yaml", name)
+                self.assertEqual(common["restart"], "unless-stopped")
+                docker = compose_service(REPO / "compose.docker.yaml", name)
+                self.assertEqual(docker["restart"], '"no"')
+                self.assertNotIn(
+                    "restart", compose_service(REPO / "compose.podman.yaml", name)
+                )
+
     def test_gluetun_has_an_explicit_capability_allowlist(self) -> None:
         gluetun = compose_service(REPO / "compose.yaml", "gluetun")
         self.assertEqual(gluetun["cap_drop"], ["ALL"])
@@ -78,7 +106,7 @@ class ComposeTests(ScriptTestCase):
         install_fake_podman(fake_bin)
         project = root / "project"
         project.mkdir()
-        shutil.copy2(REPO / "stack-compose.sh", project / "stack-compose.sh")
+        copy_project_files(project, "stack-compose.sh")
         (project / ".env").write_text("TZ=Europe/Berlin\n")
         log = root / "podman.jsonl"
         env = os.environ.copy()
@@ -104,7 +132,10 @@ class ComposeTests(ScriptTestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        call = read_json_lines(log)[0]
+        engine = os.environ.get("TEST_CONTAINER_ENGINE", "podman")
+        name = "colima" if engine == "docker" else "podman-machine-default"
+        calls = read_json_lines(log)
+        call = next(c for c in calls if "config" in c["argv"])
         self.assertEqual(
             call["argv"],
             [
@@ -113,6 +144,8 @@ class ComposeTests(ScriptTestCase):
                 "gluetun-stack",
                 "--file",
                 str(project / "compose.yaml"),
+                "--file",
+                str(project / f"compose.{engine}.yaml"),
                 "--env-file",
                 str(project / ".env"),
                 "config",
@@ -120,6 +153,34 @@ class ComposeTests(ScriptTestCase):
             ],
         )
         self.assertTrue(all(value is None for value in call["compose_env"].values()))
+        self.assertEqual(call["engine"], engine)
+        self.assertEqual(call["target"], name)
+        selector = "--context" if engine == "docker" else "--connection"
+        self.assertEqual(call["raw_argv"][:2], [selector, name])
+        if engine == "podman":
+            self.assertEqual(call["routing_env"]["CONTAINER_CONNECTION"], name)
+
+    def test_engine_overlays_keep_logging_and_selinux_options_scoped(self):
+        for name in ("gluetun", "qbittorrent", "trackers-sync"):
+            with self.subTest(service=name):
+                common = compose_service(REPO / "compose.yaml", name)
+                self.assertIn("no-new-privileges:true", common["security_opt"])
+                self.assertNotIn("label=disable", common["security_opt"])
+                self.assertNotIn("logging", common)
+                podman = "\n".join(
+                    compose_service_block(REPO / "compose.podman.yaml", name)
+                )
+                docker = "\n".join(
+                    compose_service_block(REPO / "compose.docker.yaml", name)
+                )
+                self.assertIn("driver: k8s-file", podman)
+                self.assertIn("max-size:", podman)
+                self.assertIn("label=disable", podman)
+                self.assertIn("driver: local", docker)
+                self.assertIn("max-size:", docker)
+                self.assertIn("max-file:", docker)
+                self.assertNotIn("label=disable", docker)
+                self.assertNotIn("security_opt:", docker)
 
     def test_the_control_server_is_closed_by_a_read_only_auth_file(self):
         # With no role configured, Gluetun v3.41.3 falls back to a public role
@@ -143,6 +204,7 @@ class ComposeTests(ScriptTestCase):
         self.assertTrue(all(HELPERS.is_safe_country_name(c) for c in countries))
         ranking = (REPO / "docs/proton-country-privacy-ranking.md").read_text()
         self.assertIn(default, ranking)
+
 
 if __name__ == "__main__":
     unittest.main()

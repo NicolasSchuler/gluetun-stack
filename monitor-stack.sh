@@ -10,10 +10,15 @@
 # change of the Mac's default route) is observable locally, and each event is
 # answered by running ./check-connection.sh, which stays the single source of
 # verification truth. A jittered backstop check covers anything the events
-# cannot see, so a steady stack makes one paired lookup a day at most instead
-# of a metronomic third-party-visible cadence.
+# cannot see, so a steady stack makes one set of public-IP lookups (the Mac,
+# the container VM, the tunnel) a day at most instead of a metronomic
+# third-party-visible cadence.
 
 set -eu
+
+# A monitor outlives startup and must never keep startup's lifecycle lock alive.
+exec 9>&-
+unset STACK_LIFECYCLE_PID
 
 CDPATH=
 project_dir=$(cd -- "$(dirname -- "$0")" && pwd)
@@ -181,16 +186,16 @@ stack_signature() {
   # constant "inspect-failed" strings can no longer see a restart at all. The
   # tracker synchronizer and qBittorrent have no healthcheck, so only Gluetun's
   # signature carries one — inspecting .State.Health on a nil Health errors.
-  stack_gluetun=$(podman inspect --format \
+  stack_gluetun=$(stack_engine inspect --format \
     '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}|{{.State.Health.Status}}' \
     "$gluetun_id" 2>/dev/null) || stack_gluetun='inspect-failed'
-  stack_qbittorrent=$(podman inspect --format \
+  stack_qbittorrent=$(stack_engine inspect --format \
     '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}' \
     "$qbt_id" 2>/dev/null) || stack_qbittorrent='inspect-failed'
-  stack_trackers=$(podman inspect --format \
+  stack_trackers=$(stack_engine inspect --format \
     '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}' \
     "$sync_id" 2>/dev/null) || stack_trackers='inspect-failed'
-  stack_ports=$(podman port "$gluetun_id" 2>/dev/null || :)
+  stack_ports=$(stack_engine port "$gluetun_id" 2>/dev/null || :)
   printf 'gluetun=%s\nqbittorrent=%s\ntrackers=%s\nports=%s\nhost=%s\n' \
     "$stack_gluetun" "$stack_qbittorrent" "$stack_trackers" \
     "$stack_ports" "$(host_network_signature)"
@@ -218,11 +223,34 @@ record_unknown() {
   fi
 }
 
-# Every teardown goes through the verified path; the monitor never invents its
-# own stop sequence. A successful-but-unclean exit 2 still means the stack is
-# down. Any other failure leaves this monitor alive, with its lock intact, so it
-# can retry rather than abandoning a known-bad stack unwatched.
+# stop-stack.sh waits for lifecycle.guard, which an operator's Compose command
+# (restart, pull, an interactive exec) can hold for minutes. A teardown verdict
+# must not wait for that, so the containers this tick resolved are stopped
+# first with the checker's own leak-path stop, outside the guard. The ordered,
+# verified removal still goes through stop-stack.sh.
+stop_containers_immediately() {
+  [ "$stack_runtime_initialized" -eq 1 ] || return 0
+  set --
+  for container_id in "${qbt_id:-}" "${sync_id:-}" "${gluetun_id:-}"; do
+    [ -z "$container_id" ] || set -- "$@" "$container_id"
+  done
+  [ "$#" -gt 0 ] || return 0
+  if stack_stop_immediately "$@" >/dev/null 2>&1; then
+    log "stopped the project's containers immediately"
+  else
+    log "WARN: could not stop every container immediately; continuing with the verified teardown"
+  fi
+}
+
+# Every teardown ends in the verified path. A successful-but-unclean exit 2
+# still means the stack is down. Any other failure — including stop-stack.sh
+# refusing while another lifecycle operation holds its lock — leaves this
+# monitor alive, with its lock intact, so it can retry rather than abandoning a
+# known-bad stack unwatched.
 teardown_stack() {
+  # Before the alert: an operator's alert command runs synchronously and may
+  # hang, and a confirmed leak must not wait for it.
+  stop_containers_immediately
   alert "$1"
   log "stopping the stack: ./stop-stack.sh --timeout 0"
   teardown_status=0
@@ -287,8 +315,12 @@ run_check() {
       # during a reconnect, a forwarded port not yet applied, tun0 being
       # recreated). Not a verdict, so it gets the same grace window as a
       # degraded container; the event stays pending and is re-checked.
-      [ "$not_ready_since_epoch" -ne 0 ] || not_ready_since_epoch=$last_check_epoch
-      not_ready_seconds=$(( $(date +%s) - not_ready_since_epoch ))
+      # The window opens when the first not-ready result arrives, not when
+      # that check began, so a slow check cannot spend the whole grace before
+      # a second observation.
+      not_ready_observed_epoch=$(date +%s)
+      [ "$not_ready_since_epoch" -ne 0 ] || not_ready_since_epoch=$not_ready_observed_epoch
+      not_ready_seconds=$((not_ready_observed_epoch - not_ready_since_epoch))
       if [ "$not_ready_seconds" -ge "$unhealthy_grace_seconds" ]; then
         teardown_stack "the stack stayed not ready for over ${unhealthy_grace_seconds}s" ||
           record_unknown "the not-ready stack could not be torn down"
@@ -313,6 +345,7 @@ baseline_signature=''
 down_since_epoch=0
 pending_check_reason=''
 tick_count=0
+stack_runtime_initialized=0
 
 log "watching the verified stack (tick=${tick_seconds}s, backstop=${backstop_seconds}s, unhealthy grace=${unhealthy_grace_seconds}s, pid $$)"
 
@@ -330,9 +363,19 @@ while :; do
   # is a restart in progress (an event to re-verify once it recovers), while an
   # absent container means the project is being torn down by someone else.
   unreadable=0
-  gluetun_id=$(compose_service_id gluetun) || unreadable=1
-  qbt_id=$(compose_service_id qbittorrent) || unreadable=1
-  sync_id=$(compose_service_id trackers-sync) || unreadable=1
+  if [ "$stack_runtime_initialized" -eq 0 ]; then
+    if stack_runtime_init; then
+      stack_runtime_initialized=1
+      log "selected runtime: $stack_runtime_engine ($stack_runtime_name)"
+    else
+      unreadable=1
+    fi
+  fi
+  if [ "$unreadable" -eq 0 ]; then
+    gluetun_id=$(compose_service_id gluetun) || unreadable=1
+    qbt_id=$(compose_service_id qbittorrent) || unreadable=1
+    sync_id=$(compose_service_id trackers-sync) || unreadable=1
+  fi
 
   if [ "$unreadable" -eq 0 ]; then
     if [ -z "$gluetun_id" ] && [ -z "$qbt_id" ] && [ -z "$sync_id" ]; then
@@ -346,7 +389,7 @@ while :; do
         all_running=false
         continue
       fi
-      container_running=$(podman inspect --format '{{.State.Running}}' \
+      container_running=$(stack_engine inspect --format '{{.State.Running}}' \
         "$container_id" 2>/dev/null) || {
         unreadable=1
         container_running=''
@@ -355,7 +398,7 @@ while :; do
     done
     gluetun_health=missing
     if [ -n "$gluetun_id" ]; then
-      gluetun_health=$(podman inspect --format '{{.State.Health.Status}}' \
+      gluetun_health=$(stack_engine inspect --format '{{.State.Health.Status}}' \
         "$gluetun_id" 2>/dev/null) || {
         unreadable=1
         gluetun_health=''

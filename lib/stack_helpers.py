@@ -13,18 +13,23 @@ qBittorrent settings checked both at startup and on the running stack.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import gzip
 import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
+import stat
 import sys
 import time
 import unicodedata
+from contextlib import suppress
 from datetime import date
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 # --------------------------------------------------------------------------
 # Country labels and the Gluetun Proton catalog
@@ -330,12 +335,21 @@ def evaluate_preferences(preferences: object) -> tuple[list[str], list[str]]:
     """
     if not isinstance(preferences, dict):
         raise PreferencesError("preferences are not a JSON object")
+    # qBittorrent reports random_port as `port == 0`, so the parked binding the
+    # port-forward down command requests (lo, port 0) always reads as random.
+    # Only that exact state is exempt; port 0 on any other interface still
+    # fails, as does every other setting while parked.
+    parked = preferences.get("current_network_interface") == "lo" and same_value(
+        preferences.get("listen_port"), 0
+    )
     violations = []
     for _, key, expected in QBT_SETTINGS:
         if key is None:
             continue
         if key not in preferences:
             raise PreferencesError(f"preference {key!r} is missing")
+        if parked and key == "random_port":
+            continue
         if not same_value(preferences[key], expected):
             violations.append(
                 f"qBittorrent preference {key} is "
@@ -507,6 +521,293 @@ def copy_bounded(source: Path, destination: Path, limit: int) -> None:
 
 
 # --------------------------------------------------------------------------
+# Saved runtime targets and lifecycle serialization
+# --------------------------------------------------------------------------
+
+
+RUNTIME_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+LIFECYCLE_DESCRIPTOR = 9
+LIFECYCLE_SCRIPTS = {"start-stack.sh", "stop-stack.sh", "stack-compose.sh"}
+
+
+def runtime_record(engine: object, name: object, endpoint: object) -> dict[str, str]:
+    """Validate a CLI target without printing untrusted endpoint contents."""
+    if engine not in ("podman", "docker"):
+        raise ValueError("unsupported runtime engine")
+    if not isinstance(name, str) or RUNTIME_NAME.fullmatch(name) is None:
+        raise ValueError("invalid runtime target name")
+    if (
+        not isinstance(endpoint, str)
+        or not endpoint
+        or any(character.isspace() or ord(character) < 32 for character in endpoint)
+        or any(
+            unicodedata.category(character).startswith("C") for character in endpoint
+        )
+    ):
+        raise ValueError("invalid runtime endpoint")
+    try:
+        parsed = urlsplit(endpoint)
+        port = parsed.port
+    except ValueError:
+        raise ValueError("invalid runtime endpoint") from None
+    if parsed.query or parsed.fragment or not parsed.path.startswith("/"):
+        raise ValueError("runtime endpoint must use an absolute socket path")
+    if parsed.scheme == "unix" and not parsed.netloc:
+        endpoint = "unix://" + parsed.path
+    elif engine == "podman" and parsed.scheme == "ssh" and sys.platform == "darwin":
+        if (
+            parsed.hostname not in ("localhost", "127.0.0.1", "::1")
+            or parsed.password is not None
+            or (port is not None and port < 1)
+        ):
+            raise ValueError("Podman endpoint must be a local machine connection")
+    else:
+        raise ValueError("runtime endpoint must be a local socket")
+    return {"engine": engine, "name": name, "endpoint": endpoint}
+
+
+def validate_runtime_record(record: object) -> dict[str, str]:
+    if not isinstance(record, dict) or set(record) != {"engine", "name", "endpoint"}:
+        raise ValueError("invalid runtime record")
+    return runtime_record(record["engine"], record["name"], record["endpoint"])
+
+
+def read_runtime_input() -> dict[str, str]:
+    try:
+        return validate_runtime_record(json.load(sys.stdin))
+    except (ValueError, TypeError):
+        raise ValueError("invalid runtime record") from None
+
+
+def check_private_owner(info: os.stat_result, *, regular: bool = False) -> None:
+    if info.st_uid != os.getuid():
+        raise ValueError("runtime state must belong to the current user")
+    if regular and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+        raise ValueError("runtime state must be a regular, unshared file")
+
+
+def open_runtime_directory(path: Path) -> int:
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        check_private_owner(os.fstat(descriptor))
+    except (OSError, ValueError):
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def open_runtime_file(directory: int, name: str, *, create: bool = False) -> int:
+    # NONBLOCK prevents a planted FIFO from hanging a lifecycle operation.
+    flags = (os.O_RDWR if create else os.O_RDONLY) | os.O_NOFOLLOW | os.O_NONBLOCK
+    if create:
+        flags |= os.O_CREAT
+    descriptor = os.open(name, flags, 0o600, dir_fd=directory)
+    try:
+        check_private_owner(os.fstat(descriptor), regular=True)
+    except (OSError, ValueError):
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def runtime_load(path: Path) -> dict[str, str] | None:
+    try:
+        directory = open_runtime_directory(path.parent)
+    except FileNotFoundError:
+        return None
+    try:
+        try:
+            descriptor = open_runtime_file(directory, path.name)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(descriptor) as handle:
+            try:
+                return validate_runtime_record(json.load(handle))
+            except (ValueError, TypeError):
+                raise ValueError("invalid saved runtime record") from None
+    finally:
+        os.close(directory)
+
+
+def runtime_save(path: Path, record: dict[str, str]) -> None:
+    directory = open_runtime_directory(path.parent)
+    temporary = ".runtime-" + secrets.token_hex(16)
+    try:
+        try:
+            existing = open_runtime_file(directory, path.name)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            os.close(existing)
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=directory,
+        )
+        with os.fdopen(descriptor, "w") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(
+                json.dumps(validate_runtime_record(record), separators=(",", ":"))
+            )
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.rename(temporary, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=directory)
+        os.close(directory)
+
+
+def runtime_endpoint(engine: str, name: str, records: object) -> str | None:
+    if engine not in ("docker", "podman") or RUNTIME_NAME.fullmatch(name) is None:
+        raise ValueError("invalid runtime target")
+    if not isinstance(records, list) or any(
+        not isinstance(row, dict) for row in records
+    ):
+        raise ValueError("invalid runtime metadata")
+    if any(
+        not isinstance(row.get("Name"), str)
+        or RUNTIME_NAME.fullmatch(row["Name"]) is None
+        for row in records
+    ):
+        raise ValueError("invalid runtime target metadata")
+    matches = [row for row in records if row.get("Name") == name]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise ValueError("ambiguous runtime target metadata")
+    try:
+        endpoint = (
+            matches[0]["Endpoints"]["docker"]["Host"]
+            if engine == "docker"
+            else matches[0]["URI"]
+        )
+    except (KeyError, TypeError):
+        raise ValueError("invalid runtime endpoint metadata") from None
+    return runtime_record(engine, name, endpoint)["endpoint"]
+
+
+def podman_machine_name(endpoint: str, machines: object) -> str:
+    """Match the explicit local SSH connection to its machine API preference."""
+    endpoint = runtime_record("podman", "machine", endpoint)["endpoint"]
+    parsed = urlsplit(endpoint)
+    if parsed.scheme != "ssh" or parsed.port is None:
+        raise ValueError("Podman machine requires a local SSH endpoint with a port")
+    if not isinstance(machines, list):
+        raise TypeError("invalid Podman machine metadata")
+    names = set()
+    matches = []
+    for machine in machines:
+        if not isinstance(machine, dict):
+            raise TypeError("invalid Podman machine metadata")
+        name, port = machine.get("Name"), machine.get("Port")
+        if (
+            not isinstance(name, str)
+            or RUNTIME_NAME.fullmatch(name) is None
+            or name in names
+            or type(port) is not int
+            or not 1 <= port <= 65535
+        ):
+            raise ValueError("invalid Podman machine metadata")
+        names.add(name)
+        if port == parsed.port:
+            matches.append(name)
+    if len(matches) != 1:
+        raise ValueError(
+            "could not identify one Podman machine for the selected endpoint"
+        )
+    return matches[0]
+
+
+def modern_compose_version(value: str) -> bool:
+    match = re.fullmatch(
+        r"(?:Docker Compose version\s+)?v?(\d+)\.(\d+)\.(\d+)"
+        r"(?:[-+][A-Za-z0-9_.-]+)?",
+        value.strip(),
+    )
+    return bool(match and tuple(map(int, match.groups())) >= (2, 20, 0))
+
+
+def lifecycle_guard(project: Path, *, create: bool) -> int:
+    directory_path = project / ".monitor"
+    if create:
+        directory_path.mkdir(mode=0o700, exist_ok=True)
+    directory = open_runtime_directory(directory_path)
+    try:
+        if create:
+            os.fchmod(directory, 0o700)
+        guard = open_runtime_file(directory, "lifecycle.guard", create=create)
+        if create:
+            os.fchmod(guard, 0o600)
+        return guard
+    finally:
+        os.close(directory)
+
+
+def inherited_lifecycle_guard(guard: int) -> bool:
+    """Prove FD9 is the named guard and owns or can acquire its flock."""
+    try:
+        inherited = os.fstat(LIFECYCLE_DESCRIPTOR)
+        check_private_owner(inherited, regular=True)
+        actual = os.fstat(guard)
+        if (inherited.st_dev, inherited.st_ino) != (actual.st_dev, actual.st_ino):
+            return False
+        fcntl.flock(LIFECYCLE_DESCRIPTOR, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (OSError, ValueError):
+        return False
+    else:
+        return True
+
+
+def lifecycle_check(project: Path) -> bool:
+    # Check FD9 first: opening the guard must never manufacture the inherited FD.
+    try:
+        os.fstat(LIFECYCLE_DESCRIPTOR)
+        guard = lifecycle_guard(project, create=False)
+    except (OSError, ValueError):
+        return False
+    try:
+        return inherited_lifecycle_guard(guard)
+    finally:
+        os.close(guard)
+
+
+def lifecycle_exec(project: Path, script: str, arguments: list[str]) -> None:
+    project = project.resolve()
+    script_path = Path(script)
+    in_project = script_path == Path(script_path.name) or (
+        script_path.is_absolute() and script_path.parent.resolve() == project
+    )
+    if script_path.name not in LIFECYCLE_SCRIPTS or not in_project:
+        raise ValueError("invalid lifecycle entry point")
+    # Capture inherited identity before new opens could occupy a previously closed 9.
+    inherited_valid = lifecycle_check(project)
+    guard = lifecycle_guard(project, create=True)
+    if inherited_valid and inherited_lifecycle_guard(guard):
+        os.close(guard)
+    else:
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(guard)
+            raise ValueError("another stack lifecycle operation is running") from None
+        if guard != LIFECYCLE_DESCRIPTOR:
+            os.dup2(guard, LIFECYCLE_DESCRIPTOR)
+            os.close(guard)
+    os.set_inheritable(LIFECYCLE_DESCRIPTOR, True)
+    environment = os.environ.copy()
+    environment["STACK_LIFECYCLE_PID"] = str(os.getpid())
+    os.execve(  # noqa: S606
+        "/bin/sh",
+        ["sh", str(project / script_path.name), *arguments],
+        environment,
+    )
+
+
+# --------------------------------------------------------------------------
 # Command line
 # --------------------------------------------------------------------------
 
@@ -518,7 +819,40 @@ def fail(message: str, status: int = 1) -> int:
 
 def run(args: argparse.Namespace) -> int:
     command = args.command
-    if command == "compose-settings":
+    if command == "runtime-load":
+        record = runtime_load(args.file)
+        if record is not None:
+            print(json.dumps(record, separators=(",", ":")))
+    elif command == "runtime-record":
+        record = runtime_record(args.engine, args.name, args.endpoint)
+        print(json.dumps(record, separators=(",", ":")))
+    elif command == "runtime-fields":
+        record = read_runtime_input()
+        print("\n".join(record[key] for key in ("engine", "name", "endpoint")))
+    elif command == "runtime-save":
+        runtime_save(args.file, read_runtime_input())
+    elif command == "runtime-endpoint":
+        try:
+            records = json.load(sys.stdin)
+        except ValueError:
+            raise ValueError("invalid runtime metadata") from None
+        endpoint = runtime_endpoint(args.engine, args.name, records)
+        if endpoint is None:
+            return 3
+        print(endpoint)
+    elif command == "podman-machine-name":
+        try:
+            machines = json.load(sys.stdin)
+        except ValueError:
+            raise ValueError("invalid Podman machine metadata") from None
+        print(podman_machine_name(args.endpoint, machines))
+    elif command == "compose-version":
+        return 0 if modern_compose_version(sys.stdin.read()) else 1
+    elif command == "lifecycle-check":
+        return 0 if lifecycle_check(args.project) else 1
+    elif command == "lifecycle-exec":
+        lifecycle_exec(args.project, args.script, args.arguments)
+    elif command == "compose-settings":
         print("\n".join(compose_settings(json.load(sys.stdin))))
     elif command == "compose-countries":
         environment = json.load(sys.stdin)["services"]["gluetun"]["environment"]
@@ -594,6 +928,23 @@ def run(args: argparse.Namespace) -> int:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("runtime-load", "runtime-save"):
+        commands.add_parser(name).add_argument("file", type=Path)
+    record = commands.add_parser("runtime-record")
+    record.add_argument("engine")
+    record.add_argument("name")
+    record.add_argument("endpoint")
+    commands.add_parser("runtime-fields")
+    endpoint = commands.add_parser("runtime-endpoint")
+    endpoint.add_argument("engine")
+    endpoint.add_argument("name")
+    commands.add_parser("podman-machine-name").add_argument("endpoint")
+    commands.add_parser("compose-version")
+    commands.add_parser("lifecycle-check").add_argument("project", type=Path)
+    lifecycle = commands.add_parser("lifecycle-exec")
+    lifecycle.add_argument("project", type=Path)
+    lifecycle.add_argument("script")
+    lifecycle.add_argument("arguments", nargs=argparse.REMAINDER)
     commands.add_parser("compose-settings", help="stdin: compose config JSON")
     commands.add_parser("compose-countries", help="stdin: compose config JSON")
     countries = commands.add_parser("validate-countries")
@@ -643,7 +994,18 @@ def main(argv: list[str] | None = None) -> int:
         # Messages name the problem without echoing input values back. The
         # dotenv reader keeps its old contract: 1 is an absent key, 2 is input
         # that could not be read.
-        return fail(f"{args.command}: {exc}", 2 if args.command == "env-value" else 1)
+        runtime_command = (
+            args.command.startswith("runtime-") or args.command == "podman-machine-name"
+        )
+        # OSError contains paths and JSON errors contain input offsets; runtime
+        # errors stay bounded and never echo an invalid target or record body.
+        detail = (
+            "could not access safe runtime state"
+            if runtime_command and isinstance(exc, OSError)
+            else str(exc)
+        )
+        status = 2 if args.command == "env-value" or runtime_command else 1
+        return fail(f"{args.command}: {detail}", status)
 
 
 if __name__ == "__main__":

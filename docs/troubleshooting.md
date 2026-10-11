@@ -4,19 +4,82 @@ Symptom → cause → command.
 
 ## Startup
 
-**`FAIL: could not inspect the active Podman connection`**
-The Podman machine is not running, or no connection is selected.
+**The saved runtime is unavailable or its endpoint changed**
+
+Inspect the exact target, without changing your global default:
 
 ```sh
-podman machine start
-podman system connection default podman-machine-default
-podman info --format '{{.Host.Security.Rootless}}'   # must print true
+podman --connection podman-machine-default info --format '{{.Host.Security.Rootless}}'
+docker context inspect colima
+docker --context colima info
+# For Desktop, substitute desktop-linux for colima.
 ```
 
-**`FAIL: the active Podman connection is rootful`**
-A rootful connection is selected. The scripts refuse it: against a different
-engine they would inspect nothing, find nothing, and report a running stack as
-stopped. Select `podman-machine-default` as above.
+Restore/start the intended VM and the saved name/endpoint explicitly. Podman
+must be rootless. Docker is allowed to be rootful inside its local VM. A changed
+or missing target is an unmade check, never proof that the stack stopped. Do not
+blindly delete `.runtime.json` or switch global defaults: the previous engine
+may still contain a running stack.
+
+If `.runtime.json` itself is gone, commands fall back to the legacy Podman
+target, which may be the wrong engine. To stop the stack, name the target it was
+started on:
+
+```sh
+./stop-stack.sh --runtime docker --context colima
+./stop-stack.sh --runtime podman --connection podman-machine-default
+```
+
+`stop-stack.sh` warns `no saved runtime record; stopping the explicitly selected
+… target` and does not save the target. If a record exists, the explicit target
+must match it, otherwise the stop fails with `the explicit target differs from
+the saved .runtime.json; omit --runtime to stop the saved target`; omit
+`--runtime` then.
+
+**The stack is not running after Colima or Docker Desktop restarted**
+Expected on Docker. The Docker overlay sets `restart: "no"`, so the daemon never
+restores the stack when it starts; a restore would skip health ordering,
+startup verification, and the monitor. Run `./start-stack.sh`. On Podman,
+`restart: unless-stopped` applies; see [Restart and reboot
+behavior](./maintenance.md#restart-and-reboot-behavior).
+
+**Switch refused because the previous target is unreadable or still occupied**
+
+Restore the previous target, run `./stop-stack.sh`, and verify teardown. Stopped
+project containers and active monitor/checker processes also block a switch.
+Follow [Changing runtimes](./getting-started.md#changing-runtimes); no image or
+data migration/deletion is performed.
+
+**Podman Compose refuses the machine API forwarding setting**
+
+A rootless SSH connection alone is insufficient: Podman's forwarded API socket
+follows the machine's separate `Rootful` setting. Inspect the local machine
+matching the saved endpoint's SSH port (often `podman-machine-default`):
+
+```sh
+podman machine inspect podman-machine-default --format '{{.Rootful}}'
+```
+
+This must print `false`. Restore rootless API forwarding using Podman's machine
+configuration procedure before Compose operations. Missing, ambiguous, or
+unreadable machine metadata also fails closed. `./stop-stack.sh` can still use
+direct project-label teardown on the pinned rootless connection when Compose
+is refused because forwarding is rootful. Do not change global defaults or
+delete `.runtime.json` to bypass this guard.
+
+**Docker Compose provider rejected**
+
+Install/use the `docker compose` plugin or modern standalone `docker-compose`
+2.20+. Python Compose v1 is not accepted. `stack-compose.sh` pins the context
+for either provider rather than relying on its global default.
+
+**`Docker DNS must use only the explicit 1.1.1.1 upstream`**
+
+The running Gluetun container lacks the Docker DNS containment setting or was
+created with different upstreams. Recreate it with `./start-stack.sh`, which
+includes `compose.docker.yaml`. A restart alone does not apply Compose DNS
+changes. Do not remove this check or use inherited host DNS: Docker can forward
+those queries outside the VPN namespace. See [DNS privacy](./maintenance.md#dns-privacy).
 
 **`secrets/wireguard_private_key is missing or empty`, or a mode complaint**
 The file must contain only the WireGuard `PrivateKey` value, `secrets/` must be
@@ -30,6 +93,15 @@ the services waiting for it.
 ```sh
 ./stack-compose.sh logs gluetun
 ```
+
+Repeated `startup check` DNS timeouts can be a consequence of a non-working
+tunnel. Check key validity and host connectivity before changing DNS or health
+timeouts; the [upstream healthcheck guide](https://github.com/qdm12/gluetun-wiki/blob/main/faq/healthcheck.md)
+lists the possible causes. The first 2026-10-11 Colima attempt reached this
+state. The user then identified their host VPN as blocking other VPNs; a retry
+after they disconnected it established healthy full-stack operation without
+changing the Proton key, DNS override or timeouts. See the
+[live results and remaining findings](./verification.md#colima-live-results-2026-10-11).
 
 If the first Proton handshake is legitimately slow on this network, raise
 `start_period` in the Gluetun `healthcheck` block in `compose.yaml` — **not**
@@ -87,6 +159,20 @@ session port, and the tracker list — so look only at the [enforced
 settings](./configuration.md#6-qbittorrent-configuration). Do not overwrite live
 state without a backup.
 
+**`FAIL: qBittorrent preference random_port is true, expected false` during reconnect**
+Fixed in code; the fix has not been re-verified live. The 2026-10-11 live test
+showed that the port-forward down hook parks qBittorrent on `lo` with port `0`
+and that qBittorrent's API reports `random_port` as `port == 0`, so the parked
+state read as `random_port=true`. The checker then exited `1`, and a monitor
+sampling that state tore the stack down instead of granting reconnect grace.
+The checker now exempts `random_port` only when the interface is exactly `lo`
+and the listen port is exactly `0`; that state reports `NOT READY` (exit `5`).
+If this message still appears, the interface is not `lo` or the port is not `0`,
+so qBittorrent really is in random-port mode: treat it as a real violation of
+the [enforced settings](./configuration.md#6-qbittorrent-configuration). Do not
+disable preference checks or change the binding to work around it. See the
+[finding and evidence limits](./verification.md#parked-reconnect-state-exited-1-fixed-in-code-live-re-check-pending).
+
 **`FAIL: automatic rollback was incomplete`**
 Startup failed *and* the rollback failed. Containers may still exist.
 
@@ -116,9 +202,10 @@ Nothing is necessarily wrong with the stack. Exit `2` is an *unmade* check, not
 a failed one: the Mac could not reach `IP_CHECK_URL`, it is not an `https://`
 URL, the lookup answered with something that is not an IPv4 address, the Web UI
 probe returned no status, the
-IPv6 route/probe check was inconclusive, Podman info/list/inspect failed, or
-the namespace tables or qBittorrent preferences could not be read. Later
-checks may not have run; there is no complete verdict. Retry, or point the
+IPv6 route/probe check was inconclusive, engine info/list/inspect failed, or
+the namespace tables or qBittorrent preferences could not be read, or the
+container VM's own public address could not be measured (see the next entry).
+Later checks may not have run; there is no complete verdict. Retry, or point the
 lookup elsewhere:
 
 ```sh
@@ -129,6 +216,30 @@ The service must return the bare address as plain text over HTTPS and IPv4.
 Some return HTML to clients they do not recognize, so both answers are checked
 for being IPv4 literals; an HTML body is reported as an unmade check rather than
 compared.
+
+**`UNKNOWN: could not complete the IPv4 request from the container VM outside the tunnel`**
+(or `could not identify Gluetun's image`, or `… did not answer the container VM
+with an unambiguous IPv4 address`)
+The leak check also asks the echo service for the container VM's own public
+address, from a throwaway container on the selected engine's default network,
+outside the tunnel, and could not get an answer. The Mac comparison had already
+passed, so this is an unmade check, not evidence of a leak, and it never stops
+the stack. Likely causes: the engine cannot run a container right now (a VM that
+is low on resources or just restarted), the VM has no IPv4 HTTPS path to
+`IP_CHECK_URL`, or the echo service rate-limits the three requests each check
+makes. Retry first. To reproduce the request by hand (Docker shown; for Podman
+use `podman --connection NAME`):
+
+```sh
+image=$(docker --context colima inspect --format '{{.Image}}' "$(./stack-compose.sh ps -q gluetun)")
+docker --context colima run --rm --pull=never --entrypoint wget "$image" \
+  -4 -t 1 -T 20 -qO- https://api.ipify.org
+```
+
+`start-stack.sh` retries exit `2` until its deadline and then rolls back, so a
+persistent failure here keeps startup from committing. Under the monitor it is
+the usual unmade-check path: retried, and an alert after
+`MONITOR_MAX_CONSECUTIVE_UNKNOWN` in a row.
 
 **`check-connection.sh` exited `5` — `NOT READY:`**
 The stack is fail-closed or between two states, and nothing is leaving where it
@@ -170,16 +281,25 @@ Restarting qBittorrent against a healthy tunnel rebinds it:
 ```
 
 **`check-connection.sh` exited `3` or `4` — `LEAK:`**
-One of the two [leak triggers](./architecture.md#leak-shutdown) fired and the
+One of the [leak triggers](./architecture.md#leak-shutdown) fired and the
 stack was stopped. On exit `4` something could not be stopped:
 
 ```sh
 ./stop-stack.sh --timeout 0
 ```
 
-If the message names a *public address*, first confirm the Mac is not itself on
-the same VPN — that produces a legitimate match and a deliberate fail-closed
-shutdown. Disconnect the host VPN and start again.
+If the message says `the VPN exit address equals the Mac's public address`,
+first confirm the Mac is not itself on the same VPN — that produces a
+legitimate match and a deliberate fail-closed shutdown. Disconnect the host VPN
+and start again.
+
+If it says `the VPN exit address equals the container VM's own public address`,
+the namespace's traffic is leaving through the VM's own connection instead of
+the tunnel. Treat it as a real leak. The only benign explanation is a host VPN
+that carries the VM's traffic and happens to use the same exit server as
+Gluetun, and the Mac comparison would normally report that case first. A VM
+attached directly to the LAN, such as Colima's bridged network address mode,
+can differ from the Mac's address, which is why this second comparison exists.
 
 If it names *IPv6 outside the tunnel*, the namespace reached the IPv6 internet,
 which Proton's WireGuard tunnel does not carry. Check whether anything in
@@ -226,11 +346,11 @@ tail -50 .monitor/monitor.log
 ```
 
 **`ALERT: the containers' state has been unreadable … the stack is running unwatched`**
-Compose or `podman inspect` kept failing, so the monitor could not observe the
-containers at all — a stopped or restarting Podman machine, or a Mac that woke
+Compose or engine inspect kept failing, so the monitor could not observe the
+containers at all — a stopped or restarting runtime VM, or a Mac that woke
 up before it. The stack itself is untouched: an engine that cannot be read says
 nothing about where traffic is going, so this is never a teardown. Bring the
-Podman machine back (`podman machine start`) and the monitor picks up on its
+selected VM back and the monitor picks up on its
 next tick; the alert repeats only after the counter resets.
 
 **The monitor stopped the stack: `ALERT: … stayed degraded`**
@@ -238,7 +358,14 @@ A container was down, or Gluetun unhealthy, for longer than
 `MONITOR_UNHEALTHY_GRACE_SECONDS` (default 180 s). The stack came down through
 `stop-stack.sh`, not a leak verdict — look in `.monitor/monitor.log` and
 Gluetun's logs for what kept the tunnel from recovering, then
-`./start-stack.sh` again.
+`./start-stack.sh` again. On Docker a container that exits is not restarted
+(the overlay sets `restart: "no"`), so an exit ends this way once the grace
+window passes.
+
+The monitor stops the containers immediately before calling `stop-stack.sh`. If
+the log shows `verified teardown failed` (for example because an operator's
+Compose command held the lifecycle lock), the containers are already stopped and
+the monitor retries; run `./stop-stack.sh` once the other command has finished.
 
 **`ALERT: LEAK: …` in `.monitor/monitor.log`**
 The monitor's periodic or event-driven check hit the same trigger as the
@@ -359,17 +486,19 @@ Teardown is incomplete: a container could not be stopped or still exists, or
 something still answers on `127.0.0.1:8080`.
 
 ```sh
-podman ps -a --filter label=com.docker.compose.project=gluetun-stack
-podman rm --force <id>
+./stack-compose.sh ps -a
+./stop-stack.sh --timeout 0
 ```
 
 ## Host and filesystem
 
 **TUN or bind-mount denial**
-Inspect `/dev/net/tun` inside the VM and check for SELinux denials. Retain
-`label=disable` until a narrower configuration is proven — see
+Inspect `/dev/net/tun` inside the selected VM. For Podman, check for SELinux
+denials and retain its overlay's `label=disable` until a narrower configuration
+is proven. Docker does not use that workaround — see
 [Architecture → Security model](./architecture.md#security-model).
 
 **Write errors**
 Verify `DOWNLOADS_PATH`, `qbittorrent/config`, and their contents remain
-writable through rootless Podman.
+shared with write access through the selected VM. For Colima, external
+downloads paths need an explicit writable mount; for Desktop, check File sharing.

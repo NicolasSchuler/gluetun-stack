@@ -24,6 +24,62 @@ from support import (
 
 
 class StartupTests(MonitorFixture):
+    def test_failed_runtime_save_preserves_existing_monitor_and_checker(self):
+        root = self.temporary_directory()
+        stand_in = "#!/usr/bin/env python3\nimport time\ntime.sleep(300)\n"
+        project, env, order_log = self.build_spawn_project(root, stand_in)
+        env["FAKE_COMPOSE_PROJECT_CONTAINERS"] = "gluetun-id\nqbt-id\nsync-id"
+        write_executable(project / "check-connection.sh", stand_in)
+        monitor = self.spawn_stand_in(project / "monitor-stack.sh")
+        checker = self.spawn_stand_in(project / "check-connection.sh")
+        lock_dir = self.claim_monitor_lock(project, monitor.pid)
+        recorded = subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                '. ./lib/monitor-lock.sh; monitor_checker_record "$1"; '
+                "monitor_lock_holder; monitor_checker_holder",
+                "sh",
+                str(checker.pid),
+            ],
+            cwd=project,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        self.assertEqual(
+            recorded.stdout.splitlines(), [str(monitor.pid), str(checker.pid)]
+        )
+        # Make the durable record unwritable after runtime preflight, so the
+        # failure is at the real save boundary rather than an earlier check.
+        write_executable(
+            project / "update-geoip.sh",
+            "#!/bin/sh\nrm -f .runtime.json\nmkdir .runtime.json\n",
+        )
+
+        result = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("could not save the container runtime selection", result.stderr)
+        self.assertIsNone(monitor.poll(), "runtime save failure stopped the monitor")
+        self.assertIsNone(checker.poll(), "runtime save failure stopped the checker")
+        self.assertEqual((lock_dir / "pid").read_text().strip(), str(monitor.pid))
+        self.assertEqual(
+            (lock_dir / "checker-pid").read_text().strip(), str(checker.pid)
+        )
+        self.assertEqual(self.lines(order_log), [])
+        calls = [entry["argv"] for entry in read_json_lines(root / "podman.jsonl")]
+        mutations = {"up", "down", "start", "stop", "restart", "rm", "kill", "exec"}
+        self.assertFalse([call for call in calls if mutations.intersection(call)])
+
     def test_failed_startup_rolls_back_the_project(self) -> None:
         root = self.temporary_directory()
         fake_bin = root / "bin"
@@ -516,7 +572,7 @@ class TeardownTests(MonitorFixture):
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
         listener.listen()
-        listener.settimeout(15)
+        listener.settimeout(30)
         release = threading.Event()
 
         def stall():
@@ -525,25 +581,35 @@ class TeardownTests(MonitorFixture):
             except TimeoutError:
                 return
             with connection:
-                release.wait(15)
+                release.wait(30)
 
         thread = threading.Thread(target=stall)
         thread.start()
         curl = shutil.which("curl")
-        write_executable(root / "bin/curl", f'''
+        write_executable(
+            root / "bin/curl",
+            f"""
             #!/usr/bin/env python3
             import os, sys
             os.execv({curl!r}, [{curl!r}, *sys.argv[1:-1],
                      "http://127.0.0.1:{listener.getsockname()[1]}/"])
-        ''')
+        """,
+        )
         try:
+            # Runtime target validation adds work before the HTTP probe. Keep
+            # that setup budget separate from curl's five-second timeout,
+            # whose exit status remains the assertion below.
             result = subprocess.run(
-                [str(project / "stop-stack.sh")], cwd=project, env=env,
-                capture_output=True, text=True, timeout=12,
+                [str(project / "stop-stack.sh")],
+                cwd=project,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
             )
         finally:
             release.set()
-            thread.join(timeout=16)
+            thread.join(timeout=31)
             listener.close()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("curl exit status 28", result.stderr)
@@ -563,6 +629,37 @@ class TeardownTests(MonitorFixture):
         # Gluetun is still stopped after qBittorrent's stop failed.
         self.assertIn("gluetun-id", stops[-1])
         self.assertNotIn("stack stopped, removed, and verified", result.stdout)
+
+    def test_already_stopped_unclean_containers_keep_their_logs(self):
+        # The monitor stops the containers before its verified teardown, so
+        # stop-stack.sh finds them already stopped. Compose down removes their
+        # logs, so an unclean exit is still shown before that happens.
+        for exit_code, shown in (("137", True), ("0", False)):
+            with self.subTest(exit_code=exit_code):
+                root, project, env = self.prepare_stop()
+                env.update(
+                    FAKE_CONTAINER_STATUS="exited",
+                    FAKE_CONTAINER_EXIT_CODE=exit_code,
+                    FAKE_CONTAINER_LOGS="final container output",
+                )
+                result = subprocess.run(
+                    [str(project / "stop-stack.sh"), "--timeout", "0"],
+                    cwd=project,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertIn("qbittorrent was already stopped", result.stdout)
+                self.assertEqual("Last log lines from qbittorrent" in output, shown)
+                calls = [
+                    c["argv"]
+                    for c in read_json_lines(root / "podman.jsonl")
+                    if "argv" in c
+                ]
+                self.assertFalse(any(c[0] == "stop" for c in calls))
 
     def test_a_broken_compose_project_is_still_stopped_by_label(self):
         # A missing or broken .env makes Compose unable to render the project;

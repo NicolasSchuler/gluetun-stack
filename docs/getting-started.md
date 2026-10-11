@@ -5,30 +5,90 @@ One-time setup, from nothing to a first verified start.
 ## Prerequisites
 
 - macOS. The scripts rely on macOS tools (`stat -f`, `route -n get`,
-  `osascript`) and on Podman's macOS VM.
-- Podman with a rootless `podman-machine-default` machine, running.
-- A working Compose provider for `podman compose` (`docker-compose` or
-  `podman-compose`).
-- Python 3.11 or newer as `python3`, and `curl`, on `PATH` (Python uses only
-  the standard library).
-- An existing, writable directory for downloads.
+  `osascript`); Linux hosts and remote container endpoints are out of scope.
+- A running rootless Podman machine, or standard Linux Docker in Colima or
+  Docker Desktop. Docker may be rootful inside its VM.
+- A Compose provider for Podman. Docker prefers the `docker compose` plugin,
+  with modern standalone `docker-compose` 2.20+ as fallback. Python Compose v1
+  is rejected.
+- Python 3.11 or newer as `python3`, and `curl`, on `PATH`.
+- An existing writable downloads directory shared with the selected VM.
 - A paid Proton VPN plan able to generate a GNU/Linux WireGuard configuration.
   Port forwarding (P2P servers) and Secure Core are not on the free plan.
 
-## 1. Select rootless Podman
+## 1. Choose the local runtime
+
+Use one of these explicit selections at first startup:
 
 ```sh
-podman system connection default podman-machine-default
-podman info --format '{{.Host.Security.Rootless}}'
+./start-stack.sh --runtime podman --connection podman-machine-default
+./start-stack.sh --runtime docker --context colima
+./start-stack.sh --runtime docker --context desktop-linux
 ```
 
-The second command must print `true`. `start-stack.sh`, `check-connection.sh`,
-and `stop-stack.sh` all fail closed against a rootful connection — against a
-different engine they would inspect nothing, find nothing, and report a stack
-that is still running as stopped.
+Prepare the VM and configuration below before running startup. These are
+alternatives, not a sequence. Docker requires `--context`; Podman defaults to
+`podman-machine-default` when `--connection` is omitted. Every command pins the
+selected connection or context; the scripts never change your global default. Podman must report
+rootless execution. Standard Docker inside a local VM is accepted without that
+claim and has a different privilege boundary.
 
-All project Compose operations go through [`./stack-compose.sh`](./commands.md#stack-composesh),
-which pins the project name, the Compose file, and the env file.
+For Podman, configure and start the rootless machine using its upstream setup
+instructions, then inspect it without changing the default connection:
+
+```sh
+podman --connection podman-machine-default info --format '{{.Host.Security.Rootless}}'
+podman machine inspect podman-machine-default --format '{{.Rootful}}'
+```
+
+The connection check must print `true`; the machine check must print `false`.
+Compose also uses the VM's forwarded API socket, whose rootful setting is
+independent of the selected SSH connection. The wrapper identifies the local
+machine by the saved endpoint's SSH port and refuses Compose if its forwarding
+is rootful or cannot be verified. It exports `CONTAINER_CONNECTION` so
+`podman-compose` child commands keep the same selected connection. If machine
+and connection names differ, inspect the machine matching that SSH port.
+See [Podman forwarding troubleshooting](./troubleshooting.md#startup).
+
+For Colima, install the Docker CLI, Colima, and a supported Compose provider.
+An operator can create/start the Docker VM with `colima start --runtime docker`;
+`colima start --edit` exposes CPU, memory, disk, VM type, and mount settings.
+Choose resources for your workload. Standard `qemu` and macOS `vz` VM
+options are configured there; use native architecture. A checkout under your
+home directory uses Colima's default writable home mount. For downloads outside it, configure a writable
+mount for that absolute host path before startup. See the upstream
+[Colima configuration and mount documentation](https://github.com/abiosoft/colima/blob/main/docs/FAQ.md)
+and inspect the `colima` context with `docker context inspect colima`.
+For example, a custom mount list can share the checkout and external downloads:
+
+```yaml
+mounts:
+  - location: /Users/you/programs/gluetun-stack
+    writable: true
+  - location: /Volumes/Torrents
+    writable: true
+```
+
+Adapt paths and preserve any other mounts you need. Apply mount changes before
+starting this stack. The [upstream configuration template](https://github.com/abiosoft/colima/blob/main/embedded/defaults/colima.yaml)
+documents these fields.
+
+With Colima's bridged network address mode, the VM is attached directly to the
+LAN and its traffic can leave outside a VPN running on the Mac, so the Mac's
+public address is no longer a valid baseline for it. The live check also
+compares the VPN exit address with the container VM's own public address and
+stops the stack on a match; see [Verification](./verification.md#3-live-check).
+
+For Docker Desktop, use Linux containers and its `desktop-linux` context.
+Share the checkout and downloads directory in
+[Settings → Resources → File sharing](https://docs.docker.com/desktop/settings-and-maintenance/settings/)
+when needed. Do not enable privileged containers or host networking.
+
+All Compose operations go through [`./stack-compose.sh`](./commands.md#stack-composesh),
+which pins the target, project, base file, runtime overlay, and env file.
+Full live acceptance remains incomplete; see the
+[Colima test results and remaining checks](./verification.md). The offline
+regression suite does not establish VM mount or network behavior.
 
 ## 2. Configure local paths
 
@@ -69,10 +129,10 @@ container environment metadata. See also [`secrets/README.md`](../secrets/README
 
 ## 4. First start
 
-Run it plain the first time:
+Run with your chosen target the first time (Colima example):
 
 ```sh
-./start-stack.sh
+./start-stack.sh --runtime docker --context colima
 ```
 
 **Order matters.** The interactive country picker reads Gluetun's server
@@ -83,13 +143,19 @@ does not exist yet.
 To validate everything without creating containers first:
 
 ```sh
-CHECK_ONLY=1 ./start-stack.sh
+CHECK_ONLY=1 ./start-stack.sh --runtime docker --context colima
 ```
 
-### What a successful run prints
+The candidate is validated without saving `.runtime.json` in check-only mode.
+A real start saves it just before creation, separate from VPN settings in `.env`.
+Later commands reuse it, and stop retains it. Without a record the legacy
+Podman target is used. A first Docker selection needs no Podman installation
+when no legacy Podman connection is configured.
+
+### What a successful Podman run prints
 
 ```
-PASS: active Podman connection is rootless
+PASS: selected Podman connection is rootless (podman-machine-default)
 PASS: local secret permissions are restricted
 PASS: tracker synchronization script passed static validation
 PASS: qBittorrent privacy and port-sync prerequisites are present
@@ -197,3 +263,31 @@ which must stay off.
 ```
 
 See [Verification](./verification.md) and [Commands](./commands.md).
+
+After Colima or Docker Desktop restarts, run `./start-stack.sh` again: on Docker
+the stack never restores itself. See [Restart and reboot
+behavior](./maintenance.md#restart-and-reboot-behavior).
+
+## Changing runtimes
+
+Stop the saved target with `./stop-stack.sh` and verify teardown before switching.
+Back up `.env`, the WireGuard secret, and the live qBittorrent profile. Share the
+checkout and downloads paths with the new VM, then run startup with the explicit
+new runtime and context/connection. A switch requires the old target to remain
+reachable, no project containers (including stopped ones), and no active monitor
+or checker. Images are fetched separately by each engine; this procedure neither
+migrates engine storage nor deletes data.
+
+If the saved record or named context/connection is lost, restore the intended
+name and endpoint explicitly before operating. To stop a stack whose
+`.runtime.json` is gone, name the target it was started on:
+
+```sh
+./stop-stack.sh --runtime docker --context colima
+./stop-stack.sh --runtime podman --connection podman-machine-default
+```
+
+The explicit target is never saved, and it is only accepted when no record
+exists or it matches the record; otherwise the stop fails. Do not delete
+`.runtime.json` to force a switch: doing so can hide a stack still running on
+the old engine.

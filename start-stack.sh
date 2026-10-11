@@ -6,6 +6,13 @@ CDPATH=
 project_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 cd "$project_dir"
 
+# shellcheck source=lib/container-runtime.sh
+. ./lib/container-runtime.sh
+case "${1:-}" in
+  -h|--help) ;;
+  *) stack_lifecycle_lock "$@" || exit 1 ;;
+esac
+
 env_file=.env
 helpers="$project_dir/lib/stack_helpers.py"
 catalog_path=state/servers/protonvpn.json
@@ -20,7 +27,7 @@ pass() {
 }
 
 usage() {
-  printf 'Usage: %s [--interactive]\n' "${0##*/}"
+  printf 'Usage: %s [--interactive] [--runtime docker --context NAME | --runtime podman [--connection NAME]]\n' "${0##*/}"
 }
 
 # The two spellings cannot be probed by falling back on failure: GNU `stat -f`
@@ -43,7 +50,7 @@ helper() {
 # definition of those defaults and lets an existing .env survive this run.
 resolve_compose_settings() {
   compose_json=$(stack_compose "$project_dir/$env_file" config --format json) ||
-    fail "podman compose config failed; check compose.yaml and $env_file"
+    fail "Compose config failed; check compose.yaml and $env_file"
   compose_settings=$(printf '%s' "$compose_json" | helper compose-settings) ||
     fail "could not read Gluetun settings from the resolved Compose configuration"
 
@@ -247,7 +254,7 @@ complete_startup_transaction() {
 wait_for_gluetun_health() {
   printf 'Waiting for Gluetun to report healthy...\n'
   while :; do
-    health=$(podman inspect --format '{{.State.Health.Status}}' "$gluetun_id" 2>/dev/null) ||
+    health=$(stack_engine inspect --format '{{.State.Health.Status}}' "$gluetun_id" 2>/dev/null) ||
       health=""
     [ -n "$health" ] || health=unknown
     if [ "$health" = "healthy" ]; then
@@ -264,7 +271,7 @@ wait_for_gluetun_health() {
 configure_unforwarded_qbittorrent() {
   printf 'Waiting for qBittorrent to apply the non-forwarded VPN binding...\n'
   # GNU wget defaults to twenty tries; this loop is the retry.
-  while ! podman exec "$gluetun_id" wget -t 1 -qO- -T 10 \
+  while ! stack_engine exec "$gluetun_id" wget -t 1 -qO- -T 10 \
     --post-data "json={\"listen_port\":${torrent_port},\"current_network_interface\":\"tun0\",\"random_port\":false,\"upnp\":false}" \
     http://127.0.0.1:8080/api/v2/app/setPreferences >/dev/null 2>&1
   do
@@ -286,7 +293,7 @@ start_stack_monitor() {
     return 0
   fi
   # The helper safely opens the log before exec, including for early failures.
-  VPN_MODE="$vpn_mode" nohup python3 ./lib/monitor-files.py "$monitor_state_dir" run </dev/null >/dev/null 2>&1 &
+  VPN_MODE="$vpn_mode" nohup python3 ./lib/monitor-files.py "$monitor_state_dir" run 9>&- </dev/null >/dev/null 2>&1 &
 
   monitor_wait=0
   while [ "$monitor_wait" -lt 45 ]; do
@@ -352,11 +359,32 @@ run_connection_check() {
 }
 
 interactive=0
+requested_runtime=''
+requested_context=''
+requested_connection=''
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --interactive)
       [ "$interactive" -eq 0 ] || fail "--interactive may only be specified once"
       interactive=1
+      ;;
+    --runtime|--context|--connection)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || fail "$1 requires a value"
+      case "$1" in
+        --runtime)
+          [ -z "$requested_runtime" ] || fail '--runtime may only be specified once'
+          requested_runtime=$2
+          ;;
+        --context)
+          [ -z "$requested_context" ] || fail '--context may only be specified once'
+          requested_context=$2
+          ;;
+        --connection)
+          [ -z "$requested_connection" ] || fail '--connection may only be specified once'
+          requested_connection=$2
+          ;;
+      esac
+      shift
       ;;
     -h|--help)
       usage
@@ -374,7 +402,6 @@ if [ "$interactive" -eq 1 ] && [ ! -t 0 ]; then
   fail "--interactive requires an interactive terminal"
 fi
 
-command -v podman >/dev/null 2>&1 || fail "podman is not installed or is not on PATH"
 command -v python3 >/dev/null 2>&1 || fail "python3 is not installed or is not on PATH"
 
 [ -r "$helpers" ] || fail "$helpers is missing or unreadable"
@@ -388,11 +415,12 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is not installed or is not o
 # shellcheck source=lib/monitor-lock.sh
 . ./lib/monitor-lock.sh
 
-rootless=$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null) ||
-  fail "could not inspect the active Podman connection"
-[ "$rootless" = "true" ] ||
-  fail "the active Podman connection is rootful; select podman-machine-default"
-pass "active Podman connection is rootless"
+stack_runtime_request_name "$requested_runtime" "$requested_context" "$requested_connection" ||
+  fail 'invalid runtime selection'
+stack_runtime_init "$requested_runtime" "$stack_request_name" || fail 'could not select the container runtime'
+stack_runtime_check_switch || fail 'runtime switch was not safe; the saved selection was kept'
+stack_runtime_preflight || fail 'container runtime preflight failed'
+stack_compose_ready || fail 'a supported Compose provider is required'
 
 [ -f "$env_file" ] || fail "$env_file is missing; copy .env.example and set DOWNLOADS_PATH"
 [ "$(file_mode "$env_file")" = "600" ] || fail "$env_file must have mode 600"
@@ -484,6 +512,10 @@ existing_containers=$(stack_compose "$project_dir/$env_file" ps -aq) ||
 if [ -z "$existing_containers" ] && helper port-in-use 8080; then
   fail "127.0.0.1:8080 is already in use by another program; stop it before starting the stack"
 fi
+# Persist before creation so even partial startup and independent teardown
+# recover the same target. Keep monitoring intact if saving fails.
+# CHECK_ONLY returns before this point.
+stack_runtime_save || fail 'could not save the container runtime selection'
 monitor_stop || fail "could not stop the previous monitor before startup"
 
 startup_transaction_active=1

@@ -19,6 +19,12 @@ WireGuard private key, `.env`, or qBittorrent configuration.
 This is a personal project maintained in spare time. Reports are read and
 acknowledged on a best-effort basis; there is no bounty.
 
+Supported deployments are macOS rootless Podman and standard local Linux Docker
+in Colima or Docker Desktop. Docker may run as root inside the VM, which is a
+different boundary from rootless Podman. Remote endpoints and Linux hosts are
+out of scope. Full live acceptance remains incomplete; see the
+[Colima test results and remaining checks](./docs/verification.md).
+
 ## In scope
 
 - `check-connection.sh` passing, or reporting an unmade check, while traffic
@@ -27,11 +33,13 @@ acknowledged on a best-effort basis; there is no bounty.
 - any path to the qBittorrent Web API or Gluetun control server from outside
   the namespace other than the documented `127.0.0.1:8080` Web UI;
 - unsafe handling of downloaded or container-written data on the host (the
-  tracker list, the GeoIP database, Gluetun's server catalog, monitor state).
+  tracker list, the GeoIP database, Gluetun's server catalog, monitor and runtime selection state);
+- targeting a different engine or endpoint while reporting the saved stack as
+  verified or stopped.
 
 ## Out of scope
 
-- Vulnerabilities in Gluetun, qBittorrent, Podman, or Proton VPN themselves —
+- Vulnerabilities in Gluetun, qBittorrent, Podman, Docker, Colima, Docker Desktop, or Proton VPN themselves —
   report those upstream;
 - the trust placed in Proton VPN and in the upstream tracker list, which is
   documented in [docs/architecture.md](./docs/architecture.md#security-model)

@@ -63,6 +63,21 @@ def copy_project_files(project: Path, *names: str) -> None:
     shutil.copytree(LIB, project / "lib", ignore=shutil.ignore_patterns("__pycache__"))
     for name in names:
         shutil.copy2(REPO / name, project / name)
+    for name in ("compose.podman.yaml", "compose.docker.yaml"):
+        shutil.copy2(REPO / name, project / name)
+    if os.environ.get("TEST_CONTAINER_ENGINE") == "docker":
+        record = project / ".runtime.json"
+        record.write_text(
+            json.dumps(
+                {
+                    "engine": "docker",
+                    "name": "colima",
+                    "endpoint": "unix:///tmp/colima.sock",
+                }
+            )
+            + "\n"
+        )
+        record.chmod(0o600)
 
 
 def write_executable(path: Path, content: str) -> None:
@@ -154,7 +169,7 @@ def compose_environment(path: Path, name: str) -> dict[str, str]:
 def install_fake_podman(fake_bin: Path) -> None:
     write_executable(
         fake_bin / "podman",
-        r'''
+        r"""
         #!/usr/bin/env python3
         import ipaddress
         import json
@@ -244,7 +259,97 @@ def install_fake_podman(fake_bin: Path) -> None:
             state.update(tick_state.get(container, {}))
             return state
 
-        args = sys.argv[1:]
+        raw_args = sys.argv[1:]
+        engine = Path(sys.argv[0]).name
+        args = list(raw_args)
+        target = None
+        while args and args[0] in ("--context", "--connection", "--host", "-H"):
+            target = args[1]
+            args = args[2:]
+        if engine == "docker-compose":
+            target = os.environ.get("DOCKER_CONTEXT")
+            args.insert(0, "compose")
+        elif engine == "podman" and target is None:
+            target = os.environ.get("CONTAINER_CONNECTION") or os.environ.get(
+                "FAKE_GLOBAL_CONNECTION", "podman-machine-default"
+            )
+        routing_names = (
+            "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY",
+            "DOCKER_CERT_PATH", "DOCKER_CONFIG", "CONTAINER_HOST",
+            "CONTAINER_CONNECTION", "CONTAINER_SSHKEY", "PODMAN_CONNECTIONS_CONF",
+            "PODMAN_COMPOSE_PROVIDER",
+        )
+        record = {
+            "argv": args, "raw_argv": raw_args, "engine": engine,
+            "target": target,
+            "routing_env": {name: os.environ.get(name) for name in routing_names},
+        }
+        # Runtime discovery and provider negotiation are setup, not stack
+        # operations. Keep their records separate for existing assertions.
+        metadata = (
+            args[:3] == ["system", "connection", "list"]
+            or args[:2] == ["context", "inspect"]
+            or args[:2] == ["compose", "version"]
+            or args[:2] in (["machine", "list"], ["machine", "inspect"])
+        )
+        if metadata:
+            metadata_log = os.environ.get("RUNTIME_METADATA_LOG")
+            if metadata_log:
+                with open(metadata_log, "a") as handle:
+                    handle.write(json.dumps(record) + "\n")
+            # Lets a test break endpoint re-verification at the moment of a
+            # verdict: the marker appears once the namespace's IPv4 echo, the
+            # last probe before the leak comparison, has been answered.
+            failing_marker = os.environ.get("FAKE_METADATA_FAILS_AFTER_ECHO")
+            if failing_marker and Path(failing_marker).exists():
+                raise SystemExit(1)
+            if args[:3] == ["system", "connection", "list"]:
+                connections = json.loads(os.environ.get("FAKE_CONNECTIONS", "null"))
+                if connections is None:
+                    connections = [{
+                        "Name": "podman-machine-default", "Default": True,
+                        "URI": "ssh://user@127.0.0.1:5555/run/user/501/podman/podman.sock",
+                        "Identity": "/tmp/fake-podman-identity",
+                    }]
+                print(json.dumps(connections))
+            elif args[:2] == ["context", "inspect"]:
+                if os.environ.get("FAKE_CONTEXT_EXIT"):
+                    raise SystemExit(int(os.environ["FAKE_CONTEXT_EXIT"]))
+                name = args[2]
+                contexts = json.loads(os.environ.get("FAKE_DOCKER_CONTEXTS", "null"))
+                if contexts is None:
+                    contexts = {
+                        name: "unix:///tmp/" + name + ".sock"
+                        for name in ("colima", "desktop-linux")
+                    }
+                if name not in contexts:
+                    raise SystemExit(1)
+                print(json.dumps([{
+                    "Name": name,
+                    "Endpoints": {"docker": {"Host": contexts[name],
+                                                "SkipTLSVerify": False}},
+                }]))
+            elif args[:2] == ["machine", "list"]:
+                if os.environ.get("FAKE_MACHINE_LIST_EXIT"):
+                    raise SystemExit(int(os.environ["FAKE_MACHINE_LIST_EXIT"]))
+                print(os.environ.get("FAKE_MACHINES", json.dumps([
+                    {"Name": "podman-machine-default", "Port": 5555},
+                ])))
+            elif args[:2] == ["machine", "inspect"]:
+                if os.environ.get("FAKE_MACHINE_INSPECT_EXIT"):
+                    raise SystemExit(int(os.environ["FAKE_MACHINE_INSPECT_EXIT"]))
+                print(os.environ.get("FAKE_MACHINE_ROOTFUL", "false"))
+            elif args[:2] == ["compose", "version"]:
+                if engine != "docker-compose" and os.environ.get(
+                    "FAKE_COMPOSE_PLUGIN_MISSING"
+                ):
+                    raise SystemExit(1)
+                version_key = ("FAKE_STANDALONE_VERSION" if engine == "docker-compose"
+                               else "FAKE_COMPOSE_VERSION")
+                version = os.environ.get(version_key, "2.30.0")
+                print(version if "--short" in args else
+                      "Docker Compose version v" + version)
+            raise SystemExit(0)
         # A deterministic health/removal sequence, advanced once per monitor
         # tick rather than by incidental inspect calls inside that tick.
         tick_state = {}
@@ -266,17 +371,27 @@ def install_fake_podman(fake_bin: Path) -> None:
             "COMPOSE_PATH_SEPARATOR",
         )
         with open(os.environ["PODMAN_LOG"], "a") as handle:
-            handle.write(json.dumps({
-                "argv": args,
-                "compose_env": {name: os.environ.get(name) for name in controls},
-            }) + "\n")
+            record["compose_env"] = {
+                name: os.environ.get(name) for name in controls
+            }
+            handle.write(json.dumps(record) + "\n")
 
         command = args[0]
+        unavailable = os.environ.get("FAKE_RUNTIME_UNREACHABLE", "")
+        if unavailable in (engine, engine + ":" + str(target)):
+            raise SystemExit(125)
         if command == "info":
             if os.environ.get("FAKE_INFO_EXIT"):
                 raise SystemExit(int(os.environ["FAKE_INFO_EXIT"]))
-            print("true")
+            print(os.environ.get("FAKE_INFO_OS", "linux") if engine == "docker"
+                  else os.environ.get("FAKE_INFO_ROOTLESS", "true"))
         elif command == "stop":
+            # Only the short form is valid on every CLI the stack supports:
+            # Docker before 28.0 rejects --timeout, later releases hide --time,
+            # and Podman has no --timeout at all.
+            if "--time" in args or "--timeout" in args:
+                print("Error: unknown flag for a supported CLI", file=sys.stderr)
+                raise SystemExit(125)
             if os.environ.get("FAKE_STOP_FAIL_ID") in args:
                 print("Error: fake stop failure", file=sys.stderr)
                 raise SystemExit(125)
@@ -299,6 +414,16 @@ def install_fake_podman(fake_bin: Path) -> None:
                         json.dumps({"stop_saw_monitor_alive": alive}) + "\n"
                     )
         elif command == "compose":
+            if engine == "podman" and os.environ.get("FAKE_PODMAN_COMPOSE_CHILD"):
+                # podman-compose invokes bare `podman` subprocesses; the outer
+                # CLI's --connection is not inherited as an argument. Record a
+                # real fake child resolving environment against a conflicting
+                # global default to exercise this provider boundary.
+                subprocess.run(
+                    [str(Path(sys.argv[0])), "info", "--format",
+                     "{{.Host.Security.Rootless}}"],
+                    check=True, stdout=subprocess.DEVNULL,
+                )
             if "config" in args and "--format" in args:
                 config = json.loads(os.environ.get("FAKE_COMPOSE_CONFIG", "{}"))
                 if "services" in config:
@@ -339,14 +464,22 @@ def install_fake_podman(fake_bin: Path) -> None:
                         "gluetun": "gluetun-id",
                         "qbittorrent": "qbt-id",
                         "trackers-sync": "sync-id",
-                    }.get(service, ""))
+                    }.get(service, os.environ.get(
+                        "FAKE_COMPOSE_PROJECT_CONTAINERS", ""
+                    )))
         elif command == "inspect":
             # An engine that cannot be inspected says nothing about the
             # containers; it is not the same answer as "not running".
             if os.environ.get("FAKE_INSPECT_EXIT"):
                 raise SystemExit(int(os.environ["FAKE_INSPECT_EXIT"]))
             template = args[args.index("--format") + 1]
-            if "range .Config.Env" in template:
+            if template == "{{.Image}}":
+                print(os.environ.get("FAKE_GLUETUN_IMAGE", "sha256:fake-gluetun"))
+            elif "range .HostConfig.Dns" in template:
+                if os.environ.get("FAKE_DNS_INSPECT_EXIT"):
+                    raise SystemExit(int(os.environ["FAKE_DNS_INSPECT_EXIT"]))
+                print(os.environ.get("FAKE_DOCKER_DNS", "1.1.1.1"))
+            elif "range .Config.Env" in template:
                 # Port-forwarding-off by default; FAKE_GLUETUN_ENV (a JSON
                 # object) overrides or adds variables, e.g. another mode.
                 gluetun_env = {
@@ -396,6 +529,18 @@ def install_fake_podman(fake_bin: Path) -> None:
             # Discovery by service label, used when Compose cannot render the
             # project: FAKE_LABELLED_SERVICES lists the services that exist.
             labelled = os.environ.get("FAKE_LABELLED_SERVICES", "").split()
+            marker = os.environ.get("FAKE_COMPOSE_DOWN_MARKER")
+            if marker and Path(marker).exists():
+                labelled = []
+            if command == "ps" and not any(
+                "compose.service=" in argument for argument in args
+            ):
+                containers = os.environ.get("FAKE_PROJECT_CONTAINERS", "")
+                stopped = os.environ.get("FAKE_PROJECT_CONTAINERS_STOPPED")
+                if stopped and "-a" not in args:
+                    containers = ""
+                if not (marker and Path(marker).exists()) and containers:
+                    print(containers)
             for argument in args:
                 if argument.startswith("label=com.docker.compose.service="):
                     service = argument.rsplit("=", 1)[1]
@@ -404,6 +549,17 @@ def install_fake_podman(fake_bin: Path) -> None:
                                "trackers-sync": "sync-id"}[service])
         elif command == "port":
             print(os.environ["FAKE_PORTS"])
+        elif command == "logs":
+            print(os.environ.get("FAKE_CONTAINER_LOGS", ""))
+        elif command == "run":
+            # The checker's throwaway container outside the tunnel. Unless a
+            # test says otherwise, the VM leaves through the Mac's own routing
+            # and so shares the Mac's public address.
+            if os.environ.get("FAKE_ENGINE_IPV4_EXIT"):
+                raise SystemExit(int(os.environ["FAKE_ENGINE_IPV4_EXIT"]))
+            print(os.environ.get(
+                "FAKE_ENGINE_IP", os.environ.get("FAKE_HOST_IP", "198.51.100.10")
+            ))
         elif command == "exec":
             joined = " ".join(args)
             tun0_address = os.environ.get("FAKE_TUN0_ADDRESS", "10.2.0.2")
@@ -493,10 +649,17 @@ def install_fake_podman(fake_bin: Path) -> None:
                 # The echo service is whatever IP_CHECK_URL resolved to, which
                 # the checker now reads from .env as well as the environment, so
                 # the fake answers any HTTP fetch that is not the IPv6 probe.
+                failing_marker = os.environ.get("FAKE_METADATA_FAILS_AFTER_ECHO")
+                if failing_marker:
+                    Path(failing_marker).write_text("echo answered\n")
                 print(os.environ.get("FAKE_VPN_IP", "203.0.113.20"))
                 raise SystemExit(int(os.environ.get("FAKE_VPN_IPV4_EXIT", "0")))
-        ''',
+        """,
     )
+    # Every fixture intercepts both engines and the standalone provider so a
+    # routing bug cannot fall through to an installed live Docker binary.
+    shutil.copy2(fake_bin / "podman", fake_bin / "docker")
+    shutil.copy2(fake_bin / "podman", fake_bin / "docker-compose")
 
 
 def build_start_stack_project(root: Path) -> Path:
@@ -661,7 +824,7 @@ class CheckerFixture(ScriptTestCase):
         curl_log = root / "curl.jsonl"
         write_executable(
             fake_bin / "curl",
-            r'''
+            r"""
             #!/usr/bin/env python3
             import json
             import os
@@ -675,7 +838,7 @@ class CheckerFixture(ScriptTestCase):
             else:
                 print(os.environ.get("FAKE_HOST_IP", "198.51.100.10"))
                 raise SystemExit(int(os.environ.get("FAKE_HOST_IPV4_EXIT", "0")))
-            ''',
+            """,
         )
         env = os.environ.copy()
         env.update(
@@ -709,10 +872,10 @@ class CheckerFixture(ScriptTestCase):
         """Every service stopped immediately, and the project was removed."""
         output = run.result.stdout + run.result.stderr
         self.assertEqual(run.result.returncode, 3, output)
-        # Reverse dependency order, and `--time 0` so qBittorrent's 30-minute
+        # Reverse dependency order, and `-t 0` so qBittorrent's 30-minute
         # graceful window cannot hold the leak open.
         self.assertIn(
-            ["stop", "--time", "0", "qbt-id", "sync-id", "gluetun-id"],
+            ["stop", "-t", "0", "qbt-id", "sync-id", "gluetun-id"],
             [call for call in run.podman_calls if call and call[0] == "stop"],
         )
         self.assertTrue(
@@ -737,7 +900,7 @@ class MonitorFixture(ScriptTestCase):
         # behaviour under test is *which* of them it invokes, and with what.
         write_executable(
             project / "check-connection.sh",
-            '#!/bin/sh\n'
+            "#!/bin/sh\n"
             'printf "check\\n" >>"$CHECK_LOG"\n'
             '[ -z "${CHECK_PID_FILE:-}" ] || printf "%s\\n" "$$" >"$CHECK_PID_FILE"\n'
             '[ -z "${FAKE_CHECK_SLEEP:-}" ] || sleep "$FAKE_CHECK_SLEEP"\n'
@@ -745,7 +908,7 @@ class MonitorFixture(ScriptTestCase):
         )
         write_executable(
             project / "stop-stack.sh",
-            '#!/bin/sh\n'
+            "#!/bin/sh\n"
             'printf "stop-stack %s\\n" "$*" >>"$STOP_LOG"\n'
             'exit "${FAKE_STOP_EXIT:-0}"\n',
         )
@@ -806,7 +969,7 @@ class MonitorFixture(ScriptTestCase):
         # so a host-network change lands deterministically between two ticks.
         write_executable(
             fake_bin / "route",
-            r'''
+            r"""
             #!/usr/bin/env python3
             import os
             from pathlib import Path
@@ -821,7 +984,7 @@ class MonitorFixture(ScriptTestCase):
             else:
                 print("   interface: en1")
                 print("       gateway: 10.0.0.1")
-            ''',
+            """,
         )
 
     def monitor_sequence(self, root: Path, sequence: list[dict]) -> dict[str, str]:
@@ -834,27 +997,30 @@ class MonitorFixture(ScriptTestCase):
 
     def route_sequence(self, root: Path):
         sequence = self.monitor_sequence(root, [{}, {}, {}, {}])
-        write_executable(root / "bin/route", '''
+        write_executable(
+            root / "bin/route",
+            """
             #!/usr/bin/env python3
             import os
             from pathlib import Path
             tick = int(Path(os.environ["FAKE_MONITOR_TICK_FILE"]).read_text())
             print("interface: en1" if tick == 2 else "interface: en0")
-        ''')
+        """,
+        )
         return sequence
 
     # A stand-in that takes the lock the way the real monitor does and then
     # stays alive: start-stack.sh confirms the watcher it reports rather than
     # assuming the spawn worked, so a monitor fixture has to hold the lock.
     LIVE_MONITOR: ClassVar[str] = (
-        '#!/bin/sh\n'
+        "#!/bin/sh\n"
         'printf "monitor\\n" >>"$ORDER_LOG"\n'
-        '. ./lib/monitor-lock.sh\n'
+        ". ./lib/monitor-lock.sh\n"
         'mkdir -p "$monitor_lock_dir"\n'
         'monitor_lock_record "$$"\n'
         ': >"$monitor_ready_file"\n'
-        'trap \'rm -rf "$monitor_lock_dir"\' EXIT\n'
-        'sleep 3\n'
+        "trap 'rm -rf \"$monitor_lock_dir\"' EXIT\n"
+        "sleep 3\n"
     )
 
     def build_spawn_project(
@@ -878,7 +1044,7 @@ class MonitorFixture(ScriptTestCase):
         install_fake_podman(fake_bin)
         write_executable(
             fake_bin / "date",
-            r'''
+            r"""
             #!/usr/bin/env python3
             import os
             from pathlib import Path
@@ -889,7 +1055,7 @@ class MonitorFixture(ScriptTestCase):
             else:
                 state.write_text("called")
                 print(100)
-            ''',
+            """,
         )
         env = os.environ.copy()
         env.update(
@@ -959,7 +1125,7 @@ class TrackerSyncFixture(ScriptTestCase):
         (root / "trackers.txt").write_text(tracker_list)
         write_executable(
             fake_bin / "timeout",
-            r'''
+            r"""
             #!/usr/bin/env python3
             import os
             import sys
@@ -973,11 +1139,11 @@ class TrackerSyncFixture(ScriptTestCase):
             if args:
                 args.pop(0)
             os.execvp(args[0], args)
-            ''',
+            """,
         )
         write_executable(
             fake_bin / "wget",
-            r'''
+            r"""
             #!/usr/bin/env python3
             import json
             import os
@@ -1008,7 +1174,7 @@ class TrackerSyncFixture(ScriptTestCase):
                 Path(output).write_text("5.2.3")
             else:
                 sys.stdout.write(Path(os.environ["TRACKER_FIXTURE"]).read_text())
-            ''',
+            """,
         )
         env = os.environ.copy()
         env.update(

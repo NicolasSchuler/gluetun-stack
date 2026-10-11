@@ -209,6 +209,34 @@ class QbittorrentSettingsTests(ScriptTestCase):
         self.assertTrue(any("autorun_enabled" in v for v in violations))
         self.assertTrue(any("encryption" in v for v in violations))
 
+    def test_only_the_parked_port_zero_may_read_as_random(self):
+        # qBittorrent reports random_port as `port == 0`, so the down hook's
+        # parked state (lo, port 0) always reads random_port=true.
+        parked = self.safe_preferences()
+        parked.update(current_network_interface="lo", listen_port=0, random_port=True)
+        self.assertEqual(HELPERS.evaluate_preferences(parked)[1], [])
+        for change in (
+            {"current_network_interface": "tun0"},
+            {"current_network_interface": "eth0"},
+            {"listen_port": 6881},
+            # bool is an int subclass: False must not pass for port 0.
+            {"listen_port": False},
+        ):
+            with self.subTest(**change):
+                preferences = dict(parked, **change)
+                violations = HELPERS.evaluate_preferences(preferences)[1]
+                self.assertEqual(len(violations), 1, violations)
+                self.assertIn("random_port", violations[0])
+        # Parking excuses nothing else.
+        parked["upnp"] = True
+        violations = HELPERS.evaluate_preferences(parked)[1]
+        self.assertEqual(len(violations), 1, violations)
+        self.assertIn("upnp", violations[0])
+        # A parked state still has to report the preference at all.
+        del parked["random_port"]
+        with self.assertRaises(HELPERS.PreferencesError):
+            HELPERS.evaluate_preferences(parked)
+
     def test_a_missing_safety_preference_is_not_a_pass(self):
         preferences = self.safe_preferences()
         del preferences["autorun_on_torrent_added_enabled"]

@@ -3,7 +3,8 @@
 [![CI](https://github.com/NicolasSchuler/gluetun-stack/actions/workflows/ci.yml/badge.svg)](https://github.com/NicolasSchuler/gluetun-stack/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
-qBittorrent behind Proton VPN on a Mac, with rootless Podman. The scripts don't
+qBittorrent behind Proton VPN on a Mac, with rootless Podman or local Docker
+in Colima or Docker Desktop. The scripts don't
 just start the stack — they check that it is working and keep checking.
 
 [Gluetun](https://github.com/qdm12/gluetun) runs the WireGuard tunnel to Proton
@@ -37,10 +38,14 @@ going where it should.
 - **A verified stack or none.** `./start-stack.sh` starts the stack, then
   rolls it back unless the live check passes.
 - **Leaks stop the stack.** If the VPN exit address equals the Mac's public
-  address, or anything inside the namespace reaches the IPv6 internet, every
-  container is stopped immediately.
+  address or the container VM's own public address, or anything inside the
+  namespace reaches the IPv6 internet, every container is stopped immediately.
+  The VM comparison covers a VM attached directly to the LAN (such as Colima's
+  bridged network address), whose traffic can bypass a host VPN and so differ
+  from the Mac's address.
 - **The live check looks, rather than trusting settings.** It compares public
-  IPv4 addresses over HTTPS from both sides, reads qBittorrent's listening
+  IPv4 addresses over HTTPS from the Mac, from the container VM outside the
+  tunnel, and from inside the namespace, reads qBittorrent's listening
   socket from the namespace's own socket tables, and checks qBittorrent's
   safety settings as they are running.
 - **Clear outcomes.** The check reports a failure (`1`), a check that could not
@@ -65,12 +70,16 @@ going where it should.
   `trackers-sync` adds to new torrents. Remove `trackers-sync` before using
   private trackers; see [tracker synchronization](./docs/maintenance.md#tracker-synchronization).
 - The monitor does not survive a reboot unless you install the optional
-  [launch agent](./docs/maintenance.md#monitor-at-login).
+  [launch agent](./docs/maintenance.md#monitor-at-login). Docker never restores
+  the stack on its own, so after a Colima or Docker Desktop restart run
+  `./start-stack.sh`; see [restart and reboot behavior](./docs/maintenance.md#restart-and-reboot-behavior).
 
 ## Requirements
 
-- macOS with [Podman](https://podman.io) and a rootless `podman-machine-default`
-  machine, plus a Compose provider for `podman compose`
+- macOS with rootless [Podman](https://podman.io), or standard Linux Docker
+  in [Colima](https://github.com/abiosoft/colima) or Docker Desktop
+- A Compose provider for Podman; for Docker, the `docker compose` plugin or
+  modern standalone `docker-compose` 2.20+ (Python Compose v1 is rejected)
 - Python 3.11+ as `python3` (standard library only) and `curl`
 - A paid Proton VPN plan; port forwarding and Secure Core are not on the free
   plan
@@ -78,8 +87,6 @@ going where it should.
 ## Quick start
 
 ```sh
-podman system connection default podman-machine-default
-
 cp .env.example .env && chmod 600 .env     # then set DOWNLOADS_PATH
 
 # Copy only the PrivateKey from a Proton WireGuard config to the clipboard first,
@@ -87,8 +94,25 @@ cp .env.example .env && chmod 600 .env     # then set DOWNLOADS_PATH
 mkdir -p secrets && chmod 700 secrets
 (umask 077 && pbpaste > secrets/wireguard_private_key) && pbcopy < /dev/null
 
-./start-stack.sh
+./start-stack.sh --runtime podman --connection podman-machine-default
+# Or, with a configured and running local Docker VM:
+# ./start-stack.sh --runtime docker --context colima
+# ./start-stack.sh --runtime docker --context desktop-linux
 ```
+
+The chosen engine, name, and endpoint are saved in ignored `.runtime.json`
+just before container creation. Later commands use that target without changing
+your global context. Docker may run as root inside its VM and does not provide
+Podman's rootless security model. Remote engines and Linux hosts are out of scope.
+Full live acceptance remains incomplete. The Colima test on 2026-10-11 passed
+complete startup, the containment tests, a service restart, monitor recovery and
+replacement, and ordered teardown. Rootless Podman and Docker Desktop have not
+been run for the runtime-support change. These changes have offline regressions
+but have not been re-run live: Docker's `restart: "no"` policy, the container-VM
+address comparison in the leak check, monitor teardown outside the lifecycle
+lock, the emergency-stop fallback, `stop-stack.sh` with an explicit target, and
+treating a parked qBittorrent as not ready. See the
+[current verification results](./docs/verification.md).
 
 Then open <http://127.0.0.1:8080>, sign in as `admin` with the temporary
 password from `./stack-compose.sh logs qbittorrent`, and change it right away.
@@ -125,7 +149,7 @@ Flags, exit codes, and the rest: [docs/commands.md](./docs/commands.md).
 
 ## Contributing and security
 
-The offline test suite needs no VPN, Podman machine, or network:
+The offline test suite needs no VPN, container VM, or external network:
 `python3 -m unittest discover -s tests`. CI runs it, plus `ruff` and
 `shellcheck`, on every pull request. See [CONTRIBUTING.md](./CONTRIBUTING.md).
 

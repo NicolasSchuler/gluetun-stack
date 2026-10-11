@@ -1,6 +1,6 @@
 # The offline checks from AGENTS.md: lint everything, run the regression
-# suite. No job here touches Podman, a VPN, or the network beyond installing
-# the linters; the suite fakes podman, curl, wget, timeout, and date.
+# suite. No job here touches a live container runtime, a VPN, or the network
+# beyond installing the linters. The suite fakes container engines and requests.
 #
 # macOS runners, because the stack and its process tests are macOS-specific
 # (`stat -f`, `ps -o lstart`, `route -n get`). Actions are pinned to commit
@@ -41,13 +41,14 @@ jobs:
 
   test:
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         # 3.11 is the floor (ruff.toml target, tomllib); the newest catches
         # deprecations early.
         python-version: ["3.11", "3.13"]
+        engine: [podman, docker]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,5 +57,12 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Regression suite
+        if: matrix.engine == 'podman'
         # The scripts call `python3` from PATH, which setup-python provides.
         run: python3 -m unittest discover -s tests -v
+      - name: Docker safety regressions
+        if: matrix.engine == 'docker'
+        env:
+          PYTHONPATH: tests
+          TEST_CONTAINER_ENGINE: docker
+        run: python3 -m unittest test_checker test_lifecycle test_monitor test_compose -v

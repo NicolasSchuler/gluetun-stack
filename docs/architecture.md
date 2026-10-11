@@ -37,8 +37,10 @@ the Mac.
 | `qbittorrent` | `qbittorrent-nox` (pinned) | `service:gluetun` | `cap_drop: ALL` plus `CHOWN`, `SETUID`, `SETGID`, `KILL`, `no-new-privileges` | read-only root, tmpfs `/tmp`, umask `077` | `gluetun` healthy |
 | `trackers-sync` | same pinned Gluetun image | `service:gluetun` | `cap_drop: ALL`, `no-new-privileges`, UID/GID `65534` | read-only root, 1 MiB tmpfs `/tmp` | `gluetun` healthy + `qbittorrent` started |
 
-qBittorrent's container *starts* as UID 0 because the macOS bind mounts arrive
-root-owned; under rootless Podman that maps to the invoking macOS account. The
+qBittorrent's container *starts* as UID 0 to initialize its bind-mounted
+profile. Under rootless Podman that maps through the VM user namespace; under
+standard Docker it may be root inside the VM. Neither is a claim that the
+daemon has host root access, and the two privilege models are not equivalent. The
 image's entrypoint chowns `/config` to `qbtUser`, then re-executes qBittorrent
 as that user through `doas`, so the process parsing peer traffic is
 unprivileged — only the entrypoint and tini stay UID 0.
@@ -61,7 +63,10 @@ Proton handshake rather than a typical one.
 
 ## Security model
 
-- Podman must use the rootless `podman-machine-default` connection.
+- Podman must use a rootless local machine connection (default:
+  `podman-machine-default`). Docker must target standard Linux Docker in a
+  local Colima or Docker Desktop VM, never a remote endpoint. Docker may be
+  rootful inside the VM. Linux hosts are out of scope.
 - Gluetun drops all default capabilities and adds back `NET_ADMIN`,
   `NET_BIND_SERVICE`, `CHOWN`, and `DAC_OVERRIDE`, with `/dev/net/tun`.
 - All services use `no-new-privileges`.
@@ -71,7 +76,7 @@ Proton handshake rather than a typical one.
 - qBittorrent has a read-only root filesystem, a temporary `/tmp`, a restrictive
   `077` process umask, and a 30-minute graceful-stop window.
 - Gluetun's control server is bound to `127.0.0.1:8000` inside the namespace,
-  away from the Podman bridge, and closed even there. Out of the box, v3.41.3
+  away from the engine bridge, and closed even there. Out of the box, v3.41.3
   serves `GET /v1/publicip/ip`, `GET /v1/vpn/status`, and `PUT /v1/vpn/status`
   (stop the VPN) without credentials to anything in the namespace. The
   read-only `gluetun/control-server-auth.toml` defines one role covering no
@@ -81,7 +86,24 @@ Proton handshake rather than a typical one.
   a read-only root filesystem. It shares Gluetun's complete network namespace,
   including VPN egress and access to every namespace-local listener, but has no
   independent network path.
-- Container logs are bounded with Podman's `k8s-file` `max-size` option.
+- Runtime overlays bound logs: Podman uses `k8s-file` with `max-size: 10mb`;
+  Docker uses `local` with `max-size: 10m` and `max-file: 3`.
+- Restart policy differs by runtime. `compose.yaml` sets
+  `restart: unless-stopped`, which Podman keeps. The Docker overlay sets
+  `restart: "no"` on all three services. Docker's daemon restores `unless-stopped` containers
+  whenever it starts (`colima start`, Docker Desktop launching at login) if the
+  VM went down with the stack running, and that restore skips Compose's
+  `service_healthy` ordering, `start-stack.sh` verification, and the monitor.
+  With `"no"`, a Docker stack only comes up through `./start-stack.sh`; a
+  container that exits stays down, and the monitor tears the rest down after its
+  grace window. Gluetun's internal VPN reconnects are unaffected.
+- Docker sets Gluetun's container DNS upstream explicitly to `1.1.1.1`.
+  Otherwise Docker can forward queries to its embedded `127.0.0.11` resolver
+  from the daemon's namespace, bypassing Gluetun's firewall. The explicit
+  upstream keeps forwarding inside the VPN namespace. The checker rejects
+  any other Docker DNS configuration before checking health. Ordinary DNS
+  uses Gluetun's DNS-over-TLS service; direct queries to `127.0.0.11` use
+  plaintext DNS through the tunnel. See [DNS privacy](./maintenance.md#dns-privacy).
 - Images are pinned to release tags and multi-architecture digests.
 - The WireGuard key is mounted as a Compose secret rather than placed in
   container environment metadata.
@@ -97,6 +119,28 @@ and state owned by another user before opening its log. Rotation preserves the
 open log inode and uses no predictable temporary pathname. None of that state
 is placed in Gluetun's writable `./state` mount. Old `state/monitor` files are
 not trusted or migrated; see [Maintenance](./maintenance.md#monitor-state-upgrade).
+
+The permanent `.monitor/lifecycle.guard` holds a `flock` across startup,
+ordered stop, and operator Compose mutations. Rollback reuses startup's lock.
+The launched monitor closes any inherited lifecycle lock descriptor and keeps
+its separate monitor lock. Emergency leak shutdown remains immediate rather
+than waiting behind an ordinary lifecycle operation, and so does the monitor's
+teardown. `stop-stack.sh` refuses while any lifecycle operation or mutating
+`./stack-compose.sh` command (restart, pull, up, an interactive exec) holds the
+guard, so on every teardown verdict (a failed check, a leak whose emergency stop
+was incomplete, or a not-ready or degraded stack outliving its grace window)
+`monitor-stack.sh` first stops the project's containers with a zero stop
+timeout, outside the guard. It then runs `./stop-stack.sh --timeout 0` for the
+ordered, verified removal. If `stop-stack.sh` cannot run, the containers are
+already stopped and the monitor stays alive and retries the verified teardown.
+Do not unlink either guard file to bypass serialization.
+
+Both immediate stops (the checker's leak path and the monitor's) use
+`stack_stop_immediately` in `lib/container-runtime.sh`. It tries the normal
+verified stop and, if that fails, retries the stop pinned to the saved
+context/connection name without re-checking the endpoint. The container IDs
+came from the verified engine moments earlier, so a failed context or
+connection metadata lookup at that instant cannot leave a bad stack running.
 
 The launcher holds a POSIX process lock on the permanent `.monitor/monitor.guard`
 file across exec into the shell. Children do not inherit lock ownership; the OS
@@ -114,7 +158,8 @@ this set is part of the upgrade procedure.
 
 `label=disable` disables SELinux separation for the entire affected container.
 It is retained because the SELinux-enabled Podman VM previously denied the TUN
-device and macOS bind mounts. Rootless execution is therefore mandatory. Retest
+device and macOS bind mounts. Rootless execution is therefore mandatory for Podman. The workaround is
+confined to `compose.podman.yaml`; Docker never receives `label=disable`. Retest
 this workaround one service at a time after Podman upgrades; do not remove it
 from all services without successful connection, write, synchronization, and
 kill-switch tests.
@@ -122,18 +167,43 @@ kill-switch tests.
 ## Why `stack-compose.sh` exists
 
 Every lifecycle command goes through one wrapper that pins `--project-name`, the
-absolute `--file`, and an explicit `--env-file`, and clears six `COMPOSE_*`
-variables from the environment first. Without it, an inherited or dotenv
+absolute base and runtime-overlay `--file` arguments, and an explicit
+`--env-file`, and clears six `COMPOSE_*` variables from the environment first. Without it, an inherited or dotenv
 `COMPOSE_FILE` or `COMPOSE_PROJECT_NAME` could point a `down` — or a
 verification — at a different project entirely. A stop that silently inspects
 the wrong project would report a still-running stack as stopped.
 
+The shared `lib/container-runtime.sh` pins each engine command to the selected
+connection/context and endpoint. Ignored `.runtime.json` stores that durable
+selection independently of `.env`, is written just before real creation, and
+survives stop. Check-only validates a candidate without saving it. With no
+record, existing Podman behavior is the default. A target switch requires the
+previous target to pass its runtime preflight, including rootless Podman, and
+have no project containers even stopped. No monitor or checker may still be
+active. A lost record or context must be restored to the
+intended target explicitly, not discarded to bypass that check. For a lost
+record, `stop-stack.sh` accepts `--runtime docker --context NAME` or
+`--runtime podman [--connection NAME]` to stop the stack on that target: it is
+never saved, and when a record exists the explicit target must match it or the
+stop fails. Docker prefers
+the Compose plugin and falls back to modern standalone Compose; either must
+be 2.20 or newer. Python Compose v1 is rejected. No operation mutates a global
+context default.
+
+For Podman Compose, the saved SSH endpoint's port identifies the local machine.
+Its `Rootful` setting must be `false`: the forwarded API socket can otherwise
+serve a rootful engine even when the named SSH connection reports rootless.
+The wrapper verifies this before Compose calls and exports
+`CONTAINER_CONNECTION` for `podman-compose` child commands. Direct label-based
+teardown still uses the pinned rootless connection if API forwarding is
+rootful, so this Compose refusal does not block emergency cleanup.
+
 ## Startup
 
 ```
-./start-stack.sh [--interactive]
-  ├─ source lib/vpn-mode.sh, stack-compose.sh, lib/monitor-lock.sh
-  ├─ preflight: rootless · .env 600 · secrets 700/600 · DOWNLOADS_PATH
+./start-stack.sh [--interactive] [--runtime docker --context NAME | --runtime podman [--connection NAME]]
+  ├─ source lib/container-runtime.sh, lib/vpn-mode.sh, stack-compose.sh, lib/monitor-lock.sh
+  ├─ preflight: pinned local runtime (Podman rootless) · .env 600 · secrets 700/600 · DOWNLOADS_PATH
   │             · sh -n sync-trackers.sh · qBittorrent settings · port/timeout
   ├─ resolve mode + countries  (--interactive → lib/select-countries.py)
   ├─ countries offered in the mode?  (Gluetun's catalog, once it exists)
@@ -142,6 +212,7 @@ the wrong project would report a still-running stack as stopped.
   ├─ CHECK_ONLY=1 → exit 0 here
   ├─ ./update-geoip.sh          (non-fatal; a failure is only a WARN)
   ├─ fresh start: 127.0.0.1:8080 must be free
+  ├─ persist runtime selection
   ├─ stop any previous monitor and its checker (before container changes)
   │
   ══ transaction opens ═════════════════════════════════════════════
@@ -158,7 +229,10 @@ the wrong project would report a still-running stack as stopped.
 
 ### Transactional startup
 
-Everything before `up -d` is side-effect-free apart from four things: the GeoIP
+Before stopping the previous monitor or running `up -d`, the script saves the
+runtime selection for a real start. A failed save leaves the existing monitor
+and its checker running and makes no container changes.
+Other pre-creation side effects are: the GeoIP
 refresh, the qBittorrent seed installation, re-applying mode `600` to the live
 qBittorrent configuration, and the `.env` rewrite when the selection changed.
 Once container creation begins, an `EXIT` trap owns the
@@ -182,7 +256,7 @@ precede that budget; the monitor handoff follows it and can wait another
 45 seconds. Monitor setup failure warns without rolling back the committed
 start. Individual blocking commands can also run past the settling deadline.
 Waiting on the container's health status before running the check keeps
-the script from repeatedly issuing the check's two public-IP requests while the
+the script from repeatedly issuing the check's public-IP requests while the
 tunnel is still coming up.
 
 `check-connection.sh` exits `1`, `2`, and `5` are retried until the deadline
@@ -192,10 +266,15 @@ runs `stop-stack.sh --timeout 0` because its emergency shutdown was incomplete.
 
 ### Leak shutdown
 
-Two triggers, both in `check-connection.sh`, both final:
+Three triggers, all in `check-connection.sh`, all final:
 
 - **The VPN exit address equals the Mac's public address.** Traffic is leaving
   through the host connection rather than the tunnel.
+- **The VPN exit address equals the container VM's own public address.** The
+  Mac's address is only a valid baseline while the VM's traffic leaves through
+  the Mac's own routing. A VM attached directly to the LAN (Colima's bridged
+  network address mode) bypasses a host VPN, so a leak out of the VM would
+  differ from the Mac's address and pass the first comparison.
 - **Something answered over IPv6 from inside the namespace.** Proton's WireGuard
   tunnel carries no IPv6, so an IPv6 address that comes back was reached outside
   it.
@@ -203,12 +282,22 @@ Two triggers, both in `check-connection.sh`, both final:
 The checker first inspects the namespace's IPv6 routes — all of them, not just
 the default entry, since a per-prefix route reaches the global internet with no
 default present. Only a route overlapping global unicast space (`2000::/3`)
-counts; the link-local route a plain Podman container carries is not a path out.
+counts; the link-local route a plain container carries is not a path out.
 No such route is the normal passing state. If one exists, the checker runs the
 IPv6-only probe and preserves its status: an IPv6 answer is a leak verdict,
 while a failed probe or a non-IPv6 body is inconclusive and reports exit `2`.
 
-Neither trigger fires on a qBittorrent binding fault. If the listen port is
+The VM-side address is measured after the Mac comparison, so a failure to
+measure it never hides a leak the Mac comparison proves. A throwaway container
+on the selected engine's default network fetches `IP_CHECK_URL` over IPv4. It
+uses the running Gluetun image (by image ID, never pulled) with `wget` as its
+entrypoint, `--rm`, all capabilities dropped, `no-new-privileges`, a read-only
+root, and user `65534:65534`; it has no mounts or Compose labels. The request
+deliberately leaves outside the tunnel, like the Mac's own request. If the VM
+address cannot be measured or is not a canonical IPv4 literal, the result is an
+unmade check (exit `2`), not a verdict.
+
+None of these triggers fires on a qBittorrent binding fault. If the listen port is
 observed bound outside `tun0`, the firewall still blocks `eth0` egress, so that
 is a failed check (exit `1`), not a leak. A binding that is merely *absent* —
 qBittorrent parked on `lo` during a reconnect, no listener yet, `tun0` being
@@ -221,17 +310,22 @@ Stopping every service in this Compose project...
 STOPPED: qBittorrent, the tracker synchronizer, and Gluetun
 ```
 
-It runs `podman stop --time 0` against all three containers, then
-`compose down`. `--time 0` deliberately bypasses qBittorrent's 30-minute
-graceful window — and stopping the containers explicitly is also what keeps the
-`restart: unless-stopped` policy from bringing the leak straight back. Exit `3`
-if everything stopped, `4` if something did not.
+The VM-side trigger prints `LEAK: the VPN exit address equals the container VM's
+own public address (…)` instead.
+
+It runs the selected engine's immediate stop against all three containers
+(`stack_stop_immediately`, described under
+[Security model](#security-model)), then `compose down`. A zero-second stop timeout
+deliberately bypasses qBittorrent's 30-minute graceful window — and stopping the
+containers explicitly is also what keeps Podman's `restart: unless-stopped`
+policy from bringing the leak straight back. Exit `3` if everything stopped, `4`
+if something did not.
 
 Corollary: if the Mac itself is on the same VPN as the stack, both addresses
 legitimately match and the stack will be stopped. That is the intended
-fail-closed direction.
+fail-closed direction, and the container VM's address follows the same rule.
 
-Alongside the two triggers, the checker makes one *positive* statement about the
+Alongside the triggers, the checker makes one *positive* statement about the
 exit address: it looks the address up in Gluetun's own Proton catalog and names
 the server. That is reported and never asserted. A miss is not evidence of a
 leak — the catalog records the addresses Gluetun connects *to*, which need not
@@ -260,7 +354,10 @@ teardown was just written — and where this teardown's own output is still bein
 written as it runs. That path also passes `STACK_MONITOR_PID`, which is what
 keeps this script from killing the process blocked on it: the monitor stops
 itself once the call returns, and the line it logs when a teardown *fails* stays
-reachable.
+reachable. The monitor stops the project's containers immediately before it
+calls this script, so a call refused while an operator's Compose command holds
+the lifecycle guard leaves the stack stopped and the monitor retrying the
+verified teardown.
 
 Each service gets the graceful window `compose.yaml` declares for it, read back
 from the container so the window stays defined in one place. A service that
@@ -292,7 +389,10 @@ mistake cannot make a running stack impossible to stop.
 
 | File | Role |
 | --- | --- |
-| `compose.yaml` | The three services, images, capabilities, mounts, healthcheck. |
+| `compose.yaml` | Shared services, images, capabilities, mounts, healthcheck. |
+| `compose.podman.yaml` / `compose.docker.yaml` | Explicit runtime overlays for logging, Podman-only SELinux settings, and Docker's DNS containment and `restart: "no"`. |
+| `lib/container-runtime.sh` | Pinned engine operations, durable selection, the emergency `stack_stop_immediately`, and lifecycle serialization. |
+| `.runtime.json` | Saved engine, connection/context name, and endpoint; host-only, git-ignored. |
 | `stack-compose.sh` | Compose boundary — sourced by every script, executable directly. |
 | `lib/stack_helpers.py` | Every parser and rule table the shell scripts share, as subcommands; the single source of the country grammar and the qBittorrent settings table. |
 | `lib/vpn-mode.sh` | Sourced mode ↔ switches table. Not executable. |
@@ -301,7 +401,7 @@ mistake cannot make a running stack impossible to stop.
 | `start-stack.sh` | Preflight, selection, transactional startup. |
 | `check-connection.sh` | Live verification and leak shutdown. |
 | `stop-stack.sh` | Ordered, verified teardown; stops the stack monitor first. |
-| `monitor-stack.sh` | Event-driven watch over a verified stack — spawned by `start-stack.sh`, stopped by `stop-stack.sh`. |
+| `monitor-stack.sh` | Event-driven watch over a verified stack — spawned by `start-stack.sh`, stopped by `stop-stack.sh`. On a teardown verdict it stops the containers immediately, then calls `stop-stack.sh`. |
 | `update-geoip.sh` | Bounded DB-IP City Lite download and install. |
 | `lib/select-countries.py` | Curses country picker (`--interactive` only). |
 | `lib/geoip-lookup.py` | Stdlib MMDB reader; no third-party geolocation call. |

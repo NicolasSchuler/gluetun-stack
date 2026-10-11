@@ -1,0 +1,624 @@
+"""Offline lifecycle routing for saved Podman connections and Docker contexts."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+from support import (
+    EFFECTIVE_COMPOSE_CONFIG,
+    ENTRY_POINTS,
+    REPO,
+    ScriptTestCase,
+    build_start_stack_project,
+    install_fake_podman,
+    read_json_lines,
+    write_executable,
+)
+
+
+class RuntimeTests(ScriptTestCase):
+    def prepare(self) -> tuple[Path, Path, dict[str, str]]:
+        root = self.temporary_directory()
+        project = build_start_stack_project(root)
+        (project / ".runtime.json").unlink(missing_ok=True)
+        for name in ENTRY_POINTS:
+            shutil.copy2(REPO / name, project / name)
+        fake_bin = root / "bin"
+        fake_bin.mkdir()
+        install_fake_podman(fake_bin)
+        write_executable(project / "update-geoip.sh", "#!/bin/sh\nexit 0\n")
+        write_executable(
+            fake_bin / "curl",
+            """
+            #!/usr/bin/env python3
+            import os, sys
+            if "-w" in sys.argv:
+                print("403", end="")
+            elif sys.argv[-1].startswith("http://127.0.0.1:"):
+                raise SystemExit(7)
+            else:
+                print("198.51.100.10")
+            """,
+        )
+        env = {
+            **os.environ,
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+            "PODMAN_LOG": str(root / "engine.jsonl"),
+            "RUNTIME_METADATA_LOG": str(root / "metadata.jsonl"),
+            "FAKE_COMPOSE_CONFIG": json.dumps(EFFECTIVE_COMPOSE_CONFIG),
+            "FAKE_PORTS": "8080/tcp -> 127.0.0.1:8080",
+            "FAKE_COMPOSE_DOWN_MARKER": str(root / "down"),
+            "MONITOR_DISABLE": "1",
+            "STARTUP_TIMEOUT_SECONDS": "1",
+            "MONITOR_TICK_SECONDS": "1",
+            "MONITOR_MIN_CHECK_INTERVAL_SECONDS": "0",
+            "MONITOR_MAX_TICKS": "1",
+            "MONITOR_BACKSTOP_SECONDS": "0",
+            "MONITOR_ALERT_COMMAND": ":",
+            "GEOIP_DB_PATH": str(root / "missing.mmdb"),
+            "PROTON_CATALOG_PATH": str(root / "missing-catalog.json"),
+        }
+        return root, project, env
+
+    def save_runtime(self, project: Path, engine="docker", name="colima") -> Path:
+        endpoint = (
+            f"unix:///tmp/{name}.sock"
+            if engine == "docker"
+            else "ssh://user@127.0.0.1:5555/run/user/501/podman/podman.sock"
+        )
+        path = project / ".runtime.json"
+        path.write_text(
+            json.dumps({"engine": engine, "name": name, "endpoint": endpoint}) + "\n"
+        )
+        path.chmod(0o600)
+        return path
+
+    def run_script(self, project, env, script, *args):
+        return subprocess.run(
+            [str(project / script), *args],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=40,
+        )
+
+    def assert_routed(self, root, engine="docker", name="colima"):
+        calls = read_json_lines(root / "engine.jsonl")
+        self.assertTrue(calls)
+        for call in calls:
+            self.assertEqual(call["engine"], engine, call)
+            self.assertEqual(call["target"], name, call)
+            selector = "--context" if engine == "docker" else "--connection"
+            self.assertEqual(call["raw_argv"][:2], [selector, name], call)
+        return calls
+
+    def test_saved_docker_context_routes_checker_and_direct_engine_calls(self):
+        root, project, env = self.prepare()
+        self.save_runtime(project)
+        result = self.run_script(project, env, "check-connection.sh")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.assert_routed(root)
+        self.assertTrue(any(c["argv"][0] == "exec" for c in calls))
+        self.assertIn("Docker DNS forwarding stays inside", result.stdout)
+
+    def test_docker_checker_rejects_unsafe_dns_before_health_and_network_probes(self):
+        for dns in ("", "192.168.5.1", "127.0.0.1", "1.1.1.1\n8.8.8.8"):
+            with self.subTest(dns=dns):
+                root, project, env = self.prepare()
+                self.save_runtime(project)
+                state = root / "state.json"
+                state.write_text(json.dumps({"gluetun-id": {"health": "unhealthy"}}))
+                env.update(FAKE_DOCKER_DNS=dns, FAKE_INSPECT_STATE_FILE=str(state))
+                result = self.run_script(project, env, "check-connection.sh")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("Docker DNS must use only", result.stderr)
+                calls = self.assert_routed(root)
+                self.assertFalse(any(c["argv"][0] == "exec" for c in calls))
+                self.assertFalse(
+                    any(".State.Health.Status" in " ".join(c["argv"]) for c in calls)
+                )
+
+    def test_docker_checker_reports_unreadable_dns_as_unknown(self):
+        root, project, env = self.prepare()
+        self.save_runtime(project)
+        env["FAKE_DNS_INSPECT_EXIT"] = "125"
+        result = self.run_script(project, env, "check-connection.sh")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("could not inspect Docker's DNS", result.stderr)
+        calls = self.assert_routed(root)
+        self.assertFalse(any(c["argv"][0] in ("stop", "exec") for c in calls))
+
+    def test_podman_checker_does_not_apply_docker_dns_policy(self):
+        root, project, env = self.prepare()
+        self.save_runtime(project, engine="podman", name="podman-machine-default")
+        env.update(FAKE_DOCKER_DNS="", FAKE_DNS_INSPECT_EXIT="125")
+        result = self.run_script(project, env, "check-connection.sh")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.assert_routed(root, engine="podman", name="podman-machine-default")
+        self.assertFalse(any(".HostConfig.Dns" in " ".join(c["argv"]) for c in calls))
+
+    def test_saved_docker_context_routes_teardown(self):
+        root, project, env = self.prepare()
+        self.save_runtime(project)
+        result = self.run_script(project, env, "stop-stack.sh", "--timeout", "0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.assert_routed(root)
+        self.assertEqual(
+            [c["argv"][-1] for c in calls if c["argv"][0] == "stop"],
+            ["sync-id", "qbt-id", "gluetun-id"],
+        )
+
+    def test_a_lost_record_can_stop_an_explicit_docker_target(self):
+        root, project, env = self.prepare()
+        result = self.run_script(
+            project,
+            env,
+            "stop-stack.sh",
+            "--timeout",
+            "0",
+            "--runtime",
+            "docker",
+            "--context",
+            "colima",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("no saved runtime record", result.stderr)
+        calls = self.assert_routed(root)
+        self.assertEqual(
+            [c["argv"][-1] for c in calls if c["argv"][0] == "stop"],
+            ["sync-id", "qbt-id", "gluetun-id"],
+        )
+        # A stop never records a selection; the next start still chooses.
+        self.assertFalse((project / ".runtime.json").exists())
+
+    def test_an_explicit_stop_target_cannot_override_the_saved_record(self):
+        root, project, env = self.prepare()
+        record = self.save_runtime(project)
+        before = record.read_bytes()
+        for args in (
+            ("--runtime", "docker", "--context", "desktop-linux"),
+            ("--runtime", "podman"),
+            ("--context", "colima"),
+        ):
+            with self.subTest(args=args):
+                result = self.run_script(project, env, "stop-stack.sh", *args)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(read_json_lines(root / "engine.jsonl"), [])
+        self.assertEqual(record.read_bytes(), before)
+        # Naming the saved target itself is simply the normal stop.
+        result = self.run_script(
+            project, env, "stop-stack.sh", "--runtime", "docker", "--context", "colima"
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("no saved runtime record", result.stderr)
+        self.assert_routed(root)
+
+    def test_saved_docker_context_routes_monitor(self):
+        root, project, env = self.prepare()
+        self.save_runtime(project)
+        write_executable(project / "check-connection.sh", "#!/bin/sh\nexit 0\n")
+        result = self.run_script(project, env, "monitor-stack.sh")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.assert_routed(root)
+        self.assertTrue(any(c["argv"][0] == "inspect" for c in calls))
+
+    def test_startup_reuses_saved_docker_context(self):
+        root, project, env = self.prepare()
+        self.save_runtime(project)
+        write_executable(project / "check-connection.sh", "#!/bin/sh\nexit 0\n")
+        result = self.run_script(project, env, "start-stack.sh")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.assert_routed(root)
+        self.assertTrue(any("up" in c["argv"] for c in calls))
+
+    def test_lifecycle_entry_points_work_from_parent_directory(self):
+        for engine, name in (
+            ("podman", "podman-machine-default"),
+            ("docker", "colima"),
+        ):
+            for script, arguments, operation in (
+                ("start-stack.sh", [], "up"),
+                ("stop-stack.sh", ["--timeout", "0"], "stop"),
+                ("stack-compose.sh", ["up", "-d"], "up"),
+            ):
+                with self.subTest(engine=engine, script=script):
+                    root, project, env = self.prepare()
+                    self.save_runtime(project, engine, name)
+                    write_executable(
+                        project / "check-connection.sh", "#!/bin/sh\nexit 0\n"
+                    )
+                    result = subprocess.run(
+                        [f"./{project.name}/{script}", *arguments],
+                        cwd=project.parent,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=40,
+                    )
+                    self.assertEqual(
+                        result.returncode, 0, result.stdout + result.stderr
+                    )
+                    calls = self.assert_routed(root, engine, name)
+                    self.assertTrue(any(operation in c["argv"] for c in calls))
+                    self.assertTrue((project / ".monitor/lifecycle.guard").is_file())
+
+    def test_ambient_and_dotenv_routing_cannot_redirect_saved_context(self):
+        root, project, env = self.prepare()
+        self.save_runtime(project)
+        poisoned = {
+            "DOCKER_HOST": "tcp://attacker.invalid:2375",
+            "DOCKER_CONTEXT": "attacker",
+            "DOCKER_TLS_VERIFY": "1",
+            "DOCKER_CERT_PATH": "/attacker/certs",
+            "CONTAINER_HOST": "ssh://attacker.invalid/root",
+            "CONTAINER_CONNECTION": "attacker",
+            "CONTAINER_SSHKEY": "/attacker/key",
+        }
+        env.update(poisoned)
+        with (project / ".env").open("a") as handle:
+            handle.writelines(f"{key}={value}\n" for key, value in poisoned.items())
+        result = self.run_script(project, env, "stack-compose.sh", "config", "--quiet")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for call in self.assert_routed(root):
+            for key in poisoned:
+                value = call["routing_env"][key]
+                expected = {
+                    "DOCKER_HOST": "unix:///tmp/colima.sock",
+                    "DOCKER_CONTEXT": "colima",
+                }.get(key)
+                if expected is not None and call["argv"][0] == "compose":
+                    self.assertEqual(value, expected, (key, call))
+                else:
+                    self.assertIn(value, (None, ""), (key, call))
+
+    def test_changed_or_missing_context_fails_before_container_operations(self):
+        for contexts in ({}, {"colima": "unix:///tmp/replacement.sock"}):
+            with self.subTest(contexts=contexts):
+                root, project, env = self.prepare()
+                self.save_runtime(project)
+                env["FAKE_DOCKER_CONTEXTS"] = json.dumps(contexts)
+                result = self.run_script(project, env, "stop-stack.sh")
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(read_json_lines(root / "engine.jsonl"), [])
+
+    def test_unsafe_runtime_record_is_rejected_without_following_symlink(self):
+        root, project, env = self.prepare()
+        target = root / "operator-state"
+        target.write_text(
+            '{"engine":"docker","name":"colima","endpoint":"unix:///tmp/colima.sock"}\n'
+        )
+        target.chmod(0o600)
+        (project / ".runtime.json").symlink_to(target)
+        before = target.read_bytes()
+        result = self.run_script(project, env, "stack-compose.sh", "config", "--quiet")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(target.read_bytes(), before)
+        self.assertEqual(read_json_lines(root / "engine.jsonl"), [])
+
+    def test_unknown_engine_is_rejected_before_engine_commands(self):
+        root, project, env = self.prepare()
+        result = self.run_script(project, env, "start-stack.sh", "--runtime", "unknown")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(read_json_lines(root / "engine.jsonl"), [])
+        self.assertFalse((project / ".runtime.json").exists())
+
+    def test_first_docker_start_does_not_require_a_podman_connection(self):
+        root, project, env = self.prepare()
+        env["FAKE_CONNECTIONS"] = "[]"
+        write_executable(project / "check-connection.sh", "#!/bin/sh\nexit 0\n")
+        result = self.run_script(
+            project, env, "start-stack.sh", "--runtime", "docker", "--context", "colima"
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_routed(root)
+        self.assertEqual(
+            json.loads((project / ".runtime.json").read_text()),
+            {
+                "engine": "docker",
+                "name": "colima",
+                "endpoint": "unix:///tmp/colima.sock",
+            },
+        )
+        self.assertEqual((project / ".runtime.json").stat().st_mode & 0o777, 0o600)
+
+    def test_docker_preflight_refuses_non_linux_containers(self):
+        root, project, env = self.prepare()
+        env.update(CHECK_ONLY="1", FAKE_INFO_OS="windows", FAKE_CONNECTIONS="[]")
+        result = self.run_script(
+            project, env, "start-stack.sh", "--runtime", "docker", "--context", "colima"
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.assert_routed(root)
+        self.assertFalse(any("up" in c["argv"] for c in calls))
+        self.assertFalse((project / ".runtime.json").exists())
+
+    def test_podman_preflight_still_refuses_rootful_connections(self):
+        root, project, env = self.prepare()
+        env.update(CHECK_ONLY="1", FAKE_INFO_ROOTLESS="false")
+        result = self.run_script(project, env, "start-stack.sh")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.assert_routed(root, "podman", "podman-machine-default")
+        self.assertFalse(any("up" in c["argv"] for c in calls))
+        self.assertFalse((project / ".runtime.json").exists())
+
+    def test_check_only_does_not_persist_runtime_selection(self):
+        root, project, env = self.prepare()
+        env.update(CHECK_ONLY="1", FAKE_CONNECTIONS="[]")
+        result = self.run_script(
+            project, env, "start-stack.sh", "--runtime", "docker", "--context", "colima"
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((project / ".runtime.json").exists())
+        self.assertFalse(any("up" in c["argv"] for c in self.assert_routed(root)))
+
+    def test_runtime_switch_refuses_stopped_containers(self):
+        root, project, env = self.prepare()
+        saved = self.save_runtime(project, "podman", "podman-machine-default")
+        before = saved.read_bytes()
+        env.update(
+            FAKE_PROJECT_CONTAINERS="stopped-container",
+            FAKE_PROJECT_CONTAINERS_STOPPED="1",
+        )
+        result = self.run_script(
+            project, env, "start-stack.sh", "--runtime", "docker", "--context", "colima"
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(saved.read_bytes(), before)
+        self.assertFalse(
+            any("up" in c["argv"] for c in read_json_lines(root / "engine.jsonl"))
+        )
+
+    def test_runtime_switch_refuses_changed_podman_socket_forwarding(self):
+        root, project, env = self.prepare()
+        saved = self.save_runtime(project, "podman", "podman-machine-default")
+        record = json.loads(saved.read_text())
+        record["endpoint"] = "unix:///tmp/podman-machine-default.sock"
+        saved.write_text(json.dumps(record) + "\n")
+        before = saved.read_bytes()
+        # Forwarding now exposes an empty rootful store at the same socket;
+        # stopped project containers in the old rootless store are invisible.
+        env.update(
+            FAKE_CONNECTIONS=json.dumps(
+                [{"Name": record["name"], "URI": record["endpoint"]}]
+            ),
+            FAKE_INFO_ROOTLESS="false",
+            FAKE_PROJECT_CONTAINERS="",
+        )
+        write_executable(project / "check-connection.sh", "#!/bin/sh\nexit 0\n")
+        result = self.run_script(
+            project, env, "start-stack.sh", "--runtime", "docker", "--context", "colima"
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("selected Podman connection is rootful", result.stderr)
+        self.assertEqual(saved.read_bytes(), before)
+        calls = self.assert_routed(root, "podman", record["name"])
+        self.assertEqual([c["argv"][0] for c in calls], ["info"])
+
+    def test_runtime_switch_from_empty_rootless_engine_saves_new_selection(self):
+        root, project, env = self.prepare()
+        saved = self.save_runtime(project, "podman", "podman-machine-default")
+        write_executable(project / "check-connection.sh", "#!/bin/sh\nexit 0\n")
+        result = self.run_script(
+            project, env, "start-stack.sh", "--runtime", "docker", "--context", "colima"
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            json.loads(saved.read_text()),
+            {"engine": "docker", "name": "colima", "endpoint": "unix:///tmp/colima.sock"},
+        )
+        calls = read_json_lines(root / "engine.jsonl")
+        previous_calls = [c for c in calls if c["engine"] == "podman"]
+        self.assertEqual([c["argv"][0] for c in previous_calls], ["info", "ps", "ps"])
+        for call in previous_calls:
+            self.assertEqual(call["target"], "podman-machine-default")
+        creation = next(c for c in calls if "up" in c["argv"])
+        self.assertEqual((creation["engine"], creation["target"]), ("docker", "colima"))
+
+    def test_runtime_switch_refuses_an_active_monitor(self):
+        root, project, env = self.prepare()
+        saved = self.save_runtime(project, "podman", "podman-machine-default")
+        before = saved.read_bytes()
+        # Keep the monitor script in the process arguments for the shared
+        # identity guard, without running its container observer.
+        write_executable(
+            project / "monitor-stack.sh",
+            "#!/bin/sh\nsleep 300 &\nsleeper=$!\n"
+            'trap \'kill "$sleeper"; wait "$sleeper"; exit 0\' TERM\n'
+            'wait "$sleeper"\n',
+        )
+        process = subprocess.Popen([str(project / "monitor-stack.sh")], cwd=project)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.terminate)
+        subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                f'. ./lib/monitor-lock.sh; mkdir -p "$monitor_lock_dir"; '
+                f"monitor_lock_record {process.pid}",
+            ],
+            cwd=project,
+            check=True,
+            capture_output=True,
+        )
+        result = self.run_script(
+            project, env, "start-stack.sh", "--runtime", "docker", "--context", "colima"
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(saved.read_bytes(), before)
+        self.assertIsNone(process.poll(), "switch refusal signalled the old monitor")
+        self.assertFalse(
+            any("up" in c["argv"] for c in read_json_lines(root / "engine.jsonl"))
+        )
+
+    def test_runtime_switch_refuses_unreachable_old_engine(self):
+        root, project, env = self.prepare()
+        saved = self.save_runtime(project, "podman", "podman-machine-default")
+        before = saved.read_bytes()
+        env["FAKE_RUNTIME_UNREACHABLE"] = "podman"
+        result = self.run_script(
+            project, env, "start-stack.sh", "--runtime", "docker", "--context", "colima"
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(saved.read_bytes(), before)
+        self.assertFalse(
+            any("up" in c["argv"] for c in read_json_lines(root / "engine.jsonl"))
+        )
+
+    def test_failed_docker_start_rolls_back_through_saved_context(self):
+        root, project, env = self.prepare()
+        env["FAKE_CONNECTIONS"] = "[]"
+        write_executable(project / "check-connection.sh", "#!/bin/sh\nexit 3\n")
+        result = self.run_script(
+            project, env, "start-stack.sh", "--runtime", "docker", "--context", "colima"
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.assert_routed(root)
+        self.assertTrue(any("up" in c["argv"] for c in calls))
+        self.assertTrue(any("down" in c["argv"] for c in calls))
+
+    def test_broken_env_still_tears_down_docker_by_project_labels(self):
+        root, project, env = self.prepare()
+        self.save_runtime(project)
+        (project / ".env").unlink()
+        env["FAKE_COMPOSE_PS_EXIT"] = "1"
+        env["FAKE_LABELLED_SERVICES"] = "gluetun qbittorrent trackers-sync"
+        result = self.run_script(project, env, "stop-stack.sh", "--timeout", "0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.assert_routed(root)
+        self.assertEqual(
+            sorted(c["argv"][-1] for c in calls if c["argv"][0] == "rm"),
+            ["gluetun-id", "qbt-id", "sync-id"],
+        )
+
+    def test_modern_standalone_compose_is_pinned_when_plugin_is_missing(self):
+        root, project, env = self.prepare()
+        self.save_runtime(project)
+        env["FAKE_COMPOSE_PLUGIN_MISSING"] = "1"
+        result = self.run_script(project, env, "stack-compose.sh", "config", "--quiet")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = read_json_lines(root / "engine.jsonl")
+        call = next(c for c in calls if "config" in c["argv"])
+        self.assertEqual(call["engine"], "docker-compose")
+        self.assertEqual(call["target"], "colima")
+        self.assertEqual(call["routing_env"]["DOCKER_CONTEXT"], "colima")
+        self.assertEqual(call["routing_env"]["DOCKER_HOST"], "unix:///tmp/colima.sock")
+        self.assertIn(call["routing_env"]["DOCKER_TLS_VERIFY"], (None, ""))
+        self.assertIn(call["routing_env"]["DOCKER_CERT_PATH"], (None, ""))
+
+    def test_podman_compose_provider_children_inherit_selected_connection(self):
+        root, project, env = self.prepare()
+        self.save_runtime(project, "podman", "selected-rootless")
+        env.update(
+            CONTAINER_CONNECTION="ambient-unrelated",
+            FAKE_GLOBAL_CONNECTION="unrelated-default",
+            FAKE_PODMAN_COMPOSE_CHILD="1",
+            FAKE_CONNECTIONS=json.dumps(
+                [
+                    {
+                        "Name": "selected-rootless",
+                        "Default": False,
+                        "URI": "ssh://user@127.0.0.1:5555/run/user/501/podman/podman.sock",
+                    },
+                    {
+                        "Name": "unrelated-default",
+                        "Default": True,
+                        "URI": "ssh://user@127.0.0.1:7777/run/user/501/podman/podman.sock",
+                    },
+                ]
+            ),
+            FAKE_MACHINES=json.dumps(
+                [
+                    {"Name": "selected-machine", "Port": 5555},
+                    {"Name": "unrelated-machine", "Port": 7777},
+                ]
+            ),
+        )
+        result = self.run_script(project, env, "stack-compose.sh", "config", "--quiet")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = read_json_lines(root / "engine.jsonl")
+        compose = next(c for c in calls if c["argv"][0] == "compose")
+        child = next(c for c in calls if c["raw_argv"][0] == "info")
+        self.assertEqual(compose["target"], "selected-rootless")
+        self.assertEqual(
+            compose["routing_env"]["CONTAINER_CONNECTION"], "selected-rootless"
+        )
+        self.assertEqual(child["target"], "selected-rootless")
+        self.assertEqual(
+            child["routing_env"]["CONTAINER_CONNECTION"], "selected-rootless"
+        )
+        metadata = read_json_lines(root / "metadata.jsonl")
+        inspect = next(c for c in metadata if c["argv"][:2] == ["machine", "inspect"])
+        self.assertIn("selected-machine", inspect["argv"])
+        self.assertNotIn("unrelated-machine", inspect["argv"])
+
+    def test_podman_compose_rejects_rootful_vm_socket_before_compose_calls(self):
+        root, project, env = self.prepare()
+        self.save_runtime(project, "podman", "podman-machine-default")
+        env.update(
+            CHECK_ONLY="1", FAKE_MACHINE_ROOTFUL="true", FAKE_INFO_ROOTLESS="true"
+        )
+        result = self.run_script(project, env, "start-stack.sh")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = read_json_lines(root / "engine.jsonl")
+        self.assertTrue(any(c["argv"][0] == "info" for c in calls))
+        self.assertFalse(any(c["argv"][0] == "compose" for c in calls))
+
+    def test_podman_compose_rejects_missing_or_unreadable_machine_metadata(self):
+        for controls in (
+            {"FAKE_MACHINES": "[]"},
+            {"FAKE_MACHINES": "malformed"},
+            {"FAKE_MACHINE_LIST_EXIT": "125"},
+        ):
+            with self.subTest(controls=controls):
+                root, project, env = self.prepare()
+                self.save_runtime(project, "podman", "podman-machine-default")
+                env.update(controls)
+                result = self.run_script(
+                    project, env, "stack-compose.sh", "config", "--quiet"
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(
+                    any(
+                        c["argv"][0] == "compose"
+                        for c in read_json_lines(root / "engine.jsonl")
+                    )
+                )
+
+    def test_rootless_label_teardown_remains_available_with_rootful_vm_socket(self):
+        root, project, env = self.prepare()
+        self.save_runtime(project, "podman", "podman-machine-default")
+        env.update(
+            FAKE_MACHINE_ROOTFUL="true",
+            FAKE_INFO_ROOTLESS="true",
+            FAKE_LABELLED_SERVICES="gluetun qbittorrent trackers-sync",
+        )
+        result = self.run_script(project, env, "stop-stack.sh", "--timeout", "0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.assert_routed(root, "podman", "podman-machine-default")
+        self.assertFalse(any(c["argv"][0] == "compose" for c in calls))
+        self.assertEqual(
+            sorted(c["argv"][-1] for c in calls if c["argv"][0] == "rm"),
+            ["gluetun-id", "qbt-id", "sync-id"],
+        )
+
+    def test_legacy_standalone_compose_is_rejected_before_lifecycle_calls(self):
+        root, project, env = self.prepare()
+        self.save_runtime(project)
+        env.update(FAKE_COMPOSE_PLUGIN_MISSING="1", FAKE_STANDALONE_VERSION="1.29.2")
+        result = self.run_script(project, env, "stack-compose.sh", "config", "--quiet")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(
+            any("config" in c["argv"] for c in read_json_lines(root / "engine.jsonl"))
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

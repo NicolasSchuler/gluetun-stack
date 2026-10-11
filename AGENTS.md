@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-This repository runs Gluetun and qBittorrent over Proton WireGuard using rootless Podman on macOS. `compose.yaml` defines the services. The root holds only operator entry points: `start-stack.sh`, `check-connection.sh`, `stop-stack.sh`, `monitor-stack.sh`, `update-geoip.sh`, and the Compose wrapper `stack-compose.sh`. Everything they share lives in `lib/`: the sourced shell helpers `vpn-mode.sh` and `monitor-lock.sh`, the Python scripts `select-countries.py`, `geoip-lookup.py`, and `monitor-files.py`, and `stack_helpers.py`, which holds every parser and rule table the shell scripts use. Do not embed Python in shell scripts; add a `stack_helpers.py` subcommand instead so ruff and unit tests cover it.
+This repository runs Gluetun and qBittorrent over Proton WireGuard using rootless Podman or standard local Linux Docker in Colima or Docker Desktop on macOS. Docker may be rootful inside its VM and is not equivalent to rootless Podman. Remote endpoints and Linux hosts are out of scope. `compose.yaml` defines shared services; `compose.podman.yaml` and `compose.docker.yaml` supply explicitly selected runtime settings. The root holds only operator entry points: `start-stack.sh`, `check-connection.sh`, `stop-stack.sh`, `monitor-stack.sh`, `update-geoip.sh`, and the Compose wrapper `stack-compose.sh`. Everything they share lives in `lib/`: the sourced shell helpers `container-runtime.sh`, `vpn-mode.sh`, and `monitor-lock.sh`, the Python scripts `select-countries.py`, `geoip-lookup.py`, and `monitor-files.py`, and `stack_helpers.py`, which holds every parser and rule table the shell scripts use. Do not embed Python in shell scripts; add a `stack_helpers.py` subcommand instead so ruff and unit tests cover it.
 
 `qbittorrent/` contains tracker synchronization and configuration assets; `gluetun/` holds the read-only control-server auth file; `contrib/` holds optional host integration. Regression tests live in `tests/` (shared fakes and fixtures in `tests/support.py`); operational documentation lives in `docs/`. This file is the authoritative contributor guide. Read `docs/architecture.md` before changing service relationships.
 
@@ -13,7 +13,7 @@ There is no application build step. Run from the repository root:
 - `python3 -m unittest discover -s tests`: run regression tests.
 - `ruff check .`: lint Python helpers and tests.
 - `shellcheck -s sh ./*.sh lib/*.sh qbittorrent/sync-trackers.sh`: lint all shell scripts together so sourced helpers resolve.
-- `CHECK_ONLY=1 ./start-stack.sh`: validate startup configuration without starting containers; may update local configuration.
+- `CHECK_ONLY=1 ./start-stack.sh`: validate startup configuration without starting containers; may update local configuration but does not save `.runtime.json`.
 - `./start-stack.sh`: start and verify the live stack.
 - `./check-connection.sh`: verify a running stack; a leak verdict triggers teardown. Exit codes: `0` pass, `1` failed check, `2` unmade check, `3`/`4` leak, `5` not ready (fail-closed or mid-transition). Keep that split when adding checks: only an observed unsafe state may be `1`.
 - `./stop-stack.sh`: stop the stack and verify teardown.
@@ -34,4 +34,4 @@ History commonly uses `feat:`, `chore:`, and `docs:` prefixes. Write concise, de
 
 ## Security & Configuration
 
-Preserve fail-closed verification, namespace isolation, loopback-only published access, and the closed Gluetun control server. Keep host monitor state in `.monitor/`. Never commit `.env`, WireGuard keys, live qBittorrent configuration, or generated runtime data. Obtain explicit authorization before live lifecycle actions, pushing, or merging; preserve unrelated changes.
+Preserve fail-closed verification, namespace isolation, loopback-only published access, and the closed Gluetun control server. Pin every operation to the saved engine, connection/context, and endpoint in ignored `.runtime.json`, separate from `.env`; retain the record after stop. Never change global runtime defaults. Keep host monitor state in `.monitor/`. The permanent `lifecycle.guard` serializes startup, stop, and operator Compose mutations; preserve the separate monitor guard and immediate emergency leak shutdown. Never commit `.env`, WireGuard keys, live qBittorrent configuration, or generated runtime data, or `.runtime.json`. Keep Podman rootless with its SELinux label workaround confined to the Podman overlay; Docker uses bounded local logs without that workaround and sets `restart: "no"`, so the stack never restores itself unverified. Obtain explicit authorization before live lifecycle actions, pushing, or merging; preserve unrelated changes.
