@@ -205,6 +205,7 @@ stack, so at login there is normally nothing for the agent to watch until you
 run `./start-stack.sh`, which starts its own monitor.
 
 ```sh
+mkdir -p ~/Library/LaunchAgents
 agent=~/Library/LaunchAgents/local.gluetun-stack.monitor.plist
 sed "s#__PROJECT_DIR__#$PWD#g" contrib/launchd/gluetun-stack-monitor.plist.example > "$agent"
 plutil -lint "$agent"
@@ -238,7 +239,9 @@ Git ignores:
 
 | Path | Contents |
 | --- | --- |
-| `.env`, `.env.tmp` | Local paths and the recorded VPN selection |
+| `.env`, `.env.tmp`, `.env-*` | Local paths and the recorded VPN selection |
+| `.runtime.json`, `.runtime-*` | Saved local container runtime target |
+| `.devcontainer/` | Machine-specific devcontainer configuration |
 | `secrets/*` (except `README.md`) | The WireGuard private key |
 | `qbittorrent/config/*` | Live configuration, password hash, cookies, torrent state |
 | `state/*` | Gluetun's downloaded server catalogs |

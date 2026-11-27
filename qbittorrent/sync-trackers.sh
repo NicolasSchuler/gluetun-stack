@@ -3,6 +3,7 @@
 set -eu
 
 export LC_ALL=C
+umask 077
 
 TRACKERS_URL=${TRACKERS_URL:-https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt}
 QBITTORRENT_URL=${QBITTORRENT_URL:-http://127.0.0.1:8080}
@@ -12,20 +13,23 @@ QBITTORRENT_READY_RETRY_SECONDS=${QBITTORRENT_READY_RETRY_SECONDS:-5}
 QBITTORRENT_READY_MAX_ATTEMPTS=${QBITTORRENT_READY_MAX_ATTEMPTS:-60}
 MAX_TRACKERS=${MAX_TRACKERS:-200}
 MAX_DOWNLOAD_BYTES=${MAX_DOWNLOAD_BYTES:-65536}
+MAX_PREFERENCES_BYTES=${MAX_PREFERENCES_BYTES:-524288}
 TRACKERS_SYNC_RUN_ONCE=${TRACKERS_SYNC_RUN_ONCE:-0}
 
 QBITTORRENT_URL=${QBITTORRENT_URL%/}
-tmp_prefix=/tmp/qbittorrent-trackers.$$
-raw_file=$tmp_prefix.raw
-normalized_file=$tmp_prefix.normalized
-json_file=$tmp_prefix.json
-encoded_file=$tmp_prefix.encoded
-expected_trackers_file=$tmp_prefix.expected-trackers
-preferences_file=$tmp_prefix.preferences
-download_fifo=$tmp_prefix.fifo
-download_status_file=$tmp_prefix.download-status
+tmp_dir=''
+raw_file=''
+normalized_file=''
+json_file=''
+encoded_file=''
+expected_trackers_file=''
+preferences_file=''
+download_fifo=''
+download_status_file=''
 sleep_pid=
 download_pid=
+consumer_pid=
+qbt_pid=
 
 log() {
   printf '%s trackers-sync: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"
@@ -40,14 +44,20 @@ require_positive_integer() {
   name=$1
   value=$2
   case "$value" in
-    ''|*[!0-9]*|0) fail "$name must be a positive integer" ;;
+    ''|*[!0-9]*|0*) fail "$name must be a positive integer" ;;
   esac
 }
 
-cleanup() {
+cleanup_files() {
+  [ -n "$tmp_dir" ] || return 0
   rm -f "$raw_file" "$normalized_file" "$json_file" "$encoded_file" \
     "$expected_trackers_file" "$preferences_file" "$download_fifo" \
     "$download_status_file"
+}
+
+cleanup_exit() {
+  cleanup_files
+  [ -z "$tmp_dir" ] || rm -rf "$tmp_dir"
 }
 
 terminate() {
@@ -58,7 +68,22 @@ terminate() {
   if [ -n "$download_pid" ]; then
     kill "$download_pid" 2>/dev/null || :
   fi
+  if [ -n "$consumer_pid" ]; then
+    kill "$consumer_pid" 2>/dev/null || :
+  fi
+  if [ -n "$qbt_pid" ]; then
+    kill "$qbt_pid" 2>/dev/null || :
+  fi
   exit "$signal_status"
+}
+
+run_cancellable() {
+  "$@" &
+  qbt_pid=$!
+  qbt_status=0
+  wait "$qbt_pid" || qbt_status=$?
+  qbt_pid=
+  return "$qbt_status"
 }
 
 sleep_for() {
@@ -68,15 +93,30 @@ sleep_for() {
   sleep_pid=
 }
 
-trap cleanup EXIT
+trap cleanup_exit EXIT
 trap 'terminate 129' HUP
 trap 'terminate 130' INT
 trap 'terminate 143' TERM
 
-for required_command in awk cat date grep head mkfifo rm sleep timeout wc wget; do
+for required_command in awk cat date grep head mkfifo mktemp rm sleep timeout tr wc wget; do
   command -v "$required_command" >/dev/null 2>&1 ||
     fail "required command is unavailable: $required_command"
 done
+
+case "$TRACKERS_URL" in
+  https://?*) ;;
+  *) fail "TRACKERS_URL must be an https:// URL" ;;
+esac
+case "$TRACKERS_URL" in
+  *[[:space:]]*) fail "TRACKERS_URL must not contain whitespace" ;;
+esac
+case "$QBITTORRENT_URL" in
+  http://?*|https://?*) ;;
+  *) fail "QBITTORRENT_URL must be an http:// or https:// URL" ;;
+esac
+case "$QBITTORRENT_URL" in
+  *[[:space:]]*) fail "QBITTORRENT_URL must not contain whitespace" ;;
+esac
 
 require_positive_integer SYNC_INTERVAL_SECONDS "$SYNC_INTERVAL_SECONDS"
 require_positive_integer RETRY_INTERVAL_SECONDS "$RETRY_INTERVAL_SECONDS"
@@ -84,30 +124,48 @@ require_positive_integer QBITTORRENT_READY_RETRY_SECONDS "$QBITTORRENT_READY_RET
 require_positive_integer QBITTORRENT_READY_MAX_ATTEMPTS "$QBITTORRENT_READY_MAX_ATTEMPTS"
 require_positive_integer MAX_TRACKERS "$MAX_TRACKERS"
 require_positive_integer MAX_DOWNLOAD_BYTES "$MAX_DOWNLOAD_BYTES"
+require_positive_integer MAX_PREFERENCES_BYTES "$MAX_PREFERENCES_BYTES"
 case "$TRACKERS_SYNC_RUN_ONCE" in
   0|1) ;;
   *) fail "TRACKERS_SYNC_RUN_ONCE must be 0 or 1" ;;
 esac
 
+tmp_dir=$(mktemp -d /tmp/qbittorrent-trackers.XXXXXX)
+raw_file=$tmp_dir/raw
+normalized_file=$tmp_dir/normalized
+json_file=$tmp_dir/json
+encoded_file=$tmp_dir/encoded
+expected_trackers_file=$tmp_dir/expected-trackers
+preferences_file=$tmp_dir/preferences
+download_fifo=$tmp_dir/fifo
+download_status_file=$tmp_dir/download-status
+
 bounded_download() {
   bounded_url=$1
   bounded_destination=$2
-  download_limit=$((MAX_DOWNLOAD_BYTES + 1))
+  bounded_limit=$3
+  download_limit=$((bounded_limit + 1))
 
   rm -f "$download_fifo" "$download_status_file"
   mkfifo "$download_fifo" || return 1
 
   (
     producer_download_status=0
-    timeout -k 5 20 wget -q -T 10 -t 1 -O- "$bounded_url" ||
-      producer_download_status=$?
+    inner_pid=''
+    trap '[ -z "$inner_pid" ] || kill "$inner_pid" 2>/dev/null || :; exit 143' HUP INT TERM
+    timeout -k 5 20 wget --no-config --no-proxy --no-hsts --max-redirect=0 \
+      -q -T 10 -t 1 -O- -- "$bounded_url" &
+    inner_pid=$!
+    wait "$inner_pid" || producer_download_status=$?
     printf '%s\n' "$producer_download_status" > "$download_status_file"
   ) > "$download_fifo" &
   download_pid=$!
 
   consumer_status=0
-  head -c "$download_limit" < "$download_fifo" > "$bounded_destination" ||
-    consumer_status=$?
+  head -c "$download_limit" < "$download_fifo" > "$bounded_destination" &
+  consumer_pid=$!
+  wait "$consumer_pid" || consumer_status=$?
+  consumer_pid=
   producer_status=0
   wait "$download_pid" || producer_status=$?
   download_pid=
@@ -130,8 +188,8 @@ bounded_download() {
 
 wait_for_qbittorrent() {
   qbt_ready_attempt=1
-  while ! wget -q -T 30 -t 1 -O /dev/null \
-    "$QBITTORRENT_URL/api/v2/app/version"; do
+  while ! run_cancellable timeout -k 5 15 wget --no-config --no-proxy --no-hsts \
+    --max-redirect=0 -q -T 10 -t 1 -O /dev/null -- "$QBITTORRENT_URL/api/v2/app/version"; do
     if [ "$qbt_ready_attempt" -ge "$QBITTORRENT_READY_MAX_ATTEMPTS" ]; then
       return 1
     fi
@@ -141,14 +199,14 @@ wait_for_qbittorrent() {
 }
 
 sync_trackers() {
-  cleanup
+  cleanup_files
 
   if ! wait_for_qbittorrent; then
     log "qBittorrent Web API is unavailable"
     return 1
   fi
 
-  if ! bounded_download "$TRACKERS_URL" "$raw_file"; then
+  if ! bounded_download "$TRACKERS_URL" "$raw_file" "$MAX_DOWNLOAD_BYTES"; then
     log "could not download $TRACKERS_URL"
     return 1
   fi
@@ -164,15 +222,145 @@ sync_trackers() {
     log "downloaded list exceeds $MAX_DOWNLOAD_BYTES bytes"
     return 1
   fi
+  clean_bytes=$(tr -d '\000' < "$raw_file" | wc -c | awk '{print $1}')
+  if [ "$download_bytes" != "$clean_bytes" ]; then
+    log "downloaded list contains an invalid tracker URL"
+    return 1
+  fi
 
   if ! awk '
+    function hex_to_int(s,    i, c, v, pos) {
+      v = 0
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        pos = index("0123456789abcdef", c)
+        if (pos == 0) return -1
+        v = v * 16 + (pos - 1)
+      }
+      return v
+    }
+    function is_safe_ipv6(h,    dbl, left_str, right_str, left_parts, right_parts, nl, nr, i, g, total, v4, nv, k, oct, fill, out, idx) {
+      if (h !~ /^[0-9a-f:.]+$/) return 0
+      if (index(h, ":::") != 0) return 0
+      if (h ~ /^:[^:]/ || h ~ /[^:]:$/) return 0
+      dbl = index(h, "::")
+      if (dbl > 0) {
+        left_str = substr(h, 1, dbl - 1)
+        right_str = substr(h, dbl + 2)
+        if (index(right_str, "::") != 0) return 0
+        nl = (left_str == "" ? 0 : split(left_str, left_parts, ":"))
+        nr = (right_str == "" ? 0 : split(right_str, right_parts, ":"))
+      } else {
+        nl = 0
+        nr = split(h, right_parts, ":")
+      }
+      total = 0
+      for (i = 1; i <= nl; i++) {
+        if (left_parts[i] !~ /^[0-9a-f]+$/ || length(left_parts[i]) < 1 || length(left_parts[i]) > 4) return 0
+        total++
+        g[total] = hex_to_int(left_parts[i])
+        if (g[total] < 0) return 0
+      }
+      for (i = 1; i <= nr; i++) {
+        if (i == nr && index(right_parts[i], ".") != 0) {
+          nv = split(right_parts[i], v4, ".")
+          if (nv != 4) return 0
+          for (k = 1; k <= 4; k++) {
+            if (v4[k] !~ /^(0|[1-9][0-9]*)$/) return 0
+            oct = v4[k] + 0
+            if (oct < 0 || oct > 255) return 0
+          }
+          total++
+          g[total] = (v4[1] + 0) * 256 + (v4[2] + 0)
+          total++
+          g[total] = (v4[3] + 0) * 256 + (v4[4] + 0)
+        } else {
+          if (right_parts[i] !~ /^[0-9a-f]+$/ || length(right_parts[i]) < 1 || length(right_parts[i]) > 4) return 0
+          total++
+          g[total] = hex_to_int(right_parts[i])
+          if (g[total] < 0) return 0
+        }
+      }
+      if (dbl > 0) {
+        if (total >= 8) return 0
+        fill = 8 - total
+        idx = 0
+        for (i = 1; i <= nl; i++) out[++idx] = g[i]
+        for (i = 1; i <= fill; i++) out[++idx] = 0
+        for (i = nl + 1; i <= total; i++) out[++idx] = g[i]
+      } else {
+        if (total != 8) return 0
+        for (i = 1; i <= 8; i++) out[i] = g[i]
+      }
+      if (out[1] < 8192 || out[1] > 16383) return 0
+      if (out[1] == 8194) return 0
+      return 1
+    }
+    function is_safe_tracker_url(url,    rest, auth, host, port, h, had_dot, n, parts, i, a, b, all_num) {
+      if (url !~ /^[!-~]+$/) return 0
+      if (url !~ /^(udp|http|https|ws|wss):\/\/[^[:space:]]+$/) return 0
+      if (index(url, "\"") != 0 || index(url, "\\") != 0 || length(url) > 2048) return 0
+      rest = url
+      sub(/^(udp|http|https|ws|wss):\/\//, "", rest)
+      auth = rest
+      sub(/[\/?#].*$/, "", auth)
+      if (auth == "" || index(auth, "@") != 0) return 0
+      if (auth ~ /^\[/) {
+        if (auth !~ /^\[[^]]+\](:[0-9]+)?$/) return 0
+        host = auth
+        sub(/^\[/, "", host)
+        sub(/\](:[0-9]+)?$/, "", host)
+        if (auth ~ /\]:/) {
+          port = auth
+          sub(/^.*\]:/, "", port)
+          if (port ~ /^0/ || (port + 0) < 1 || (port + 0) > 65535) return 0
+        }
+        return is_safe_ipv6(tolower(host))
+      }
+      host = auth
+      if (index(auth, ":") != 0) {
+        host = auth
+        sub(/:.*$/, "", host)
+        port = auth
+        sub(/^[^:]*:/, "", port)
+        if (port !~ /^[0-9]+$/ || port ~ /^0/ || (port + 0) < 1 || (port + 0) > 65535) return 0
+      }
+      h = tolower(host)
+      if (h == "" || length(h) > 253) return 0
+      had_dot = (substr(h, length(h), 1) == ".")
+      if (had_dot) h = substr(h, 1, length(h) - 1)
+      if (h == "" || h !~ /^[a-z0-9.-]+$/) return 0
+      if (h == "localhost" || h ~ /\.localhost$/) return 0
+      if (h ~ /^\./ || h ~ /\.$/ || h ~ /\.\./) return 0
+      n = split(h, parts, ".")
+      if (n < 2) return 0
+      all_num = 1
+      for (i = 1; i <= n; i++) {
+        if (length(parts[i]) < 1 || length(parts[i]) > 63) return 0
+        if (parts[i] ~ /^-/ || parts[i] ~ /-$/) return 0
+        if (parts[i] !~ /^(0x[0-9a-f]+|[0-9]+)$/) all_num = 0
+      }
+      if (!all_num) {
+        if (parts[n] ~ /^[0-9]+$/) return 0
+        return 1
+      }
+      if (had_dot || n != 4) return 0
+      for (i = 1; i <= 4; i++) {
+        if (parts[i] !~ /^(0|[1-9][0-9]*)$/ || (parts[i] + 0) > 255) return 0
+      }
+      a = parts[1] + 0
+      b = parts[2] + 0
+      if (a == 0 || a == 10 || a == 127 || a >= 224) return 0
+      if (a == 100 && b >= 64 && b <= 127) return 0
+      if (a == 169 && b == 254) return 0
+      if (a == 172 && b >= 16 && b <= 31) return 0
+      if (a == 192 && b == 168) return 0
+      return 1
+    }
     {
       sub(/\r$/, "")
       if ($0 ~ /^[[:space:]]*$/) next
-      if ($0 !~ /^[!-~]+$/ ||
-          $0 !~ /^(udp|http|https|ws|wss):\/\/[^[:space:]]+$/ ||
-          index($0, "\"") != 0 || index($0, "\\") != 0 ||
-          length($0) > 2048) exit 2
+      if (!is_safe_tracker_url($0)) exit 2
       if (!seen[$0]++) print
     }
   ' "$raw_file" > "$normalized_file"; then
@@ -213,6 +401,7 @@ sync_trackers() {
   # application/x-www-form-urlencoded encoding for qBittorrent's json parameter.
   awk '
     BEGIN {
+      printf "json="
       for (i = 0; i < 128; i++) {
         character = sprintf("%c", i)
         percent_encoded[character] = sprintf("%%%02X", i)
@@ -229,19 +418,29 @@ sync_trackers() {
         else printf "%s", percent_encoded[character]
       }
     }
-    END { printf "\n" }
   ' "$json_file" > "$encoded_file"
 
-  post_data="json=$(cat "$encoded_file")"
-  if ! wget -q -T 30 -t 1 -O /dev/null --post-data="$post_data" \
-    "$QBITTORRENT_URL/api/v2/app/setPreferences"; then
+  if ! run_cancellable timeout -k 5 15 wget --no-config --no-proxy --no-hsts \
+    --max-redirect=0 -q -T 10 -t 1 -O /dev/null --post-file="$encoded_file" \
+    -- "$QBITTORRENT_URL/api/v2/app/setPreferences"; then
     log "qBittorrent rejected the tracker preference update"
     return 1
   fi
 
-  if ! wget -q -T 30 -t 1 -O "$preferences_file" \
-    "$QBITTORRENT_URL/api/v2/app/preferences"; then
+  if ! bounded_download "$QBITTORRENT_URL/api/v2/app/preferences" \
+    "$preferences_file" "$MAX_PREFERENCES_BYTES"; then
     log "could not read back qBittorrent tracker preferences"
+    return 1
+  fi
+  preferences_bytes=$(wc -c < "$preferences_file" | awk '{print $1}')
+  case "$preferences_bytes" in
+    ''|*[!0-9]*)
+      log "could not determine qBittorrent preferences size"
+      return 1
+      ;;
+  esac
+  if [ "$preferences_bytes" -gt "$MAX_PREFERENCES_BYTES" ]; then
+    log "qBittorrent tracker preferences response exceeds $MAX_PREFERENCES_BYTES bytes"
     return 1
   fi
   if ! grep -Eq '"add_trackers_enabled"[[:space:]]*:[[:space:]]*true' \

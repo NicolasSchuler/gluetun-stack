@@ -102,20 +102,18 @@ degradation at `15:11:42Z`, recovery at `15:12:05Z`, and a passing check at
 continuous packet inspection. The idle qBittorrent listener checks also do not
 establish every outgoing peer-socket behavior.
 
-The first background monitor was absent after its launching tool session ended,
+The first background monitor was absent after its launching shell session ended,
 despite initial readiness. The cause was not established. Later monitor tests
 held the launching session open and verified the live process, recovery and
-replacement; detached lifetime beyond a completed tool session remains
-unverified. Initial sandbox denials of Colima files were resolved with host
-execution permissions and were not runtime failures.
+replacement; detached lifetime beyond a completed shell session remains
+unverified.
 
 Redacted command output and exit statuses are retained in private
 `.monitor/live-acceptance-20261011.log`; `.monitor/monitor.log` retains monitor
 history. Both are mode `600` inside the mode-`700` directory. `.runtime.json`,
-`.env`, secrets, qBittorrent state, downloads and caches were preserved. The
-earlier 173-test offline suite and 92-test Docker fake-engine suite were not
-rerun because application code was unchanged. Fresh preflight, Ruff,
-ShellCheck and diff whitespace checks passed in this continuation.
+`.env`, secrets, qBittorrent state, downloads and caches were preserved. Fresh
+preflight, Ruff, ShellCheck, and the offline regression suites were verified
+separately.
 
 Early temporary inspection-harness failures were corrected before fault
 injection: Docker capability/optional-field formatting, wget's authentication
@@ -166,8 +164,9 @@ PASS: static preflight completed without starting containers
 ```
 
 "Static" means no containers are created — it still needs a reachable selected
-engine for runtime validation and Compose rendering. It validates a candidate
-runtime selection without saving `.runtime.json`.
+engine for runtime validation and Compose rendering. It acquires
+`.monitor/lifecycle.guard` and validates a candidate runtime selection without
+saving `.runtime.json`.
 
 It is not entirely side-effect free: on a fresh installation it installs the
 qBittorrent seed configuration, and it re-applies mode `600` to the live
@@ -224,36 +223,36 @@ importable`.
 
 Checks and informational lookups, in the order they run:
 
-1. `IP_CHECK_URL` and `IPV6_CHECK_URL` are `https://` URLs.
-2. The saved local engine and endpoint are valid; Podman execution is rootless.
-3. All three containers exist. On Docker, Gluetun's inspected DNS upstream is
-   exactly `1.1.1.1`, preventing daemon-side forwarding outside its namespace.
-4. The Gluetun switch triple maps to a known mode (and matches `VPN_MODE` if set).
-5. All three containers report running, and Gluetun reports healthy.
-6. The published-port set is exactly `8080/tcp -> 127.0.0.1:8080`.
-7. An unauthenticated request from the Mac to the Web UI answers `403`.
-8. The namespace has no IPv6 route reaching global unicast space; if it has one,
-   an IPv6-only probe must produce an IPv6 address or the result is inconclusive.
-9. The in-namespace public IP differs from the Mac's public IP, both fetched
-   over IPv4 and both parsed as IPv4 literals, and then from the container VM's
-   own public IP, fetched the same way outside the tunnel by a throwaway
-   container on the selected engine's default network.
-10. The exit address is identified against Gluetun's Proton catalog — *reported*, never asserted.
-11. qBittorrent's running safety settings match the [enforced table](./configuration.md#6-qbittorrent-configuration):
-    anonymous mode on, LSD off, encryption required, UPnP/NAT-PMP and WebUI
-    UPnP off, random port off, CSRF/clickjacking/host-header protection on,
-    no subnet whitelist, and no "run external program" on add or completion.
-12. qBittorrent's `current_network_interface` is `tun0` and its listen port is a positive integer.
-13. That listen port is *observed* bound on tun0's address inside the namespace — not `0.0.0.0`, not the bridge address.
-14. In port-forwarding mode, the listen port equals Proton's forwarded port.
+1. The saved local engine and endpoint are valid. Podman execution is rootless
+   and Docker Engine is 28.0.0 or newer.
+2. The project inventory includes stopped containers. On Docker, Gluetun's
+   inspected DNS upstream is exactly `1.1.1.1`, preventing daemon-side
+   forwarding outside its namespace.
+3. The Gluetun switch triple maps to a known mode and matches `VPN_MODE` if set.
+4. All three containers are running in the same kernel network namespace, and
+   Gluetun reports healthy.
+5. The published-port set is exactly `8080/tcp -> 127.0.0.1:8080`.
+6. An unauthenticated request from the Mac to the Web UI answers `403`.
+7. qBittorrent's running safety settings match the [enforced table](./configuration.md#6-qbittorrent-configuration).
+8. qBittorrent's `current_network_interface` is `tun0` and its listen port is a
+   positive integer.
+9. That listen port is observed bound exclusively to addresses on `tun0`.
+10. In port-forwarding mode, the listen port equals Proton's forwarded port.
+11. The namespace has no IPv6 route reaching global unicast space. A global
+    route requires an IPv6-only HTTPS probe.
+12. The in-namespace IPv4 exit differs from the Mac's public address and the
+    container VM's public address. Each comparison uses an HTTPS IP echo.
+13. The exit address is looked up in Gluetun's Proton catalog for reporting.
 
-The tracker list is reported, not asserted: an empty list prints a `WARN`.
+An empty automatic tracker list prints a warning.
 
-Every request made inside the namespace uses Gluetun's GNU `wget` with `-t 1`
-(its default is twenty tries) and `--max-redirect=0`; every request is bounded
-by a timeout.
+The checker disables proxies and user configuration for its HTTP clients.
+Container requests use a single attempt, with redirects disabled and a total
+deadline enforced inside the container. The host limits captured response sizes
+and enforces an outer deadline. IP echo responses are limited to 64 bytes and
+must contain one address, optionally surrounded by whitespace.
 
-Assertion 9 is an equality test, so it only means something while both sides are
+The IPv4 comparison is an equality test, so it only means something while both sides are
 the same address family. Both legs are pinned: `curl -4` on the Mac, `wget -4`
 in the namespace (and in the VM-side container described below). Every answer
 must still parse as an IPv4 literal, so an echo
@@ -262,14 +261,14 @@ comparison that can never match. Both legs require HTTPS: over plain HTTP,
 anyone on the path could answer each leg with a different address and hide a
 real leak behind a passing comparison.
 
-Assertion 9 has a second baseline because the Mac's address is only valid while
+The IPv4 comparison has a second baseline because the Mac's address is only valid while
 the container VM's traffic leaves through the Mac's own routing. A VM attached
 directly to the LAN (Colima's bridged network address mode) bypasses a host VPN,
 so a leak out of the VM would differ from the Mac's address and pass the first
 comparison. After the Mac comparison, the checker runs a throwaway container
 from the running Gluetun image (by image ID, `--pull=never`) with `--rm --cap-drop
 ALL --security-opt no-new-privileges --read-only --user 65534:65534
---entrypoint wget`, and fetches `IP_CHECK_URL` over IPv4. That request leaves
+--entrypoint timeout` with GNU `wget`, and fetches `IP_CHECK_URL` over IPv4. That request leaves
 outside the tunnel on purpose, like the Mac's own. A VPN exit address equal to
 this VM-side address is a leak verdict (exit `3`/`4`, `the VPN exit address
 equals the container VM's own public address`). A VM-side address that cannot be
@@ -277,7 +276,7 @@ measured or is not a canonical IPv4 literal is an unmade check (exit `2`). It
 runs after the Mac comparison so a failure there never hides a leak that
 comparison proves.
 
-Assertion 8 inspects the routes separately from the external probe. It reads
+The IPv6 check inspects the routes separately from the external probe. It reads
 *every* IPv6 route rather than `show default`, and treats any route whose prefix
 overlaps global unicast space (`2000::/3`) as a possible path out — a
 per-prefix route carries traffic off the machine with no default entry present,
@@ -289,10 +288,10 @@ Proton's WireGuard tunnel cannot be carrying it, so an IPv6 address returned by
 the IPv6-only service (fetched with `wget -6`) is a [leak
 verdict](./architecture.md#leak-shutdown). A failed probe or a body that is not
 an IPv6 address reports exit `2`. Set `IPV6_CHECK_URL=` to skip the assertion.
-It runs before assertion 9, so a namespace with an IPv6 path out is judged on
+It runs before the IPv4 comparison, so a namespace with an IPv6 path out is judged on
 that path.
 
-Assertion 11 reads the running preferences, not the file. A setting changed in
+The preference check reads the running values. A setting changed in
 the Web UI applies immediately; the file check at startup would only see it on
 the next start. "Run external program" matters most: it turns Web API access
 into code execution in the qBittorrent container. A preference missing from the
@@ -302,7 +301,7 @@ exactly the integer `0`): qBittorrent derives `random_port` from `port == 0`, so
 the parked state always reads as true. Every other unsafe preference still fails
 while parked, and `random_port=true` on `tun0` still fails.
 
-Assertion 13 exists because assertion 12 cannot do its job alone.
+The checker observes the actual socket binding in addition to the preference.
 `current_network_interface` is what qBittorrent was *told* to bind, not what
 libtorrent actually bound, and the two come apart exactly when it matters: when
 the named interface is missing as the session starts — `tun0` recreated by a
@@ -318,16 +317,16 @@ exit `2`; an absent `tcp6` table (IPv6 compiled out) is not a failure. The
 listen socket is a proxy: it is what peers connect *to*; outgoing sockets cannot
 be pinned this cheaply.
 
-Assertion 10 is the only positive statement in the list — "the traffic leaves
-through Proton", where assertion 9 can only say "it does not leave through the
-Mac". It never fails the check: the catalog records the addresses Gluetun
+The catalog lookup is the only positive statement in the list — "the traffic leaves
+through Proton", where assertion 12 can only say "it does not leave through the
+Mac or the container VM". It never fails the check: the catalog records the addresses Gluetun
 connects *to*, which need not be the exit address, and a newer server is simply
 absent. When the server *is* identified, its country is compared against
 `SERVER_COUNTRIES` and a mismatch is warned about — except in Secure Core, where
 the matched server is the entry hop. Catalog and GeoIP text is stripped of
 control characters before it is printed.
 
-Assertion 7 guards the one thing the stack cannot enforce itself. qBittorrent
+The host Web UI probe verifies the runtime's handling of loopback. qBittorrent
 grants unauthenticated admin access to any client whose source address is
 loopback — which is what Gluetun's port-forward hook and the tracker
 synchronizer rely on. The selected runtime must translate host connections so
@@ -362,7 +361,8 @@ here is why there are six of them rather than two.
   unreachable or non-HTTPS echo service, an answer that is not an IPv4 literal,
   a failed engine call, unreadable routes, sockets, or preferences. A Mac with
   no network path to the IP service says nothing about where the container's
-  traffic goes, so this never stops the stack.
+  traffic goes. An observed local violation still returns `1` if an independent
+  echo probe is unmade. A positive leak verdict takes precedence over either.
 - **`3` / `4` — leak.** The [leak shutdown](./architecture.md#leak-shutdown)
   ran; `4` means it could not stop every container.
 - **`5` — not ready.** The stack is fail-closed or between two states:
@@ -442,8 +442,8 @@ The response matrix reuses the checker's exit-code semantics exactly:
 | restart, health recovery, port change, host route change, backstop due | one live check, rate-limited by `MONITOR_MIN_CHECK_INTERVAL_SECONDS` |
 | check exit `0` | refresh the baseline only if the signature stayed stable during the check; otherwise retain a pending check |
 | check exit `1` | stop the containers immediately (outside the lifecycle lock), then teardown via `./stop-stack.sh --timeout 0`; keep monitoring and retry if teardown fails |
-| check exit `2` or an unexpected checker exit | retry without accepting a baseline; alert once after `MONITOR_MAX_CONSECUTIVE_UNKNOWN` in a row — **never** a teardown |
-| check exit `3` | alert only — the checker already stopped every container |
+| check exit `2` or an unexpected checker exit | retry without accepting a baseline; alert once after `MONITOR_MAX_CONSECUTIVE_UNKNOWN` in a row |
+| check exit `3` | alert and exit `1` — the checker already stopped every container |
 | check exit `4` | a confirmed leak with incomplete emergency shutdown: stop the containers immediately again, fall back to `stop-stack.sh`, and keep monitoring if it fails |
 | check exit `5` | keep the event pending and re-check; immediate stop, then teardown via `stop-stack.sh --timeout 0`, once not-ready has lasted `MONITOR_UNHEALTHY_GRACE_SECONDS` |
 | degraded (a service missing/stopped, or Gluetun unhealthy) for `MONITOR_UNHEALTHY_GRACE_SECONDS` | alert, stop the containers immediately, then teardown via `stop-stack.sh --timeout 0`; keep monitoring and retry if teardown fails |
@@ -461,9 +461,9 @@ Every teardown row begins with the immediate stop. `monitor-stack.sh` stops the
 project's containers with a zero stop timeout outside `lifecycle.guard`, so an
 operator's Compose command (restart, pull, up, an interactive exec) holding the
 guard cannot delay it, and `stop-stack.sh` then performs the ordered, verified
-removal. If `stop-stack.sh` cannot run, for example because that guard is held,
-the containers are already stopped and the monitor retries the verified
-teardown. See [Architecture](./architecture.md#security-model).
+removal. If teardown fails, the monitor retains the verdict and retries each
+tick until shutdown is verified. It can retry through an inconclusive probe or
+an unreadable inventory. See [Architecture](./architecture.md#security-model).
 
 The log lives in `.monitor/monitor.log`, re-bounded every tick and kept across
 runs — including across the teardown it may be recording the reason for. The

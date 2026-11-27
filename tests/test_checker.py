@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
+import time
 import unittest
 from typing import ClassVar
 
@@ -10,6 +14,8 @@ from support import (
     CheckerFixture,
     CheckerRun,
     copy_project_files,
+    install_fake_podman,
+    write_executable,
 )
 
 
@@ -91,7 +97,7 @@ class CheckerTests(CheckerFixture):
             options[options.index("--security-opt") + 1], "no-new-privileges"
         )
         self.assertEqual(options[options.index("--user") + 1], "65534:65534")
-        self.assertEqual(options[options.index("--entrypoint") + 1], "wget")
+        self.assertEqual(options[options.index("--entrypoint") + 1], "timeout")
         for absent in (
             "--network",
             "--net",
@@ -105,6 +111,7 @@ class CheckerTests(CheckerFixture):
         ):
             self.assertNotIn(absent, options)
         probe = call[image + 1 :]
+        self.assertEqual(probe[:4], ["-k", "2", "25", "wget"])
         self.assertIn("-4", probe)
         self.assertEqual(probe[probe.index("-t") + 1], "1")
         self.assertIn("--max-redirect=0", probe)
@@ -360,6 +367,8 @@ class CheckerTests(CheckerFixture):
         for side, value in (
             ("FAKE_HOST_IP", "2001:db8::1"),
             ("FAKE_HOST_IP", "198.051.100.010"),
+            ("FAKE_HOST_IP", "198.51.\n100.10"),
+            ("FAKE_HOST_IP", "--help"),
             ("FAKE_VPN_IP", "2001:db8::1"),
             ("FAKE_VPN_IP", "203.000.113.020"),
         ):
@@ -392,9 +401,50 @@ class CheckerTests(CheckerFixture):
                 )
                 self.assertEqual(run.result.returncode, 2, run.result.stderr)
                 self.assertIn("UNKNOWN", run.result.stderr)
-                self.assertNotIn(
-                    "stop", [call[0] for call in run.podman_calls if call]
+                self.assertNotIn("stop", [call[0] for call in run.podman_calls])
+
+    def test_namespace_mismatch_and_unreadable_namespace_have_distinct_verdicts(self):
+        mismatch = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_NAMESPACES=json.dumps({"sync-id": "net:[4026532345]"}),
+        )
+        self.assertEqual(mismatch.result.returncode, 1, mismatch.result.stderr)
+        self.assertIn(
+            "does not share Gluetun's network namespace", mismatch.result.stderr
+        )
+        self.assertFalse(mismatch.curl_calls)
+
+        unreadable = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", FAKE_NAMESPACE_FAILURE="qbt-id"
+        )
+        self.assertEqual(unreadable.result.returncode, 2, unreadable.result.stderr)
+        self.assertIn("could not read the network namespace", unreadable.result.stderr)
+
+    def test_stopped_service_stays_visible_to_the_checker(self):
+        state = self.temporary_directory() / "state.json"
+        state.write_text(json.dumps({"sync-id": {"running": False}}))
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", FAKE_INSPECT_STATE_FILE=str(state)
+        )
+        self.assert_not_ready(run, "container sync-id is not running")
+        listing = next(c for c in run.podman_calls if c[0] == "compose" and "ps" in c)
+        self.assertIn("-a", listing)
+        self.assertIn("--no-trunc", listing)
+
+    def test_unavailable_echo_does_not_hide_observed_local_violations(self):
+        for overrides, expected in (
+            ({"FAKE_PREFERENCES": '{"autorun_enabled": true}'}, "autorun_enabled"),
+            (
+                {"FAKE_TUN0_ADDRESS": "", "FAKE_BT_LISTEN_ADDRESS": "0.0.0.0"},
+                "bound on 0.0.0.0",
+            ),
+        ):
+            with self.subTest(**overrides):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080", FAKE_HOST_IPV4_EXIT="28", **overrides
                 )
+                self.assertEqual(run.result.returncode, 1, run.result.stderr)
+                self.assertIn(expected, run.result.stderr)
 
     def test_env_file_ip_check_url_sticks_and_an_export_wins(self) -> None:
         # IP_CHECK_URL recorded in .env applies to every run without a prefix,
@@ -477,7 +527,7 @@ class CheckerTests(CheckerFixture):
             "8080/tcp -> 127.0.0.1:8080", IP_CHECK_URL="",
         )
         self.assertEqual(run.result.returncode, 2, run.result.stderr)
-        self.assertEqual(run.curl_calls, [])
+        self.assertTrue(all("-w" in args for args in run.curl_calls))
 
 
     # --- not ready (exit 5): fail-closed or mid-transition, never a verdict --
@@ -663,7 +713,7 @@ class CheckerTests(CheckerFixture):
 
     # --- transport ------------------------------------------------------------
 
-    def test_plain_http_echo_services_are_refused_before_any_probe(self) -> None:
+    def test_plain_http_echo_urls_are_never_probed(self) -> None:
         for variable in ("IP_CHECK_URL", "IPV6_CHECK_URL"):
             with self.subTest(variable=variable):
                 run = self.run_connection_checker(
@@ -672,7 +722,8 @@ class CheckerTests(CheckerFixture):
                 )
                 self.assertEqual(run.result.returncode, 2, run.result.stderr)
                 self.assertIn("must be an https:// URL", run.result.stderr)
-                self.assertEqual(run.curl_calls, [])
+                for call in run.curl_calls + run.podman_calls:
+                    self.assertNotIn("http://ip.example/", call)
 
     def test_every_probe_is_bounded_and_pinned_to_its_family(self) -> None:
         run = self.run_connection_checker(
@@ -688,12 +739,18 @@ class CheckerTests(CheckerFixture):
             self.assertIn("-t", call)
             self.assertEqual(call[call.index("-t") + 1], "1")
             self.assertIn("--max-redirect=0", call)
-        self.assertIn("-6", wget_calls[0])
+            self.assertIn("timeout", call)
+            self.assertIn("--no-proxy", call)
+            self.assertIn("--no-config", call)
+        ipv6 = next(call for call in wget_calls if call[-1] == "https://api6.ipify.org")
+        self.assertIn("-6", ipv6)
 
         passing = self.run_connection_checker("8080/tcp -> 127.0.0.1:8080")
         passing_wget = [c for c in passing.podman_calls if "wget" in c]
         for call in passing_wget:
             self.assertEqual(call[call.index("-t") + 1], "1")
+            self.assertIn("timeout", call)
+            self.assertIn("--no-proxy", call)
         # The namespace's probe; the VM-side baseline is a separate `run`.
         ipv4 = [
             c for c in passing_wget if c[0] == "exec" and c[-1].startswith("https")
@@ -703,6 +760,389 @@ class CheckerTests(CheckerFixture):
         host = next(args for args in passing.curl_calls if "-w" not in args)
         self.assertEqual(host[host.index("--proto") + 1], "=https")
         self.assertEqual(host[host.index("--proto-redir") + 1], "=https")
+
+    def test_webui_auth_bypass_fails_after_leak_checks_and_000_is_unknown(self) -> None:
+        # Web UI returning 200 (auth bypass) must fail (exit 1), but leak checks
+        # still run first so a concurrent leak triggers emergency shutdown (exit 3).
+        bypass = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", FAKE_WEBUI_STATUS="200"
+        )
+        self.assertEqual(bypass.result.returncode, 1, bypass.result.stderr)
+        self.assertIn("returned HTTP 200, expected 403", bypass.result.stderr)
+
+        bypass_with_leak = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_WEBUI_STATUS="200",
+            FAKE_HOST_IP="198.51.100.10",
+            FAKE_VPN_IP="198.51.100.10",
+        )
+        self.assert_emergency_shutdown(bypass_with_leak)
+
+        unresponsive = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_WEBUI_STATUS="000",
+            FAKE_WEBUI_EXIT="7",
+        )
+        self.assertEqual(unresponsive.result.returncode, 2, unresponsive.result.stderr)
+        self.assertIn("did not answer a probe from the Mac", unresponsive.result.stderr)
+
+    def test_leak_takes_precedence_over_qbittorrent_failure_or_not_ready(self) -> None:
+        for overrides in (
+            {"FAKE_PREFERENCES": json.dumps({"autorun_enabled": True})},
+            {
+                "FAKE_PREFERENCES": json.dumps(
+                    {
+                        "current_network_interface": "lo",
+                        "listen_port": 0,
+                        "random_port": True,
+                    }
+                )
+            },
+        ):
+            with self.subTest(**overrides):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080",
+                    FAKE_HOST_IP="198.51.100.10",
+                    FAKE_VPN_IP="198.51.100.10",
+                    **overrides,
+                )
+                self.assert_emergency_shutdown(run)
+
+    def test_rootful_podman_and_empty_ipv6_url_and_port_file_edges(self) -> None:
+        bad_runtime = (
+            {"FAKE_INFO_OS": "windows"}
+            if os.environ.get("TEST_CONTAINER_ENGINE") == "docker"
+            else {"FAKE_INFO_ROOTLESS": "false"}
+        )
+        rootful = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", **bad_runtime
+        )
+        self.assertEqual(rootful.result.returncode, 1, rootful.result.stderr)
+        self.assertIn("violates the runtime requirements", rootful.result.stderr)
+
+        skip_v6 = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", IPV6_CHECK_URL=""
+        )
+        self.assertEqual(skip_v6.result.returncode, 0, skip_v6.result.stderr)
+        self.assertIn("SKIP: IPv6 egress check disabled", skip_v6.result.stdout)
+
+        missing_port = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_GLUETUN_ENV=self.PORT_FORWARDING_ENV,
+            FAKE_FORWARDED_PORT_MISSING="1",
+        )
+        self.assert_not_ready(missing_port, "not been assigned a forwarded port")
+
+        unreadable_port = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_GLUETUN_ENV=self.PORT_FORWARDING_ENV,
+            FAKE_FORWARDED_PORT_EXIT="1",
+        )
+        self.assertEqual(
+            unreadable_port.result.returncode, 2, unreadable_port.result.stderr
+        )
+
+    def test_mid_check_stopped_gluetun_on_empty_ports_is_not_ready(self) -> None:
+        state_file = self.temporary_directory() / "state.json"
+        # First 4 inspect calls (DNS/env/running/health) see running=True; after that
+        # Gluetun stops right before `port` returns empty output.
+        state_file.write_text(json.dumps({"gluetun-id": {"running": False}}))
+        counter = self.temporary_directory() / "inspect.count"
+        run = self.run_connection_checker(
+            "",
+            FAKE_INSPECT_STATE_AFTER_FILE=str(state_file),
+            FAKE_INSPECT_MUTATE_AFTER="5",
+            FAKE_INSPECT_COUNTER=str(counter),
+        )
+        self.assert_not_ready(run, "container gluetun-id is not running")
+
+    def test_invalid_listen_port_and_leading_dash_image_are_rejected(self) -> None:
+        bad_port = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_PREFERENCES=json.dumps({"listen_port": 70000}),
+        )
+        self.assertEqual(bad_port.result.returncode, 1, bad_port.result.stderr)
+
+        bad_image = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", FAKE_GLUETUN_IMAGE="--privileged"
+        )
+        self.assertEqual(bad_image.result.returncode, 2, bad_image.result.stderr)
+        self.assertIn("invalid image", bad_image.result.stderr)
+
+    def test_policy_table_ipv6_leak_and_host_failure_still_catches_vm_leak(
+        self,
+    ) -> None:
+        # H2: Checker reads `ip -6 route show table all`; local table entries
+        # pass while a global route in a custom policy table triggers detection.
+        local_only = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_IPV6_ROUTES="local ::1 dev lo table local proto kernel metric 0",
+        )
+        self.assertEqual(local_only.result.returncode, 0, local_only.result.stderr)
+        route_calls = [
+            c
+            for c in local_only.podman_calls
+            if " ".join(c).find("ip -6 route show table all") != -1
+        ]
+        self.assertTrue(route_calls)
+
+        policy_leak = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_IPV6_ROUTES="2000::/3 via fe80::1 dev eth0 table 100",
+            FAKE_VPN_IPV6="2001:db8::1",
+        )
+        self.assert_emergency_shutdown(policy_leak)
+
+        # H3: If the Mac echo fails, the VM baseline still catches a leak (exit
+        # 3), and if they differ the overall result remains unknown (exit 2).
+        vm_leak = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_HOST_IPV4_EXIT="28",
+            FAKE_VPN_IP="198.51.100.10",
+            FAKE_ENGINE_IP="198.51.100.10",
+        )
+        self.assert_emergency_shutdown(vm_leak)
+
+        host_down_only = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_HOST_IPV4_EXIT="28",
+            FAKE_VPN_IP="203.0.113.20",
+            FAKE_ENGINE_IP="198.51.100.10",
+        )
+        self.assertEqual(host_down_only.result.returncode, 2)
+
+    def test_unassigned_binding_retries_and_signal_cleans_nested_workers(self) -> None:
+        # M7: Stale unassigned tun0 IP retries and recovers when tun0 rebinds,
+        # persists to exit 1 after 3 tries, and eth0/0.0.0.0 fail immediately.
+        root = self.temporary_directory()
+        recovered = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_BT_LISTEN_FIRST="10.2.0.1",
+            FAKE_BT_LISTEN_AFTER="1",
+            FAKE_BT_COUNTER=str(root / "stale.count"),
+            LISTEN_RECHECK_SECONDS="0",
+        )
+        self.assertEqual(recovered.result.returncode, 0, recovered.result.stderr)
+        self.assertEqual(len(self.lines(root / "stale.count")), 2)
+
+        stuck_stale = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_BT_LISTEN_ADDRESS="10.2.0.1",
+            LISTEN_RECHECK_SECONDS="0",
+        )
+        self.assertEqual(stuck_stale.result.returncode, 1, stuck_stale.result.stderr)
+        self.assertIn(
+            "does not match tun0's current address", stuck_stale.result.stderr
+        )
+
+        # H4: Killing check-connection.sh with SIGTERM kills descendant workers.
+        sig_root = self.temporary_directory()
+        project = sig_root / "project"
+        fake_bin = sig_root / "bin"
+        project.mkdir()
+        fake_bin.mkdir()
+        copy_project_files(project, "check-connection.sh", "stack-compose.sh")
+        (project / ".env").write_text("TZ=Europe/Berlin\n")
+        (project / ".env").chmod(0o600)
+        install_fake_podman(fake_bin)
+        grandchild_pid_file = sig_root / "grandchild.pid"
+        write_executable(
+            fake_bin / "curl",
+            f"""
+            #!/usr/bin/env python3
+            import os, pathlib, subprocess, sys, time
+            if "-w" in sys.argv:
+                print("403", end="")
+                raise SystemExit(0)
+            p = subprocess.Popen(["sleep", "60"])
+            pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(p.pid))
+            p.wait()
+            """,
+        )
+        env = {
+            **os.environ,
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+            "PODMAN_LOG": str(sig_root / "podman.jsonl"),
+            "FAKE_PORTS": "8080/tcp -> 127.0.0.1:8080",
+        }
+        proc = subprocess.Popen(
+            [str(project / "check-connection.sh")],
+            cwd=project,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.stderr.close)
+        self.addCleanup(proc.kill)
+        deadline = time.monotonic() + 10
+        while not grandchild_pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(grandchild_pid_file.exists())
+        grandchild_pid = grandchild_pid_file.read_text().strip()
+        proc.terminate()
+        self.assertEqual(proc.wait(timeout=10), 143)
+        time.sleep(0.2)
+        state = subprocess.run(
+            ["ps", "-p", grandchild_pid, "-o", "state="],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        self.assertEqual(state, "")
+
+        # H4: Mixed throw + forwarding IPv6 policy table still detects leak.
+        mixed_ipv6 = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_IPV6_ROUTES=(
+                "throw 2000::/3 dev lo table 50\n"
+                "2000::/3 via fe80::1 dev eth0 table 100"
+            ),
+            FAKE_VPN_IPV6="2001:db8::1",
+        )
+        self.assert_emergency_shutdown(mixed_ipv6)
+
+        # H5: Failed down in emergency_shutdown exits 4 if running orphans remain
+        # or label sweep fails, and exits 3 only when running sweep is clean.
+        orphan_marker = self.temporary_directory() / "orphan-down-fail"
+        orphan_leak = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_HOST_IP="198.51.100.10",
+            FAKE_VPN_IP="198.51.100.10",
+            FAKE_METADATA_FAILS_AFTER_ECHO=str(orphan_marker),
+            FAKE_RUNNING_ORPHANS="stray-orphan-id",
+        )
+        self.assertEqual(orphan_leak.result.returncode, 4, orphan_leak.result.stderr)
+
+        sweep_fail_marker = self.temporary_directory() / "sweep-fail"
+        sweep_fail = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_HOST_IP="198.51.100.10",
+            FAKE_VPN_IP="198.51.100.10",
+            FAKE_METADATA_FAILS_AFTER_ECHO=str(sweep_fail_marker),
+            FAKE_LABEL_FAILURE="compose.project=gluetun-stack",
+        )
+        self.assertEqual(sweep_fail.result.returncode, 4, sweep_fail.result.stderr)
+
+        # M8: VM baseline probe passes --init and --cidfile and removes cid on fail.
+        vm_ok = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_HOST_IP="198.51.100.10",
+            FAKE_ENGINE_IP="192.0.2.44",
+        )
+        vm_run = next(c for c in vm_ok.podman_calls if c and c[0] == "run")
+        self.assertIn("--init", vm_run)
+        self.assertIn("--cidfile", vm_run)
+        vm_fail = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", FAKE_ENGINE_IPV4_EXIT="1"
+        )
+        self.assertEqual(vm_fail.result.returncode, 2)
+        self.assertIn(
+            ["rm", "-f", "vm-probe-cid"],
+            [c for c in vm_fail.podman_calls if c and c[0] == "rm"],
+        )
+
+        # M3: Pipeline peer stays alive when checker receives SIGTERM during a
+        # stalled early engine call (`podman info`).
+        pipe_root = self.temporary_directory()
+        p_proj = pipe_root / "project"
+        p_bin = pipe_root / "bin"
+        p_proj.mkdir()
+        p_bin.mkdir()
+        copy_project_files(p_proj, "check-connection.sh", "stack-compose.sh")
+        (p_proj / ".env").write_text("TZ=Europe/Berlin\n")
+        (p_proj / ".env").chmod(0o600)
+        install_fake_podman(p_bin)
+        info_pid_file = pipe_root / "info.pid"
+        p_env = {
+            **os.environ,
+            "PATH": f"{p_bin}{os.pathsep}{os.environ['PATH']}",
+            "PODMAN_LOG": str(pipe_root / "podman.jsonl"),
+            "FAKE_INFO_PID_FILE": str(info_pid_file),
+            "FAKE_INFO_SLEEP": "60",
+        }
+        checker_proc = subprocess.Popen(
+            [str(p_proj / "check-connection.sh")],
+            cwd=p_proj,
+            env=p_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        peer_proc = subprocess.Popen(
+            ["cat"], stdin=checker_proc.stdout, stdout=subprocess.PIPE
+        )
+        checker_proc.stdout.close()
+        self.addCleanup(peer_proc.stdout.close)
+        self.addCleanup(checker_proc.stderr.close)
+        self.addCleanup(peer_proc.wait)
+        self.addCleanup(peer_proc.kill)
+        self.addCleanup(checker_proc.wait)
+        self.addCleanup(checker_proc.kill)
+        dl = time.monotonic() + 10
+        while not info_pid_file.exists() and time.monotonic() < dl:
+            time.sleep(0.05)
+        self.assertTrue(info_pid_file.exists())
+        info_pid = info_pid_file.read_text().strip()
+        checker_proc.terminate()
+        self.assertEqual(checker_proc.wait(timeout=10), 143)
+        self.assertEqual(peer_proc.wait(timeout=5), 0)
+        time.sleep(0.2)
+        info_state = subprocess.run(
+            ["ps", "-p", info_pid, "-o", "state="],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        self.assertEqual(info_state, "")
+
+        # L4: Missing host `curl` still catches VM leak (exit 3) cleanly.
+        no_curl_root = self.temporary_directory()
+        nc_proj = no_curl_root / "project"
+        nc_bin = no_curl_root / "bin"
+        nc_proj.mkdir()
+        nc_bin.mkdir()
+        copy_project_files(nc_proj, "check-connection.sh", "stack-compose.sh")
+        (nc_proj / ".env").write_text("TZ=Europe/Berlin\n")
+        (nc_proj / ".env").chmod(0o600)
+        install_fake_podman(nc_bin)
+        symlinks = [
+            "sh",
+            "env",
+            "python3",
+            "tr",
+            "sed",
+            "awk",
+            "grep",
+            "rm",
+            "mktemp",
+            "cat",
+            "ps",
+            "sleep",
+            "printf",
+            "dirname",
+        ]
+        for tool_name in symlinks:
+            found = shutil.which(tool_name)
+            if found:
+                (nc_bin / tool_name).symlink_to(found)
+        nc_env = {
+            "PATH": str(nc_bin),
+            "HOME": os.environ.get("HOME", str(no_curl_root)),
+            "PODMAN_LOG": str(no_curl_root / "podman.jsonl"),
+            "FAKE_PORTS": "8080/tcp -> 127.0.0.1:8080",
+            "FAKE_VPN_IP": "198.51.100.10",
+            "FAKE_ENGINE_IP": "198.51.100.10",
+        }
+        nc_res = subprocess.run(
+            [str(nc_proj / "check-connection.sh")],
+            cwd=nc_proj,
+            env=nc_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(nc_res.returncode, 3, nc_res.stdout + nc_res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

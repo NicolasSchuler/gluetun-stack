@@ -41,23 +41,69 @@ helper() {
   python3 "$helpers" "$@"
 }
 
+command -v python3 >/dev/null 2>&1 || unknown "python3 is not installed or is not on PATH"
+if [ "${STACK_CHECKER_EXEC_PID:-}" != "$$" ]; then
+  exec python3 "$helpers" checker-exec "$project_dir" "$project_dir/${0##*/}"
+fi
+
+active_check_pid=''
+checker_state_file=''
+
+cleanup_checker_tmp() {
+  [ -z "${checker_state_file:-}" ] || rm -f "$checker_state_file"
+}
+
+cleanup_checker_signal() {
+  trap '' HUP INT TERM
+  if [ -n "$active_check_pid" ]; then
+    kill -TERM -- -"$active_check_pid" 2>/dev/null || :
+    kill "$active_check_pid" 2>/dev/null || :
+  fi
+  if [ "${STACK_CHECKER_PGID:-}" = "$$" ]; then
+    kill -TERM -- -"$$" 2>/dev/null || :
+  fi
+  if [ -n "$active_check_pid" ]; then
+    wait "$active_check_pid" 2>/dev/null || :
+  fi
+  cleanup_checker_tmp
+  exit "$1"
+}
+
+trap cleanup_checker_tmp EXIT
+trap 'cleanup_checker_signal 129' HUP
+trap 'cleanup_checker_signal 130' INT
+trap 'cleanup_checker_signal 143' TERM
+
 # Called only on a positive leak verdict, never on an inconclusive check: a VPN
 # exit address equal to the Mac's public address means traffic is leaving
 # through the host connection instead of the tunnel, so the stack is torn down
 # before the leak continues. A zero stop timeout skips qBittorrent's 30-minute
 # graceful stop, and stopping the containers explicitly keeps Podman's
 # `unless-stopped` restart policy from bringing the leak straight back. Exits 3
-# once everything is stopped, or 4 if it could not be.
+# once all running project containers are gone, or 4 if any could not be stopped
+# or verified absent.
 emergency_shutdown() {
   printf 'LEAK: %s\n' "$*" >&2
   printf 'Stopping every service in this Compose project...\n' >&2
-  if ! stack_stop_immediately "$qbt_id" "$trackers_sync_id" "$gluetun_id" >/dev/null 2>&1; then
+  if ! stack_stop_immediately "$qbt_id" "$sync_id" "$gluetun_id" >/dev/null 2>&1; then
     printf 'FAIL: could not stop every container; run ./stop-stack.sh --timeout 0 now\n' >&2
     exit 4
   fi
   printf 'STOPPED: qBittorrent, the tracker synchronizer, and Gluetun\n' >&2
-  stack_compose "$project_dir/.env" down >/dev/null 2>&1 ||
+  if ! stack_compose_bounded 15 65536 "$project_dir/.env" down --timeout 0 --remove-orphans >/dev/null 2>&1; then
     printf 'WARN: the containers are stopped but Compose removal did not complete\n' >&2
+    for label in com.docker.compose.project io.podman.compose.project; do
+      running_project=$(stack_engine_pinned ps -q --filter "label=$label=$stack_project_name" \
+        --filter "status=running" 2>/dev/null) || {
+        printf 'FAIL: could not verify whether project containers are still running; run ./stop-stack.sh --timeout 0 now\n' >&2
+        exit 4
+      }
+      if [ -n "$running_project" ]; then
+        printf 'FAIL: running project containers remain after emergency stop; run ./stop-stack.sh --timeout 0 now\n' >&2
+        exit 4
+      fi
+    done
+  fi
   exit 3
 }
 
@@ -88,26 +134,6 @@ require_https_url() {
   esac
 }
 
-# The public-IP service for both legs of the leak comparison: exported
-# IP_CHECK_URL, then .env, then the built-in default. An exported variable wins
-# for a single run, which is the same precedence Compose gives the shell.
-if [ "${IP_CHECK_URL+x}" = x ]; then
-  ip_check_url=$IP_CHECK_URL
-else
-  env_status=0
-  ip_check_url=$(helper env-value "$env_file" IP_CHECK_URL) || env_status=$?
-  case "$env_status" in
-    0) ;;
-    1) ip_check_url=https://api.ipify.org ;;
-    *) unknown "could not read IP_CHECK_URL configuration" ;;
-  esac
-fi
-[ -n "$ip_check_url" ] || unknown "IP_CHECK_URL is explicitly empty"
-require_https_url IP_CHECK_URL "$ip_check_url"
-# An IPv6-only service: it has no A record, so it can only be reached over IPv6.
-# Set empty to skip the IPv6 egress assertion entirely.
-ipv6_check_url="${IPV6_CHECK_URL-https://api6.ipify.org}"
-[ -z "$ipv6_check_url" ] || require_https_url IPV6_CHECK_URL "$ipv6_check_url"
 show_ips="${SHOW_IPS:-0}"
 geoip_db_path="${GEOIP_DB_PATH:-geoip/dbip-city-lite.mmdb}"
 proton_catalog_path="${PROTON_CATALOG_PATH:-state/servers/protonvpn.json}"
@@ -116,401 +142,596 @@ proton_catalog_path="${PROTON_CATALOG_PATH:-state/servers/protonvpn.json}"
 listen_recheck_seconds="${LISTEN_RECHECK_SECONDS:-2}"
 
 case "$listen_recheck_seconds" in
-  ''|*[!0-9]*) fail "LISTEN_RECHECK_SECONDS must be a non-negative integer" ;;
+  ''|*[!0-9]*|0?*) unknown "LISTEN_RECHECK_SECONDS must be a non-negative integer" ;;
 esac
 
-command -v curl >/dev/null 2>&1 || fail "curl is not installed or is not on PATH"
-command -v python3 >/dev/null 2>&1 || fail "python3 is not installed or is not on PATH"
+curl_available=0
+if command -v curl >/dev/null 2>&1; then
+  curl_available=1
+fi
 
-[ -r ./lib/vpn-mode.sh ] || fail "./lib/vpn-mode.sh is missing or unreadable"
+[ -r ./lib/vpn-mode.sh ] || unknown "./lib/vpn-mode.sh is missing or unreadable"
 # shellcheck source=lib/vpn-mode.sh
 . ./lib/vpn-mode.sh
-[ -r ./stack-compose.sh ] || fail "./stack-compose.sh is missing or unreadable"
+[ -r ./stack-compose.sh ] || unknown "./stack-compose.sh is missing or unreadable"
 # shellcheck source=stack-compose.sh
 . ./stack-compose.sh
 
-stack_runtime_init || unknown 'could not resolve the selected container runtime'
-runtime_status=0
-stack_runtime_preflight || runtime_status=$?
-case "$runtime_status" in
-  0) ;;
-  1) fail 'the selected container runtime violates the runtime requirements' ;;
-  *) unknown 'could not inspect the selected container runtime' ;;
-esac
-
-gluetun_id=$(stack_compose "$project_dir/.env" ps -q gluetun 2>/dev/null) ||
-  unknown "could not list Gluetun for this Compose project"
-qbt_id=$(stack_compose "$project_dir/.env" ps -q qbittorrent 2>/dev/null) ||
-  unknown "could not list qBittorrent for this Compose project"
-trackers_sync_id=$(stack_compose "$project_dir/.env" ps -q trackers-sync 2>/dev/null) ||
-  unknown "could not list tracker synchronizer for this Compose project"
-[ -n "$gluetun_id" ] || fail "Gluetun is not running for this Compose project"
-[ -n "$qbt_id" ] || fail "qBittorrent is not running for this Compose project"
-[ -n "$trackers_sync_id" ] || fail "tracker synchronizer is not running for this Compose project"
-
-# Docker's embedded resolver can forward inherited host DNS outside this
-# namespace. The Docker overlay sets an explicit upstream so even direct
-# queries to 127.0.0.11 stay subject to Gluetun's routing and firewall.
-if [ "$stack_runtime_engine" = docker ]; then
-  docker_dns=$(stack_engine inspect --format '{{range .HostConfig.Dns}}{{println .}}{{end}}' "$gluetun_id" 2>/dev/null) ||
-    unknown "could not inspect Docker's DNS upstream configuration"
-  [ "$docker_dns" = '1.1.1.1' ] ||
-    fail "Docker DNS must use only the explicit 1.1.1.1 upstream; recreate the stack with compose.docker.yaml"
-  pass "Docker DNS forwarding stays inside Gluetun's network namespace"
-fi
-
-container_environment=$(stack_engine inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$gluetun_id" 2>/dev/null) ||
-  unknown "could not inspect Gluetun's environment"
-vpn_port_forwarding=$(container_env_value VPN_PORT_FORWARDING)
-port_forward_only=$(container_env_value PORT_FORWARD_ONLY)
-secure_core_only=$(container_env_value SECURE_CORE_ONLY)
-configured_countries=$(container_env_value SERVER_COUNTRIES)
-detected_vpn_mode=$(vpn_mode_from_flags "$vpn_port_forwarding" "$port_forward_only" "$secure_core_only") ||
-  fail "Gluetun has an unsupported VPN mode configuration: port-forwarding=$vpn_port_forwarding, port-forward-only=$port_forward_only, secure-core-only=$secure_core_only"
-if [ -n "${VPN_MODE:-}" ] && [ "$VPN_MODE" != "$detected_vpn_mode" ]; then
-  fail "Gluetun is running in $detected_vpn_mode mode, expected $VPN_MODE"
-fi
-pass "Gluetun is configured for $detected_vpn_mode mode"
-
-# A container that exists but is not running, or a Gluetun that is not healthy
-# yet, is a restart in progress. The namespace has no path out without a
-# running, connected Gluetun, so neither is a verdict.
-for container_id in "$gluetun_id" "$qbt_id" "$trackers_sync_id"; do
-  running=$(stack_engine inspect --format '{{.State.Running}}' "$container_id" 2>/dev/null) ||
-    unknown "could not inspect container $container_id"
-  [ "$running" = "true" ] || not_ready "container $container_id is not running"
-done
-pass "Gluetun, qBittorrent, and tracker synchronizer are running"
-
-health=$(stack_engine inspect --format '{{.State.Health.Status}}' "$gluetun_id" 2>/dev/null) ||
-  unknown "could not read Gluetun's health status"
-[ "$health" = "healthy" ] || not_ready "Gluetun health is '$health', expected 'healthy'"
-pass "Gluetun reports healthy"
-
-published_ports=$(stack_engine port "$gluetun_id" 2>/dev/null) ||
-  unknown "could not inspect the project's published ports"
-expected_ports='8080/tcp -> 127.0.0.1:8080'
-[ "$published_ports" = "$expected_ports" ] || {
-  printf 'FAIL: unexpected published-port set:\n%s\n' "${published_ports:-  (none)}" >&2
-  fail "qBittorrent Web UI is not published exclusively on 127.0.0.1:8080"
+observe_namespace() {
+  namespace=$(stack_engine_bounded 10 64 exec "$1" readlink /proc/self/ns/net) ||
+    unknown "could not read the network namespace for container $1"
+  identifier=${namespace#'net:['}
+  identifier=${identifier%']'}
+  case "$identifier" in
+    ''|*[!0-9]*) unknown "could not interpret the network namespace for container $1" ;;
+  esac
+  [ "$namespace" = "net:[$identifier]" ] ||
+    unknown "could not interpret the network namespace for container $1"
+  printf '%s\n' "$namespace"
 }
-pass "qBittorrent Web UI is host-loopback only"
 
-# qBittorrent grants unauthenticated admin access to any client whose source
-# address is loopback, which is what lets Gluetun's port-forward hook and the
-# tracker synchronizer reach it from inside the namespace. Podman presents host
-# connections with a bridge address instead, so that trust stops at the Mac —
-# but that is Podman's behaviour rather than something this stack controls, so
-# it is asserted here instead of assumed.
-webui_status=$(curl --disable --noproxy '*' -s -o /dev/null -w '%{http_code}' \
-  --connect-timeout 10 --max-time 20 \
-  "http://127.0.0.1:8080/api/v2/app/version") || webui_status=000
-case "$webui_status" in
-  403) ;;
-  # curl reports 000 when it never got a response, which leaves the question
-  # open rather than answering it.
-  000) unknown "the Web UI did not answer a probe from the Mac; its authentication was not checked" ;;
-  *) fail "an unauthenticated host request to the Web UI returned HTTP $webui_status, expected 403" ;;
-esac
-pass "the Web UI refuses unauthenticated requests from the host"
+check_prepare() {
+  stack_runtime_init || unknown 'could not resolve the selected container runtime'
+  runtime_status=0
+  stack_runtime_preflight || runtime_status=$?
+  case "$runtime_status" in
+    0) ;;
+    1) fail 'the selected container runtime violates the runtime requirements' ;;
+    *) unknown 'could not inspect the selected container runtime' ;;
+  esac
+
+  runtime_status=0
+  stack_runtime_require_loopback_publication || runtime_status=$?
+  case "$runtime_status" in
+    0) ;;
+    1) fail "the Docker server cannot guarantee loopback-only publication" ;;
+    *) unknown "could not determine Docker loopback publication support" ;;
+  esac
+
+  stack_compose_ready || unknown "could not select a supported Compose provider"
+  stack_read_service_ids || unknown "could not read the project's service inventory"
+  [ -n "$gluetun_id" ] || not_ready "Gluetun has no container in this Compose project"
+  [ -n "$qbt_id" ] || not_ready "qBittorrent has no container in this Compose project"
+  [ -n "$sync_id" ] || not_ready "tracker synchronizer has no container in this Compose project"
+
+  # Docker's embedded resolver can forward inherited host DNS outside this
+  # namespace. The Docker overlay sets an explicit upstream so even direct
+  # queries to 127.0.0.11 stay subject to Gluetun's routing and firewall.
+  if [ "$stack_runtime_engine" = docker ]; then
+    docker_dns=$(stack_engine_bounded 10 65536 inspect --format '{{range .HostConfig.Dns}}{{println .}}{{end}}' "$gluetun_id" 2>/dev/null) ||
+      unknown "could not inspect Docker's DNS upstream configuration"
+    [ "$docker_dns" = '1.1.1.1' ] ||
+      fail "Docker DNS must use only the explicit 1.1.1.1 upstream; recreate the stack with compose.docker.yaml"
+    pass "Docker DNS forwarding stays inside Gluetun's network namespace"
+  fi
+
+  container_environment=$(stack_engine_bounded 10 65536 inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$gluetun_id" 2>/dev/null) ||
+    unknown "could not inspect Gluetun's environment"
+  vpn_port_forwarding=$(container_env_value VPN_PORT_FORWARDING)
+  port_forward_only=$(container_env_value PORT_FORWARD_ONLY)
+  secure_core_only=$(container_env_value SECURE_CORE_ONLY)
+  configured_countries=$(container_env_value SERVER_COUNTRIES)
+  detected_vpn_mode=$(vpn_mode_from_flags "$vpn_port_forwarding" "$port_forward_only" "$secure_core_only") ||
+    fail "Gluetun has an unsupported VPN mode configuration: port-forwarding=$vpn_port_forwarding, port-forward-only=$port_forward_only, secure-core-only=$secure_core_only"
+  if [ -n "${VPN_MODE:-}" ] && [ "$VPN_MODE" != "$detected_vpn_mode" ]; then
+    fail "Gluetun is running in $detected_vpn_mode mode, expected $VPN_MODE"
+  fi
+  pass "Gluetun is configured for $detected_vpn_mode mode"
+
+  # A container that exists but is not running, or a Gluetun that is not healthy
+  # yet, is a restart in progress. The namespace has no path out without a
+  # running, connected Gluetun, so neither is a verdict.
+  for container_id in "$gluetun_id" "$qbt_id" "$sync_id"; do
+    running=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Running}}' "$container_id" 2>/dev/null) ||
+      unknown "could not inspect container $container_id"
+    [ "$running" = "true" ] || not_ready "container $container_id is not running"
+  done
+  pass "Gluetun, qBittorrent, and tracker synchronizer are running"
+
+  gluetun_namespace=$(observe_namespace "$gluetun_id") || exit "$?"
+  for container_id in "$qbt_id" "$sync_id"; do
+    service_namespace=$(observe_namespace "$container_id") || exit "$?"
+    [ "$service_namespace" = "$gluetun_namespace" ] ||
+      fail "container $container_id does not share Gluetun's network namespace"
+  done
+  pass "qBittorrent and the tracker synchronizer share Gluetun's network namespace"
+
+  health=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Health.Status}}' "$gluetun_id" 2>/dev/null) ||
+    unknown "could not read Gluetun's health status"
+  [ "$health" = "healthy" ] || not_ready "Gluetun health is '$health', expected 'healthy'"
+  pass "Gluetun reports healthy"
+
+  published_ports=$(stack_engine_bounded 10 65536 port "$gluetun_id" 2>/dev/null) ||
+    unknown "could not inspect the project's published ports"
+  if [ -z "$published_ports" ]; then
+    running=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Running}}' "$gluetun_id" 2>/dev/null) ||
+      unknown "could not inspect container $gluetun_id"
+    [ "$running" = "true" ] || not_ready "container $gluetun_id is not running"
+  fi
+  expected_ports='8080/tcp -> 127.0.0.1:8080'
+  [ "$published_ports" = "$expected_ports" ] || {
+    printf 'FAIL: unexpected published-port set:\n%s\n' "${published_ports:-  (none)}" >&2
+    fail "qBittorrent Web UI is not published exclusively on 127.0.0.1:8080"
+  }
+  pass "qBittorrent Web UI is host-loopback only"
+
+  # qBittorrent grants unauthenticated admin access to any client whose source
+  # address is loopback, which is what lets Gluetun's port-forward hook and the
+  # tracker synchronizer reach it from inside the namespace. Podman presents host
+  # connections with a bridge address instead, so that trust stops at the Mac —
+  # but that is Podman's behaviour rather than something this stack controls, so
+  # it is asserted here instead of assumed.
+  webui_unknown=0
+  webui_failed=0
+  if [ "$curl_available" -eq 0 ]; then
+    printf 'UNKNOWN: curl is not installed; the Web UI authentication probe from the Mac was not made\n' >&2
+    webui_unknown=1
+  else
+    webui_status=$(helper bounded-output 22 64 curl --disable --noproxy '*' -s -o /dev/null -w '%{http_code}' \
+      --connect-timeout 10 --max-time 20 -g -- \
+      "http://127.0.0.1:8080/api/v2/app/version") || webui_status=000
+    case "$webui_status" in
+      403) pass "the Web UI refuses unauthenticated requests from the host" ;;
+      # curl reports 000 when it never got a response, which leaves the question
+      # open rather than answering it.
+      000)
+        printf 'UNKNOWN: the Web UI did not answer a probe from the Mac; its authentication was not checked\n' >&2
+        webui_unknown=1
+        ;;
+      *)
+        printf 'FAIL: an unauthenticated host request to the Web UI returned HTTP %s, expected 403\n' \
+          "$webui_status" >&2
+        webui_failed=1
+        ;;
+    esac
+  fi
+
+  printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+    "$gluetun_id" "$qbt_id" "$sync_id" "$detected_vpn_mode" \
+    "$webui_unknown" "$webui_failed" "$configured_countries" >"$STACK_CHECKER_STATE_FILE"
+}
 
 # Every in-namespace request below uses GNU wget (the Gluetun image installs
 # it): `-t 1` because its default is twenty tries, which turns one slow answer
 # into minutes, and `--max-redirect=0` because an echo service has no reason to
 # redirect and a redirect could leave HTTPS.
 namespace_wget() {
-  stack_engine exec "$gluetun_id" wget -t 1 --max-redirect=0 -qO- "$@"
+  deadline=$1
+  byte_limit=$2
+  shift 2
+  stack_engine_bounded "$((deadline + 5))" "$byte_limit" exec "$gluetun_id" \
+    timeout -k 2 "$deadline" wget --no-config --no-proxy --no-hsts \
+    -t 1 --max-redirect=0 -qO- "$@"
 }
 
-# Proton's WireGuard tunnel carries no IPv6, so the normal case is no IPv6 path
-# out at all. Inspect that separately: once such a route exists, a failed
-# external probe is inconclusive rather than evidence that the route is
-# harmless.
-#
-# Ahead of the IPv4 comparison below on purpose, so a namespace with an IPv6
-# path out is judged on that path first; the IPv4 leg is pinned with `-4` and
-# would otherwise say nothing about it.
-if [ -n "$ipv6_check_url" ]; then
-  ipv6_routes=$(stack_engine exec "$gluetun_id" ip -6 route show 2>/dev/null) ||
-    unknown "could not inspect the namespace's IPv6 routes; IPv6 egress was not checked"
-  # Every route is examined, not just the default one: a more specific route
-  # covering global unicast space carries traffic off the machine with no
-  # default entry present. Link-local and ULA routes are not a path out; a
-  # plain Podman container already carries fe80::/64 on eth0.
-  ipv6_global_routes=$(printf '%s\n' "$ipv6_routes" | helper ipv6-global-routes) ||
-    unknown "could not interpret the namespace's IPv6 routes; IPv6 egress was not checked"
-  if [ -z "$ipv6_global_routes" ]; then
-    pass "the namespace has no IPv6 route to the global internet"
-  else
-    printf 'NOTE: the namespace has IPv6 routes covering global unicast space:\n%s\n' \
-      "$ipv6_global_routes" >&2
-    if ! ipv6_body=$(namespace_wget -6 -T 15 "$ipv6_check_url" 2>/dev/null); then
-      unknown "could not reach $ipv6_check_url despite an IPv6 route to the global internet; IPv6 egress was not checked"
-    fi
-    ipv6_exit=$(printf '%s' "$ipv6_body" | tr -d '[:space:]')
-    if helper is-ipv6 "$ipv6_exit"; then
-      emergency_shutdown "the namespace reached the IPv6 internet outside the tunnel ($ipv6_exit)"
-    else
-      # A body containing ':' is not necessarily an IPv6 address: HTML and
-      # error text must remain an unmade check, never a leak verdict.
-      unknown "$ipv6_check_url returned an unexpected body; IPv6 egress was not checked"
-    fi
+check_qbittorrent() {
+  preferences=$(namespace_wget 15 1048576 -T 10 http://127.0.0.1:8080/api/v2/app/preferences) ||
+    unknown "could not query qBittorrent's namespace-local Web API"
+
+  # The safety settings come from one table in lib/stack_helpers.py, the same one
+  # startup checks qBittorrent.conf against. A change made in the Web UI applies
+  # immediately, so the running values are what count; the file only catches it
+  # at the next start.
+  qbt_report=$(printf '%s' "$preferences" | helper qbt-preferences) ||
+    unknown "could not read qBittorrent's preferences"
+
+  interface=$(printf '%s\n' "$qbt_report" | sed -n 1p)
+  listen_port=$(printf '%s\n' "$qbt_report" | sed -n 2p)
+  add_trackers_enabled=$(printf '%s\n' "$qbt_report" | sed -n 3p)
+  tracker_count=$(printf '%s\n' "$qbt_report" | sed -n 4p)
+  qbt_violations=$(printf '%s\n' "$qbt_report" | sed -n '5,$p')
+
+  if [ -n "$qbt_violations" ]; then
+    printf '%s\n' "$qbt_violations" | sed 's/^/FAIL: /' >&2
+    fail "qBittorrent's running configuration violates the stack's safety settings"
   fi
-else
-  printf 'SKIP: IPv6 egress check disabled by an empty IPV6_CHECK_URL\n'
-fi
+  pass "qBittorrent's running safety settings match (encryption required, no UPnP, no autorun, anonymous mode)"
 
-# The comparison below is only sound while both sides are the same address
-# family, so both legs are pinned to IPv4: `curl -4` on the Mac and `wget -4` in
-# the namespace. A dual-stack Mac would otherwise report its IPv6 address
-# against the container's IPv4 one — an equality that can never match,
-# silently degrading the leak backstop to always-pass. Both answers are still
-# parsed as IPv4 literals, so an echo service that misbehaves reads as an unmade
-# check rather than a mismatch.
-# Capture the transfer status before normalization: a pipeline ending in tr
-# accepts a partial address even when curl/wget timed out or rejected the body.
-host_body=$(curl --disable --noproxy '*' -4 -fsS --proto '=https' --proto-redir '=https' \
-  --connect-timeout 10 --max-time 20 "$ip_check_url") ||
-  unknown "could not complete the IPv4 request from the Mac; the public-IP comparison was not made"
-host_ip=$(printf '%s' "$host_body" | tr -d '[:space:]')
-[ -n "$host_ip" ] ||
-  unknown "could not reach $ip_check_url over IPv4 from the Mac; the public-IP comparison was not made"
-# Reported without the value: the Mac's public address stays behind SHOW_IPS.
-host_ip=$(helper canonical-ipv4 "$host_ip") ||
-  unknown "$ip_check_url did not answer the Mac with an unambiguous IPv4 address; the public-IP comparison was not made"
-
-vpn_body=$(namespace_wget -4 -T 20 "$ip_check_url") ||
-  unknown "could not complete the IPv4 request through Gluetun; the public-IP comparison was not made"
-vpn_ip=$(printf '%s' "$vpn_body" | tr -d '[:space:]')
-[ -n "$vpn_ip" ] ||
-  unknown "could not reach $ip_check_url through Gluetun; the public-IP comparison was not made"
-vpn_ip=$(helper canonical-ipv4 "$vpn_ip") ||
-  unknown "$ip_check_url answered Gluetun with an ambiguous or non-IPv4 address; the public-IP comparison was not made"
-[ "$host_ip" != "$vpn_ip" ] ||
-  emergency_shutdown "the VPN exit address equals the Mac's public address ($vpn_ip)"
-pass "DNS and HTTPS work through Gluetun and the VPN exit differs from the host"
-
-# The Mac's address is only the right baseline while the container VM leaves
-# through the Mac's own routing. A VM attached straight to the LAN — Colima's
-# bridged network address, for one — bypasses a host VPN, so a leak out of the
-# VM would differ from the Mac's address and pass the comparison above. A
-# throwaway container on the engine's default network asks the same echo
-# service from outside the tunnel, and the stack's exit must differ from that
-# too. It reuses the running Gluetun image for its GNU wget, never pulls, and
-# gets no capabilities, mounts, or Compose labels. Measured after the host
-# comparison so a failure here never costs that verdict.
-gluetun_image=$(stack_engine inspect --format '{{.Image}}' "$gluetun_id" 2>/dev/null) ||
-  unknown "could not identify Gluetun's image; the container VM's own public address was not compared"
-[ -n "$gluetun_image" ] ||
-  unknown "Gluetun reported no image; the container VM's own public address was not compared"
-engine_body=$(stack_engine run --rm --pull=never --cap-drop ALL \
-  --security-opt no-new-privileges --read-only --user 65534:65534 \
-  --entrypoint wget "$gluetun_image" \
-  -4 -t 1 --max-redirect=0 --no-hsts -T 20 -qO- "$ip_check_url" 2>/dev/null) ||
-  unknown "could not complete the IPv4 request from the container VM outside the tunnel; its own public address was not compared"
-engine_ip=$(printf '%s' "$engine_body" | tr -d '[:space:]')
-# Reported without the value, like the Mac's address.
-engine_ip=$(helper canonical-ipv4 "$engine_ip") ||
-  unknown "$ip_check_url did not answer the container VM with an unambiguous IPv4 address; its own public address was not compared"
-[ "$engine_ip" != "$vpn_ip" ] ||
-  emergency_shutdown "the VPN exit address equals the container VM's own public address ($vpn_ip)"
-pass "the VPN exit also differs from the container VM's own public address"
-
-# A positive identification, where the comparison above can only be negative:
-# "the traffic leaves through Proton" rather than "it does not leave through the
-# Mac". It is reported and never asserted. The catalog records the addresses
-# Gluetun connects *to*, which need not be the address it exits from; a server
-# added after Gluetun last wrote the catalog is missing from it; and neither
-# case is a leak. The helper strips control characters, because the catalog is
-# written by a container and printed to this terminal.
-proton_country=''
-proton_server_name=''
-if [ -r "$proton_catalog_path" ]; then
-  catalog_status=0
-  catalog_match=$(helper proton-server "$proton_catalog_path" "$vpn_ip" 2>/dev/null) ||
-    catalog_status=$?
-  case "$catalog_status" in
-    0)
-      proton_country=$(printf '%s\n' "$catalog_match" | sed -n 1p)
-      proton_server_name=$(printf '%s\n' "$catalog_match" | sed -n 2p)
-      pass "the exit address is Proton server ${proton_server_name:-(unnamed)} in ${proton_country:-(no country)}"
-      ;;
-    2)
-      printf 'NOTE: %s does not list the exit address, which is expected when the exit differs from the address Gluetun connects to\n' \
-        "$proton_catalog_path"
-      ;;
-    *)
-      printf 'NOTE: %s could not be read, so the exit address was not identified\n' \
-        "$proton_catalog_path"
-      ;;
+  # `lo` is where the port-forward down command parks qBittorrent while Gluetun
+  # reconnects, and where startup leaves it until the binding is applied: it
+  # cannot carry peer traffic anywhere, so it is not ready rather than wrong. The
+  # helper accepts the random_port=true that the parked port 0 implies.
+  case "$interface" in
+    tun0) ;;
+    lo) not_ready "qBittorrent is parked on lo, the fail-closed binding used while the tunnel (re)connects" ;;
+    *) fail "qBittorrent interface is '$interface', expected 'tun0'" ;;
   esac
-fi
+  case "$listen_port" in
+    ''|*[!0-9]*|0*) fail "qBittorrent listen port is not a positive integer" ;;
+  esac
+  [ "$listen_port" -le 65535 ] ||
+    fail "qBittorrent listen port is out of range (1-65535)"
 
-# Only reachable when the catalog identified the server, and only ever a
-# warning. In Secure Core the matched server is the entry hop and sits in a
-# different country from the exit, so a mismatch there is the normal case.
-if [ -n "$proton_country" ] && [ -n "$configured_countries" ]; then
-  if country_is_configured "$proton_country"; then
-    pass "the exit server's country is one of the configured SERVER_COUNTRIES"
-  elif [ "$detected_vpn_mode" = "secure-core" ]; then
-    printf 'NOTE: the matched server is in %s, outside SERVER_COUNTRIES — expected in Secure Core, where the match is the entry hop\n' \
-      "$proton_country" >&2
-  else
-    printf 'WARN: the exit server is in %s, which is not in SERVER_COUNTRIES (%s)\n' \
-      "$proton_country" "$configured_countries" >&2
-  fi
-fi
-
-preferences=$(namespace_wget -T 10 http://127.0.0.1:8080/api/v2/app/preferences) ||
-  unknown "could not query qBittorrent's namespace-local Web API"
-
-# The safety settings come from one table in lib/stack_helpers.py, the same one
-# startup checks qBittorrent.conf against. A change made in the Web UI applies
-# immediately, so the running values are what count; the file only catches it
-# at the next start.
-qbt_report=$(printf '%s' "$preferences" | helper qbt-preferences) ||
-  unknown "could not read qBittorrent's preferences"
-
-interface=$(printf '%s\n' "$qbt_report" | sed -n 1p)
-listen_port=$(printf '%s\n' "$qbt_report" | sed -n 2p)
-add_trackers_enabled=$(printf '%s\n' "$qbt_report" | sed -n 3p)
-tracker_count=$(printf '%s\n' "$qbt_report" | sed -n 4p)
-qbt_violations=$(printf '%s\n' "$qbt_report" | sed -n '5,$p')
-
-if [ -n "$qbt_violations" ]; then
-  printf '%s\n' "$qbt_violations" | sed 's/^/FAIL: /' >&2
-  fail "qBittorrent's running configuration violates the stack's safety settings"
-fi
-pass "qBittorrent's running safety settings match (encryption required, no UPnP, no autorun, anonymous mode)"
-
-# `lo` is where the port-forward down command parks qBittorrent while Gluetun
-# reconnects, and where startup leaves it until the binding is applied: it
-# cannot carry peer traffic anywhere, so it is not ready rather than wrong. The
-# helper accepts the random_port=true that the parked port 0 implies.
-case "$interface" in
-  tun0) ;;
-  lo) not_ready "qBittorrent is parked on lo, the fail-closed binding used while the tunnel (re)connects" ;;
-  *) fail "qBittorrent interface is '$interface', expected 'tun0'" ;;
-esac
-case "$listen_port" in
-  ''|*[!0-9]*|0) fail "qBittorrent listen port is not a positive integer" ;;
-esac
-
-# `current_network_interface` is what qBittorrent was *told* to bind, not what
-# libtorrent actually bound, and the two come apart exactly when it matters:
-# when the named interface is missing as the session starts — tun0 recreated by
-# a reconnect, or a restart racing Gluetun. Deleting tun0 and restarting
-# qBittorrent on the pinned image leaves the preference reading "tun0" and
-# listen_port 6881 with no listening socket at all; libtorrent builds that fall
-# back to binding every interface produce the same intact preference over an
-# 0.0.0.0 socket. Observing the socket catches both; reading the preference
-# catches neither.
-#
-# The listen socket is a proxy for the whole binding: it is what peers connect
-# *to*, and outgoing sockets cannot be pinned anywhere near as cheaply. Gluetun
-# ships `ip` but no `ss`, so the socket tables are read straight out of /proc,
-# which is per-network-namespace and needs no tooling beyond `cat`.
-observe_listen_binding() {
-  namespace_addresses=$(stack_engine exec "$gluetun_id" ip -o addr show 2>/dev/null) ||
-    unknown "could not inspect the namespace's addresses; qBittorrent's binding was not observed"
-  # Both tables in one exec, and the existence test runs where the answer is:
-  # `cat` cannot tell a table that is *absent* (a kernel with IPv6 compiled out
-  # has no socket that could disagree with the IPv4 ones) from a read that did
-  # not happen — and the second one, taken for the first, hides a `::` wildcard
-  # bind behind the same empty result. `set -e` inside keeps a failed IPv4 read
-  # from being papered over by a successful IPv6 one.
-  namespace_sockets=$(stack_engine exec "$gluetun_id" sh -c '
+  # `current_network_interface` is what qBittorrent was *told* to bind, not what
+  # libtorrent actually bound, and the two come apart exactly when it matters:
+  # when the named interface is missing as the session starts — tun0 recreated by
+  # a reconnect, or a restart racing Gluetun. Deleting tun0 and restarting
+  # qBittorrent on the pinned image leaves the preference reading "tun0" and
+  # listen_port 6881 with no listening socket at all; libtorrent builds that fall
+  # back to binding every interface produce the same intact preference over an
+  # 0.0.0.0 socket. Observing the socket catches both; reading the preference
+  # catches neither.
+  #
+  # The listen socket is a proxy for the whole binding: it is what peers connect
+  # *to*, and outgoing sockets cannot be pinned anywhere near as cheaply. Gluetun
+  # ships `ip` but no `ss`, so the socket tables are read straight out of /proc,
+  # which is per-network-namespace and needs no tooling beyond `cat`.
+  # Addresses and both socket tables in one exec to minimize the window across
+  # tun0 reconnects, with the existence test for tcp6 running inside the
+  # namespace so a failed IPv4 read is never masked by an empty table.
+  observe_listen_binding() {
+    namespace_snapshot=$(stack_engine_bounded 10 1048576 exec "$gluetun_id" sh -c '
 set -e
+ip -o addr show
+printf "\n#SOCKETS\n"
 cat /proc/net/tcp
 [ ! -e /proc/net/tcp6 ] || cat /proc/net/tcp6
 ' 2>/dev/null) ||
-    unknown "could not read the namespace's socket tables; qBittorrent's binding was not observed"
+      unknown "could not inspect the namespace's addresses or socket tables; qBittorrent's binding was not observed"
 
-  printf '%s\n#SOCKETS\n%s\n' "$namespace_addresses" "$namespace_sockets" |
-    helper listen-binding "$listen_port" ||
-    unknown "could not interpret the namespace's sockets; qBittorrent's binding was not observed"
+    printf '%s\n' "$namespace_snapshot" |
+      helper listen-binding "$listen_port" ||
+      unknown "could not interpret the namespace's sockets; qBittorrent's binding was not observed"
+  }
+
+  # tun0 is recreated on every Gluetun reconnect and libtorrent re-binds a moment
+  # later, so an absent listener or stale unassigned tun0 address can be a stack
+  # that is one second from healthy. Re-observe before failing or reporting
+  # not ready. `elsewhere` is never retried — a socket on another active
+  # interface or wildcard carries traffic off the tunnel.
+  binding_attempt=1
+  while :; do
+    # `unknown` inside the substitution exits that subshell rather than this
+    # script, so the status is propagated here; the message is already on stderr.
+    binding_status=0
+    listen_binding=$(observe_listen_binding) || binding_status=$?
+    [ "$binding_status" -eq 0 ] || exit "$binding_status"
+    case "$listen_binding" in
+      not-listening|no-tunnel-interface|'unassigned '*)
+        if [ "$binding_attempt" -ge 3 ]; then
+          break
+        fi
+        ;;
+      *) break ;;
+    esac
+    binding_attempt=$((binding_attempt + 1))
+    sleep "$listen_recheck_seconds"
+  done
+
+  case "$listen_binding" in
+    'bound '*)
+      pass "qBittorrent's listen port $listen_port is bound on tun0 (${listen_binding#bound }) in the namespace"
+      ;;
+    no-tunnel-interface)
+      not_ready "tun0 does not exist in Gluetun's namespace, so qBittorrent cannot be bound to it"
+      ;;
+    not-listening)
+      not_ready "nothing in Gluetun's namespace listens on qBittorrent's port $listen_port"
+      ;;
+    'unassigned '*)
+      fail "qBittorrent's listen port $listen_port is bound on ${listen_binding#unassigned }, which does not match tun0's current address"
+      ;;
+    'ambiguous '*)
+      unknown "qBittorrent's listen address (${listen_binding#ambiguous }) appears on both tun0 and another interface; binding ownership could not be verified"
+      ;;
+    'elsewhere '*)
+      fail "qBittorrent's listen port $listen_port is bound on ${listen_binding#elsewhere }, not tun0, despite a 'tun0' preference"
+      ;;
+    *)
+      unknown "the namespace's sockets could not be interpreted; qBittorrent's binding was not observed"
+      ;;
+  esac
+
+  # The tracker list is availability, not safety: the synchronizer validates and
+  # bounds what it writes, and an empty list sends nothing anywhere. It is
+  # reported so a stalled synchronizer is visible, never a verdict.
+  case "$add_trackers_enabled:$tracker_count" in
+    true:[1-9]*) pass "qBittorrent has $tracker_count synchronized automatic trackers" ;;
+    *) printf 'WARN: qBittorrent has no automatic tracker list yet; see ./stack-compose.sh logs trackers-sync\n' >&2 ;;
+  esac
+
+  if [ "$detected_vpn_mode" = "port-forwarding" ]; then
+    forwarded_port=$(stack_engine_bounded 10 64 exec "$gluetun_id" sh -c '
+set -e
+[ ! -e /tmp/gluetun/forwarded_port ] || cat /tmp/gluetun/forwarded_port
+' 2>/dev/null) ||
+      unknown "could not read Gluetun's forwarded-port status"
+    forwarded_port=$(printf '%s' "$forwarded_port" | tr -d '[:space:]')
+    # Between a reconnect and the up command, Gluetun can hold no port yet or a
+    # new port qBittorrent has not been told about. Both close inbound
+    # reachability rather than open anything, so they are not ready, not wrong.
+    case "$forwarded_port" in
+      ''|*[!0-9]*|0*) not_ready "Gluetun has not been assigned a forwarded port yet" ;;
+    esac
+    [ "$forwarded_port" -le 65535 ] ||
+      not_ready "Gluetun has not been assigned a valid forwarded port yet"
+    [ "$listen_port" = "$forwarded_port" ] ||
+      not_ready "qBittorrent listens on $listen_port but Gluetun forwards $forwarded_port; the port-forward hook has not applied it yet"
+    pass "qBittorrent is bound to tun0 and synchronized to Proton's forwarded port"
+  else
+    pass "qBittorrent is bound to tun0 with port forwarding disabled"
+  fi
 }
 
-# tun0 is recreated on every Gluetun reconnect and libtorrent re-binds a moment
-# later, so an absent listener can be a stack that is one second from healthy.
-# It is re-observed before it is reported, and then reported as not ready: the
-# absence of a socket is the absence of traffic. `elsewhere` is never retried —
-# a socket on the wrong interface is already the answer, and it is the one
-# that carries traffic off the tunnel.
-binding_attempt=1
-while :; do
-  # `unknown` inside the substitution exits that subshell rather than this
-  # script, so the status is propagated here; the message is already on stderr.
-  binding_status=0
-  listen_binding=$(observe_listen_binding) || binding_status=$?
-  [ "$binding_status" -eq 0 ] || exit "$binding_status"
-  case "$listen_binding" in
-    not-listening|no-tunnel-interface)
-      if [ "$binding_attempt" -ge 3 ]; then
-        break
+check_ipv6_egress() {
+  # An IPv6-only service: it has no A record, so it can only be reached over IPv6.
+  # Set empty to skip the IPv6 egress assertion entirely.
+  ipv6_check_url="${IPV6_CHECK_URL-https://api6.ipify.org}"
+  [ -z "$ipv6_check_url" ] || require_https_url IPV6_CHECK_URL "$ipv6_check_url"
+
+  # Proton's WireGuard tunnel carries no IPv6, so the normal case is no IPv6 path
+  # out at all. Inspect that separately: once such a route exists, a failed
+  # external probe is inconclusive rather than evidence that the route is
+  # harmless.
+  #
+  # Ahead of the IPv4 comparison below on purpose, so a namespace with an IPv6
+  # path out is judged on that path first; the IPv4 leg is pinned with `-4` and
+  # would otherwise say nothing about it.
+  if [ -n "$ipv6_check_url" ]; then
+    ipv6_routes=$(stack_engine_bounded 10 65536 exec "$gluetun_id" ip -6 route show table all 2>/dev/null) ||
+      unknown "could not inspect the namespace's IPv6 routes; IPv6 egress was not checked"
+    # Every route is examined, not just the default one: a more specific route
+    # covering global unicast space carries traffic off the machine with no
+    # default entry present. Link-local and ULA routes are not a path out; a
+    # plain Podman container already carries fe80::/64 on eth0.
+    ipv6_global_routes=$(printf '%s\n' "$ipv6_routes" | helper ipv6-global-routes) ||
+      unknown "could not interpret the namespace's IPv6 routes; IPv6 egress was not checked"
+    if [ -z "$ipv6_global_routes" ]; then
+      pass "the namespace has no IPv6 route to the global internet"
+    else
+      printf 'NOTE: the namespace has IPv6 routes covering global unicast space:\n%s\n' \
+        "$ipv6_global_routes" >&2
+      if ! ipv6_body=$(namespace_wget 20 64 -6 -T 15 "$ipv6_check_url" 2>/dev/null); then
+        unknown "could not reach $ipv6_check_url despite an IPv6 route to the global internet; IPv6 egress was not checked"
       fi
-      ;;
-    *) break ;;
-  esac
-  binding_attempt=$((binding_attempt + 1))
-  sleep "$listen_recheck_seconds"
-done
+      if ipv6_exit=$(helper canonical-ipv6 -- "$ipv6_body"); then
+        emergency_shutdown "the namespace reached the IPv6 internet outside the tunnel ($ipv6_exit)"
+      else
+        # A body containing ':' is not necessarily an IPv6 address: HTML and
+        # error text must remain an unmade check, never a leak verdict.
+        unknown "$ipv6_check_url returned an unexpected body; IPv6 egress was not checked"
+      fi
+    fi
+  else
+    printf 'SKIP: IPv6 egress check disabled by an empty IPV6_CHECK_URL\n'
+  fi
+}
 
-case "$listen_binding" in
-  'bound '*)
-    pass "qBittorrent's listen port $listen_port is bound on tun0 (${listen_binding#bound }) in the namespace"
-    ;;
-  no-tunnel-interface)
-    not_ready "tun0 does not exist in Gluetun's namespace, so qBittorrent cannot be bound to it"
-    ;;
-  not-listening)
-    not_ready "nothing in Gluetun's namespace listens on qBittorrent's port $listen_port"
-    ;;
-  'elsewhere '*)
-    fail "qBittorrent's listen port $listen_port is bound on ${listen_binding#elsewhere }, not tun0, despite a 'tun0' preference"
-    ;;
-  *)
-    unknown "the namespace's sockets could not be interpreted; qBittorrent's binding was not observed"
-    ;;
-esac
+check_ipv4_egress() {
+  # The public-IP service for both legs of the leak comparison: exported
+  # IP_CHECK_URL, then .env, then the built-in default. An exported variable wins
+  # for a single run, which is the same precedence Compose gives the shell.
+  if [ "${IP_CHECK_URL+x}" = x ]; then
+    ip_check_url=$IP_CHECK_URL
+  else
+    env_status=0
+    ip_check_url=$(helper env-value -- "$env_file" IP_CHECK_URL) || env_status=$?
+    case "$env_status" in
+      0) ;;
+      1) ip_check_url=https://api.ipify.org ;;
+      *) unknown "could not read IP_CHECK_URL configuration" ;;
+    esac
+  fi
+  [ -n "$ip_check_url" ] || unknown "IP_CHECK_URL is explicitly empty"
+  require_https_url IP_CHECK_URL "$ip_check_url"
 
-# The tracker list is availability, not safety: the synchronizer validates and
-# bounds what it writes, and an empty list sends nothing anywhere. It is
-# reported so a stalled synchronizer is visible, never a verdict.
-case "$add_trackers_enabled:$tracker_count" in
-  true:[1-9]*) pass "qBittorrent has $tracker_count synchronized automatic trackers" ;;
-  *) printf 'WARN: qBittorrent has no automatic tracker list yet; see ./stack-compose.sh logs trackers-sync\n' >&2 ;;
-esac
+  # The comparison below is only sound while both sides are the same address
+  # family, so both legs are pinned to IPv4: `curl -4` on the Mac and `wget -4` in
+  # the namespace. A dual-stack Mac would otherwise report its IPv6 address
+  # against the container's IPv4 one — an equality that can never match,
+  # silently degrading the leak backstop to always-pass. Both answers are still
+  # parsed as IPv4 literals, so an echo service that misbehaves reads as an unmade
+  # check rather than a mismatch.
+  # Capture the transfer status before normalization: a pipeline ending in tr
+  # accepts a partial address even when curl/wget timed out or rejected the body.
+  host_unknown=0
+  host_ip=''
+  if [ "$curl_available" -eq 0 ]; then
+    printf 'UNKNOWN: curl is not installed; the host public-IP comparison was not made\n' >&2
+    host_unknown=1
+  elif ! host_body=$(helper bounded-output 22 64 curl --disable --noproxy '*' -4 -fsS --proto '=https' --proto-redir '=https' \
+    --connect-timeout 10 --max-time 20 -g -- "$ip_check_url"); then
+    printf 'UNKNOWN: could not complete the IPv4 request from the Mac; the host public-IP comparison was not made\n' >&2
+    host_unknown=1
+  elif ! host_ip=$(helper canonical-ipv4 -- "$host_body"); then
+    printf 'UNKNOWN: %s did not answer the Mac with an unambiguous IPv4 address; the host public-IP comparison was not made\n' \
+      "$ip_check_url" >&2
+    host_unknown=1
+  fi
 
-if [ "$detected_vpn_mode" = "port-forwarding" ]; then
-  forwarded_port=$(stack_engine exec "$gluetun_id" cat /tmp/gluetun/forwarded_port 2>/dev/null) ||
-    unknown "could not read Gluetun's forwarded-port status"
-  forwarded_port=$(printf '%s' "$forwarded_port" | tr -d '[:space:]')
-  # Between a reconnect and the up command, Gluetun can hold no port yet or a
-  # new port qBittorrent has not been told about. Both close inbound
-  # reachability rather than open anything, so they are not ready, not wrong.
-  case "$forwarded_port" in
-    ''|*[!0-9]*|0) not_ready "Gluetun has not been assigned a forwarded port yet" ;;
-  esac
-  [ "$listen_port" = "$forwarded_port" ] ||
-    not_ready "qBittorrent listens on $listen_port but Gluetun forwards $forwarded_port; the port-forward hook has not applied it yet"
-  pass "qBittorrent is bound to tun0 and synchronized to Proton's forwarded port"
-else
-  pass "qBittorrent is bound to tun0 with port forwarding disabled"
+  vpn_body=$(namespace_wget 25 64 -4 -T 20 "$ip_check_url") ||
+    unknown "could not complete the IPv4 request through Gluetun; the public-IP comparison was not made"
+  vpn_ip=$(helper canonical-ipv4 -- "$vpn_body") ||
+    unknown "$ip_check_url answered Gluetun with an ambiguous or non-IPv4 address; the public-IP comparison was not made"
+  if [ "$host_unknown" -eq 0 ]; then
+    [ "$host_ip" != "$vpn_ip" ] ||
+      emergency_shutdown "the VPN exit address equals the Mac's public address ($vpn_ip)"
+    pass "DNS and HTTPS work through Gluetun and the VPN exit differs from the host"
+  fi
+
+  # The Mac's address is only the right baseline while the container VM leaves
+  # through the Mac's own routing. A VM attached straight to the LAN — Colima's
+  # bridged network address, for one — bypasses a host VPN, so a leak out of the
+  # VM would differ from the Mac's address and pass the comparison above. A
+  # throwaway container on the engine's default network asks the same echo
+  # service from outside the tunnel, and the stack's exit must differ from that
+  # too. It reuses the running Gluetun image for its GNU wget, never pulls, and
+  # gets no capabilities, mounts, or Compose labels. Even when the Mac baseline is
+  # unreachable, still check the VM baseline so a container-VM leak cannot hide.
+  engine_unknown=0
+  engine_ip=''
+  if ! gluetun_image=$(stack_engine_bounded 10 65536 inspect --format '{{.Image}}' "$gluetun_id" 2>/dev/null); then
+    printf "UNKNOWN: could not identify Gluetun's image; the container VM's own public address was not compared\n" >&2
+    engine_unknown=1
+  else
+    case "$gluetun_image" in
+      ''|-*)
+        printf "UNKNOWN: Gluetun reported an invalid image; the container VM's own public address was not compared\n" >&2
+        engine_unknown=1
+        ;;
+    esac
+  fi
+  if [ "$engine_unknown" -eq 0 ]; then
+    vm_cidfile=$(mktemp "${TMPDIR:-/tmp}/gluetun-vm-cid.XXXXXX")
+    rm -f "$vm_cidfile"
+    if ! engine_body=$(stack_engine_bounded 30 64 run --rm --init --cidfile "$vm_cidfile" --pull=never --cap-drop ALL \
+      --security-opt no-new-privileges --read-only --user 65534:65534 \
+      --entrypoint timeout "$gluetun_image" -k 2 25 wget --no-config --no-proxy \
+      -4 -t 1 --max-redirect=0 --no-hsts -T 20 -qO- "$ip_check_url" 2>/dev/null); then
+      if [ -s "$vm_cidfile" ]; then
+        vm_cid=$(cat "$vm_cidfile" 2>/dev/null || :)
+        [ -z "$vm_cid" ] || stack_engine_pinned rm -f "$vm_cid" >/dev/null 2>&1 || :
+      fi
+      rm -f "$vm_cidfile"
+      printf "UNKNOWN: could not complete the IPv4 request from the container VM outside the tunnel; its own public address was not compared\n" >&2
+      engine_unknown=1
+    elif rm -f "$vm_cidfile" && ! engine_ip=$(helper canonical-ipv4 -- "$engine_body"); then
+      printf "UNKNOWN: %s did not answer the container VM with an unambiguous IPv4 address; its own public address was not compared\n" \
+        "$ip_check_url" >&2
+      engine_unknown=1
+    fi
+  fi
+  if [ "$engine_unknown" -eq 0 ]; then
+    [ "$engine_ip" != "$vpn_ip" ] ||
+      emergency_shutdown "the VPN exit address equals the container VM's own public address ($vpn_ip)"
+    pass "the VPN exit also differs from the container VM's own public address"
+  fi
+  if [ "$host_unknown" -ne 0 ] || [ "$engine_unknown" -ne 0 ]; then
+    exit 2
+  fi
+
+  # A positive identification, where the comparison above can only be negative:
+  # "the traffic leaves through Proton" rather than "it does not leave through the
+  # Mac". It is reported and never asserted. The catalog records the addresses
+  # Gluetun connects *to*, which need not be the address it exits from; a server
+  # added after Gluetun last wrote the catalog is missing from it; and neither
+  # case is a leak. The helper strips control characters, because the catalog is
+  # written by a container and printed to this terminal.
+  proton_country=''
+  proton_server_name=''
+  if [ -r "$proton_catalog_path" ]; then
+    catalog_status=0
+    catalog_match=$(helper proton-server -- "$proton_catalog_path" "$vpn_ip" 2>/dev/null) ||
+      catalog_status=$?
+    case "$catalog_status" in
+      0)
+        proton_country=$(printf '%s\n' "$catalog_match" | sed -n 1p)
+        proton_server_name=$(printf '%s\n' "$catalog_match" | sed -n 2p)
+        pass "the exit address is Proton server ${proton_server_name:-(unnamed)} in ${proton_country:-(no country)}"
+        ;;
+      2)
+        printf 'NOTE: %s does not list the exit address, which is expected when the exit differs from the address Gluetun connects to\n' \
+          "$proton_catalog_path"
+        ;;
+      *)
+        printf 'NOTE: %s could not be read, so the exit address was not identified\n' \
+          "$proton_catalog_path"
+        ;;
+    esac
+  fi
+
+  # Only reachable when the catalog identified the server, and only ever a
+  # warning. In Secure Core the matched server is the entry hop and sits in a
+  # different country from the exit, so a mismatch there is the normal case.
+  if [ -n "$proton_country" ] && [ -n "$configured_countries" ]; then
+    if country_is_configured "$proton_country"; then
+      pass "the exit server's country is one of the configured SERVER_COUNTRIES"
+    elif [ "$detected_vpn_mode" = "secure-core" ]; then
+      printf 'NOTE: the matched server is in %s, outside SERVER_COUNTRIES — expected in Secure Core, where the match is the entry hop\n' \
+        "$proton_country" >&2
+    else
+      printf 'WARN: the exit server is in %s, which is not in SERVER_COUNTRIES (%s)\n' \
+        "$proton_country" "$configured_countries" >&2
+    fi
+  fi
+
+  printf '\nVPN exit IP:       %s\n' "$vpn_ip"
+  if [ -n "$proton_server_name" ]; then
+    printf 'Proton server:     %s (%s)\n' "$proton_server_name" "$proton_country"
+  fi
+  if [ ! -r "$geoip_db_path" ]; then
+    printf 'Approx. location:  unavailable (no database; run ./update-geoip.sh)\n'
+  elif vpn_location=$(python3 ./lib/geoip-lookup.py -- "$geoip_db_path" "$vpn_ip" 2>&1); then
+    printf 'Approx. location:  %s (DB-IP Lite)\n' "$vpn_location"
+  else
+    printf 'Approx. location:  unavailable (%s)\n' "$vpn_location"
+  fi
+  if [ "$show_ips" = "1" ]; then
+    printf 'Host public IP:    %s\n' "$host_ip"
+    printf 'VM public IP:      %s\n' "$engine_ip"
+  fi
+}
+
+if [ "${STACK_CHECKER_PHASE:-}" = "prepare" ]; then
+  check_prepare
+  exit 0
+fi
+if [ "${STACK_CHECKER_PHASE:-}" = "qbittorrent" ]; then
+  stack_runtime_init || unknown 'could not resolve the selected container runtime'
+  check_qbittorrent
+  exit 0
+fi
+if [ "${STACK_CHECKER_PHASE:-}" = "ipv6" ]; then
+  stack_runtime_init || unknown 'could not resolve the selected container runtime'
+  check_ipv6_egress
+  exit 0
+fi
+if [ "${STACK_CHECKER_PHASE:-}" = "ipv4" ]; then
+  stack_runtime_init || unknown 'could not resolve the selected container runtime'
+  check_ipv4_egress
+  exit 0
 fi
 
-printf '\nVPN exit IP:       %s\n' "$vpn_ip"
-if [ -n "$proton_server_name" ]; then
-  printf 'Proton server:     %s (%s)\n' "$proton_server_name" "$proton_country"
+# Run all four phases in private worker process groups so signals abort stalled
+# foreground engine/network calls at once without touching pipeline peers.
+stack_runtime_init || unknown 'could not resolve the selected container runtime'
+checker_state_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-checker-state.XXXXXX")
+prepare_status=0
+STACK_CHECKER_STATE_FILE="$checker_state_file" python3 "$helpers" checker-worker "$project_dir" prepare &
+active_check_pid=$!
+wait "$active_check_pid" || prepare_status=$?
+active_check_pid=''
+if [ "$prepare_status" -ne 0 ]; then
+  rm -f "$checker_state_file"
+  checker_state_file=''
+  exit "$prepare_status"
 fi
-if [ ! -r "$geoip_db_path" ]; then
-  printf 'Approx. location:  unavailable (no database; run ./update-geoip.sh)\n'
-elif vpn_location=$(python3 ./lib/geoip-lookup.py "$geoip_db_path" "$vpn_ip" 2>&1); then
-  printf 'Approx. location:  %s (DB-IP Lite)\n' "$vpn_location"
-else
-  printf 'Approx. location:  unavailable (%s)\n' "$vpn_location"
+
+gluetun_id=$(sed -n '1p' "$checker_state_file")
+qbt_id=$(sed -n '2p' "$checker_state_file")
+sync_id=$(sed -n '3p' "$checker_state_file")
+detected_vpn_mode=$(sed -n '4p' "$checker_state_file")
+webui_unknown=$(sed -n '5p' "$checker_state_file")
+webui_failed=$(sed -n '6p' "$checker_state_file")
+configured_countries=$(sed -n '7p' "$checker_state_file")
+rm -f "$checker_state_file"
+checker_state_file=''
+export gluetun_id qbt_id sync_id detected_vpn_mode configured_countries curl_available
+
+qbt_status=0
+python3 "$helpers" checker-worker "$project_dir" qbittorrent &
+active_check_pid=$!
+wait "$active_check_pid" || qbt_status=$?
+active_check_pid=''
+
+ipv6_status=0
+python3 "$helpers" checker-worker "$project_dir" ipv6 &
+active_check_pid=$!
+wait "$active_check_pid" || ipv6_status=$?
+active_check_pid=''
+case "$ipv6_status" in 3|4) exit "$ipv6_status" ;; esac
+
+ipv4_status=0
+python3 "$helpers" checker-worker "$project_dir" ipv4 &
+active_check_pid=$!
+wait "$active_check_pid" || ipv4_status=$?
+active_check_pid=''
+case "$ipv4_status" in 3|4) exit "$ipv4_status" ;; esac
+if [ "$webui_failed" -ne 0 ]; then
+  exit 1
 fi
-if [ "$show_ips" = "1" ]; then
-  printf 'Host public IP:    %s\n' "$host_ip"
-  printf 'VM public IP:      %s\n' "$engine_ip"
+case "$qbt_status" in 1|5) exit "$qbt_status" ;; esac
+if [ "$qbt_status" -ne 0 ] || [ "$webui_unknown" -ne 0 ] ||
+  [ "$ipv6_status" -ne 0 ] || [ "$ipv4_status" -ne 0 ]; then
+  exit 2
 fi

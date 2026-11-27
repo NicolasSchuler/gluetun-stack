@@ -7,9 +7,11 @@ import socket
 import subprocess
 import sys
 import textwrap
+import time
 import unittest
 from datetime import date
 from pathlib import Path
+from unittest.mock import patch
 
 from support import (
     HELPERS,
@@ -182,6 +184,17 @@ class QbittorrentSettingsTests(ScriptTestCase):
         seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
         self.assertEqual(HELPERS.qbt_config_problems(seed), [])
 
+    def test_qbittorrent_values_must_be_in_their_effective_sections(self):
+        seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
+        misplaced = seed.replace("[BitTorrent]", "[Other]")
+        problems = HELPERS.qbt_config_problems(misplaced)
+        self.assertTrue(any("Session\\Encryption" in problem for problem in problems))
+        self.assertTrue(any("must be bound" in problem for problem in problems))
+        duplicate = seed.replace(
+            "Session\\Interface=lo", "Session\\Interface=lo\nSession\\Interface=eth0"
+        )
+        self.assertIn("duplicate settings", HELPERS.qbt_config_problems(duplicate)[0])
+
     def test_a_missing_line_or_interface_is_reported(self):
         seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
         broken = seed.replace(
@@ -233,9 +246,12 @@ class QbittorrentSettingsTests(ScriptTestCase):
         self.assertEqual(len(violations), 1, violations)
         self.assertIn("upnp", violations[0])
         # A parked state still has to report the preference at all.
+        parked["upnp"] = False
         del parked["random_port"]
         with self.assertRaises(HELPERS.PreferencesError):
             HELPERS.evaluate_preferences(parked)
+        parked["upnp"] = True
+        self.assertIn("upnp", HELPERS.evaluate_preferences(parked)[1][0])
 
     def test_a_missing_safety_preference_is_not_a_pass(self):
         preferences = self.safe_preferences()
@@ -279,7 +295,11 @@ class NamespaceParserTests(ScriptTestCase):
             HELPERS.listen_binding(addresses, header, 6881), "not-listening"
         )
         self.assertEqual(
-            HELPERS.listen_binding("", on_tun0, 6881), "no-tunnel-interface"
+            HELPERS.listen_binding("", f"{header}\n{on_tun0}", 6881),
+            "elsewhere 10.2.0.2",
+        )
+        self.assertEqual(
+            HELPERS.listen_binding("", header, 6881), "no-tunnel-interface"
         )
 
     def test_ipv4_canonicalization_rejects_ambiguous_spellings(self):
@@ -330,6 +350,32 @@ class CatalogTests(ScriptTestCase):
 
 
 class SmallHelperTests(ScriptTestCase):
+    def test_compose_inventory_accepts_both_formats_and_rejects_duplicates(self):
+        rows = [{"Service": "qbittorrent", "ID": "qbt-id"},
+                {"Service": "gluetun", "ID": "gluetun-id"}]
+        for output in (json.dumps(rows), "\n".join(map(json.dumps, rows))):
+            self.assertEqual(
+                HELPERS.compose_inventory(output), ["gluetun-id", "qbt-id", "-"]
+            )
+        with self.assertRaisesRegex(ValueError, "one per service"):
+            HELPERS.compose_inventory(json.dumps(rows + rows))
+
+    def test_bounded_output_rejects_oversized_and_slow_streams(self):
+        for script, expected in (
+            ('print("x" * 65)', "output exceeds"),
+            ("import time\nwhile True:\n print('x', flush=True)\n time.sleep(.1)",
+             "deadline"),
+        ):
+            with self.subTest(expected=expected):
+                result = subprocess.run(
+                    [sys.executable, str(LIB / "stack_helpers.py"), "bounded-output",
+                     "0.7", "64", sys.executable, "-c", script],
+                    capture_output=True, text=True, check=False, timeout=5,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(expected, result.stderr)
+
     def test_port_in_use_tells_a_listener_from_a_free_port(self):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
@@ -344,6 +390,400 @@ class SmallHelperTests(ScriptTestCase):
         )
         self.assertEqual(
             HELPERS.geoip_release_candidates(date(2026, 10, 7)), ["2026-10", "2026-09"]
+        )
+
+    def test_validate_countries_rejects_help_flags_and_spaces(self) -> None:
+        for flag in ("--help", "-h", "Switzerland,,Chile", "Switzerland\nChile"):
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(LIB / "stack_helpers.py"),
+                    "validate-countries",
+                    "--",
+                    flag,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0, flag)
+        ok = subprocess.run(
+            [
+                sys.executable,
+                str(LIB / "stack_helpers.py"),
+                "validate-countries",
+                "--",
+                "Switzerland, Chile",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+    def test_hardened_helper_edges(self) -> None:
+        # add_trackers_enabled sanitizes ANSI/newlines; missing required keys fails.
+        prefs = {
+            key: expected for _, key, expected in HELPERS.QBT_SETTINGS if key
+        }
+        prefs.update(
+            current_network_interface="tun0",
+            listen_port=6881,
+            add_trackers_enabled="true\nFAKE\x1b[2J",
+        )
+        fields, _ = HELPERS.evaluate_preferences(prefs)
+        self.assertEqual(fields[2], "truefake[2j")
+        del prefs["listen_port"]
+        with self.assertRaises(HELPERS.PreferencesError):
+            HELPERS.evaluate_preferences(prefs)
+
+        # ipv6_global_routes does not silently skip `throw`.
+        with self.assertRaises(ValueError):
+            HELPERS.ipv6_global_routes("throw 2000::/3 dev lo")
+
+        # listen_binding requires header and valid port, and CLI requires #SOCKETS.
+        with self.assertRaises(ValueError):
+            HELPERS.listen_binding("", "0: 00000000:1AE1 00000000:0000 0A", 6881)
+        with self.assertRaises(ValueError):
+            HELPERS.listen_binding("", "  sl  local_address rem_address   st", 0)
+        res_sep = subprocess.run(
+            [sys.executable, str(LIB / "stack_helpers.py"), "listen-binding", "6881"],
+            input="no-delimiter\n",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_sep.returncode, 0)
+
+        # missing/true [Network] PortForwardingEnabled fails; unsafe value isn't echoed.
+        seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
+        autorun_bad = seed + "\nAutoRun\\enabled=SECRET_VALUE\n"
+        autorun_problems = HELPERS.qbt_config_problems(autorun_bad)
+        self.assertTrue(autorun_problems)
+        self.assertNotIn("SECRET_VALUE", "\n".join(autorun_problems))
+        # H3: Qt %XX escapes, `/` subkeys, and case duplicates are rejected.
+        for qt_variant in (
+            seed + "\nWebUI%5CUseUPnP=true\n",
+            seed.replace("WebUI\\CSRFProtection=true", "WebUI%5CCSRFProtection=true"),
+            seed + "\nWebUI%5CUseUPnP=false\n",
+            seed + "\n[preferences]\nWebUI\\csrfprotection=false\n",
+            seed + "\nAutoRun/enabled=true\n",
+        ):
+            self.assertTrue(HELPERS.qbt_config_problems(qt_variant), qt_variant[-60:])
+
+        upnp_bad = seed.replace("WebUI\\UseUPnP=false", "WebUI\\UseUPnP=true")
+        self.assertTrue(HELPERS.qbt_config_problems(upnp_bad))
+        pf_missing = seed.replace("PortForwardingEnabled=false", "")
+        self.assertTrue(HELPERS.qbt_config_problems(pf_missing))
+        pf_enabled = seed.replace(
+            "PortForwardingEnabled=false", "PortForwardingEnabled=true"
+        )
+        self.assertTrue(HELPERS.qbt_config_problems(pf_enabled))
+
+        # L1 & H2: qbt_prepare_config validates seed, recovers interrupted temp
+        # hardlink, rejects unrelated hardlink, and validates qBittorrent_new.conf.
+        bad_seed = self.temporary_directory() / "bad-seed.conf"
+        bad_seed.write_text("[BitTorrent]\nSession\\Encryption=0\n")
+        qbt_root = self.temporary_directory() / "qbt-root"
+        installed, seed_problems = HELPERS.qbt_prepare_config(
+            qbt_root, Path("qBittorrent/config/qBittorrent.conf"), bad_seed
+        )
+        self.assertFalse(installed)
+        self.assertTrue(seed_problems)
+        self.assertFalse(
+            (qbt_root / "qBittorrent/config/qBittorrent.conf").exists()
+        )
+
+        good_seed = REPO / "qbittorrent/defaults/qBittorrent.conf"
+        installed_ok, problems_ok = HELPERS.qbt_prepare_config(
+            qbt_root, Path("qBittorrent/config/qBittorrent.conf"), good_seed
+        )
+        self.assertTrue(installed_ok)
+        self.assertEqual(problems_ok, [])
+        conf_path = qbt_root / "qBittorrent/config/qBittorrent.conf"
+        stale_tmp = conf_path.with_name(
+            ".qBittorrent.conf.tmp-" + "a" * 32
+        )
+        stale_tmp.hardlink_to(conf_path)
+        _, recovered_problems = HELPERS.qbt_prepare_config(
+            qbt_root, Path("qBittorrent/config/qBittorrent.conf"), good_seed
+        )
+        self.assertEqual(recovered_problems, [])
+        self.assertFalse(stale_tmp.exists())
+
+        recovery_new = conf_path.with_name("qBittorrent_new.conf")
+        recovery_new.write_text(seed + "\nAutoRun\\enabled=true\n")
+        _, new_problems = HELPERS.qbt_prepare_config(
+            qbt_root, Path("qBittorrent/config/qBittorrent.conf"), good_seed
+        )
+        self.assertTrue(any("qBittorrent_new.conf" in p for p in new_problems))
+        recovery_new.unlink()
+
+        # geoip_is_fresh(path, 0) always returns False.
+        db = self.temporary_directory() / "db.mmdb"
+        db.write_bytes(b"x")
+        self.assertFalse(HELPERS.geoip_is_fresh(db, 0))
+
+        # gunzip_bounded cleans up on zlib.error, keeps existing target on
+        # FileExistsError, and keeps pre-existing target if source is missing.
+        import gzip
+        import zlib
+
+        corrupt_bytes = bytearray(gzip.compress(b"hello world" * 20))
+        corrupt_bytes[10] = 0x06  # reserved deflate block type -> zlib.error
+        corrupt_gz = self.temporary_directory() / "corrupt.gz"
+        corrupt_gz.write_bytes(bytes(corrupt_bytes))
+        corrupt_out = self.temporary_directory() / "corrupt.out"
+        with self.assertRaises(zlib.error):
+            HELPERS.gunzip_bounded(corrupt_gz, corrupt_out, 1024)
+        self.assertFalse(corrupt_out.exists())
+
+        valid_gz = self.temporary_directory() / "valid.gz"
+        with gzip.open(valid_gz, "wb") as handle:
+            handle.write(b"ok")
+        existing = self.temporary_directory() / "existing.out"
+        existing.write_bytes(b"keep")
+        with self.assertRaises(FileExistsError):
+            HELPERS.gunzip_bounded(valid_gz, existing, 1024)
+        self.assertEqual(existing.read_bytes(), b"keep")
+        with self.assertRaises(FileNotFoundError):
+            HELPERS.gunzip_bounded(valid_gz.with_name("missing.gz"), existing, 1024)
+        self.assertEqual(existing.read_bytes(), b"keep")
+
+        # load_servers handles UnicodeDecodeError and RecursionError as CatalogError.
+        bad_utf8 = self.temporary_directory() / "bad.json"
+        bad_utf8.write_bytes(b"\xff\xfe")
+        with self.assertRaises(HELPERS.CatalogError):
+            HELPERS.load_servers(bad_utf8)
+        deep_json = self.temporary_directory() / "deep.json"
+        deep_json.write_text('{"servers": []}')
+        with (
+            patch.object(
+                HELPERS.json, "loads", side_effect=RecursionError("max recursion depth")
+            ),
+            self.assertRaises(HELPERS.CatalogError),
+        ):
+            HELPERS.load_servers(deep_json)
+
+        # write_managed_env rejects symlinks and uses .env-* (not ..env-*).
+        env_dir = self.temporary_directory()
+        target = env_dir / "target"
+        target.write_text("KEEP=1\n")
+        link = env_dir / ".env"
+        link.symlink_to(target)
+        with self.assertRaises((OSError, ValueError)):
+            HELPERS.write_managed_env(link, {"VPN_MODE": "secure-core"})
+        self.assertEqual(target.read_text(), "KEEP=1\n")
+
+        # M11 & L7: Inspect the actual temporary basename created by
+        # write_managed_env and confirm .gitignore matches it.
+        env_real_dir = self.temporary_directory()
+        env_real = env_real_dir / ".env"
+        env_real.write_text("KEEP=1\n")
+        env_real.chmod(0o600)
+        created_temps: list[str] = []
+        orig_os_open = HELPERS.os.open
+
+        def spy_open(path_arg, flags, mode=0o777, *, dir_fd=None):
+            if isinstance(path_arg, str) and "env-" in path_arg:
+                created_temps.append(path_arg)
+            return orig_os_open(path_arg, flags, mode, dir_fd=dir_fd)
+
+        with patch.object(HELPERS.os, "open", side_effect=spy_open):
+            HELPERS.write_managed_env(env_real, {"VPN_MODE": "secure-core"})
+        self.assertEqual(len(created_temps), 1)
+        self.assertTrue(created_temps[0].startswith(".env-"))
+        ignore_check = subprocess.run(
+            ["git", "check-ignore", "-q", created_temps[0]],
+            cwd=REPO,
+            check=False,
+        )
+        self.assertEqual(ignore_check.returncode, 0)
+
+        # M2: compose_inventory skips exited one-offs, rejects running one-offs
+        # even alone, and handles Compose 2.20 rows lacking Labels.
+        oneoff_rows = [
+            {"Service": "gluetun", "ID": "gluetun-id", "State": "running"},
+            {
+                "Service": "gluetun",
+                "ID": "oneoff-exited",
+                "State": "exited",
+                "Labels": "com.docker.compose.oneoff=True",
+            },
+        ]
+        self.assertEqual(
+            HELPERS.compose_inventory(json.dumps(oneoff_rows)),
+            ["gluetun-id", "-", "-"],
+        )
+        oneoff_rows[1]["State"] = "running"
+        with self.assertRaisesRegex(ValueError, "one-off"):
+            HELPERS.compose_inventory(json.dumps(oneoff_rows))
+        sole_oneoff = [
+            {
+                "Service": "trackers-sync",
+                "ID": "sole-oneoff",
+                "State": "running",
+                "Labels": {"com.docker.compose.oneoff": "True"},
+            }
+        ]
+        with self.assertRaisesRegex(ValueError, "one-off"):
+            HELPERS.compose_inventory(json.dumps(sole_oneoff))
+        rows_220 = [
+            {"Service": "gluetun", "ID": "gluetun-id", "State": "running"},
+            {"Service": "gluetun", "ID": "oneoff-220", "State": "exited"},
+        ]
+        self.assertEqual(
+            HELPERS.compose_needs_label_ids(json.dumps(rows_220)),
+            ["gluetun-id", "oneoff-220"],
+        )
+        self.assertEqual(
+            HELPERS.compose_inventory(
+                json.dumps(rows_220), {"gluetun-id": False, "oneoff-220": True}
+            ),
+            ["gluetun-id", "-", "-"],
+        )
+
+        # H4 & H2: ipv6_global_routes skips table local route types and
+        # preserves forwarding matches alongside `throw` in either order.
+        self.assertEqual(
+            HELPERS.ipv6_global_routes(
+                "local 2001:db8::1 dev lo table local\n"
+                "multicast ff00::/8 dev eth0 table local\n"
+                "anycast 2001:db8::/64 dev eth0 table local\n"
+                "broadcast ff02::1 dev eth0 table local\n"
+            ),
+            [],
+        )
+        for mixed in (
+            "throw 2000::/3 dev lo table 50\n"
+            "2000::/3 via fe80::1 dev eth0 table 100 metric 100\n",
+            "2000::/3 via fe80::1 dev eth0 table 100\n"
+            "throw default dev lo table 200\n",
+        ):
+            routes_out = HELPERS.ipv6_global_routes(mixed)
+            self.assertEqual(len(routes_out), 1, routes_out)
+
+        # M7 & M9: listen_binding distinguishes unassigned, elsewhere, ambiguous.
+        addrs = (
+            "1: lo    inet 127.0.0.1/8 scope host lo\n"
+            "2: eth0    inet 10.88.0.30/16 scope global eth0\n"
+            "3: tun0    inet 10.2.0.2/32 scope global tun0"
+        )
+        header = "  sl  local_address rem_address   st"
+        stale_tun0 = "   0: 0100020A:1AE1 00000000:0000 0A 0"  # 10.2.0.1:6881
+        on_eth0 = "   1: 1E00580A:1AE1 00000000:0000 0A 0"  # 10.88.0.30:6881
+        on_shared = "   2: 0200020A:1AE1 00000000:0000 0A 0"  # 10.2.0.2:6881
+        self.assertEqual(
+            HELPERS.listen_binding(addrs, f"{header}\n{stale_tun0}", 6881),
+            "unassigned 10.2.0.1",
+        )
+        self.assertEqual(
+            HELPERS.listen_binding(addrs, f"{header}\n{on_eth0}", 6881),
+            "elsewhere 10.88.0.30",
+        )
+        overlap_addrs = addrs + "\n2: eth0    inet 10.2.0.2/32 scope global eth0"
+        self.assertEqual(
+            HELPERS.listen_binding(overlap_addrs, f"{header}\n{on_shared}", 6881),
+            "ambiguous 10.2.0.2",
+        )
+
+        # M1 & L5: partial parked preferences stay indeterminate; malformed values
+        # are redacted; invalid tun0 port with missing key stays a violation.
+        partial_parked = {
+            key: expected for _, key, expected in HELPERS.QBT_SETTINGS if key
+        }
+        partial_parked["random_port"] = True
+        partial_parked["current_network_interface"] = "lo"
+        with self.assertRaises(HELPERS.PreferencesError):
+            HELPERS.evaluate_preferences(partial_parked)
+
+        partial_bad_port = {"current_network_interface": "tun0", "listen_port": 70000}
+        _, bad_port_violations = HELPERS.evaluate_preferences(partial_bad_port)
+        self.assertTrue(any("listen_port" in v for v in bad_port_violations))
+
+        partial = {
+            "current_network_interface": "tun0",
+            "autorun_enabled": "UNTRUSTED_PAYLOAD",
+        }
+        _, partial_violations = HELPERS.evaluate_preferences(partial)
+        self.assertTrue(any("autorun_enabled" in v for v in partial_violations))
+        self.assertNotIn("UNTRUSTED_PAYLOAD", "\n".join(partial_violations))
+        partial_iface = {"current_network_interface": "SECRET_IFACE"}
+        _, iface_violations = HELPERS.evaluate_preferences(partial_iface)
+        self.assertTrue(
+            any("current_network_interface" in v for v in iface_violations)
+        )
+        self.assertNotIn("SECRET_IFACE", "\n".join(iface_violations))
+
+        # M6: bounded_output terminates child after stdout EOF when parent dies.
+        child_pid_file = self.temporary_directory() / "post-eof-child.pid"
+        helper_script = str(LIB / "stack_helpers.py")
+        shell_cmd = (
+            "printf ok; exec >&-; "
+            f"echo $$ > {str(child_pid_file)!r}; exec sleep 60"
+        )
+        parent_script = (
+            "import pathlib, subprocess, sys, time; "
+            f"subprocess.Popen([{sys.executable!r}, {helper_script!r}, "
+            "'bounded-output', '30', '1024', '/bin/sh', '-c', "
+            f"{shell_cmd!r}]); "
+            f"marker = pathlib.Path({str(child_pid_file)!r}); "
+            "deadline = time.monotonic() + 5\n"
+            "while not marker.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.05)\n"
+            "time.sleep(0.2)\n"
+        )
+        subprocess.run([sys.executable, "-c", parent_script], check=True)
+        self.assertTrue(child_pid_file.exists())
+        child_pid = child_pid_file.read_text().strip()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            state = subprocess.run(
+                ["ps", "-p", child_pid, "-o", "state="],
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout.strip()
+            if not state:
+                break
+            time.sleep(0.05)
+        self.assertEqual(state, "")
+
+    def test_select_countries_handles_empty_and_small_terminal(self) -> None:
+        from support import load_script
+
+        selector = load_script("select_countries", "select-countries.py")
+
+        class FakeScreen:
+            def __init__(self, maxyx, keys):
+                self._maxyx = maxyx
+                self._keys = list(keys)
+
+            def keypad(self, _flag):
+                return None
+
+            def erase(self):
+                return None
+
+            def getmaxyx(self):
+                return self._maxyx
+
+            def addnstr(self, *_args):
+                return None
+
+            def refresh(self):
+                return None
+
+            def getch(self):
+                return self._keys.pop(0) if self._keys else -1
+
+        self.assertIsNone(
+            selector.checklist(FakeScreen((24, 80), []), [], set(), "secure-core", [])
+        )
+        self.assertIsNone(
+            selector.checklist(
+                FakeScreen((3, 5), [-1]), ["Switzerland"], set(), "secure-core", []
+            )
         )
 
 

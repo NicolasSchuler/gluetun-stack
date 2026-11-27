@@ -20,7 +20,8 @@ target without changing global defaults. Do not put runtime selection in `.env`
 or delete the record to bypass a switch. See
 [Changing runtimes](./getting-started.md#changing-runtimes). Runtime-specific
 logging, the restart policy, and Podman's SELinux workaround live in explicitly
-selected overlays.
+selected overlays. On Podman, `PODMAN_COMPOSE_PROVIDER` selects the external
+Compose binary (set to modern `docker-compose` 2.20+).
 
 ## 1. `.env`
 
@@ -97,7 +98,7 @@ source that startup validates.
 
 | Variable | Default | Controls |
 | --- | --- | --- |
-| `IP_CHECK_URL` | `https://api.ipify.org` | The public-IP service used for all three lookups (the Mac, the container VM, and the namespace); must be **`https://`** and answer over **IPv4** with the bare address. May be recorded in `.env`; an exported value wins. The default applies only when absent. Empty, non-HTTPS, or malformed configuration returns `UNKNOWN` (exit `2`) without a probe. |
+| `IP_CHECK_URL` | `https://api.ipify.org` | IPv4 echo service for the Mac, container VM, and Gluetun namespace. It must answer over HTTPS with a bare IPv4 address. An exported value takes precedence over `.env`. The default applies when the setting is absent. An empty, non-HTTPS, or malformed value makes the IPv4 comparison unmade. |
 | `IPV6_CHECK_URL` | `https://api6.ipify.org` | An **IPv6-only** service over **`https://`** — it has no `A` record, so it can only be reached over IPv6, which is what makes an answer meaningful. Set it **empty** to skip the IPv6 egress assertion entirely. |
 | `SHOW_IPS` | `0` | `1` also prints the Mac's public IP (`Host public IP:`) and the container VM's own public IP (`VM public IP:`) in the report. The VM address is not printed otherwise. |
 | `GEOIP_DB_PATH` | `geoip/dbip-city-lite.mmdb` | MMDB used for the approximate-location line. |
@@ -105,9 +106,7 @@ source that startup validates.
 | `LISTEN_RECHECK_SECONDS` | `2` | Wait between re-observations of an *absent* listen socket. `tun0` is recreated on every reconnect and libtorrent re-binds a moment later, so that state is observed three times before it is reported as not ready (exit `5`). A socket on the wrong interface is never retried. |
 | `VPN_MODE` | unset | If set, asserts the running stack is in that mode and fails otherwise. `start-stack.sh` sets it when it calls the checker. |
 
-Replacing `IPV6_CHECK_URL` with a dual-stack address defeats the assertion: the
-probe would succeed over IPv4 and the answer would not be an IPv6 literal, which
-reports an unmade check rather than a pass.
+The IPv6 probe uses `wget -6` and requires an IPv6 literal in the response.
 
 `IP_CHECK_URL` has the mirror-image requirement. All lookups are pinned to
 IPv4 — `curl -4` on the Mac, Gluetun's GNU `wget -4` in the namespace and in the
@@ -134,26 +133,28 @@ limits have headroom. Lower them only if you have measured the real sizes.
 
 ### `sync-trackers.sh`
 
-These are read by the `trackers-sync` container entrypoint. The six numeric ones
+These are read by the `trackers-sync` container entrypoint. The seven numeric ones
 are validated as positive integers at startup; `TRACKERS_SYNC_RUN_ONCE` must be
-`0` or `1`; the two URLs are taken as given.
+`0` or `1`; `TRACKERS_URL` must be an `https://` URL and `QBITTORRENT_URL` must
+use `http://` or `https://`.
 
 | Variable | Default | Controls |
 | --- | --- | --- |
-| `TRACKERS_URL` | `https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt` | Source list. Floating `master` is intentional. |
-| `QBITTORRENT_URL` | `http://127.0.0.1:8080` | Web API base; a trailing `/` is stripped. |
+| `TRACKERS_URL` | `https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt` | Source list. Floating `master` is intentional; must be `https://`. |
+| `QBITTORRENT_URL` | `http://127.0.0.1:8080` | Web API base; a trailing `/` is stripped. Must use `http://` or `https://`. |
 | `SYNC_INTERVAL_SECONDS` | `86400` | Wait after a successful sync. |
 | `RETRY_INTERVAL_SECONDS` | `300` | Wait after a failed sync. |
 | `QBITTORRENT_READY_RETRY_SECONDS` | `5` | Spacing between readiness polls at startup. |
 | `QBITTORRENT_READY_MAX_ATTEMPTS` | `60` | Readiness polls before giving up. |
 | `MAX_TRACKERS` | `200` | Reject a list with more entries than this. |
 | `MAX_DOWNLOAD_BYTES` | `65536` | Reject a download larger than this. |
+| `MAX_PREFERENCES_BYTES` | `524288` | Reject a `/api/v2/app/preferences` readback response larger than this. |
 | `TRACKERS_SYNC_RUN_ONCE` | `0` | `1` performs a single pass and exits. Must be `0` or `1`. |
 
 **These four are also declared literally in `compose.yaml`** — `TRACKERS_URL`,
 `QBITTORRENT_URL`, `SYNC_INTERVAL_SECONDS`, `RETRY_INTERVAL_SECONDS` — with no
 `${…}` indirection. Changing them means editing `compose.yaml`, not `.env`. The
-other five fall through to the script defaults above and can only be set by
+other six fall through to the script defaults above and can only be set by
 adding them to the service's `environment:` block.
 
 ### `monitor-stack.sh`
@@ -174,8 +175,8 @@ threshold and retains at most the newest 1,000 lines/512 KiB in the same file.
 | `MONITOR_BACKSTOP_JITTER_SECONDS` | `1800` | Random extra delay on the backstop, so steady-state lookups carry no metronomic fingerprint. |
 | `MONITOR_UNHEALTHY_GRACE_SECONDS` | `180` | How long a degraded stack (a container down, or Gluetun unhealthy) or a not-ready one (checker exit `5`) may recover before the monitor tears it down. The checker never runs while degraded. |
 | `MONITOR_MIN_CHECK_INTERVAL_SECONDS` | `60` | Rate limit across triggers, so a flapping event source cannot hammer the echo endpoint. |
-| `MONITOR_MAX_CONSECUTIVE_UNKNOWN` | `4` | How many unmade checks (exit `2`) in a row before the operator is alerted that the stack runs unverified. Never a teardown. |
-| `MONITOR_ALERT_COMMAND` | *(macOS notification)* | `sh -c` command run with the message as `$1`. |
+| `MONITOR_MAX_CONSECUTIVE_UNKNOWN` | `4` | How many unmade checks (exit `2`) or unreadable container states in a row before the operator is alerted that the stack runs unverified/unwatched. Never a teardown. |
+| `MONITOR_ALERT_COMMAND` | *(macOS notification)* | `sh -c` command run with the message as `$1`. Alerts have a five-second deadline. |
 | `MONITOR_MAX_TICKS` | *(unbounded)* | Test/benchmark knob: exit `0` after N ticks. |
 | `MONITOR_DISABLE` | `0` | `1` makes `start-stack.sh` skip spawning the monitor entirely. |
 
@@ -268,11 +269,17 @@ One table, `QBT_SETTINGS` in `lib/stack_helpers.py`, drives two checks:
   Session\Interface=lo  or  Session\Interface=tun0
   ```
 
+  and `[Network]` `PortForwardingEnabled=false` (so qBittorrent's built-in
+  torrent port-forwarding does not override Gluetun's Proton port sync).
+
 - **Every live check** reads the running preferences over the Web API and
-  requires the same safety values, plus four whose safe defaults the seed does
-  not spell out: random port off, WebUI UPnP off, and both "run external
-  program" triggers (on torrent added, on completion) off. A Web UI change
-  applies immediately, so this is what catches it before the next start.
+  requires the same safety values, plus four that the seed either omits or
+  relies on defaults for: random port off, WebUI UPnP off (`WebUI\UseUPnP=false`
+  in the seed; `NAT-PMP` is covered alongside `UPnP` by `upnp`), and both "run
+  external program" triggers (on torrent added, on completion) off. Explicit
+  unsafe values for `WebUI\UseUPnP` or `AutoRun` triggers in `qBittorrent.conf`
+  are also rejected at startup. A Web UI change applies immediately, so this is
+  what catches it before the next start.
 
 Changing any of them in the Web UI fails the next live check (exit `1`) and the
 next startup.

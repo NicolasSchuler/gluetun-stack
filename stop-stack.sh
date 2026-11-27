@@ -29,7 +29,6 @@ project_label_keys='com.docker.compose.project io.podman.compose.project'
 
 teardown_failed=0
 unclean_exit=0
-project_name=''
 captured=''
 
 fail() {
@@ -73,24 +72,6 @@ compose_ids() {
   stack_compose "$project_dir/.env" ps -aq "$@" 2>/dev/null
 }
 
-# Reads the project name back from a container this run actually handled rather
-# than re-deriving it, so the sweeps below look for exactly the label the stack
-# was carrying.
-container_project() {
-  for key in $project_label_keys; do
-    value=$(stack_engine inspect --format "{{index .Config.Labels \"$key\"}}" "$1" 2>/dev/null) ||
-      value=''
-    case "$value" in
-      ''|'<no value>') ;;
-      *)
-        printf '%s\n' "$value"
-        return 0
-        ;;
-    esac
-  done
-  return 1
-}
-
 # The fallback when Compose cannot render the project at all — a missing or
 # broken .env must not make a running stack impossible to stop. Both label
 # families are asked, as in the sweeps below.
@@ -98,7 +79,7 @@ labelled_service_containers() {
   service_ids=''
   for key in $project_label_keys; do
     prefix=${key%.project}
-    label_result=$(stack_engine ps -a --filter "label=$prefix.project=$declared_project" \
+    label_result=$(stack_engine ps -a --filter "label=$prefix.project=$stack_project_name" \
       --filter "label=$prefix.service=$1" --format '{{.ID}}' 2>/dev/null) || return 1
     service_ids="$service_ids
 $label_result"
@@ -140,17 +121,19 @@ stop_service() {
   id=$2
 
   state=$(stack_engine inspect --format '{{.State.Status}}' "$id" 2>/dev/null) || state=unknown
-  if [ "$state" != "running" ]; then
-    pass "$service was already stopped"
-    # Whatever stopped it — a crash, or the monitor's immediate stop before
-    # this teardown — Compose down below still takes the logs with it.
-    status=$(stack_engine inspect --format '{{.State.ExitCode}}' "$id" 2>/dev/null) || status=''
-    case "$status" in
-      ''|0|143) ;;
-      *) show_final_logs "$service" "$id" ;;
-    esac
-    return 0
-  fi
+  case "$state" in
+    exited|stopped|created|dead)
+      pass "$service was already stopped"
+      # Whatever stopped it — a crash, or the monitor's immediate stop before
+      # this teardown — Compose down below still takes the logs with it.
+      status=$(stack_engine inspect --format '{{.State.ExitCode}}' "$id" 2>/dev/null) || status=''
+      case "$status" in
+        ''|0|143) ;;
+        *) show_final_logs "$service" "$id" ;;
+      esac
+      return 0
+      ;;
+  esac
 
   grace=$stop_timeout
   if [ -z "$grace" ]; then
@@ -158,7 +141,7 @@ stop_service() {
     # asking the container keeps that window defined in compose.yaml alone.
     grace=$(stack_engine inspect --format '{{.Config.StopTimeout}}' "$id" 2>/dev/null) || grace=''
     case "$grace" in
-      ''|*[!0-9]*) grace=10 ;;
+      ''|*[!0-9]*|0*) grace=10 ;;
     esac
   fi
 
@@ -194,16 +177,15 @@ stop_service() {
 verify_containers_removed() {
   remaining=''
   if [ "$compose_usable" -eq 1 ]; then
-    remaining=$(compose_ids) ||
-      fail "Compose could not confirm the teardown; inspect \`./stack-compose.sh ps -a\`"
-  fi
-  stragglers=''
-  if [ -n "$project_name" ]; then
-    stragglers=$(labelled_containers "$project_name") || {
-      check_failed "could not enumerate project-labelled containers; teardown is unverified"
-      return 0
+    remaining=$(compose_ids) || {
+      check_failed "Compose could not confirm the teardown; inspect \`./stack-compose.sh ps -a\`"
+      remaining=''
     }
   fi
+  stragglers=$(labelled_containers "$stack_project_name") || {
+    check_failed "could not enumerate project-labelled containers; teardown is unverified"
+    return 0
+  }
 
   leftovers=$(printf '%s\n%s\n' "$remaining" "$stragglers" | sed '/^[[:space:]]*$/d' | sort -u)
   if [ -n "$leftovers" ]; then
@@ -215,8 +197,7 @@ verify_containers_removed() {
 }
 
 verify_network_removed() {
-  [ -n "$project_name" ] || return 0
-  networks=$(labelled_networks "$project_name") || {
+  networks=$(labelled_networks "$stack_project_name") || {
     check_failed "could not enumerate project-labelled networks; teardown is unverified"
     return 0
   }
@@ -248,7 +229,7 @@ verify_webui_port_released() {
         pass "nothing is listening on $webui_address"
         return 0
         ;;
-      0)
+      0|52|56)
         if [ "$attempt" -ge 5 ]; then
           break
         fi
@@ -261,12 +242,16 @@ verify_webui_port_released() {
     attempt=$((attempt + 1))
     sleep 1
   done
-  check_failed "something still answers on $webui_address"
+  if [ "$probe_status" -eq 0 ]; then
+    check_failed "something still answers on $webui_address"
+  else
+    check_failed "could not probe $webui_address (curl exit status $probe_status)"
+  fi
 }
 
 validate_timeout() {
   case "$1" in
-    ''|*[!0-9]*) fail "--timeout takes a whole number of seconds" ;;
+    ''|*[!0-9]*|0?*) fail "--timeout takes a whole number of seconds" ;;
   esac
 }
 
@@ -347,7 +332,6 @@ stack_runtime_preflight || fail 'could not validate the selected container runti
 # when Compose cannot render the project — before the monitor goes down.
 # Otherwise a transient engine failure could turn a running stack into an
 # unwatched one.
-declared_project=$(sed -n 's/^name:[[:space:]]*\([^[:space:]#]*\).*/\1/p' compose.yaml | head -1)
 compose_usable=1
 for service in $services; do
   if [ "$compose_usable" -eq 1 ] && ! ids=$(compose_ids "$service"); then
@@ -355,7 +339,6 @@ for service in $services; do
     compose_usable=0
   fi
   if [ "$compose_usable" -eq 0 ]; then
-    [ -n "$declared_project" ] || fail "compose.yaml declares no project name to search labels for"
     ids=$(labelled_service_containers "$service") ||
       fail "neither Compose nor the project labels could be read; is the selected container runtime running?"
   fi
@@ -365,7 +348,6 @@ for service in $services; do
   fi
   for id in $ids; do
     captured="$captured $service:$id"
-    [ -n "$project_name" ] || project_name=$(container_project "$id") || project_name=''
   done
 done
 
@@ -375,18 +357,35 @@ for pair in $captured; do
   stop_service "${pair%%:*}" "${pair#*:}"
 done
 
-# With nothing left running there is no container label to read the project name
-# from, so fall back to the name compose.yaml declares.
-[ -n "$project_name" ] || project_name=$declared_project
-
 printf '\nRemoving the stack containers and network...\n'
+set -- down --remove-orphans
+[ -z "$stop_timeout" ] || set -- "$@" --timeout "$stop_timeout"
+force_remove_container() {
+  if ! stack_engine rm --force "$2" >/dev/null 2>&1; then
+    if stack_engine inspect "$2" >/dev/null 2>&1; then
+      check_failed "$1"
+    fi
+  fi
+}
+
 if [ "$compose_usable" -eq 0 ] ||
-  ! stack_compose "$project_dir/.env" down --remove-orphans; then
+  ! stack_compose "$project_dir/.env" "$@"; then
   warn "Compose removal is unavailable or did not complete; removing the stopped containers directly"
   for pair in $captured; do
-    stack_engine rm --force "${pair#*:}" >/dev/null 2>&1 ||
-      check_failed "could not remove the ${pair%%:*} container"
+    force_remove_container "could not remove the ${pair%%:*} container" "${pair#*:}"
   done
+  if orphan_ids=$(labelled_containers "$stack_project_name"); then
+    for orphan_id in $orphan_ids; do
+      force_remove_container "could not remove leftover project container $orphan_id" "$orphan_id"
+    done
+  else
+    check_failed "could not enumerate project-labelled containers for fallback removal"
+  fi
+  if orphan_networks=$(labelled_networks "$stack_project_name"); then
+    for orphan_network in $orphan_networks; do
+      stack_engine network rm "$orphan_network" >/dev/null 2>&1 || :
+    done
+  fi
 fi
 
 printf '\nVerifying the shutdown...\n'

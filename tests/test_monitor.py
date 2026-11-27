@@ -473,6 +473,28 @@ class MonitorTests(MonitorFixture):
             (project / ".monitor/monitor.log").read_text(),
         )
 
+    def test_confirmed_leak_teardown_retries_without_another_probe(self):
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        write_executable(
+            project / "check-connection.sh",
+            '''
+            #!/bin/sh
+            [ ! -e "$CHECK_LOG" ] || exit 2
+            printf 'leak\n' >"$CHECK_LOG"
+            exit 4
+            ''',
+        )
+        result = self.run_monitor(
+            project, fake_bin, root, FAKE_STOP_FAIL_ID="qbt-id", FAKE_STOP_EXIT="1",
+            MONITOR_MAX_TICKS="3", MONITOR_ALERT_COMMAND=":",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lines(root / "stop.log"), ["stop-stack --timeout 0"] * 3)
+        self.assertEqual(self.lines(root / "check.log"), ["leak"])
+
     def test_a_degraded_stack_is_never_probed(self) -> None:
         root = self.temporary_directory()
         project = self.build_monitor_project(root)
@@ -691,7 +713,10 @@ class MonitorTests(MonitorFixture):
                     MONITOR_BACKSTOP_SECONDS="0",
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.lines(root / "check.log"), ["check"] * 3)
+                check_count = 2 if failed_check == 1 else 3
+                self.assertEqual(
+                    self.lines(root / "check.log"), ["check"] * check_count
+                )
 
     def test_rate_limited_route_event_survives_return_to_baseline(self):
         root = self.temporary_directory()
@@ -814,6 +839,352 @@ class MonitorTests(MonitorFixture):
         self.assertEqual(self.lines(root / "stop.log"), ["stop-stack --timeout 0"])
         self.assertIn("stayed not ready",
                       (project / ".monitor/monitor.log").read_text())
+
+    def test_fd9_collision_does_not_drop_monitor_guard_lock(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        install_fake_podman(root / "bin")
+        env = monitor_environment(root)
+        env["MONITOR_TICK_SECONDS"] = "30"
+        env["MONITOR_MAX_TICKS"] = "2"
+        marker = project / ".monitor/lock/ready"
+
+        # Occupy FDs 3..7 with inheritable FDs so FDs 8 and 9 start free for
+        # monitor-files.py's launcher and exercise its FD 8 guard pinning.
+        opener = (
+            "import os; "
+            "fds = [os.open('/dev/null', os.O_RDONLY) for _ in range(5)]; "
+            "[os.set_inheritable(fd, True) for fd in fds]; "
+            "os.execv('/bin/sh', ['sh', './monitor-stack.sh'])"
+        )
+        first = subprocess.Popen(
+            ["python3", "-c", opener], cwd=project, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.addCleanup(first.stdout.close)
+        self.addCleanup(first.stderr.close)
+        self.addCleanup(first.wait)
+        self.addCleanup(first.kill)
+        deadline = time.monotonic() + 15
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertTrue(marker.exists())
+        second = subprocess.run(
+            [str(project / "monitor-stack.sh")], cwd=project, env=env,
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn("owns the process lock", second.stdout)
+        first.terminate()
+        first.wait(timeout=15)
+
+    def test_tz_change_does_not_break_monitor_stop(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        install_fake_podman(root / "bin")
+        write_executable(project / "monitor-stack.sh", "#!/bin/sh\nsleep 30\n")
+        monitor = self.spawn_stand_in(project / "monitor-stack.sh")
+        subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                f'TZ=America/New_York . ./lib/monitor-lock.sh && '
+                f'mkdir -p "$monitor_lock_dir" && monitor_lock_record {monitor.pid}',
+            ],
+            cwd=project,
+            check=True,
+        )
+        holder = subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                "TZ=Asia/Tokyo LC_ALL=C . ./lib/monitor-lock.sh && monitor_lock_holder",
+            ],
+            cwd=project,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(holder.returncode, 0, holder.stderr)
+        self.assertEqual(holder.stdout.strip(), str(monitor.pid))
+
+    def test_bounded_output_reaps_children_on_sigterm_and_parent_death(self) -> None:
+        from support import LIB
+
+        pid_file = self.temporary_directory() / "child.pid"
+        helper_cmd = [
+            "python3",
+            str(LIB / "stack_helpers.py"),
+            "bounded-output",
+            "30",
+            "1024",
+            "python3",
+            "-c",
+            (
+                "import os, pathlib, time; "
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
+                "time.sleep(60)"
+            ),
+        ]
+        proc = subprocess.Popen(helper_cmd)
+        self.addCleanup(proc.kill)
+        deadline = time.monotonic() + 10
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(pid_file.exists())
+        child_pid = pid_file.read_text().strip()
+        proc.terminate()
+        self.assertEqual(proc.wait(timeout=10), 143)
+        time.sleep(0.2)
+        state = subprocess.run(
+            ["ps", "-p", child_pid, "-o", "state="],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        self.assertEqual(state, "")
+
+    def test_scheduled_backstop_and_alert_delivery_and_teardown_failure_alert(self):
+        # Scheduled backstop triggers a periodic live check on steady state.
+        b_root = self.temporary_directory()
+        b_project = self.build_monitor_project(b_root)
+        install_fake_podman(b_root / "bin")
+        backstop_res = self.run_monitor(
+            b_project,
+            b_root / "bin",
+            b_root,
+            MONITOR_BACKSTOP_SECONDS="1",
+            MONITOR_BACKSTOP_JITTER_SECONDS="0",
+            MONITOR_TICK_SECONDS="1",
+            MONITOR_MAX_TICKS="3",
+        )
+        self.assertEqual(backstop_res.returncode, 0, backstop_res.stderr)
+        self.assertIn(
+            "the backstop check is due",
+            (b_project / ".monitor/monitor.log").read_text(),
+        )
+
+        # Failed teardown delivers alert reflecting verified teardown failure.
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        install_fake_podman(root / "bin")
+        alert_log = root / "alerts.log"
+        write_executable(
+            root / "bin/alert-hook",
+            f'#!/bin/sh\nprintf "%s\\n" "$1" >> {str(alert_log)!r}\n',
+        )
+        result = self.run_monitor(
+            project,
+            root / "bin",
+            root,
+            MONITOR_BACKSTOP_SECONDS="0",
+            MONITOR_TICK_SECONDS="1",
+            MONITOR_MAX_TICKS="3",
+            MONITOR_ALERT_COMMAND=str(root / "bin/alert-hook"),
+            FAKE_CHECK_EXIT="1",
+            FAKE_STOP_EXIT="1",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        alerts = self.lines(alert_log)
+        self.assertTrue(alerts)
+        self.assertIn("verified teardown failed", alerts[0])
+
+    def test_delayed_runtime_resolution_recovers_on_later_tick(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        install_fake_podman(root / "bin")
+        # Break endpoint resolution on tick 1, then restore on tick 2.
+        counter = root / "ctx.count"
+        write_executable(
+            root / "bin/date",
+            "#!/bin/sh\n/bin/date \"$@\"\n",
+        )
+        runtime_json = project / ".runtime.json"
+        if runtime_json.exists():
+            saved = runtime_json.read_text()
+        else:
+            saved = json.dumps({
+                "engine": "podman",
+                "name": "podman-machine-default",
+                "endpoint": "ssh://user@127.0.0.1:5555/run/user/501/podman/podman.sock",
+            })
+        runtime_json.write_text("{broken")
+        runtime_json.chmod(0o600)
+
+        def repair() -> None:
+            time.sleep(1.5)
+            runtime_json.write_text(saved + "\n")
+
+        t = threading.Thread(target=repair)
+        t.start()
+        self.addCleanup(t.join)
+        result = self.run_monitor(
+            project, root / "bin", root,
+            MONITOR_TICK_SECONDS="1", MONITOR_MAX_TICKS="4",
+            MONITOR_MAX_CONSECUTIVE_UNKNOWN="10",
+        )
+        t.join()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("initial verification completed",
+                      (project / ".monitor/monitor.log").read_text())
+        self.assertFalse(counter.exists())
+
+    def test_alert_keeps_guard_lock_and_backstop_clamps_and_legacy_tz_lock(
+        self,
+    ) -> None:
+        # H5: alert() must keep monitor.guard (FD 8) locked in the monitor.
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        install_fake_podman(root / "bin")
+        alert_marker = root / "alerted"
+        env = monitor_environment(root)
+        env.update(
+            FAKE_CHECK_EXIT="2",
+            MONITOR_MAX_CONSECUTIVE_UNKNOWN="1",
+            MONITOR_TICK_SECONDS="5",
+            MONITOR_MAX_TICKS="6",
+            MONITOR_ALERT_COMMAND=f"touch {str(alert_marker)!r}",
+        )
+        first = subprocess.Popen(
+            [str(project / "monitor-stack.sh")],
+            cwd=project,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.addCleanup(first.stdout.close)
+        self.addCleanup(first.stderr.close)
+        self.addCleanup(first.wait)
+        self.addCleanup(first.kill)
+        deadline = time.monotonic() + 15
+        while not alert_marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertTrue(alert_marker.exists())
+        second = subprocess.run(
+            [str(project / "monitor-stack.sh")],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn("owns the process lock", second.stdout)
+        first.terminate()
+        first.wait(timeout=15)
+
+        # L4: A backward clock jump clamps next_backstop_epoch to now + backstop.
+        b_root = self.temporary_directory()
+        b_project = self.build_monitor_project(b_root)
+        install_fake_podman(b_root / "bin")
+        date_count = b_root / "date.count"
+        write_executable(
+            b_root / "bin/date",
+            f"""
+            #!/usr/bin/env python3
+            import pathlib, sys
+            if len(sys.argv) > 1 and sys.argv[1] != "+%s":
+                print("2026-01-01T00:00:00Z")
+                raise SystemExit(0)
+            p = pathlib.Path({str(date_count)!r})
+            n = int(p.read_text()) if p.exists() else 0
+            p.write_text(str(n + 1))
+            # Jump back from 10000 to 100 after initial verification, then step.
+            print(10000 if n < 4 else 100 + n - 4)
+            """,
+        )
+        backstop_jump = self.run_monitor(
+            b_project,
+            b_root / "bin",
+            b_root,
+            MONITOR_TICK_SECONDS="1",
+            MONITOR_BACKSTOP_SECONDS="2",
+            MONITOR_BACKSTOP_JITTER_SECONDS="0",
+            MONITOR_MIN_CHECK_INTERVAL_SECONDS="0",
+            MONITOR_MAX_TICKS="6",
+        )
+        self.assertEqual(backstop_jump.returncode, 0, backstop_jump.stderr)
+        self.assertIn(
+            "the backstop check is due",
+            (b_project / ".monitor/monitor.log").read_text(),
+        )
+
+        # M3: Legacy unprefixed local-timezone lock records remain recognized.
+        m_root = self.temporary_directory()
+        m_project = self.build_monitor_project(m_root)
+        write_executable(m_project / "monitor-stack.sh", "#!/bin/sh\nsleep 30\n")
+        standin = self.spawn_stand_in(m_project / "monitor-stack.sh")
+        lock_dir = m_project / ".monitor/lock"
+        lock_dir.mkdir(parents=True)
+        (lock_dir / "pid").write_text(f"{standin.pid}\n")
+        legacy_lstart = subprocess.run(
+            ["ps", "-p", str(standin.pid), "-o", "lstart="],
+            env={**os.environ, "TZ": "America/Los_Angeles"},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        legacy_lstart = " ".join(legacy_lstart.split())
+        (lock_dir / "started").write_text(f"{legacy_lstart}\n")
+        legacy_check = subprocess.run(
+            ["/bin/sh", "-c", ". ./lib/monitor-lock.sh && monitor_lock_holder"],
+            cwd=m_project,
+            env={**os.environ, "TZ": "America/Los_Angeles"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(legacy_check.returncode, 0, legacy_check.stderr)
+        self.assertEqual(legacy_check.stdout.strip(), str(standin.pid))
+
+        # M4: Oversized/failing compose ps does not block pending teardown retry.
+        t_root = self.temporary_directory()
+        t_project = self.build_monitor_project(t_root)
+        install_fake_podman(t_root / "bin")
+        ps_count = t_root / "ps.count"
+        stop_count = t_root / "stop.count"
+        write_executable(
+            t_project / "stop-stack.sh",
+            f"#!/bin/sh\np={str(stop_count)!r}\n"
+            'n=0; [ ! -e "$p" ] || n=$(cat "$p")\n'
+            'n=$((n + 1)); printf "%s\\n" "$n" >"$p"\n'
+            'printf "stop-stack %s\\n" "$*" >>"$STOP_LOG"\n'
+            '[ "$n" -ge 2 ] || exit 1\n',
+        )
+        pending_res = self.run_monitor(
+            t_project,
+            t_root / "bin",
+            t_root,
+            FAKE_CHECK_EXIT="1",
+            FAKE_COMPOSE_PS_COUNT_FILE=str(ps_count),
+            FAKE_COMPOSE_PS_OVERSIZED="1",
+            FAKE_COMPOSE_PS_OVERSIZED_AFTER="1",
+            MONITOR_TICK_SECONDS="1",
+            MONITOR_MAX_TICKS="5",
+        )
+        self.assertEqual(pending_res.returncode, 1, pending_res.stderr)
+        self.assertEqual(len(self.lines(t_root / "stop.log")), 2)
+        self.assertEqual(int(ps_count.read_text()), 1)
+
+        # M5: Empty Podman inventory while rootful does not exit 0 cleanly.
+        r_root = self.temporary_directory()
+        r_project = self.build_monitor_project(r_root)
+        install_fake_podman(r_root / "bin")
+        if os.environ.get("TEST_CONTAINER_ENGINE") != "docker":
+            rootful_res = self.run_monitor(
+                r_project,
+                r_root / "bin",
+                r_root,
+                FAKE_PS_MISSING="1",
+                FAKE_INFO_ROOTLESS="false",
+                MONITOR_TICK_SECONDS="1",
+                MONITOR_MAX_TICKS="2",
+            )
+            self.assertEqual(rootful_res.returncode, 0, rootful_res.stderr)
+            log_text = (r_project / ".monitor/monitor.log").read_text()
+            self.assertNotIn("containers are gone; the monitor exits", log_text)
+            self.assertIn("could not be read", log_text)
+
 
 if __name__ == "__main__":
     unittest.main()

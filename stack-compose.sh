@@ -17,13 +17,14 @@ fi
 # shellcheck source=lib/container-runtime.sh
 . "$project_dir/lib/container-runtime.sh"
 
-stack_compose() {
-  stack_compose_env_file=$1
-  shift
+stack_compose_run() {
+  stack_compose_runner=$1
+  stack_compose_env_file=$2
+  shift 2
 
   stack_compose_ready || return 1
   stack_runtime_verify_endpoint || return 2
-  set -- --project-name gluetun-stack \
+  set -- --project-name "$stack_project_name" \
     --file "$project_dir/compose.yaml" \
     --file "$project_dir/compose.$stack_runtime_engine.yaml" \
     --env-file "$stack_compose_env_file" "$@"
@@ -34,6 +35,7 @@ stack_compose() {
       ;;
     plugin) set -- docker --context "$stack_runtime_name" compose "$@" ;;
     standalone) set -- docker-compose "$@" ;;
+    *) stack_runtime_error 'unsupported Compose provider'; return 2 ;;
   esac
 
   # Explicit environment values also beat routing variables in a dotenv file.
@@ -48,14 +50,74 @@ stack_compose() {
     set -- env CONTAINER_CONNECTION="$stack_runtime_name" \
       DOCKER_CONTEXT= DOCKER_TLS_VERIFY= DOCKER_CERT_PATH= "$@"
   fi
-  stack_clean_env env \
+  "$stack_compose_runner" env \
     -u COMPOSE_FILE \
-    -u COMPOSE_PROJECT_NAME \
     -u COMPOSE_PROFILES \
     -u COMPOSE_ENV_FILES \
     -u COMPOSE_DISABLE_ENV_FILE \
     -u COMPOSE_PATH_SEPARATOR \
+    -u COMPOSE_STATUS_STDOUT \
+    COMPOSE_PROJECT_NAME="$stack_project_name" \
+    COMPOSE_IGNORE_ORPHANS=false \
+    COMPOSE_REMOVE_ORPHANS=false \
     "$@"
+}
+
+stack_compose() {
+  stack_compose_run stack_clean_env "$@"
+}
+
+stack_compose_bounded() (
+  stack_command_seconds=$1
+  stack_command_bytes=$2
+  shift 2
+  stack_compose_run stack_bounded_command "$@"
+)
+
+# One Compose listing for the services monitored as a unit. Include stopped
+# containers so a restart stays distinguishable from a missing service.
+stack_read_service_ids() {
+  stack_compose_ready || return 2
+  if [ "$stack_compose_no_trunc" -eq 1 ]; then
+    stack_inventory_json=$(stack_compose_bounded 15 262144 "$project_dir/.env" ps -a --no-trunc \
+      --format json gluetun qbittorrent trackers-sync) || return 2
+  else
+    stack_inventory_json=$(stack_compose_bounded 15 262144 "$project_dir/.env" ps -a \
+      --format json gluetun qbittorrent trackers-sync) || return 2
+  fi
+  if stack_missing_ids=$(printf '%s' "$stack_inventory_json" |
+      stack_runtime_helper compose-needs-labels 2>/dev/null); then
+    stack_labels_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-compose-labels.XXXXXX")
+    set --
+    while IFS= read -r stack_cid; do
+      [ -z "$stack_cid" ] || set -- "$@" "$stack_cid"
+    done <<EOF
+$stack_missing_ids
+EOF
+    if [ "$#" -gt 0 ]; then
+      if ! stack_engine_bounded 10 65536 inspect \
+        --format '{{.Id}}={{index .Config.Labels "com.docker.compose.oneoff"}}' \
+        "$@" >"$stack_labels_file" 2>/dev/null; then
+        rm -f "$stack_labels_file"
+        return 2
+      fi
+    fi
+    stack_inventory=$(printf '%s' "$stack_inventory_json" |
+      stack_runtime_helper compose-inventory --labels-file "$stack_labels_file") || {
+      rm -f "$stack_labels_file"
+      return 2
+    }
+    rm -f "$stack_labels_file"
+  else
+    stack_inventory=$(printf '%s' "$stack_inventory_json" |
+      stack_runtime_helper compose-inventory) || return 2
+  fi
+  IFS=' ' read -r gluetun_id qbt_id sync_id <<EOF
+$stack_inventory
+EOF
+  [ "$gluetun_id" != '-' ] || gluetun_id=''
+  [ "$qbt_id" != '-' ] || qbt_id=''
+  [ "$sync_id" != '-' ] || sync_id=''
 }
 
 if [ "${0##*/}" = "stack-compose.sh" ]; then
@@ -66,7 +128,7 @@ if [ "${0##*/}" = "stack-compose.sh" ]; then
       printf 'Uses the saved runtime and fixed project files; select a runtime with start-stack.sh.\n'
       exit 0
       ;;
-    config|ps|logs|images|ls|version|help|top|port|events) ;;
+    config|ps|logs|images|ls|version|help|top|port|events|stats|volumes) ;;
     '') printf 'Usage: stack-compose.sh SUBCOMMAND [ARGS...]\n' >&2; exit 1 ;;
     -*) printf 'Supply a Compose subcommand first; project and file selection are fixed\n' >&2; exit 1 ;;
     *)
@@ -77,6 +139,12 @@ if [ "${0##*/}" = "stack-compose.sh" ]; then
   stack_runtime_init || exit 1
   if [ "$stack_compose_mutating" -eq 1 ]; then
     stack_runtime_preflight || exit 1
+    case "$1" in
+      down|stop|rm|kill|pause|pull) ;;
+      *)
+        stack_runtime_require_loopback_publication || exit 1
+        ;;
+    esac
   fi
   [ -f .env ] || {
     printf 'FAIL: .env is missing; copy .env.example and set DOWNLOADS_PATH\n' >&2

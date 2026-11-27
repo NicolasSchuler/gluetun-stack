@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
+import math
+import os
+import stat
 import struct
 import sys
 import time
@@ -20,6 +23,8 @@ POINTER_OFFSETS = (0, 0, 2048, 526336, 0)
 MAX_DECODE_VALUES = 10000
 MAX_DECODE_BYTES = 1024 * 1024
 MAX_DECODE_SECONDS = 1.0
+MAX_DATABASE_BYTES = 256 * 1024 * 1024
+UINT_MAX_BYTES = {5: 2, 6: 4, 9: 8, 10: 16}
 
 
 class InvalidDatabaseError(ValueError):
@@ -27,9 +32,12 @@ class InvalidDatabaseError(ValueError):
 
 
 class Decoder:
-    def __init__(self, data: bytes, pointer_base: int) -> None:
+    def __init__(
+        self, data: bytes, pointer_base: int, end_offset: int | None = None
+    ) -> None:
         self.data = data
         self.pointer_base = pointer_base
+        self.end_offset = len(data) if end_offset is None else end_offset
 
     def decode(self, offset: int, depth: int = 0) -> tuple[Any, int]:
         if depth == 0:
@@ -39,16 +47,19 @@ class Decoder:
         self.remaining_values -= 1
         if self.remaining_values < 0 or time.monotonic() > self.deadline:
             raise InvalidDatabaseError("MMDB decoding budget exceeded")
-        if depth > 128 or offset < 0 or offset >= len(self.data):
+        if depth > 128 or offset < 0 or offset >= self.end_offset:
             raise InvalidDatabaseError("invalid or cyclic MMDB data pointer")
 
         control = self.data[offset]
         offset += 1
         data_type = control >> 5
         if data_type == 0:
-            if offset >= len(self.data):
+            if offset >= self.end_offset:
                 raise InvalidDatabaseError("truncated MMDB extended type")
-            data_type = self.data[offset] + 7
+            extended = self.data[offset]
+            if extended == 0:
+                raise InvalidDatabaseError("invalid MMDB extended type")
+            data_type = extended + 7
             offset += 1
 
         if data_type == 1:
@@ -60,7 +71,7 @@ class Decoder:
                 raise InvalidDatabaseError("invalid MMDB boolean")
             return bool(size), offset
         end = offset + size
-        if end > len(self.data):
+        if end > self.end_offset:
             raise InvalidDatabaseError("truncated MMDB value")
         if data_type not in (7, 11, 14):
             self.remaining_bytes -= size
@@ -68,14 +79,19 @@ class Decoder:
                 raise InvalidDatabaseError("MMDB decoded data exceeds byte budget")
 
         if data_type == 2:
-            return self.data[offset:end].decode("utf-8"), end
+            try:
+                return self.data[offset:end].decode("utf-8"), end
+            except UnicodeDecodeError as exc:
+                raise InvalidDatabaseError("invalid UTF-8 string in MMDB") from exc
         if data_type == 3:
             if size != 8:
                 raise InvalidDatabaseError("invalid MMDB double size")
             return struct.unpack(">d", self.data[offset:end])[0], end
         if data_type == 4:
             return self.data[offset:end], end
-        if data_type in (5, 6, 9, 10):
+        if data_type in UINT_MAX_BYTES:
+            if size > UINT_MAX_BYTES[data_type]:
+                raise InvalidDatabaseError("invalid MMDB unsigned integer size")
             return int.from_bytes(self.data[offset:end], "big"), end
         if data_type == 7:
             result = {}
@@ -108,7 +124,7 @@ class Decoder:
     def _decode_pointer(self, control: int, offset: int, depth: int) -> tuple[Any, int]:
         pointer_size = ((control >> 3) & 0x3) + 1
         pointer_end = offset + pointer_size
-        if pointer_end > len(self.data):
+        if pointer_end > self.end_offset:
             raise InvalidDatabaseError("truncated MMDB pointer")
         if pointer_size == 4:
             pointer = int.from_bytes(self.data[offset:pointer_end], "big")
@@ -125,16 +141,28 @@ class Decoder:
             return size, offset
         extra_bytes = size - 28
         end = offset + extra_bytes
-        if end > len(self.data):
+        if end > self.end_offset:
             raise InvalidDatabaseError("truncated MMDB size")
         extra = int.from_bytes(self.data[offset:end], "big")
         base = (0, 29, 285, 65821)[extra_bytes]
         return base + extra, end
 
 
+def _read_database_bytes(path: Path) -> bytes:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise InvalidDatabaseError("MMDB database must be a regular file")
+        data = handle.read(MAX_DATABASE_BYTES + 1)
+        if len(data) > MAX_DATABASE_BYTES:
+            raise InvalidDatabaseError("MMDB database exceeds maximum allowed size")
+        return data
+
+
 class MmdbReader:
     def __init__(self, path: Path) -> None:
-        self.data = path.read_bytes()
+        self.data = _read_database_bytes(path)
         marker_offset = self.data.rfind(METADATA_MARKER)
         if marker_offset < 0:
             raise InvalidDatabaseError("MMDB metadata marker is missing")
@@ -146,18 +174,26 @@ class MmdbReader:
         self.node_count = self._metadata_integer("node_count")
         self.record_size = self._metadata_integer("record_size")
         self.ip_version = self._metadata_integer("ip_version")
-        if self.record_size not in (24, 28, 32) or self.ip_version not in (4, 6):
+        if (
+            self.node_count <= 0
+            or self.record_size not in (24, 28, 32)
+            or self.ip_version not in (4, 6)
+        ):
             raise InvalidDatabaseError("unsupported MMDB search-tree metadata")
         self.node_byte_size = self.record_size // 4
         self.search_tree_size = self.node_count * self.node_byte_size
         self.data_section_start = self.search_tree_size + 16
         if self.data_section_start > marker_offset:
             raise InvalidDatabaseError("MMDB search tree overlaps metadata")
-        self.decoder = Decoder(self.data, self.data_section_start)
+        if self.data[self.search_tree_size : self.data_section_start] != b"\x00" * 16:
+            raise InvalidDatabaseError("MMDB search-tree separator is invalid")
+        self.decoder = Decoder(
+            self.data, self.data_section_start, end_offset=marker_offset
+        )
 
     def _metadata_integer(self, key: str) -> int:
         value = self.metadata.get(key)
-        if not isinstance(value, int):
+        if type(value) is not int:
             raise InvalidDatabaseError(f"MMDB metadata {key!r} is missing")
         return value
 
@@ -243,7 +279,14 @@ def format_location(record: dict[str, Any]) -> str:
     if isinstance(location, dict):
         latitude = location.get("latitude")
         longitude = location.get("longitude")
-        if isinstance(latitude, (int, float)) and isinstance(longitude, (int, float)):
+        if (
+            type(latitude) in (int, float)
+            and type(longitude) in (int, float)
+            and math.isfinite(latitude)
+            and math.isfinite(longitude)
+            and -90.0 <= latitude <= 90.0
+            and -180.0 <= longitude <= 180.0
+        ):
             coordinates = f"{latitude:.2f}, {longitude:.2f}"
 
     if names and coordinates:

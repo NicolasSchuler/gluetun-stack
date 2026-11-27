@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import argparse
 import curses
+import locale
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 from stack_helpers import (
@@ -33,6 +35,16 @@ def ordered_choices(available: list[str], configured: list[str]) -> list[str]:
     ]
 
 
+def _draw_line(
+    screen: curses.window, row: int, text: str, attr: int = 0
+) -> None:
+    height, width = screen.getmaxyx()
+    if row < 0 or row >= height or width <= 1:
+        return
+    with suppress(curses.error):
+        screen.addnstr(row, 0, text, width - 1, attr)
+
+
 def checklist(
     screen: curses.window,
     choices: list[str],
@@ -40,7 +52,10 @@ def checklist(
     mode: str,
     recommended: list[str],
 ) -> list[str] | None:
-    curses.curs_set(0)
+    if not choices:
+        return None
+    with suppress(curses.error):
+        curses.curs_set(0)
     screen.keypad(True)
     selected = set(initially_selected)
     recommended_set = set(recommended)
@@ -60,6 +75,16 @@ def checklist(
     while True:
         screen.erase()
         height, width = screen.getmaxyx()
+        if height < 5 or width < 10:
+            _draw_line(
+                screen, 0, "Terminal too small; resize or press Q", curses.A_BOLD
+            )
+            screen.refresh()
+            key = screen.getch()
+            if key in (-1, ord("q"), ord("Q"), 27):
+                return None
+            continue
+
         list_height = max(1, height - 4)
 
         if current < top:
@@ -69,33 +94,33 @@ def checklist(
         top = min(top, max(0, len(choices) - list_height))
 
         header = f"Proton VPN exit countries — {MODE_LABELS[mode]}"
-        screen.addnstr(0, 0, header, max(0, width - 1), curses.A_BOLD)
-        screen.addnstr(1, 0, controls, max(0, width - 1))
-        screen.addnstr(
+        _draw_line(screen, 0, header, curses.A_BOLD)
+        _draw_line(screen, 1, controls)
+        _draw_line(
+            screen,
             2,
-            0,
             f"Selected {len(selected)} of {len(choices)} compatible countries",
-            max(0, width - 1),
         )
 
         for row, index in enumerate(range(top, min(len(choices), top + list_height))):
             marker = "[x]" if choices[index] in selected else "[ ]"
             prefix = ">" if index == current else " "
             attribute = curses.A_REVERSE if index == current else curses.A_NORMAL
-            screen.addnstr(
+            _draw_line(
+                screen,
                 row + 3,
-                0,
                 f"{prefix} {marker} {choices[index]}",
-                max(0, width - 1),
                 attribute,
             )
 
         footer = message or "Preselected countries are listed first."
-        screen.addnstr(height - 1, 0, footer, max(0, width - 1), curses.A_BOLD)
+        _draw_line(screen, height - 1, footer, curses.A_BOLD)
         screen.refresh()
         message = ""
 
         key = screen.getch()
+        if key == -1:
+            return None
         if key in (curses.KEY_UP, ord("k")):
             current = max(0, current - 1)
         elif key in (curses.KEY_DOWN, ord("j")):
@@ -146,6 +171,8 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    with suppress(locale.Error):
+        locale.setlocale(locale.LC_ALL, "")
     args = parse_args()
     configured = split_countries(args.selected)
     recommended = split_countries(args.recommended)
@@ -157,7 +184,13 @@ def main() -> int:
 
     choices = ordered_choices(available, configured)
     initial = set(configured) & set(available)
-    result = curses.wrapper(checklist, choices, initial, args.mode, recommended)
+    try:
+        result = curses.wrapper(checklist, choices, initial, args.mode, recommended)
+    except KeyboardInterrupt:
+        return 130
+    except (curses.error, OSError) as exc:
+        print(f"select-countries: {exc}", file=sys.stderr)
+        return 1
     if result is None:
         return 130
     args.output.write_text(",".join(result) + "\n")

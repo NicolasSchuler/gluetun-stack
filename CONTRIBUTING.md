@@ -32,8 +32,10 @@ monitor should come with a regression test.
 If your change affects a running stack, say in the pull request whether you
 ran `./start-stack.sh`, `./check-connection.sh`, and `./stop-stack.sh` against
 each live runtime you exercised, and what they printed (redact addresses).
-This runtime support change has not been live-verified on Podman, Colima, or
-Docker Desktop. Passing fakes does not validate VM sharing, privileges, or
+Full live acceptance remains incomplete: Colima was exercised on 2026-10-11,
+while later fixes plus rootless Podman and Docker Desktop remain unverified live
+(see [README.md](./README.md) and [docs/verification.md](./docs/verification.md)).
+Passing fakes does not validate VM sharing, privileges, or
 loopback translation. Changes to flags, configuration, or verification behaviour
 should update the matching page in `docs/`.
 

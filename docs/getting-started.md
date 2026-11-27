@@ -6,11 +6,12 @@ One-time setup, from nothing to a first verified start.
 
 - macOS. The scripts rely on macOS tools (`stat -f`, `route -n get`,
   `osascript`); Linux hosts and remote container endpoints are out of scope.
-- A running rootless Podman machine, or standard Linux Docker in Colima or
+- A running rootless Podman machine, or Linux Docker Engine 28.0.0+ in Colima or
   Docker Desktop. Docker may be rootful inside its VM.
-- A Compose provider for Podman. Docker prefers the `docker compose` plugin,
-  with modern standalone `docker-compose` 2.20+ as fallback. Python Compose v1
-  is rejected.
+- Docker Compose 2.20+. For Podman, install modern standalone `docker-compose`
+  and set `PODMAN_COMPOSE_PROVIDER` to its executable path if Podman selects a
+  different provider. Docker prefers the `docker compose` plugin and accepts
+  the standalone executable as a fallback.
 - Python 3.11 or newer as `python3`, and `curl`, on `PATH`.
 - An existing writable downloads directory shared with the selected VM.
 - A paid Proton VPN plan able to generate a GNU/Linux WireGuard configuration.
@@ -45,9 +46,9 @@ The connection check must print `true`; the machine check must print `false`.
 Compose also uses the VM's forwarded API socket, whose rootful setting is
 independent of the selected SSH connection. The wrapper identifies the local
 machine by the saved endpoint's SSH port and refuses Compose if its forwarding
-is rootful or cannot be verified. It exports `CONTAINER_CONNECTION` so
-`podman-compose` child commands keep the same selected connection. If machine
-and connection names differ, inspect the machine matching that SSH port.
+is rootful or cannot be verified. The provider must support Docker Compose's
+JSON configuration and container listings. If machine and connection names
+differ, inspect the machine matching that SSH port.
 See [Podman forwarding troubleshooting](./troubleshooting.md#startup).
 
 For Colima, install the Docker CLI, Colima, and a supported Compose provider.

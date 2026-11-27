@@ -145,6 +145,83 @@ class GeoIpReaderTests(GeoIpFixture):
             self.assertEqual(GEOIP.Decoder(data, 0).decode(0),
                              (expected, len(data)))
 
+    def test_mmdb_spec_and_bounds_hardening(self) -> None:
+        # 28-bit IPv6 database resolves IPv4-mapped address properly.
+        node_count = 1
+        left = node_count + 16
+        right = node_count
+        # 28-bit node: left high nibble in byte 3 high nibble, right in low nibble.
+        node = (
+            (left & 0xFFFFFF).to_bytes(3, "big")
+            + bytes([((left >> 24) << 4) | (right >> 24)])
+            + (right & 0xFFFFFF).to_bytes(3, "big")
+        )
+        meta = {
+            "binary_format_major_version": 2,
+            "binary_format_minor_version": 0,
+            "build_epoch": 1700000000,
+            "database_type": "DB-IP-City-Lite",
+            "ip_version": 6,
+            "node_count": node_count,
+            "record_size": 28,
+        }
+        v6_db = (
+            node
+            + b"\x00" * 16
+            + mmdb_encode(self.CITY_RECORD)
+            + MMDB_METADATA_MARKER
+            + mmdb_encode(meta)
+        )
+        res = self.run_lookup(self.write_database(v6_db), "198.51.100.7")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Testville", res.stdout)
+
+        # node_count <= 0 and bool metadata rejected.
+        for bad_meta in (
+            {**meta, "node_count": 0},
+            {**meta, "node_count": True},
+        ):
+            bad_db = (
+                b"\x00" * 16
+                + mmdb_encode(self.CITY_RECORD)
+                + MMDB_METADATA_MARKER
+                + mmdb_encode(bad_meta)
+            )
+            with self.assertRaises(GEOIP.InvalidDatabaseError):
+                GEOIP.MmdbReader(self.write_database(bad_db))
+
+        # Extended type 0, oversized uint, non-UTF-8 string rejected.
+        for raw in (b"\x00\x00", b"\xc5" + b"\x01" * 5, b"\x42\xff\xfe"):
+            with self.assertRaises(GEOIP.InvalidDatabaseError):
+                GEOIP.Decoder(raw, 0).decode(0)
+
+        # Bad 16-byte separator rejected.
+        bad_sep = (
+            node
+            + b"\x01" * 16
+            + mmdb_encode(self.CITY_RECORD)
+            + MMDB_METADATA_MARKER
+            + mmdb_encode(meta)
+        )
+        with self.assertRaises(GEOIP.InvalidDatabaseError):
+            GEOIP.MmdbReader(self.write_database(bad_sep))
+
+        # Out-of-range / NaN / bool coordinates are ignored rather than formatting.
+        for lat, lon in ((91.0, 0.0), (float("nan"), 0.0), (True, 1.0)):
+            loc = GEOIP.format_location(
+                {
+                    "country": {"names": {"en": "X"}},
+                    "location": {"latitude": lat, "longitude": lon},
+                }
+            )
+            self.assertEqual(loc, "X")
+
+        # FIFO database rejected.
+        fifo = self.temporary_directory() / "fifo.mmdb"
+        os.mkfifo(fifo)
+        res_fifo = self.run_lookup(fifo, "--validate")
+        self.assertEqual(res_fifo.returncode, 1)
+
 
 class GeoIpUpdateTests(ScriptTestCase):
     def test_geoip_expansion_limit_prevents_installation(self) -> None:
@@ -205,6 +282,141 @@ class GeoIpUpdateTests(ScriptTestCase):
             self.assertEqual(args[args.index("--proto") + 1], "=https")
             self.assertEqual(args[args.index("--proto-redir") + 1], "=https")
             self.assertEqual(args[args.index("--max-filesize") + 1], "4096")
+
+    def test_update_geoip_fresh_fallback_stale_and_validation(self) -> None:
+        root = self.temporary_directory()
+        project = root / "project"
+        fake_bin = root / "bin"
+        project.mkdir()
+        fake_bin.mkdir()
+        copy_project_files(project, "update-geoip.sh")
+        valid_db = build_mmdb(
+            {
+                "city": {"names": {"en": "Zurich"}},
+                "country": {"names": {"en": "Switzerland"}},
+            }
+        )
+        valid_gz = root / "valid.mmdb.gz"
+        with gzip.open(valid_gz, "wb") as handle:
+            handle.write(valid_db)
+        curl_log = root / "curl.jsonl"
+        write_executable(
+            fake_bin / "curl",
+            r"""
+            #!/usr/bin/env python3
+            import json, os, shutil, sys
+            from pathlib import Path
+            args = sys.argv[1:]
+            with open(os.environ["CURL_LOG"], "a") as handle:
+                handle.write(json.dumps(args) + "\n")
+            count_file = Path(os.environ["CURL_COUNT"])
+            n = int(count_file.read_text()) if count_file.exists() else 0
+            count_file.write_text(str(n + 1))
+            if os.environ.get("FAIL_FIRST_ONLY") and n == 0:
+                raise SystemExit(22)
+            if os.environ.get("FAIL_ALL"):
+                raise SystemExit(22)
+            shutil.copyfile(os.environ["FAKE_ARCHIVE"], args[args.index("-o") + 1])
+            """,
+        )
+        base_env = {
+            **os.environ,
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+            "CURL_LOG": str(curl_log),
+            "CURL_COUNT": str(root / "curl.count"),
+            "FAKE_ARCHIVE": str(valid_gz),
+            "GEOIP_DB_PATH": "geoip/test.mmdb",
+        }
+        # Leading zero age rejected.
+        bad_age = subprocess.run(
+            [str(project / "update-geoip.sh")],
+            cwd=project,
+            env={**base_env, "GEOIP_DB_MAX_AGE_DAYS": "07"},
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(bad_age.returncode, 1)
+
+        # Fallback to second release succeeds and installs DB.
+        fb = subprocess.run(
+            [str(project / "update-geoip.sh")],
+            cwd=project,
+            env={**base_env, "FAIL_FIRST_ONLY": "1"},
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(fb.returncode, 0, fb.stderr)
+        self.assertTrue((project / "geoip/test.mmdb").is_file())
+
+        # Fresh DB skips curl completely.
+        curl_log.unlink()
+        fresh = subprocess.run(
+            [str(project / "update-geoip.sh")],
+            cwd=project,
+            env=base_env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+        self.assertEqual(read_json_lines(curl_log), [])
+
+        # Stale DB with failed download warns and keeps stale copy (exit 0).
+        stale = subprocess.run(
+            [str(project / "update-geoip.sh")],
+            cwd=project,
+            env={**base_env, "GEOIP_DB_MAX_AGE_DAYS": "0", "FAIL_ALL": "1"},
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(stale.returncode, 0, stale.stderr)
+        self.assertIn("using the existing stale database", stale.stderr)
+
+        # L5: Symlink or directory destination is rejected without traversing.
+        victim = root / "victim.txt"
+        victim.write_text("keep")
+        sym_db = project / "geoip/symlink.mmdb"
+        sym_db.symlink_to(victim)
+        sym_res = subprocess.run(
+            [str(project / "update-geoip.sh")],
+            cwd=project,
+            env={**base_env, "GEOIP_DB_PATH": "geoip/symlink.mmdb"},
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(sym_res.returncode, 1)
+        self.assertIn("must be a regular file", sym_res.stderr)
+        self.assertEqual(victim.read_text(), "keep")
+
+        dir_db = project / "geoip/dir.mmdb"
+        dir_db.mkdir()
+        dir_res = subprocess.run(
+            [str(project / "update-geoip.sh")],
+            cwd=project,
+            env={**base_env, "GEOIP_DB_PATH": "geoip/dir.mmdb"},
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(dir_res.returncode, 1)
+        self.assertIn("must be a regular file", dir_res.stderr)
+        self.assertTrue(dir_db.is_dir())
+
+        # L2: geoip-install refuses to replace a directory or symlink directly.
+        from support import HELPERS
+
+        src_file = root / "fresh.mmdb"
+        src_file.write_bytes(valid_db)
+        with self.assertRaisesRegex(ValueError, "must be a regular file"):
+            HELPERS.geoip_install(src_file, dir_db)
+        self.assertFalse((dir_db / dir_db.name).exists())
+        with self.assertRaisesRegex(ValueError, "must be a regular file"):
+            HELPERS.geoip_install(src_file, sym_db)
+        self.assertEqual(victim.read_text(), "keep")
 
 
 if __name__ == "__main__":

@@ -48,7 +48,7 @@ services:
       # qBittorrent's Web API is listening, and this is the call that keeps the
       # two agreeing on the port.
       VPN_PORT_FORWARDING_UP_COMMAND: >-
-        /bin/sh -c 'wget -O- -nv --retry-connrefused --post-data "json={\"listen_port\":{{PORT}},\"current_network_interface\":\"{{VPN_INTERFACE}}\",\"random_port\":false,\"upnp\":false}" http://127.0.0.1:8080/api/v2/app/setPreferences'
+        /bin/sh -c 'wget --no-config --no-proxy --max-redirect=0 --timeout=5 --tries=10 --waitretry=3 -O- -nv --retry-connrefused --post-data "json={\"listen_port\":{{PORT}},\"current_network_interface\":\"{{VPN_INTERFACE}}\",\"random_port\":false,\"upnp\":false}" http://127.0.0.1:8080/api/v2/app/setPreferences'
       # The reverse call must not retry a refused connection. A teardown stops
       # qBittorrent before Gluetun, so at shutdown this command's target is
       # always already gone and every retry is spent on a connection that
@@ -62,7 +62,7 @@ services:
       # qBittorrent is up but its Web API briefly hangs — two attempts of at
       # most two seconds each.
       VPN_PORT_FORWARDING_DOWN_COMMAND: >-
-        /bin/sh -c 'wget -O- -nv --tries=2 --timeout=2 --post-data "json={\"listen_port\":0,\"current_network_interface\":\"lo\"}" http://127.0.0.1:8080/api/v2/app/setPreferences'
+        /bin/sh -c 'wget --no-config --no-proxy --max-redirect=0 -O- -nv --tries=2 --timeout=2 --post-data "json={\"listen_port\":0,\"current_network_interface\":\"lo\"}" http://127.0.0.1:8080/api/v2/app/setPreferences'
       PORT_FORWARD_ONLY: "${PORT_FORWARD_ONLY:-on}"
       SECURE_CORE_ONLY: "${SECURE_CORE_ONLY:-off}"
       SERVER_COUNTRIES: "${SERVER_COUNTRIES:-Switzerland,Chile,Japan,Costa Rica,Mauritius,Argentina,Mongolia,Taiwan,Panama,South Africa,Korea,Brazil,Ghana}"
@@ -125,7 +125,7 @@ services:
       UMASK: "077"
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:size=64m,noexec,nosuid,nodev
     tty: true
     stop_grace_period: 30m
     volumes:
@@ -153,7 +153,7 @@ services:
       - no-new-privileges:true
     read_only: true
     tmpfs:
-      - /tmp:size=1m,mode=1777
+      - /tmp:size=1m,mode=1777,noexec,nosuid,nodev
     healthcheck:
       disable: true
     stop_grace_period: 35s

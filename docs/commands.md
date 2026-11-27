@@ -49,7 +49,7 @@ Environment knobs: `VPN_MODE`, `SERVER_COUNTRIES`, `QBT_UNFORWARDED_PORT`,
 | --- | --- |
 | `0` | Stack passed startup verification; monitor handoff may still have warned. Also `--help`, and `CHECK_ONLY=1`. |
 | `1` | Validation failed. If the startup transaction had opened, rollback was attempted; inspect any teardown errors. |
-| `130` | Interrupted (`SIGHUP`/`SIGINT`/`SIGTERM`). |
+| `129` / `130` / `143` | Interrupted (`SIGHUP`/`SIGINT`/`SIGTERM`). |
 | other | An engine or Compose command failed and its status propagated — `125` from Podman, for instance. Rollback is attempted if the startup transaction had opened. |
 
 ```sh
@@ -91,7 +91,7 @@ be `https://`.
 | Exit | Meaning | Stack touched? |
 | --- | --- | --- |
 | `0` | Every check passed. | no |
-| `1` | **Failed check** — an observed state violates an assertion, or a local prerequisite/configuration is invalid. | no |
+| `1` | **Failed check** — an observed state violates an assertion. | no |
 | `2` | **Unmade check** — it could not be run, so there is no verdict. | no |
 | `3` | Leak detected (exit address equals the Mac's or the container VM's public address, or IPv6 reached outside the tunnel); every service stopped. | yes |
 | `4` | Leak detected; at least one container could not be stopped. | yes |
@@ -186,7 +186,7 @@ alone; the monitor's own teardown path does exactly that.
 
 | Flag | Meaning |
 | --- | --- |
-| `--timeout N`, `--timeout=N` | Replace every service's `stop_grace_period` for this run. Whole seconds. `0` kills immediately and reports every service unclean. |
+| `--timeout N`, `--timeout=N` | Replace every service's `stop_grace_period` for this run. Whole seconds. `0` kills running services immediately and reports them unclean; already-stopped services are not killed. |
 | `--runtime docker --context NAME` / `--runtime podman [--connection NAME]` | Only to replace a lost `.runtime.json`: stop the stack on this explicitly named local target. `--context` is required with `docker`; `--connection` defaults to `podman-machine-default`. Each may be given once. |
 | `-h`, `--help` | Print usage and exit `0`. |
 
@@ -235,7 +235,7 @@ Environment knobs: `GEOIP_DB_PATH`, `GEOIP_DB_MAX_AGE_DAYS`,
 | --- | --- |
 | `0` | Database is current, was installed, or the refresh failed but a usable stale copy remains (`WARN`). |
 | `1` | No valid database could be downloaded and none is usable locally. |
-| `130` | Interrupted. |
+| `129` / `130` / `143` | Interrupted (`SIGHUP`/`SIGINT`/`SIGTERM`). |
 
 ## `stack-compose.sh`
 
@@ -243,23 +243,27 @@ Environment knobs: `GEOIP_DB_PATH`, `GEOIP_DB_MAX_AGE_DAYS`,
 ./stack-compose.sh SUBCOMMAND [ARGS...]
 ```
 
-The Compose boundary. It pins `--project-name gluetun-stack`, the absolute
-`compose.yaml` plus `compose.podman.yaml` or `compose.docker.yaml`, and the
-explicit `--env-file`, and clears `COMPOSE_FILE`,
-`COMPOSE_PROJECT_NAME`, `COMPOSE_PROFILES`, `COMPOSE_ENV_FILES`,
-`COMPOSE_DISABLE_ENV_FILE`, and `COMPOSE_PATH_SEPARATOR` from the environment
+The Compose boundary. It pins `COMPOSE_PROJECT_NAME=gluetun-stack`, `--project-name gluetun-stack`, the absolute
+`compose.yaml` plus `compose.podman.yaml` or `compose.docker.yaml`, the
+explicit `--env-file`, `COMPOSE_IGNORE_ORPHANS=false`, and `COMPOSE_REMOVE_ORPHANS=false`, and clears `COMPOSE_FILE`,
+`COMPOSE_PROFILES`, `COMPOSE_ENV_FILES`,
+`COMPOSE_DISABLE_ENV_FILE`, `COMPOSE_PATH_SEPARATOR`, and
+`COMPOSE_STATUS_STDOUT` from the environment
 first, so no inherited or dotenv setting can redirect a lifecycle command at
-another project. Every lifecycle script sources it; run it directly for
+another project or skip orphan checks. Every lifecycle script sources it; run it directly for
 everything else.
 
 Requires `.env` to exist (exits `1` otherwise). All other exit statuses are
 the selected engine/Compose provider's, passed through unchanged. Every engine
 operation is pinned to the saved context/connection and endpoint. The wrapper
 prefers Docker's Compose plugin and accepts modern standalone Compose 2.20+
-as fallback; Python Compose v1 is rejected. Operator mutations share the
+as fallback. Podman uses the modern standalone executable as its provider.
+Docker commands that can start or resume services require Engine 28.0.0+.
+Operator mutations (including `exec`) share the
 permanent lifecycle lock with startup and stop. Reads such as `logs`, `ps`,
-and `config` do not acquire that lock. Supply the subcommand first; leading
-global Compose flags are rejected because project and file selection are fixed.
+`stats`, `volumes`, and `config` do not acquire that lock. Supply the subcommand
+first; leading global Compose flags are rejected because project and file
+selection are fixed.
 
 ```sh
 ./stack-compose.sh ps
@@ -280,6 +284,7 @@ in the right order and verifies the result.
 
 ```sh
 python3 -m unittest discover -s tests
+PYTHONPATH=tests TEST_CONTAINER_ENGINE=docker python3 -m unittest test_checker test_lifecycle test_monitor test_compose -v
 ```
 
 Run from the project root. The suite fakes container engines, `curl`, `wget`, `timeout`,

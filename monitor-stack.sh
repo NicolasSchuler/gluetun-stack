@@ -17,8 +17,10 @@
 set -eu
 
 # A monitor outlives startup and must never keep startup's lifecycle lock alive.
-exec 9>&-
-unset STACK_LIFECYCLE_PID
+if [ "${STACK_MONITOR_LOGGED_PID:-}" != "$$" ]; then
+  exec 9>&-
+  unset STACK_LIFECYCLE_PID
+fi
 
 CDPATH=
 project_dir=$(cd -- "$(dirname -- "$0")" && pwd)
@@ -52,13 +54,13 @@ fail() {
 
 require_positive_integer() {
   case "$2" in
-    ''|*[!0-9]*|0) fail "$1 must be a positive integer" ;;
+    ''|*[!0-9]*|0*) fail "$1 must be a positive integer" ;;
   esac
 }
 
 require_non_negative_integer() {
   case "$2" in
-    ''|*[!0-9]*) fail "$1 must be a non-negative integer" ;;
+    ''|*[!0-9]*|0?*) fail "$1 must be a non-negative integer" ;;
   esac
 }
 
@@ -111,20 +113,29 @@ monitor_cleanup() {
     kill "$active_checker" 2>/dev/null || :
     wait "$active_checker" 2>/dev/null || :
   fi
+  if [ -n "${checker_pid:-}" ]; then
+    kill "$checker_pid" 2>/dev/null || :
+    wait "$checker_pid" 2>/dev/null || :
+  fi
   # Never remove records owned by another process (including a legacy monitor).
-  [ "$(cat "$monitor_pid_file" 2>/dev/null)" = "$$" ] || return 0
-  monitor_checker_clear
-  [ -z "${tick_pid:-}" ] || kill "$tick_pid" 2>/dev/null || :
-  [ -z "${tick_pid:-}" ] || wait "$tick_pid" 2>/dev/null || :
-  rm -rf "$monitor_lock_dir"
+  if [ "${monitor_lock_owned:-0}" -eq 1 ] &&
+    { [ ! -e "$monitor_pid_file" ] || [ "$(cat "$monitor_pid_file" 2>/dev/null)" = "$$" ]; }; then
+    monitor_checker_clear
+    [ -z "${tick_pid:-}" ] || kill "$tick_pid" 2>/dev/null || :
+    [ -z "${tick_pid:-}" ] || wait "$tick_pid" 2>/dev/null || :
+    rm -rf "$monitor_lock_dir"
+  fi
 }
 
 # The directory is the lock, so the traps go up the moment it exists and before
 # it is filled in: a signal landing in that gap would otherwise leave a lock
 # behind with no owner and no process to release it.
+monitor_lock_owned=0
 mkdir "$monitor_lock_dir"
+monitor_lock_owned=1
 trap monitor_cleanup EXIT
-trap 'exit 130' HUP INT
+trap 'exit 129' HUP
+trap 'exit 130' INT
 trap 'exit 143' TERM
 monitor_lock_record "$$"
 
@@ -145,37 +156,51 @@ log() {
 alert() {
   log "ALERT: $*"
   if [ -n "$alert_command" ]; then
-    # The operator's command runs with the message as $1.
-    if ! sh -c "$alert_command \"\$1\"" sh "$*" >/dev/null 2>&1; then
-      log "WARN: MONITOR_ALERT_COMMAND failed"
+    # The operator's command runs with the message as $1. Keep `8>&-` inside a
+    # subshell so it never closes monitor.guard (FD 8) in this process.
+    if ! (
+      exec 8>&-
+      stack_runtime_helper bounded-output 5 4096 \
+        sh -c "$alert_command \"\$1\"" sh "$*"
+    ) >/dev/null 2>&1; then
+      log "WARN: MONITOR_ALERT_COMMAND failed or exceeded its limits"
     fi
   elif command -v osascript >/dev/null 2>&1; then
     # The message travels as an argument, never as AppleScript source, so no
     # character in it can change what the script does.
-    osascript -e 'on run argv' -e 'display notification (item 1 of argv)' \
-      -e 'end run' "stack monitor: $*" >/dev/null 2>&1 || :
+    (
+      exec 8>&-
+      stack_runtime_helper bounded-output 5 4096 \
+        osascript -e 'on run argv' -e 'display notification (item 1 of argv)' \
+        -e 'end run' "stack monitor: $*"
+    ) >/dev/null 2>&1 || :
   fi
 }
 
-# Compose owns the mapping from service name to container. Its exit status is
-# preserved: the caller needs to tell "no such container" from "could not ask".
-compose_service_id() {
-  stack_compose "$project_dir/.env" ps -aq "$1" 2>/dev/null
-}
+route_path=$(command -v route 2>/dev/null || :)
+if [ -z "$route_path" ] && [ -x /sbin/route ]; then
+  route_path=/sbin/route
+fi
+if [ -z "$route_path" ]; then
+  log "WARN: route command is unavailable; host route changes will not be detected"
+fi
 
 # The Mac's default route as a pair of local facts — no packets leave to learn
 # it. This is what catches a network change, including the Mac itself joining
 # a VPN (a new utun default route), which the equality corollary exists for.
 host_network_signature() {
-  if ! route_path=$(command -v route 2>/dev/null); then
+  if [ -z "$route_path" ]; then
     printf 'no-route-command'
     return 0
   fi
   # `route -n get default` indents its fields, so the spaces are stripped
   # before anchoring; grep last also makes the pipeline report "no match", so
   # the no-default-route fallback actually fires when the route is gone.
-  "$route_path" -n get default 2>/dev/null | tr -d ' ' |
-    grep -E '^(interface|gateway):' || printf 'no-default-route'
+  v4_route=$("$route_path" -n get default 2>/dev/null | tr -d ' ' |
+    grep -E '^(interface|gateway):' || printf 'no-default-route')
+  v6_route=$("$route_path" -n get -inet6 default 2>/dev/null | tr -d ' ' |
+    grep -E '^(interface|gateway):' || printf 'no-default-route6')
+  printf 'v4:%s|v6:%s' "$v4_route" "$v6_route"
 }
 
 stack_signature() {
@@ -186,16 +211,16 @@ stack_signature() {
   # constant "inspect-failed" strings can no longer see a restart at all. The
   # tracker synchronizer and qBittorrent have no healthcheck, so only Gluetun's
   # signature carries one — inspecting .State.Health on a nil Health errors.
-  stack_gluetun=$(stack_engine inspect --format \
+  stack_gluetun=$(stack_engine_bounded 10 65536 inspect --format \
     '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}|{{.State.Health.Status}}' \
     "$gluetun_id" 2>/dev/null) || stack_gluetun='inspect-failed'
-  stack_qbittorrent=$(stack_engine inspect --format \
+  stack_qbittorrent=$(stack_engine_bounded 10 65536 inspect --format \
     '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}' \
     "$qbt_id" 2>/dev/null) || stack_qbittorrent='inspect-failed'
-  stack_trackers=$(stack_engine inspect --format \
+  stack_trackers=$(stack_engine_bounded 10 65536 inspect --format \
     '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}' \
     "$sync_id" 2>/dev/null) || stack_trackers='inspect-failed'
-  stack_ports=$(stack_engine port "$gluetun_id" 2>/dev/null || :)
+  stack_ports=$(stack_engine_bounded 10 65536 port "$gluetun_id" 2>/dev/null || :)
   printf 'gluetun=%s\nqbittorrent=%s\ntrackers=%s\nports=%s\nhost=%s\n' \
     "$stack_gluetun" "$stack_qbittorrent" "$stack_trackers" \
     "$stack_ports" "$(host_network_signature)"
@@ -248,19 +273,31 @@ stop_containers_immediately() {
 # monitor alive, with its lock intact, so it can retry rather than abandoning a
 # known-bad stack unwatched.
 teardown_stack() {
-  # Before the alert: an operator's alert command runs synchronously and may
-  # hang, and a confirmed leak must not wait for it.
+  first_teardown=0
+  if [ -z "$pending_teardown_reason" ]; then
+    pending_teardown_reason=$1
+    first_teardown=1
+  fi
   stop_containers_immediately
-  alert "$1"
   log "stopping the stack: ./stop-stack.sh --timeout 0"
   teardown_status=0
-  STACK_MONITOR_PID=$$ ./stop-stack.sh --timeout 0 || teardown_status=$?
+  STACK_MONITOR_PID=$$ ./stop-stack.sh --timeout 0 8>&- || teardown_status=$?
   case "$teardown_status" in
     0|2)
+      if [ "$first_teardown" -eq 1 ]; then
+        alert "$pending_teardown_reason"
+      fi
       log "verified teardown completed (exit $teardown_status); the monitor exits"
       exit 1
       ;;
     *)
+      if [ "$first_teardown" -eq 1 ]; then
+        teardown_failure_alerted=1
+        alert "$pending_teardown_reason; verified teardown failed (exit $teardown_status); run ./stop-stack.sh --timeout 0 manually"
+      elif [ "$teardown_failure_alerted" -eq 0 ]; then
+        teardown_failure_alerted=1
+        alert "verified teardown failed (exit $teardown_status); run ./stop-stack.sh --timeout 0 manually"
+      fi
       log "WARN: verified teardown failed (exit $teardown_status); the monitor will retry"
       return 1
       ;;
@@ -272,7 +309,7 @@ run_check() {
   last_check_epoch=$(date +%s)
   log "running the live check ($run_check_reason)"
   check_status=0
-  ./check-connection.sh &
+  ./check-connection.sh 8>&- &
   checker_pid=$!
   monitor_checker_record "$checker_pid"
   wait "$checker_pid" || check_status=$?
@@ -319,7 +356,9 @@ run_check() {
       # that check began, so a slow check cannot spend the whole grace before
       # a second observation.
       not_ready_observed_epoch=$(date +%s)
-      [ "$not_ready_since_epoch" -ne 0 ] || not_ready_since_epoch=$not_ready_observed_epoch
+      if [ "$not_ready_since_epoch" -eq 0 ] || [ "$not_ready_since_epoch" -gt "$not_ready_observed_epoch" ]; then
+        not_ready_since_epoch=$not_ready_observed_epoch
+      fi
       not_ready_seconds=$((not_ready_observed_epoch - not_ready_since_epoch))
       if [ "$not_ready_seconds" -ge "$unhealthy_grace_seconds" ]; then
         teardown_stack "the stack stayed not ready for over ${unhealthy_grace_seconds}s" ||
@@ -344,6 +383,8 @@ next_backstop_epoch=$((start_epoch + backstop_seconds + $(random_jitter)))
 baseline_signature=''
 down_since_epoch=0
 pending_check_reason=''
+pending_teardown_reason=''
+teardown_failure_alerted=0
 tick_count=0
 stack_runtime_initialized=0
 
@@ -351,7 +392,7 @@ log "watching the verified stack (tick=${tick_seconds}s, backstop=${backstop_sec
 
 while :; do
   tick_count=$((tick_count + 1))
-  bound_log
+  bound_log || log "WARN: could not rotate monitor log"
 
   # A listing that failed and a listing that came back empty are different
   # answers, and only one of them is about the project. Every service below is
@@ -371,25 +412,30 @@ while :; do
       unreadable=1
     fi
   fi
-  if [ "$unreadable" -eq 0 ]; then
-    gluetun_id=$(compose_service_id gluetun) || unreadable=1
-    qbt_id=$(compose_service_id qbittorrent) || unreadable=1
-    sync_id=$(compose_service_id trackers-sync) || unreadable=1
+  if [ "$unreadable" -eq 0 ] && [ -z "$pending_teardown_reason" ]; then
+    if ! stack_compose_ready || ! stack_read_service_ids; then
+      stack_compose_provider=''
+      unreadable=1
+    fi
   fi
 
-  if [ "$unreadable" -eq 0 ]; then
+  if [ "$unreadable" -eq 0 ] && [ -z "$pending_teardown_reason" ]; then
     if [ -z "$gluetun_id" ] && [ -z "$qbt_id" ] && [ -z "$sync_id" ]; then
-      log "the project's containers are gone; the monitor exits"
-      exit 0
+      if stack_runtime_preflight >/dev/null 2>&1; then
+        log "the project's containers are gone; the monitor exits"
+        exit 0
+      fi
+      unreadable=1
     fi
-
+  fi
+  if [ "$unreadable" -eq 0 ] && [ -z "$pending_teardown_reason" ]; then
     all_running=true
     for container_id in "$gluetun_id" "$qbt_id" "$sync_id"; do
       if [ -z "$container_id" ]; then
         all_running=false
         continue
       fi
-      container_running=$(stack_engine inspect --format '{{.State.Running}}' \
+      container_running=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Running}}' \
         "$container_id" 2>/dev/null) || {
         unreadable=1
         container_running=''
@@ -398,7 +444,7 @@ while :; do
     done
     gluetun_health=missing
     if [ -n "$gluetun_id" ]; then
-      gluetun_health=$(stack_engine inspect --format '{{.State.Health.Status}}' \
+      gluetun_health=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Health.Status}}' \
         "$gluetun_id" 2>/dev/null) || {
         unreadable=1
         gluetun_health=''
@@ -412,8 +458,20 @@ while :; do
   fi
 
   now=$(date +%s)
+  [ "$last_check_epoch" -le "$now" ] || last_check_epoch=$now
+  [ "$down_since_epoch" -le "$now" ] || down_since_epoch=$now
+  [ "$not_ready_since_epoch" -le "$now" ] || not_ready_since_epoch=$now
+  if [ "$backstop_seconds" -gt 0 ]; then
+    max_next_backstop=$((now + backstop_seconds + backstop_jitter_seconds))
+    [ "$next_backstop_epoch" -le "$max_next_backstop" ] ||
+      next_backstop_epoch=$max_next_backstop
+  fi
 
-  if [ "$unreadable" -eq 1 ]; then
+  if [ -n "$pending_teardown_reason" ]; then
+    # A failed shutdown is a pending action even through an unreadable tick
+    # or a later restart. Only the verified teardown can clear the verdict.
+    teardown_stack "$pending_teardown_reason" || :
+  elif [ "$unreadable" -eq 1 ]; then
     # An engine that cannot be read is not a degraded stack. Treating it as one
     # would tear down a perfectly healthy stack whose kill switch never lapsed
     # every time Podman went away for longer than the grace window — the same
@@ -516,4 +574,5 @@ while :; do
   sleep "$tick_seconds" &
   tick_pid=$!
   wait "$tick_pid" || :
+  tick_pid=''
 done

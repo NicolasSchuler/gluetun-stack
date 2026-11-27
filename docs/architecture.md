@@ -64,7 +64,7 @@ Proton handshake rather than a typical one.
 ## Security model
 
 - Podman must use a rootless local machine connection (default:
-  `podman-machine-default`). Docker must target standard Linux Docker in a
+  `podman-machine-default`). Docker must target Linux Docker Engine 28.0.0+ in a
   local Colima or Docker Desktop VM, never a remote endpoint. Docker may be
   rootful inside the VM. Linux hosts are out of scope.
 - Gluetun drops all default capabilities and adds back `NET_ADMIN`,
@@ -131,8 +131,8 @@ guard, so on every teardown verdict (a failed check, a leak whose emergency stop
 was incomplete, or a not-ready or degraded stack outliving its grace window)
 `monitor-stack.sh` first stops the project's containers with a zero stop
 timeout, outside the guard. It then runs `./stop-stack.sh --timeout 0` for the
-ordered, verified removal. If `stop-stack.sh` cannot run, the containers are
-already stopped and the monitor stays alive and retries the verified teardown.
+ordered, verified removal. If teardown fails, the monitor retains that verdict
+and retries shutdown until it can verify removal.
 Do not unlink either guard file to bypass serialization.
 
 Both immediate stops (the checker's leak path and the monitor's) use
@@ -187,14 +187,15 @@ record, `stop-stack.sh` accepts `--runtime docker --context NAME` or
 never saved, and when a record exists the explicit target must match it or the
 stop fails. Docker prefers
 the Compose plugin and falls back to modern standalone Compose; either must
-be 2.20 or newer. Python Compose v1 is rejected. No operation mutates a global
-context default.
+be 2.20 or newer. Podman also requires a Docker Compose provider 2.20 or newer
+for JSON configuration and container listings. Starting and checking Docker
+also requires Engine 28.0.0 or newer for host-loopback isolation on bridged
+VMs. Teardown can still reach an older Docker Engine.
 
 For Podman Compose, the saved SSH endpoint's port identifies the local machine.
 Its `Rootful` setting must be `false`: the forwarded API socket can otherwise
 serve a rootful engine even when the named SSH connection reports rootless.
-The wrapper verifies this before Compose calls and exports
-`CONTAINER_CONNECTION` for `podman-compose` child commands. Direct label-based
+The wrapper verifies this before Compose calls. Direct label-based
 teardown still uses the pinned rootless connection if API forwarding is
 rootful, so this Compose refusal does not block emergency cleanup.
 
@@ -290,8 +291,8 @@ while a failed probe or a non-IPv6 body is inconclusive and reports exit `2`.
 The VM-side address is measured after the Mac comparison, so a failure to
 measure it never hides a leak the Mac comparison proves. A throwaway container
 on the selected engine's default network fetches `IP_CHECK_URL` over IPv4. It
-uses the running Gluetun image (by image ID, never pulled) with `wget` as its
-entrypoint, `--rm`, all capabilities dropped, `no-new-privileges`, a read-only
+uses the running Gluetun image (by image ID, never pulled) with `timeout`
+wrapping `wget`, `--rm`, all capabilities dropped, `no-new-privileges`, a read-only
 root, and user `65534:65534`; it has no mounts or Compose labels. The request
 deliberately leaves outside the tunnel, like the Mac's own request. If the VM
 address cannot be measured or is not a canonical IPv4 literal, the result is an
@@ -380,10 +381,10 @@ Failures are recorded rather than raised immediately, so one leftover cannot
 hide another — and a service whose stop fails does not keep the remaining
 services running.
 
-Compose normally maps services to containers. When it cannot render the project
-at all — a missing or broken `.env` — the containers are found by their Compose
-project and service labels instead and removed directly, so a configuration
-mistake cannot make a running stack impossible to stop.
+Compose normally maps services to containers. When it cannot render the project,
+teardown searches the saved engine using the same fixed project identifier as
+the Compose wrapper. A missing or changed Compose file or `.env` cannot change
+that search. An explicit stop timeout also applies to Compose removal.
 
 ## File map
 

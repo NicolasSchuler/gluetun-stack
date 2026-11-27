@@ -10,7 +10,8 @@ This repository runs Gluetun and qBittorrent over Proton WireGuard using rootles
 
 There is no application build step. Run from the repository root:
 
-- `python3 -m unittest discover -s tests`: run regression tests.
+- `python3 -m unittest discover -s tests`: run regression tests (default Podman fake engine).
+- `PYTHONPATH=tests TEST_CONTAINER_ENGINE=docker python3 -m unittest test_checker test_lifecycle test_monitor test_compose -v`: run Docker fake-engine safety regressions.
 - `ruff check .`: lint Python helpers and tests.
 - `shellcheck -s sh ./*.sh lib/*.sh qbittorrent/sync-trackers.sh`: lint all shell scripts together so sourced helpers resolve.
 - `CHECK_ONLY=1 ./start-stack.sh`: validate startup configuration without starting containers; may update local configuration but does not save `.runtime.json`.

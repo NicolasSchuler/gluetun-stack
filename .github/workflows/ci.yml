@@ -17,7 +17,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:
@@ -31,6 +31,8 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install linters
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
           python -m pip install --disable-pip-version-check ruff==0.16.10
           brew install shellcheck

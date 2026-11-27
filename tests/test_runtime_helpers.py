@@ -162,6 +162,65 @@ class RuntimeRecordTests(unittest.TestCase):
         ):
             HELPERS.runtime_record("podman", "local", "ssh://localhost/run/socket")
 
+    def test_uppercase_ssh_scheme_is_normalized(self) -> None:
+        with patch.object(HELPERS.sys, "platform", "darwin"):
+            rec = HELPERS.runtime_record(
+                "podman",
+                "podman-machine-default",
+                "SSH://user@127.0.0.1:50000/run/podman.sock",
+            )
+            self.assertEqual(
+                rec["endpoint"], "ssh://user@127.0.0.1:50000/run/podman.sock"
+            )
+
+    def test_unrelated_stopped_machines_or_spaced_connections_do_not_break_lookup(
+        self,
+    ) -> None:
+        records = [
+            {"Name": "Other Connection", "Endpoints": {"docker": {"Host": "unix:///a"}}},
+            {"Name": "colima", "Endpoints": {"docker": {"Host": RECORD["endpoint"]}}},
+        ]
+        self.assertEqual(
+            HELPERS.runtime_endpoint("docker", "colima", records), RECORD["endpoint"]
+        )
+        with patch.object(HELPERS.sys, "platform", "darwin"):
+            machines = [
+                {"Name": "stopped machine", "Port": 0},
+                {"Name": "selected-machine", "Port": 54321},
+            ]
+            self.assertEqual(
+                HELPERS.podman_machine_name(
+                    "ssh://user@127.0.0.1:54321/run/podman.sock", machines
+                ),
+                "selected-machine",
+            )
+
+    def test_inspect_lock_require_unlocked_detects_active_guard(self) -> None:
+        from support import LIB
+
+        monitor_files = LIB / "monitor-files.py"
+        state = self.directory / ".monitor"
+        state.mkdir(mode=0o700)
+        guard = state / "monitor.guard"
+        guard.write_text("")
+        guard.chmod(0o600)
+        with guard.open("r+") as handle:
+            fcntl.lockf(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(monitor_files),
+                    str(state),
+                    "inspect-lock",
+                    "--require-unlocked",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("owns the process lock", res.stderr)
+
     def test_runtime_endpoint_selects_explicit_name_and_distinguishes_missing(self):
         fixtures = (
             (

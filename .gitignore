@@ -1,7 +1,9 @@
 .DS_Store
 .env
 .env.tmp
+.env-*
 .runtime.json
+.runtime-*
 .monitor/
 
 # Generated per machine: it records absolute host paths and bind-mounts local

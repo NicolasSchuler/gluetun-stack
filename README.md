@@ -76,10 +76,10 @@ going where it should.
 
 ## Requirements
 
-- macOS with rootless [Podman](https://podman.io), or standard Linux Docker
+- macOS with rootless [Podman](https://podman.io), or Linux Docker Engine 28.0.0+
   in [Colima](https://github.com/abiosoft/colima) or Docker Desktop
-- A Compose provider for Podman; for Docker, the `docker compose` plugin or
-  modern standalone `docker-compose` 2.20+ (Python Compose v1 is rejected)
+- Docker Compose 2.20+. Use modern standalone `docker-compose` as Podman's
+  provider. Docker accepts the `docker compose` plugin or the standalone executable.
 - Python 3.11+ as `python3` (standard library only) and `curl`
 - A paid Proton VPN plan; port forwarding and Secure Core are not on the free
   plan
@@ -92,7 +92,7 @@ cp .env.example .env && chmod 600 .env     # then set DOWNLOADS_PATH
 # Copy only the PrivateKey from a Proton WireGuard config to the clipboard first,
 # so it never appears in your shell history:
 mkdir -p secrets && chmod 700 secrets
-(umask 077 && pbpaste > secrets/wireguard_private_key) && pbcopy < /dev/null
+(umask 077 && pbpaste > secrets/wireguard_private_key) && chmod 600 secrets/wireguard_private_key && pbcopy < /dev/null
 
 ./start-stack.sh --runtime podman --connection podman-machine-default
 # Or, with a configured and running local Docker VM:

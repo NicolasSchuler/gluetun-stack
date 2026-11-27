@@ -13,18 +13,24 @@ qBittorrent settings checked both at startup and on the running stack.
 from __future__ import annotations
 
 import argparse
+import configparser
 import fcntl
 import gzip
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
+import select
+import signal
 import socket
 import stat
+import subprocess
 import sys
 import time
 import unicodedata
+import zlib
 from contextlib import suppress
 from datetime import date
 from pathlib import Path
@@ -69,19 +75,87 @@ def is_compatible(server: dict[str, Any], mode: str) -> bool:
     return True
 
 
+MAX_QBT_CONFIG_BYTES = 1024 * 1024
+MAX_CATALOG_BYTES = 16 * 1024 * 1024
+
+
+def _open_dir_fd(name: str | Path, *, parent: int | None = None) -> int:
+    descriptor = os.open(
+        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
+    )
+    try:
+        check_private_owner(os.fstat(descriptor))
+    except (OSError, ValueError):
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def open_parent_directory(path: Path) -> tuple[int, str]:
+    """Open path's parent directory without following symlinks in workspace paths."""
+    if not path.name or path.name in (".", ".."):
+        raise ValueError("expected a regular file path")
+    parent = path.parent
+    cwd = Path.cwd()
+    rel_parts: tuple[str, ...] | None = None
+    if not path.is_absolute():
+        rel_parts = parent.parts
+    elif parent.is_relative_to(cwd):
+        rel_parts = parent.relative_to(cwd).parts
+    if rel_parts is not None:
+        if ".." in rel_parts:
+            raise ValueError("parent traversal is not allowed")
+        current = _open_dir_fd(".")
+        try:
+            for part in rel_parts:
+                if part == ".":
+                    continue
+                nxt = _open_dir_fd(part, parent=current)
+                os.close(current)
+                current = nxt
+        except BaseException:
+            os.close(current)
+            raise
+        return current, path.name
+    return _open_dir_fd(parent), path.name
+
+
+def read_safe_bytes(path: Path, *, max_bytes: int) -> bytes:
+    """Read a regular, unshared, user-owned file without following symlinks."""
+    directory, name = open_parent_directory(path)
+    try:
+        descriptor = os.open(
+            name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=directory,
+        )
+        with os.fdopen(descriptor, "rb") as handle:
+            check_private_owner(os.fstat(handle.fileno()), regular=True)
+            data = handle.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ValueError(f"{path} exceeds {max_bytes} bytes")
+            return data
+    finally:
+        os.close(directory)
+
+
+def read_safe_text(path: Path, *, max_bytes: int) -> str:
+    return read_safe_bytes(path, max_bytes=max_bytes).decode("utf-8")
+
+
 def load_servers(catalog_path: Path) -> list[Any]:
     try:
-        raw = catalog_path.read_text()
+        raw = read_safe_text(catalog_path, max_bytes=MAX_CATALOG_BYTES)
     except FileNotFoundError:
         raise CatalogError(
             f"{catalog_path} does not exist yet. Gluetun writes it on startup; "
             "run ./start-stack.sh once without --interactive, then retry."
         ) from None
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise CatalogError(f"{catalog_path} could not be read: {exc}") from None
     try:
         servers = json.loads(raw)["servers"]
-    except (KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError, RecursionError) as exc:
         raise CatalogError(
             f"{catalog_path} is not a Gluetun server catalog: {exc}"
         ) from None
@@ -136,8 +210,11 @@ def proton_server(catalog_path: Path, address: str) -> tuple[str, str] | None:
             continue
         addresses = server.get("ips")
         if isinstance(addresses, list) and address in addresses:
-            return printable(server.get("country", "")), printable(
-                server.get("server_name", "")
+            country = server.get("country")
+            server_name = server.get("server_name")
+            return (
+                printable("" if country is None else country),
+                printable("" if server_name is None else server_name),
             )
     return None
 
@@ -157,8 +234,12 @@ def compose_settings(config: dict[str, Any]) -> list[str]:
     """The Gluetun selection and the downloads bind source, one per line."""
     services = config["services"]
     environment = services["gluetun"]["environment"]
-    lines = [str(environment.get(key, "")) for key in MODE_SWITCHES]
-    lines.append(str(environment.get("SERVER_COUNTRIES", "")))
+    lines = [
+        str("" if environment.get(key) is None else environment.get(key))
+        for key in MODE_SWITCHES
+    ]
+    countries = environment.get("SERVER_COUNTRIES")
+    lines.append(str("" if countries is None else countries))
     downloads = [
         volume["source"]
         for volume in services["qbittorrent"]["volumes"]
@@ -172,32 +253,158 @@ def compose_settings(config: dict[str, Any]) -> list[str]:
     return lines
 
 
+STACK_SERVICES = ("gluetun", "qbittorrent", "trackers-sync")
+
+
+def _parse_compose_rows(text: str) -> list[dict[str, Any]]:
+    try:
+        rows = json.loads(text)
+    except json.JSONDecodeError:
+        rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+    if isinstance(rows, dict):
+        rows = [rows]
+    if not isinstance(rows, list):
+        raise TypeError("expected a Compose container listing")
+    for row in rows:
+        if not isinstance(row, dict):
+            raise TypeError("expected a Compose container object")
+    return rows
+
+
+def _oneoff_label(row: dict[str, Any]) -> bool | None:
+    if "Labels" not in row or row["Labels"] is None:
+        return None
+    labels = row["Labels"]
+    if isinstance(labels, str):
+        for item in labels.split(","):
+            key, sep, value = item.partition("=")
+            if (
+                sep
+                and key.strip() == "com.docker.compose.oneoff"
+                and value.strip().lower() == "true"
+            ):
+                return True
+        return False
+    if isinstance(labels, dict):
+        return (
+            str(labels.get("com.docker.compose.oneoff", "")).strip().lower() == "true"
+        )
+    return False
+
+
+def compose_needs_label_ids(text: str) -> list[str]:
+    """Return IDs from Compose 2.20-style rows that carry State but no Labels."""
+    rows = _parse_compose_rows(text)
+    missing: list[str] = []
+    for row in rows:
+        if _oneoff_label(row) is not None or not row.get("State"):
+            continue
+        identifier = row.get("ID")
+        if (
+            isinstance(identifier, str)
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", identifier)
+            and identifier not in missing
+        ):
+            missing.append(identifier)
+    return missing
+
+
+def _lookup_oneoff(
+    identifier: str, extra_oneoff: dict[str, bool] | None
+) -> bool | None:
+    if not extra_oneoff:
+        return None
+    if identifier in extra_oneoff:
+        return extra_oneoff[identifier]
+    for full_id, is_oneoff in extra_oneoff.items():
+        if full_id.startswith(identifier) or identifier.startswith(full_id):
+            return is_oneoff
+    return None
+
+
+def compose_inventory(
+    text: str, extra_oneoff: dict[str, bool] | None = None
+) -> list[str]:
+    """Extract one container ID per service from Compose JSON or JSON Lines."""
+    rows = _parse_compose_rows(text)
+    ids: dict[str, str] = {}
+    for row in rows:
+        service = row["Service"]
+        identifier = row["ID"]
+        if (
+            service not in STACK_SERVICES
+            or not isinstance(identifier, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", identifier)
+        ):
+            raise ValueError("unexpected container inventory; expected one per service")
+        oneoff = _oneoff_label(row)
+        if oneoff is None:
+            oneoff = _lookup_oneoff(identifier, extra_oneoff)
+        if oneoff is True:
+            state = str(row.get("State", "")).strip().lower()
+            if state in ("exited", "dead", "created"):
+                continue
+            raise ValueError("unexpected running one-off container in inventory")
+        if service in ids:
+            raise ValueError("unexpected container inventory; expected one per service")
+        ids[service] = identifier
+    return [ids.get(service, "-") for service in STACK_SERVICES]
+
+
 def write_managed_env(env_path: Path, managed: dict[str, str]) -> None:
     """Replaces the managed block in .env, keeping every other line.
 
     Written through a fresh restricted temporary file so .env is replaced
     atomically and is never briefly readable by anyone else.
     """
-    kept = []
-    for raw_line in env_path.read_text().splitlines():
-        stripped = raw_line.strip()
-        assignment = DOTENV_ASSIGNMENT.fullmatch(stripped)
-        if (assignment and assignment.group(1) in managed) or stripped in ENV_BANNER:
-            continue
-        kept.append(raw_line)
-    while kept and not kept[-1].strip():
-        kept.pop()
-    block = [*ENV_BANNER, *(f"{key}={value}" for key, value in managed.items())]
-    content = "\n".join([*kept, "", *block]) + "\n"
+    for key, value in managed.items():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            raise ValueError(f"invalid dotenv key: {key!r}")
+        if any(ch in value for ch in ("\n", "\r", "\0")):
+            raise ValueError(f"invalid dotenv value for {key}")
 
-    tmp_path = env_path.with_name(env_path.name + ".tmp")
-    tmp_path.unlink(missing_ok=True)
-    descriptor = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(descriptor, "w") as handle:
-        handle.write(content)
-        handle.flush()
-        os.fsync(handle.fileno())
-    tmp_path.replace(env_path)
+    directory = open_runtime_directory(env_path.parent)
+    prefix = env_path.name if env_path.name.startswith(".") else f".{env_path.name}"
+    temporary = f"{prefix}-{secrets.token_hex(16)}"
+    try:
+        existing_fd = open_runtime_file(directory, env_path.name)
+        with os.fdopen(existing_fd, "rb") as handle:
+            raw_bytes = handle.read(MAX_QBT_CONFIG_BYTES + 1)
+            if len(raw_bytes) > MAX_QBT_CONFIG_BYTES:
+                raise ValueError(f"{env_path} exceeds {MAX_QBT_CONFIG_BYTES} bytes")
+        existing_text = raw_bytes.decode("utf-8")
+
+        kept = []
+        for raw_line in existing_text.splitlines():
+            stripped = raw_line.strip()
+            assignment = DOTENV_ASSIGNMENT.fullmatch(stripped)
+            if (assignment and assignment.group(1) in managed) or (
+                stripped in ENV_BANNER
+            ):
+                continue
+            kept.append(raw_line)
+        while kept and not kept[-1].strip():
+            kept.pop()
+        block = [*ENV_BANNER, *(f"{key}={value}" for key, value in managed.items())]
+        content = "\n".join([*kept, "", *block]) + "\n"
+
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=directory,
+        )
+        with os.fdopen(descriptor, "w") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.rename(temporary, env_path.name, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=directory)
+        os.close(directory)
 
 
 # --------------------------------------------------------------------------
@@ -303,19 +510,236 @@ QBT_SETTINGS: tuple[tuple[str | None, str | None, object], ...] = (
     (None, "autorun_enabled", False),
     (None, "autorun_on_torrent_added_enabled", False),
 )
-QBT_INTERFACE_LINE = re.compile(r"Session\\Interface=(lo|tun0)")
+
+
+def _qt_unescape_ini_key(raw: str) -> str:
+    if "%" in raw:
+        if re.search(r"%(?![0-9A-Fa-f]{2})", raw):
+            raise ValueError("malformed Qt escape")
+        raw = re.sub(
+            r"(?:%[0-9A-Fa-f]{2})+",
+            lambda m: bytes.fromhex(m.group(0).replace("%", "")).decode("utf-8"),
+            raw,
+        )
+    return re.sub(r"/+", r"\\", raw)
 
 
 def qbt_config_problems(config_text: str) -> list[str]:
-    lines = set(config_text.splitlines())
-    problems = [
-        f"required qBittorrent setting is missing: {line}"
-        for line, _, _ in QBT_SETTINGS
-        if line is not None and line not in lines
-    ]
-    if not any(QBT_INTERFACE_LINE.fullmatch(line) for line in lines):
+    config = configparser.ConfigParser(
+        interpolation=None, delimiters=("=",), default_section=""
+    )
+    config.optionxform = str
+    try:
+        config.read_string(config_text)
+    except configparser.Error:
+        return ["qBittorrent configuration contains malformed or duplicate settings"]
+
+    protected_sections = {"bittorrent", "preferences", "network", "autorun"}
+    normalized: dict[tuple[str, str], tuple[str, str]] = {}
+    for section in config.sections():
+        sec_norm = section.strip().lower()
+        for option, value in config.items(section):
+            try:
+                opt_norm = _qt_unescape_ini_key(option).strip().lower()
+            except ValueError:
+                if sec_norm in protected_sections:
+                    return [
+                        "qBittorrent configuration contains "
+                        "malformed or duplicate settings"
+                    ]
+                continue
+            key_pair = (sec_norm, opt_norm)
+            if key_pair in normalized:
+                return [
+                    "qBittorrent configuration contains malformed or duplicate settings"
+                ]
+            normalized[key_pair] = (option, value)
+
+    problems = []
+    for line, _, _ in QBT_SETTINGS:
+        if line is None:
+            continue
+        key, expected = line.split("=", 1)
+        section = "BitTorrent" if key.startswith("Session\\") else "Preferences"
+        entry = normalized.get((section.lower(), key.lower()))
+        if entry is None or entry[0] != key or entry[1] != expected:
+            problems.append(
+                f"required qBittorrent setting is missing: [{section}] {line}"
+            )
+    pf_entry = normalized.get(("network", "portforwardingenabled"))
+    if (
+        pf_entry is None
+        or pf_entry[0] != "PortForwardingEnabled"
+        or pf_entry[1] != "false"
+    ):
+        problems.append(
+            "required qBittorrent setting is missing: "
+            "[Network] PortForwardingEnabled=false"
+        )
+    iface_entry = normalized.get(("bittorrent", "session\\interface"))
+    interface = (
+        iface_entry[1]
+        if iface_entry and iface_entry[0] == "Session\\Interface"
+        else None
+    )
+    if interface not in ("lo", "tun0"):
         problems.append("qBittorrent must be bound to lo or tun0 before startup")
+    for section, key in (
+        ("Preferences", "WebUI\\UseUPnP"),
+        ("Preferences", "AutoRun\\enabled"),
+        ("Preferences", "AutoRun\\OnTorrentAdded\\Enabled"),
+        ("AutoRun", "enabled"),
+        ("AutoRun", "OnTorrentAdded\\Enabled"),
+    ):
+        entry = normalized.get((section.lower(), key.lower()))
+        if entry is not None and entry[1].strip().lower() != "false":
+            problems.append(
+                f"unsafe qBittorrent setting must be false: [{section}] {key}"
+            )
     return problems
+
+
+def _recover_interrupted_seed_link(directory: int, leaf: str, descriptor: int) -> None:
+    """Clean up an orphaned temp link left if a prior seed install crashed."""
+    info = os.fstat(descriptor)
+    if info.st_nlink != 2:
+        return
+    pattern = re.compile(rf"\.{re.escape(leaf)}\.tmp-[0-9a-f]{{32}}\Z")
+    for candidate in os.listdir(directory):
+        if pattern.fullmatch(candidate) is None:
+            continue
+        try:
+            cand_info = os.lstat(candidate, dir_fd=directory)
+        except OSError:
+            continue
+        if (
+            cand_info.st_dev == info.st_dev
+            and cand_info.st_ino == info.st_ino
+            and cand_info.st_uid == os.getuid()
+            and stat.S_ISREG(cand_info.st_mode)
+        ):
+            with suppress(FileNotFoundError):
+                os.unlink(candidate, dir_fd=directory)
+            os.fsync(directory)
+            break
+
+
+def _read_qbt_config_fd(
+    directory: int, name: str, descriptor: int
+) -> bytes:
+    with os.fdopen(descriptor, "rb") as handle:
+        _recover_interrupted_seed_link(directory, name, handle.fileno())
+        check_private_owner(os.fstat(handle.fileno()), regular=True)
+        os.fchmod(handle.fileno(), 0o600)
+        raw = handle.read(MAX_QBT_CONFIG_BYTES + 1)
+        if len(raw) > MAX_QBT_CONFIG_BYTES:
+            raise ValueError(
+                f"qBittorrent configuration exceeds {MAX_QBT_CONFIG_BYTES} bytes"
+            )
+        return raw
+
+
+def qbt_prepare_config(
+    root: Path, relative_path: Path, seed: Path
+) -> tuple[bool, list[str]]:
+    """Safely install seed if missing, enforce 0600, and validate settings."""
+    if (
+        relative_path.is_absolute()
+        or ".." in relative_path.parts
+        or not relative_path.name
+        or relative_path.name in (".", "..")
+    ):
+        raise ValueError("invalid qBittorrent configuration relative path")
+    if root.is_absolute():
+        root.mkdir(mode=0o700, exist_ok=True)
+        current = open_runtime_directory(root)
+    else:
+        if ".." in root.parts:
+            raise ValueError("parent traversal is not allowed")
+        current = _open_dir_fd(".")
+        try:
+            for part in root.parts:
+                if part == ".":
+                    continue
+                with suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=current)
+                nxt = _open_dir_fd(part, parent=current)
+                os.close(current)
+                current = nxt
+        except BaseException:
+            os.close(current)
+            raise
+    try:
+        for part in relative_path.parent.parts:
+            if part == ".":
+                continue
+            with suppress(FileExistsError):
+                os.mkdir(part, 0o700, dir_fd=current)
+            nxt = _open_dir_fd(part, parent=current)
+            os.close(current)
+            current = nxt
+        installed = False
+        leaf = relative_path.name
+        try:
+            descriptor = os.open(
+                leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=current
+            )
+        except FileNotFoundError:
+            seed_bytes = read_safe_bytes(seed, max_bytes=MAX_QBT_CONFIG_BYTES)
+            seed_problems = qbt_config_problems(seed_bytes.decode("utf-8"))
+            if seed_problems:
+                return False, seed_problems
+            temp_name = f".{leaf}.tmp-{secrets.token_hex(16)}"
+            write_fd = os.open(
+                temp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=current,
+            )
+            try:
+                with os.fdopen(write_fd, "wb") as out:
+                    os.fchmod(out.fileno(), 0o600)
+                    out.write(seed_bytes)
+                    out.flush()
+                    os.fsync(out.fileno())
+                try:
+                    os.link(temp_name, leaf, src_dir_fd=current, dst_dir_fd=current)
+                except FileExistsError:
+                    installed = False
+                else:
+                    installed = True
+            finally:
+                with suppress(FileNotFoundError):
+                    os.unlink(temp_name, dir_fd=current)
+                os.fsync(current)
+            descriptor = os.open(
+                leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=current
+            )
+        raw = _read_qbt_config_fd(current, leaf, descriptor)
+        problems = qbt_config_problems(raw.decode("utf-8"))
+
+        new_leaf = f"{Path(leaf).stem}_new{Path(leaf).suffix}"
+        try:
+            new_fd = os.open(
+                new_leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=current
+            )
+        except FileNotFoundError:
+            new_fd = None
+        if new_fd is not None:
+            new_raw = _read_qbt_config_fd(current, new_leaf, new_fd)
+            if new_raw.strip():
+                try:
+                    new_text = new_raw.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    problems.append(
+                        f"{new_leaf}: configuration is not valid UTF-8: {exc}"
+                    )
+                else:
+                    for problem in qbt_config_problems(new_text):
+                        problems.append(f"{new_leaf}: {problem}")
+        return installed, problems
+    finally:
+        os.close(current)
 
 
 def same_value(actual: object, expected: object) -> bool:
@@ -335,31 +759,61 @@ def evaluate_preferences(preferences: object) -> tuple[list[str], list[str]]:
     """
     if not isinstance(preferences, dict):
         raise PreferencesError("preferences are not a JSON object")
+    violations: list[str] = []
+    missing: list[str] = []
+    for required_key in ("current_network_interface", "listen_port"):
+        if required_key not in preferences:
+            missing.append(required_key)
+    raw_iface = preferences.get("current_network_interface")
+    raw_port = preferences.get("listen_port")
+    has_iface = "current_network_interface" in preferences
+    has_port = "listen_port" in preferences
     # qBittorrent reports random_port as `port == 0`, so the parked binding the
     # port-forward down command requests (lo, port 0) always reads as random.
-    # Only that exact state is exempt; port 0 on any other interface still
-    # fails, as does every other setting while parked.
-    parked = preferences.get("current_network_interface") == "lo" and same_value(
-        preferences.get("listen_port"), 0
+    # When either field is absent and the present field does not rule out
+    # parking, random_port=true remains indeterminate rather than a violation.
+    definitely_parked = raw_iface == "lo" and same_value(raw_port, 0)
+    possibly_parked = (not has_iface or raw_iface == "lo") and (
+        not has_port or same_value(raw_port, 0)
     )
-    violations = []
     for _, key, expected in QBT_SETTINGS:
         if key is None:
             continue
         if key not in preferences:
-            raise PreferencesError(f"preference {key!r} is missing")
-        if parked and key == "random_port":
+            missing.append(key)
             continue
+        if key == "random_port":
+            if definitely_parked:
+                continue
+            if possibly_parked and same_value(preferences[key], True):
+                continue
         if not same_value(preferences[key], expected):
             violations.append(
-                f"qBittorrent preference {key} is "
-                f"{json.dumps(preferences[key])}, expected {json.dumps(expected)}"
+                f"qBittorrent preference {key} has an unsafe value, "
+                f"expected {json.dumps(expected)}"
             )
+    if missing and has_iface and raw_iface not in ("tun0", "lo"):
+        violations.append(
+            "qBittorrent preference current_network_interface has an unsafe value, "
+            "expected 'tun0' or 'lo'"
+        )
+    if (
+        missing
+        and has_port
+        and not (definitely_parked or (not has_iface and same_value(raw_port, 0)))
+        and (type(raw_port) is not int or not 1 <= raw_port <= 65535)
+    ):
+        violations.append(
+            "qBittorrent preference listen_port has an invalid port, "
+            "expected integer 1..65535"
+        )
+    if missing and not violations:
+        raise PreferencesError(f"preference {missing[0]!r} is missing")
     trackers = preferences.get("add_trackers", "")
     fields = [
         printable(preferences.get("current_network_interface", "")),
         printable(preferences.get("listen_port", "")),
-        str(preferences.get("add_trackers_enabled", "")).lower(),
+        printable(str(preferences.get("add_trackers_enabled", "")).lower()),
         str(len(trackers.splitlines()) if isinstance(trackers, str) else -1),
     ]
     return fields, violations
@@ -376,17 +830,17 @@ def canonical_ipv4(text: str) -> str | None:
     """Python rejects ambiguous leading-zero forms, so equal strings are equal
     addresses rather than two potentially misleading spellings."""
     try:
-        return str(ipaddress.IPv4Address(text))
+        return str(ipaddress.IPv4Address(text.strip()))
     except ipaddress.AddressValueError:
         return None
 
 
-def is_ipv6_literal(text: str) -> bool:
+def canonical_ipv6(text: str) -> str | None:
     try:
-        ipaddress.IPv6Address(text)
+        address = ipaddress.IPv6Address(text.strip())
     except ipaddress.AddressValueError:
-        return False
-    return True
+        return None
+    return str(address) if address.scope_id is None else None
 
 
 def ipv6_global_routes(table: str) -> list[str]:
@@ -398,14 +852,29 @@ def ipv6_global_routes(table: str) -> list[str]:
     result as the normal passing state.
     """
     found = []
+    saw_throw = False
     for line in table.splitlines():
         # A multipath route continues on indented "nexthop ..." lines.
         if not line.strip() or line[:1].isspace():
             continue
         fields = line.split()
         destination = fields[0]
-        # These answer with an error instead of forwarding, so they carry nothing.
-        if destination in ("unreachable", "blackhole", "prohibit", "throw"):
+        # These answer with an error or stay host/link-local instead of
+        # forwarding off-host, so they carry nothing out of the namespace.
+        if destination in (
+            "unreachable",
+            "blackhole",
+            "prohibit",
+            "local",
+            "broadcast",
+            "multicast",
+            "anycast",
+        ):
+            continue
+        # `throw` ends lookup in its own policy table; preserve forwarding matches
+        # from other tables and only fail closed if no forwarding route is found.
+        if destination == "throw":
+            saw_throw = True
             continue
         # The route type can be printed in front of the prefix; the one type
         # that forwards still has to be read.
@@ -421,6 +890,10 @@ def ipv6_global_routes(table: str) -> list[str]:
             ) from None
         if network.overlaps(GLOBAL_UNICAST):
             found.append(line)
+    if found:
+        return found
+    if saw_throw:
+        raise ValueError("unreadable IPv6 route destination: 'throw'")
     return found
 
 
@@ -432,17 +905,31 @@ def listen_binding(addresses: str, sockets: str, port: int) -> str:
     families of tun0 count: libtorrent binds the interface's link-local IPv6
     alongside its IPv4.
     """
-    tunnel = set()
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("listen port must be between 1 and 65535")
+    socket_lines = sockets.splitlines()
+    if not any(
+        "local_address" in line and ("rem_address" in line or "remote_address" in line)
+        for line in socket_lines
+    ):
+        raise ValueError("missing /proc/net/tcp* header")
+
+    tunnel: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
+    other_interfaces: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
     for line in addresses.splitlines():
         fields = line.split()
-        if len(fields) > 3 and fields[1] == "tun0" and fields[2] in ("inet", "inet6"):
+        if len(fields) > 3 and fields[2] in ("inet", "inet6"):
             try:
-                tunnel.add(ipaddress.ip_address(fields[3].split("/")[0]))
+                address = ipaddress.ip_address(fields[3].split("/")[0])
             except ValueError:
                 continue
+            if fields[1] == "tun0":
+                tunnel.add(address)
+            else:
+                other_interfaces.add(address)
 
     bound: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
-    for line in sockets.splitlines():
+    for line in socket_lines:
         fields = line.split()
         # A socket entry starts with "<index>:"; the header line does not.
         # Field 3 is the state, and 0A is TCP_LISTEN.
@@ -463,13 +950,22 @@ def listen_binding(addresses: str, sockets: str, port: int) -> str:
             address = address.ipv4_mapped
         bound.add(address)
 
-    if not tunnel:
-        return "no-tunnel-interface"
     if not bound:
-        return "not-listening"
+        return "not-listening" if tunnel else "no-tunnel-interface"
     elsewhere = bound - tunnel
+    overlap = bound & tunnel & other_interfaces
     listed = ", ".join(str(a) for a in sorted(elsewhere or bound, key=str))
-    return ("elsewhere " if elsewhere else "bound ") + listed
+    if not elsewhere:
+        if overlap:
+            ambiguous = ", ".join(str(a) for a in sorted(overlap, key=str))
+            return "ambiguous " + ambiguous
+        return "bound " + listed
+    has_interfaces = bool(tunnel or other_interfaces)
+    if not has_interfaces or any(
+        item.is_unspecified or item in other_interfaces for item in elsewhere
+    ):
+        return "elsewhere " + listed
+    return "unassigned " + listed
 
 
 def port_in_use(port: int, host: str = "127.0.0.1") -> bool:
@@ -487,6 +983,8 @@ def port_in_use(port: int, host: str = "127.0.0.1") -> bool:
 
 
 def geoip_is_fresh(path: Path, max_age_days: int) -> bool:
+    if max_age_days <= 0:
+        return False
     age_seconds = max(0.0, time.time() - path.stat().st_mtime)
     return age_seconds <= max_age_days * 86400
 
@@ -501,23 +999,68 @@ def geoip_release_candidates(today: date) -> list[str]:
     return [f"{today:%Y-%m}", f"{previous:%Y-%m}"]
 
 
+def _copy_compressed(compressed: Any, output: Any, limit: int) -> None:
+    written = 0
+    while chunk := compressed.read(1024 * 1024):
+        written += len(chunk)
+        if written > limit:
+            raise ValueError(f"expanded database exceeds {limit} bytes")
+        output.write(chunk)
+
+
 def gunzip_bounded(source: Path, destination: Path, limit: int) -> None:
     """Streams a gzip archive out, aborting past LIMIT expanded bytes."""
+    created = False
     try:
-        copy_bounded(source, destination, limit)
-    except (EOFError, OSError, ValueError):
-        destination.unlink(missing_ok=True)
+        with gzip.open(source, "rb") as compressed, destination.open("xb") as output:
+            created = True
+            _copy_compressed(compressed, output, limit)
+    except FileExistsError:
+        raise
+    except (EOFError, OSError, ValueError, zlib.error):
+        if created:
+            destination.unlink(missing_ok=True)
         raise
 
 
 def copy_bounded(source: Path, destination: Path, limit: int) -> None:
-    written = 0
-    with gzip.open(source, "rb") as compressed, destination.open("xb") as output:
-        while chunk := compressed.read(1024 * 1024):
-            written += len(chunk)
-            if written > limit:
-                raise ValueError(f"expanded database exceeds {limit} bytes")
-            output.write(chunk)
+    gunzip_bounded(source, destination, limit)
+
+
+def geoip_install(source: Path, destination: Path) -> None:
+    """Atomically install a validated database to exact non-dir/non-symlink path."""
+    data = read_safe_bytes(source, max_bytes=1024 * 1024 * 1024)
+    directory = open_runtime_directory(destination.parent)
+    leaf = destination.name
+    if not leaf or leaf in (".", ".."):
+        os.close(directory)
+        raise ValueError("expected a regular destination file")
+    temp_name = f".{leaf}.tmp-{secrets.token_hex(16)}"
+    try:
+        try:
+            info = os.lstat(leaf, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"{destination} must be a regular file")
+        descriptor = os.open(
+            temp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o644,
+            dir_fd=directory,
+        )
+        with os.fdopen(descriptor, "wb") as handle:
+            os.fchmod(handle.fileno(), 0o644)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, leaf, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temp_name, dir_fd=directory)
+        os.close(directory)
 
 
 # --------------------------------------------------------------------------
@@ -561,6 +1104,7 @@ def runtime_record(engine: object, name: object, endpoint: object) -> dict[str, 
             or (port is not None and port < 1)
         ):
             raise ValueError("Podman endpoint must be a local machine connection")
+        endpoint = "ssh://" + endpoint.split("://", 1)[1]
     else:
         raise ValueError("runtime endpoint must be a local socket")
     return {"engine": engine, "name": name, "endpoint": endpoint}
@@ -668,11 +1212,7 @@ def runtime_endpoint(engine: str, name: str, records: object) -> str | None:
         not isinstance(row, dict) for row in records
     ):
         raise ValueError("invalid runtime metadata")
-    if any(
-        not isinstance(row.get("Name"), str)
-        or RUNTIME_NAME.fullmatch(row["Name"]) is None
-        for row in records
-    ):
+    if any(not isinstance(row.get("Name"), str) for row in records):
         raise ValueError("invalid runtime target metadata")
     matches = [row for row in records if row.get("Name") == name]
     if not matches:
@@ -706,14 +1246,16 @@ def podman_machine_name(endpoint: str, machines: object) -> str:
         name, port = machine.get("Name"), machine.get("Port")
         if (
             not isinstance(name, str)
-            or RUNTIME_NAME.fullmatch(name) is None
+            or not name
             or name in names
             or type(port) is not int
-            or not 1 <= port <= 65535
+            or not 0 <= port <= 65535
         ):
             raise ValueError("invalid Podman machine metadata")
         names.add(name)
         if port == parsed.port:
+            if RUNTIME_NAME.fullmatch(name) is None or port < 1:
+                raise ValueError("invalid Podman machine metadata")
             matches.append(name)
     if len(matches) != 1:
         raise ValueError(
@@ -722,13 +1264,107 @@ def podman_machine_name(endpoint: str, machines: object) -> str:
     return matches[0]
 
 
-def modern_compose_version(value: str) -> bool:
+def _parse_compose_version(value: str) -> tuple[int, int, int] | None:
     match = re.fullmatch(
         r"(?:Docker Compose version\s+)?v?(\d+)\.(\d+)\.(\d+)"
         r"(?:[-+][A-Za-z0-9_.-]+)?",
         value.strip(),
     )
-    return bool(match and tuple(map(int, match.groups())) >= (2, 20, 0))
+    if not match:
+        return None
+    major, minor, patch = map(int, match.groups())
+    return (major, minor, patch)
+
+
+def modern_compose_version(value: str) -> bool:
+    parsed = _parse_compose_version(value)
+    return bool(parsed and parsed >= (2, 20, 0))
+
+
+def compose_supports_no_trunc(value: str) -> bool:
+    parsed = _parse_compose_version(value)
+    return bool(parsed and parsed >= (2, 23, 0))
+
+
+class _BoundedSignal(BaseException):
+    def __init__(self, signum: int) -> None:
+        self.signum = signum
+
+
+def bounded_output(command: list[str], seconds: float, byte_limit: int) -> int:
+    """Capture a subprocess's complete stdout within time and size limits."""
+    if (
+        not command
+        or not math.isfinite(seconds)
+        or seconds <= 0
+        or byte_limit < 1
+    ):
+        raise ValueError("expected positive limits and a command")
+    deadline = time.monotonic() + seconds
+    parent_pid = os.getppid()
+
+    def handle_signal(signum: int, _frame: object) -> None:
+        raise _BoundedSignal(signum)
+
+    previous_term = signal.signal(signal.SIGTERM, handle_signal)
+    previous_int = signal.signal(signal.SIGINT, handle_signal)
+    try:
+        with subprocess.Popen(  # noqa: S603
+            command, stdout=subprocess.PIPE, start_new_session=True
+        ) as process:
+            if process.stdout is None:
+                raise OSError("could not capture command output")
+            descriptor = process.stdout.fileno()
+            output = bytearray()
+            completed = False
+            try:
+                while True:
+                    if parent_pid > 1 and os.getppid() != parent_pid:
+                        raise _BoundedSignal(signal.SIGTERM)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command[0], seconds)
+                    wait_slice = min(remaining, 0.25) if parent_pid > 1 else remaining
+                    readable, _, _ = select.select([descriptor], [], [], wait_slice)
+                    if not readable:
+                        if time.monotonic() >= deadline:
+                            raise subprocess.TimeoutExpired(command[0], seconds)
+                        continue
+                    chunk = os.read(descriptor, min(8192, byte_limit + 1 - len(output)))
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+                    if len(output) > byte_limit:
+                        raise ValueError(f"command output exceeds {byte_limit} bytes")
+                while True:
+                    if parent_pid > 1 and os.getppid() != parent_pid:
+                        raise _BoundedSignal(signal.SIGTERM)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command[0], seconds)
+                    wait_slice = min(remaining, 0.25) if parent_pid > 1 else remaining
+                    try:
+                        status = process.wait(timeout=wait_slice)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                completed = True
+            finally:
+                if not completed:
+                    with suppress(ProcessLookupError, PermissionError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    with suppress(OSError):
+                        process.wait(timeout=5)
+            if status == 0:
+                if b"\0" in output:
+                    raise ValueError("command output contains a NUL byte")
+                sys.stdout.buffer.write(output)
+            return 128 + abs(status) if status < 0 else status
+    except _BoundedSignal as exc:
+        return 128 + exc.signum
+    finally:
+        signal.signal(signal.SIGTERM, previous_term)
+        signal.signal(signal.SIGINT, previous_int)
 
 
 def lifecycle_guard(project: Path, *, create: bool) -> int:
@@ -807,6 +1443,53 @@ def lifecycle_exec(project: Path, script: str, arguments: list[str]) -> None:
     )
 
 
+def checker_exec(project: Path, script: str) -> None:
+    project = project.resolve()
+    script_path = Path(script)
+    in_project = script_path == Path(script_path.name) or (
+        script_path.is_absolute() and script_path.parent.resolve() == project
+    )
+    if script_path.name != "check-connection.sh" or not in_project:
+        raise ValueError("invalid connection checker entry point")
+    pgid_owned = False
+    with suppress(PermissionError, OSError):
+        os.setpgid(0, 0)
+        pgid_owned = True
+    environment = os.environ.copy()
+    pid_str = str(os.getpid())
+    environment["STACK_CHECKER_EXEC_PID"] = pid_str
+    if pgid_owned:
+        environment["STACK_CHECKER_PGID"] = pid_str
+    else:
+        environment.pop("STACK_CHECKER_PGID", None)
+    os.execve(  # noqa: S606
+        "/bin/sh",
+        ["sh", str(project / "check-connection.sh")],
+        environment,
+    )
+
+
+def checker_worker(project: Path, phase: str) -> None:
+    if phase not in ("prepare", "qbittorrent", "ipv6", "ipv4"):
+        raise ValueError("invalid checker worker phase")
+    project = project.resolve()
+    with suppress(PermissionError, OSError):
+        os.setpgid(0, 0)
+    environment = os.environ.copy()
+    pid_str = str(os.getpid())
+    environment["STACK_CHECKER_EXEC_PID"] = pid_str
+    environment["STACK_CHECKER_PHASE"] = phase
+    if os.getpgrp() == os.getpid():
+        environment["STACK_CHECKER_PGID"] = pid_str
+    else:
+        environment.pop("STACK_CHECKER_PGID", None)
+    os.execve(  # noqa: S606
+        "/bin/sh",
+        ["sh", str(project / "check-connection.sh")],
+        environment,
+    )
+
+
 # --------------------------------------------------------------------------
 # Command line
 # --------------------------------------------------------------------------
@@ -848,6 +1531,23 @@ def run(args: argparse.Namespace) -> int:
         print(podman_machine_name(args.endpoint, machines))
     elif command == "compose-version":
         return 0 if modern_compose_version(sys.stdin.read()) else 1
+    elif command == "compose-ps-no-trunc":
+        return 0 if compose_supports_no_trunc(sys.stdin.read()) else 1
+    elif command == "checker-exec":
+        checker_exec(args.project, args.script)
+    elif command == "checker-worker":
+        checker_worker(args.project, args.phase)
+    elif command == "docker-loopback-version":
+        version = re.fullmatch(r"(\d+)\.\d+\.\d+(?:[-+][A-Za-z0-9_.-]+)?", args.version)
+        if not version:
+            return fail("could not determine the Docker server version", 2)
+        if int(version[1]) < 28:
+            return fail(
+                "Docker Engine 28.0.0 or newer is required "
+                "for loopback-only publication"
+            )
+    elif command == "bounded-output":
+        return bounded_output(args.arguments, args.seconds, args.byte_limit)
     elif command == "lifecycle-check":
         return 0 if lifecycle_check(args.project) else 1
     elif command == "lifecycle-exec":
@@ -856,10 +1556,26 @@ def run(args: argparse.Namespace) -> int:
         print("\n".join(compose_settings(json.load(sys.stdin))))
     elif command == "compose-countries":
         environment = json.load(sys.stdin)["services"]["gluetun"]["environment"]
-        print(environment.get("SERVER_COUNTRIES", ""))
+        countries = environment.get("SERVER_COUNTRIES")
+        print("" if countries is None else countries)
+    elif command == "compose-needs-labels":
+        needed = compose_needs_label_ids(sys.stdin.read())
+        if not needed:
+            return 1
+        print("\n".join(needed))
+    elif command == "compose-inventory":
+        extra_oneoff: dict[str, bool] = {}
+        if args.labels_file is not None:
+            for line in args.labels_file.read_text().splitlines():
+                cid, sep, value = line.partition("=")
+                if sep and cid.strip():
+                    extra_oneoff[cid.strip()] = value.strip().lower() == "true"
+        print(" ".join(compose_inventory(sys.stdin.read(), extra_oneoff)))
     elif command == "validate-countries":
-        countries = args.value.split(",")
-        if not (countries and all(map(is_safe_country_name, countries))):
+        countries = [item.strip(" \t") for item in args.value.split(",")]
+        if not countries or any(
+            not item or not is_safe_country_name(item) for item in countries
+        ):
             return 1
     elif command == "countries-for-mode":
         # 3 means "no answer": the preflight is advisory until Gluetun has
@@ -886,14 +1602,30 @@ def run(args: argparse.Namespace) -> int:
             return 1
         print(value)
     elif command == "qbt-config":
-        problems = qbt_config_problems(args.file.read_text())
+        try:
+            config_text = read_safe_text(args.file, max_bytes=MAX_QBT_CONFIG_BYTES)
+        except UnicodeDecodeError as exc:
+            return fail(f"qBittorrent configuration is not valid UTF-8: {exc}")
+        problems = qbt_config_problems(config_text)
+        for problem in problems:
+            print(problem, file=sys.stderr)
+        return 1 if problems else 0
+    elif command == "qbt-prepare-config":
+        try:
+            installed, problems = qbt_prepare_config(
+                args.root, args.relative_path, args.seed
+            )
+        except UnicodeDecodeError as exc:
+            return fail(f"qBittorrent configuration is not valid UTF-8: {exc}")
+        if installed:
+            print("installed")
         for problem in problems:
             print(problem, file=sys.stderr)
         return 1 if problems else 0
     elif command == "qbt-preferences":
         try:
             fields, violations = evaluate_preferences(json.load(sys.stdin))
-        except (PreferencesError, ValueError) as exc:
+        except (PreferencesError, ValueError, RecursionError) as exc:
             return fail(str(exc), 2)
         print("\n".join(fields + violations))
     elif command == "canonical-ipv4":
@@ -901,13 +1633,18 @@ def run(args: argparse.Namespace) -> int:
         if address is None:
             return 1
         print(address)
-    elif command == "is-ipv6":
-        return 0 if is_ipv6_literal(args.value) else 1
+    elif command == "canonical-ipv6":
+        address = canonical_ipv6(args.value)
+        if address is None:
+            return 1
+        print(address)
     elif command == "ipv6-global-routes":
         routes = ipv6_global_routes(sys.stdin.read())
         sys.stdout.writelines(f"{line}\n" for line in routes)
     elif command == "listen-binding":
-        addresses, _, sockets = sys.stdin.read().partition("\n#SOCKETS\n")
+        addresses, sep, sockets = sys.stdin.read().partition("\n#SOCKETS\n")
+        if sep != "\n#SOCKETS\n":
+            raise ValueError("missing #SOCKETS delimiter")
         print(listen_binding(addresses, sockets, args.port))
     elif command == "proton-server":
         match = proton_server(args.catalog, args.address)
@@ -920,6 +1657,8 @@ def run(args: argparse.Namespace) -> int:
         return 0 if geoip_is_fresh(args.database, args.max_age_days) else 1
     elif command == "geoip-releases":
         print("\n".join(geoip_release_candidates(date.today())))
+    elif command == "geoip-install":
+        geoip_install(args.source, args.destination)
     elif command == "gunzip-bounded":
         gunzip_bounded(args.source, args.destination, args.limit)
     return 0
@@ -928,56 +1667,82 @@ def run(args: argparse.Namespace) -> int:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
+
+    def add_command(name: str, **kwargs: Any) -> argparse.ArgumentParser:
+        return commands.add_parser(name, add_help=False, **kwargs)
+
     for name in ("runtime-load", "runtime-save"):
-        commands.add_parser(name).add_argument("file", type=Path)
-    record = commands.add_parser("runtime-record")
+        add_command(name).add_argument("file", type=Path)
+    record = add_command("runtime-record")
     record.add_argument("engine")
     record.add_argument("name")
     record.add_argument("endpoint")
-    commands.add_parser("runtime-fields")
-    endpoint = commands.add_parser("runtime-endpoint")
+    add_command("runtime-fields")
+    endpoint = add_command("runtime-endpoint")
     endpoint.add_argument("engine")
     endpoint.add_argument("name")
-    commands.add_parser("podman-machine-name").add_argument("endpoint")
-    commands.add_parser("compose-version")
-    commands.add_parser("lifecycle-check").add_argument("project", type=Path)
-    lifecycle = commands.add_parser("lifecycle-exec")
+    add_command("podman-machine-name").add_argument("endpoint")
+    add_command("compose-version")
+    add_command("compose-ps-no-trunc")
+    checker = add_command("checker-exec")
+    checker.add_argument("project", type=Path)
+    checker.add_argument("script")
+    cworker = add_command("checker-worker")
+    cworker.add_argument("project", type=Path)
+    cworker.add_argument("phase")
+    add_command("docker-loopback-version").add_argument("version")
+    bounded = add_command("bounded-output")
+    bounded.add_argument("seconds", type=float)
+    bounded.add_argument("byte_limit", type=int)
+    bounded.add_argument("arguments", nargs=argparse.REMAINDER)
+    add_command("lifecycle-check").add_argument("project", type=Path)
+    lifecycle = add_command("lifecycle-exec")
     lifecycle.add_argument("project", type=Path)
     lifecycle.add_argument("script")
     lifecycle.add_argument("arguments", nargs=argparse.REMAINDER)
-    commands.add_parser("compose-settings", help="stdin: compose config JSON")
-    commands.add_parser("compose-countries", help="stdin: compose config JSON")
-    countries = commands.add_parser("validate-countries")
+    add_command("compose-settings", help="stdin: compose config JSON")
+    add_command("compose-countries", help="stdin: compose config JSON")
+    add_command("compose-needs-labels", help="stdin: Compose container listing")
+    inventory = add_command("compose-inventory", help="stdin: Compose listing")
+    inventory.add_argument("--labels-file", type=Path)
+    countries = add_command("validate-countries")
     countries.add_argument("value")
-    for_mode = commands.add_parser("countries-for-mode")
+    for_mode = add_command("countries-for-mode")
     for_mode.add_argument("--catalog", type=Path, required=True)
     for_mode.add_argument("--mode", choices=VPN_MODES, required=True)
     for_mode.add_argument("--selected", required=True)
-    write_env = commands.add_parser("write-env")
+    write_env = add_command("write-env")
     write_env.add_argument("file", type=Path)
     write_env.add_argument("assignments", nargs="+", metavar="KEY=VALUE")
-    env_value = commands.add_parser("env-value")
+    env_value = add_command("env-value")
     env_value.add_argument("file", type=Path)
     env_value.add_argument("key")
-    qbt_config = commands.add_parser("qbt-config")
+    qbt_config = add_command("qbt-config")
     qbt_config.add_argument("file", type=Path)
-    commands.add_parser("qbt-preferences", help="stdin: preferences JSON")
-    for name in ("canonical-ipv4", "is-ipv6"):
-        commands.add_parser(name).add_argument("value")
-    commands.add_parser("ipv6-global-routes", help="stdin: ip -6 route show")
-    binding = commands.add_parser(
+    qbt_prepare = add_command("qbt-prepare-config")
+    qbt_prepare.add_argument("root", type=Path)
+    qbt_prepare.add_argument("relative_path", type=Path)
+    qbt_prepare.add_argument("seed", type=Path)
+    add_command("qbt-preferences", help="stdin: preferences JSON")
+    for name in ("canonical-ipv4", "canonical-ipv6"):
+        add_command(name).add_argument("value")
+    add_command("ipv6-global-routes", help="stdin: ip -6 route show")
+    binding = add_command(
         "listen-binding", help="stdin: ip -o addr, #SOCKETS, /proc/net/tcp*"
     )
     binding.add_argument("port", type=int)
-    server = commands.add_parser("proton-server")
+    server = add_command("proton-server")
     server.add_argument("catalog", type=Path)
     server.add_argument("address")
-    commands.add_parser("port-in-use").add_argument("port", type=int)
-    fresh = commands.add_parser("geoip-fresh")
+    add_command("port-in-use").add_argument("port", type=int)
+    fresh = add_command("geoip-fresh")
     fresh.add_argument("database", type=Path)
     fresh.add_argument("max_age_days", type=int)
-    commands.add_parser("geoip-releases")
-    gunzip = commands.add_parser("gunzip-bounded")
+    add_command("geoip-releases")
+    ginstall = add_command("geoip-install")
+    ginstall.add_argument("source", type=Path)
+    ginstall.add_argument("destination", type=Path)
+    gunzip = add_command("gunzip-bounded")
     gunzip.add_argument("source", type=Path)
     gunzip.add_argument("destination", type=Path)
     gunzip.add_argument("limit", type=int)
@@ -990,7 +1755,17 @@ def main(argv: list[str] | None = None) -> int:
         return run(args)
     except CatalogError as exc:
         return fail(str(exc))
-    except (EOFError, OSError, ValueError, KeyError, TypeError) as exc:
+    except subprocess.TimeoutExpired as exc:
+        return fail(f"command exceeded its {exc.timeout:g}s deadline", 2)
+    except (
+        EOFError,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        zlib.error,
+        RecursionError,
+    ) as exc:
         # Messages name the problem without echoing input values back. The
         # dotenv reader keeps its old contract: 1 is an absent key, 2 is input
         # that could not be read.

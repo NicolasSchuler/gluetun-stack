@@ -67,11 +67,18 @@ direct project-label teardown on the pinned rootless connection when Compose
 is refused because forwarding is rootful. Do not change global defaults or
 delete `.runtime.json` to bypass this guard.
 
-**Docker Compose provider rejected**
+**Compose provider rejected**
 
 Install/use the `docker compose` plugin or modern standalone `docker-compose`
-2.20+. Python Compose v1 is not accepted. `stack-compose.sh` pins the context
-for either provider rather than relying on its global default.
+2.20+. For Podman, set `PODMAN_COMPOSE_PROVIDER` to the modern standalone
+`docker-compose` executable if the machine selects Python `podman-compose`.
+Startup and monitoring need Docker Compose's JSON output.
+
+**Docker Engine version rejected**
+
+Upgrade the Docker server inside the VM to 28.0.0 or later. Earlier servers
+can expose localhost-published ports to other systems on the same network.
+`./stop-stack.sh` can still stop the stack on the older server.
 
 **`Docker DNS must use only the explicit 1.1.1.1 upstream`**
 
@@ -156,8 +163,9 @@ diff qbittorrent/defaults/qBittorrent.conf \
 
 The two files legitimately diverge — the live one gains a password hash, the
 session port, and the tracker list — so look only at the [enforced
-settings](./configuration.md#6-qbittorrent-configuration). Do not overwrite live
-state without a backup.
+settings](./configuration.md#6-qbittorrent-configuration). Do not share the diff
+or live file without redacting the Web UI password hash, and do not overwrite
+live state without a backup.
 
 **`FAIL: qBittorrent preference random_port is true, expected false` during reconnect**
 Fixed in code; the fix has not been re-verified live. The 2026-10-11 live test
@@ -232,8 +240,10 @@ use `podman --connection NAME`):
 
 ```sh
 image=$(docker --context colima inspect --format '{{.Image}}' "$(./stack-compose.sh ps -q gluetun)")
-docker --context colima run --rm --pull=never --entrypoint wget "$image" \
-  -4 -t 1 -T 20 -qO- https://api.ipify.org
+docker --context colima run --rm --pull=never --cap-drop ALL \
+  --security-opt no-new-privileges --read-only --user 65534:65534 \
+  --entrypoint timeout "$image" -k 2 25 wget --no-config --no-proxy \
+  -4 -t 1 --max-redirect=0 --no-hsts -T 20 -qO- https://api.ipify.org
 ```
 
 `start-stack.sh` retries exit `2` until its deadline and then rolls back, so a
@@ -312,7 +322,8 @@ which Proton's WireGuard tunnel does not carry. Check whether anything in
 For a manual probe on a running diagnostic stack:
 
 ```sh
-./stack-compose.sh exec gluetun wget -qO- -T 15 https://api6.ipify.org  # expect failure
+./stack-compose.sh exec gluetun wget --no-config --no-proxy --no-hsts \
+  -6 -t 1 --max-redirect=0 -qO- -T 15 https://api6.ipify.org  # expect failure
 ```
 
 **`WARN: the stack monitor did not start`** or **`… did not complete initial verification`**
@@ -454,11 +465,12 @@ The stack *is* down and removed — a service just did not exit cleanly, usually
 because it ignored `SIGTERM` for its whole grace window and was killed (status
 `137`). A killed qBittorrent may not have written its session state.
 
-```sh
-./stack-compose.sh logs --tail 20 qbittorrent
-```
+Because `stop-stack.sh` has already removed the containers and their Compose logs,
+check the final log lines `stop-stack.sh` printed to stderr before removal, or
+inspect qBittorrent's persistent log directory under
+`qbittorrent/config/qBittorrent/data/logs/`.
 
-This is also the expected outcome of `--timeout 0`.
+This is also the expected outcome of `--timeout 0` on running containers.
 
 **`WARN: gluetun exited with status 1` and `Shutdown timed out` in its log**
 Gluetun's port-forwarding *down* command could not reach qBittorrent's Web API.

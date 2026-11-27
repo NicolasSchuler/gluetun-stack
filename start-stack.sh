@@ -130,15 +130,17 @@ select_server_countries() {
     recommended_countries=$(default_server_countries) || recommended_countries=""
     country_selection_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-country-selection.XXXXXX")
     trap 'rm -f "$country_selection_file"' EXIT
-    trap 'rm -f "$country_selection_file"; exit 130' HUP INT TERM
+    trap 'rm -f "$country_selection_file"; exit 129' HUP
+    trap 'rm -f "$country_selection_file"; exit 130' INT
+    trap 'rm -f "$country_selection_file"; exit 143' TERM
 
     selector_status=0
     python3 "$country_selector" \
-      --mode "$vpn_mode" \
-      --selected "$server_countries" \
-      --recommended "$recommended_countries" \
-      --catalog "$catalog_path" \
-      --output "$country_selection_file" || selector_status=$?
+      --mode="$vpn_mode" \
+      --selected="$server_countries" \
+      --recommended="$recommended_countries" \
+      --catalog="$catalog_path" \
+      --output="$country_selection_file" || selector_status=$?
     case "$selector_status" in
       0) ;;
       130) fail "country selection was cancelled" ;;
@@ -163,7 +165,7 @@ select_server_countries() {
 # it came from the Gluetun catalog, .env, or a shell override. The grammar is
 # the one the picker uses, defined once in lib/stack_helpers.py.
 validate_server_countries() {
-  helper validate-countries "$1" ||
+  helper validate-countries -- "$1" ||
     fail "SERVER_COUNTRIES contains an unsafe or unsupported country label"
 }
 
@@ -174,8 +176,8 @@ validate_server_countries() {
 # catalog there is nothing to consult, and the check is skipped.
 check_countries_offered() {
   offered_status=0
-  unavailable=$(helper countries-for-mode --catalog "$catalog_path" \
-    --mode "$vpn_mode" --selected "$server_countries" 2>/dev/null) ||
+  unavailable=$(helper countries-for-mode --catalog="$catalog_path" \
+    --mode="$vpn_mode" --selected="$server_countries" 2>/dev/null) ||
     offered_status=$?
   case "$offered_status" in
     0)
@@ -197,7 +199,7 @@ check_countries_offered() {
 # rendering reproduce this run instead of quietly falling back to the defaults
 # in compose.yaml. The file is replaced atomically at mode 600.
 persist_settings() {
-  helper write-env "$env_file" \
+  helper write-env -- "$env_file" \
     "VPN_MODE=$vpn_mode" \
     "VPN_PORT_FORWARDING=$vpn_port_forwarding" \
     "PORT_FORWARD_ONLY=$port_forward_only" \
@@ -217,6 +219,12 @@ startup_deadline_reached() {
 rollback_startup() {
   startup_status=$?
   trap - EXIT HUP INT TERM
+
+  if [ -n "${check_child_pid:-}" ]; then
+    kill "$check_child_pid" 2>/dev/null || :
+    wait "$check_child_pid" 2>/dev/null || :
+    check_child_pid=
+  fi
 
   if [ -n "$check_output" ]; then
     rm -f "$check_output"
@@ -271,7 +279,8 @@ wait_for_gluetun_health() {
 configure_unforwarded_qbittorrent() {
   printf 'Waiting for qBittorrent to apply the non-forwarded VPN binding...\n'
   # GNU wget defaults to twenty tries; this loop is the retry.
-  while ! stack_engine exec "$gluetun_id" wget -t 1 -qO- -T 10 \
+  while ! stack_engine_bounded 17 4096 exec "$gluetun_id" \
+    timeout -k 2 12 wget --no-config --no-proxy --no-hsts --max-redirect=0 -t 1 -qO- -T 10 \
     --post-data "json={\"listen_port\":${torrent_port},\"current_network_interface\":\"tun0\",\"random_port\":false,\"upnp\":false}" \
     http://127.0.0.1:8080/api/v2/app/setPreferences >/dev/null 2>&1
   do
@@ -281,6 +290,33 @@ configure_unforwarded_qbittorrent() {
     sleep 2
   done
   pass "qBittorrent is configured on tun0 without port forwarding (listen port $torrent_port)"
+}
+
+reconcile_forwarded_qbittorrent() {
+  forwarded_port=$(stack_engine_bounded 10 64 exec "$gluetun_id" sh -c '
+set -e
+[ ! -e /tmp/gluetun/forwarded_port ] || cat /tmp/gluetun/forwarded_port
+' 2>/dev/null) || return 1
+  forwarded_port=$(printf '%s' "$forwarded_port" | tr -d '[:space:]')
+  case "$forwarded_port" in
+    ''|*[!0-9]*|0*) return 1 ;;
+  esac
+  [ "$forwarded_port" -le 65535 ] || return 1
+
+  qbt_prefs=$(stack_engine_bounded 10 1048576 exec "$gluetun_id" \
+    timeout -k 2 5 wget --no-config --no-proxy --no-hsts -t 1 --max-redirect=0 \
+    -qO- -T 5 http://127.0.0.1:8080/api/v2/app/preferences 2>/dev/null) || return 1
+  qbt_report=$(printf '%s' "$qbt_prefs" | helper qbt-preferences 2>/dev/null) || return 1
+  current_iface=$(printf '%s\n' "$qbt_report" | sed -n 1p)
+  current_port=$(printf '%s\n' "$qbt_report" | sed -n 2p)
+  if [ "$current_iface" = "tun0" ] && [ "$current_port" = "$forwarded_port" ]; then
+    return 0
+  fi
+  stack_engine_bounded 10 4096 exec "$gluetun_id" \
+    timeout -k 2 5 wget --no-config --no-proxy --no-hsts --max-redirect=0 -t 1 -qO- -T 5 \
+    --post-data "json={\"listen_port\":${forwarded_port},\"current_network_interface\":\"tun0\",\"random_port\":false,\"upnp\":false}" \
+    http://127.0.0.1:8080/api/v2/app/setPreferences >/dev/null 2>&1 || return 1
+  pass "reconciled qBittorrent forwarded port ($forwarded_port) on tun0"
 }
 
 # PASS here means the monitor has completed its own stable live check, not merely
@@ -294,13 +330,32 @@ start_stack_monitor() {
   fi
   # The helper safely opens the log before exec, including for early failures.
   VPN_MODE="$vpn_mode" nohup python3 ./lib/monitor-files.py "$monitor_state_dir" run 9>&- </dev/null >/dev/null 2>&1 &
+  launched_pid=$!
 
+  lifecycle_released=0
   monitor_wait=0
   while [ "$monitor_wait" -lt 45 ]; do
-    if monitor_pid=$(monitor_lock_holder) && [ -f "$monitor_ready_file" ]; then
-      pass "stack monitor is watching (pid $monitor_pid, log: $monitor_log_file)"
-      return 0
+    if monitor_pid=$(monitor_lock_holder) && [ "$monitor_pid" = "$launched_pid" ]; then
+      if [ "$lifecycle_released" -eq 0 ]; then
+        exec 9>&-
+        unset STACK_LIFECYCLE_PID
+        lifecycle_released=1
+      fi
+      if [ -f "$monitor_ready_file" ]; then
+        pass "stack monitor is watching (pid $monitor_pid, log: $monitor_log_file)"
+        return 0
+      fi
     fi
+    if ! kill -0 "$launched_pid" 2>/dev/null; then
+      wait "$launched_pid" 2>/dev/null || :
+      break
+    fi
+    case "$(ps -p "$launched_pid" -o state= 2>/dev/null | tr -d '[:space:]')" in
+      Z*)
+        wait "$launched_pid" 2>/dev/null || :
+        break
+        ;;
+    esac
     monitor_wait=$((monitor_wait + 1))
     sleep 1
   done
@@ -309,7 +364,17 @@ start_stack_monitor() {
     printf 'WARN: the stack monitor is running (pid %s) but did not complete initial verification; the stack remains continuously unverified\n' \
       "$monitor_pid" >&2
   else
-    printf 'WARN: the stack monitor did not start; the stack is running without continuous monitoring\n' >&2
+    if ! stack_read_service_ids 2>/dev/null; then
+      printf 'WARN: the stack monitor did not start and container state could not be read\n' >&2
+    elif [ -z "$gluetun_id" ] && [ -z "$qbt_id" ] && [ -z "$sync_id" ]; then
+      tail -n 5 "$monitor_log_file" 2>/dev/null | sed 's/^/  /' >&2 || :
+      fail "the stack monitor exited and the stack is no longer running"
+    elif [ -z "$gluetun_id" ] || [ -z "$qbt_id" ] || [ -z "$sync_id" ]; then
+      tail -n 5 "$monitor_log_file" 2>/dev/null | sed 's/^/  /' >&2 || :
+      fail "the stack monitor exited leaving an incomplete stack"
+    else
+      printf 'WARN: the stack monitor did not start; the stack is running without continuous monitoring\n' >&2
+    fi
   fi
   tail -n 5 "$monitor_log_file" 2>/dev/null | sed 's/^/  /' >&2 || :
 }
@@ -320,7 +385,10 @@ run_connection_check() {
 
   while :; do
     check_status=0
-    VPN_MODE="$vpn_mode" ./check-connection.sh >"$check_output" 2>&1 || check_status=$?
+    VPN_MODE="$vpn_mode" ./check-connection.sh >"$check_output" 2>&1 &
+    check_child_pid=$!
+    wait "$check_child_pid" || check_status=$?
+    check_child_pid=
     if [ "$check_status" -eq 0 ]; then
       break
     fi
@@ -352,6 +420,9 @@ run_connection_check() {
         fail "the stack did not become ready within ${startup_timeout_seconds}s"
       fi
       fail "stack did not pass the live connection check within ${startup_timeout_seconds}s"
+    fi
+    if [ "$check_status" -eq 5 ] && [ "$vpn_mode" = "port-forwarding" ]; then
+      reconcile_forwarded_qbittorrent || :
     fi
     sleep 5
   done
@@ -420,11 +491,16 @@ stack_runtime_request_name "$requested_runtime" "$requested_context" "$requested
 stack_runtime_init "$requested_runtime" "$stack_request_name" || fail 'could not select the container runtime'
 stack_runtime_check_switch || fail 'runtime switch was not safe; the saved selection was kept'
 stack_runtime_preflight || fail 'container runtime preflight failed'
+stack_runtime_require_loopback_publication || fail 'could not verify Docker loopback publication support'
 stack_compose_ready || fail 'a supported Compose provider is required'
 
+[ ! -L "$env_file" ] || fail "$env_file must not be a symbolic link"
 [ -f "$env_file" ] || fail "$env_file is missing; copy .env.example and set DOWNLOADS_PATH"
 [ "$(file_mode "$env_file")" = "600" ] || fail "$env_file must have mode 600"
 
+[ ! -L secrets ] || fail "secrets must not be a symbolic link"
+[ ! -L secrets/wireguard_private_key ] ||
+  fail "secrets/wireguard_private_key must not be a symbolic link"
 [ -s secrets/wireguard_private_key ] ||
   fail "secrets/wireguard_private_key is missing or empty"
 [ "$(file_mode secrets)" = "700" ] || fail "secrets must have mode 700"
@@ -447,32 +523,37 @@ sh -n "$tracker_sync_script" || fail "$tracker_sync_script has invalid shell syn
 pass "tracker synchronization script passed static validation"
 
 qbt_seed=qbittorrent/defaults/qBittorrent.conf
-qbt_config=qbittorrent/config/qBittorrent/config/qBittorrent.conf
-if [ ! -f "$qbt_config" ]; then
-  mkdir -p "$(dirname "$qbt_config")"
-  install -m 600 "$qbt_seed" "$qbt_config"
-  pass "installed sanitized qBittorrent seed configuration"
-fi
-chmod 600 "$qbt_config"
+qbt_config_root=qbittorrent/config
+qbt_config_rel=qBittorrent/config/qBittorrent.conf
 
-# The required lines come from the same table check-connection.sh holds the
-# running qBittorrent to (QBT_SETTINGS in lib/stack_helpers.py).
-qbt_problems=$(helper qbt-config "$qbt_config" 2>&1) || {
-  printf '%s\n' "$qbt_problems" | sed 's/^/FAIL: /' >&2
-  fail "qBittorrent's configuration does not meet the stack's safety settings"
+validate_qbt_config() {
+  qbt_problems_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-qbt-config.XXXXXX")
+  qbt_status=0
+  qbt_prepare_out=$(helper qbt-prepare-config -- "$qbt_config_root" "$qbt_config_rel" "$qbt_seed" 2>"$qbt_problems_file") || qbt_status=$?
+  qbt_problems=$(cat "$qbt_problems_file")
+  rm -f "$qbt_problems_file"
+  if [ "$qbt_prepare_out" = "installed" ]; then
+    pass "installed sanitized qBittorrent seed configuration"
+  fi
+  if [ "$qbt_status" -ne 0 ]; then
+    [ -z "$qbt_problems" ] || printf '%s\n' "$qbt_problems" | sed 's/^/FAIL: /' >&2
+    fail "qBittorrent's configuration does not meet the stack's safety settings"
+  fi
 }
+
+validate_qbt_config
 pass "qBittorrent privacy and port-sync prerequisites are present"
 
 torrent_port=${QBT_UNFORWARDED_PORT:-6881}
 case "$torrent_port" in
-  ''|*[!0-9]*|0) fail "QBT_UNFORWARDED_PORT must be an integer from 1 to 65535" ;;
+  ''|*[!0-9]*|0*) fail "QBT_UNFORWARDED_PORT must be an integer from 1 to 65535" ;;
 esac
 [ "$torrent_port" -le 65535 ] ||
   fail "QBT_UNFORWARDED_PORT must be an integer from 1 to 65535"
 
 startup_timeout_seconds="${STARTUP_TIMEOUT_SECONDS:-180}"
 case "$startup_timeout_seconds" in
-  ''|*[!0-9]*|0) fail "STARTUP_TIMEOUT_SECONDS must be a positive integer" ;;
+  ''|*[!0-9]*|0*) fail "STARTUP_TIMEOUT_SECONDS must be a positive integer" ;;
 esac
 
 settings_changed=0
@@ -503,13 +584,13 @@ stop_stack_script=./stop-stack.sh
 # A previous watcher carries the previous mode and must not react to the
 # container transitions this startup is about to perform. CHECK_ONLY never
 # reaches this point. Keep monitoring intact if the project cannot be listed.
-existing_containers=$(stack_compose "$project_dir/$env_file" ps -aq) ||
+existing_gluetun=$(stack_compose "$project_dir/$env_file" ps -q --status running gluetun) ||
   fail "could not inspect the project before replacing its monitor"
 
 # A fresh start publishes 127.0.0.1:8080. If another program already answers
 # there, the Web UI the operator opens is not qBittorrent's, and stop-stack.sh
 # could never verify the port was released. A running stack is that listener.
-if [ -z "$existing_containers" ] && helper port-in-use 8080; then
+if [ -z "$existing_gluetun" ] && helper port-in-use 8080; then
   fail "127.0.0.1:8080 is already in use by another program; stop it before starting the stack"
 fi
 # Persist before creation so even partial startup and independent teardown
@@ -520,8 +601,21 @@ monitor_stop || fail "could not stop the previous monitor before startup"
 
 startup_transaction_active=1
 check_output=
+check_child_pid=
 trap rollback_startup EXIT
-trap 'exit 130' HUP INT TERM
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Ensure any running qBittorrent is quiescent and validate the persisted config
+# right before `compose up -d` so an unsafe shutdown flush cannot slip through.
+existing_qbt=$(stack_compose "$project_dir/$env_file" ps -q --status running qbittorrent) ||
+  fail "could not inspect qBittorrent before validating configuration"
+if [ -n "$existing_qbt" ]; then
+  stack_compose "$project_dir/$env_file" stop qbittorrent >/dev/null ||
+    fail "could not stop running qBittorrent before validating configuration"
+fi
+validate_qbt_config
 
 stack_compose "$project_dir/$env_file" up -d
 stack_compose "$project_dir/$env_file" ps
@@ -535,6 +629,8 @@ startup_deadline=$(( $(date +%s) + startup_timeout_seconds ))
 wait_for_gluetun_health
 if [ "$vpn_mode" != "port-forwarding" ]; then
   configure_unforwarded_qbittorrent
+else
+  reconcile_forwarded_qbittorrent || :
 fi
 run_connection_check
 

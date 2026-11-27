@@ -629,6 +629,12 @@ class TeardownTests(MonitorFixture):
         # Gluetun is still stopped after qBittorrent's stop failed.
         self.assertIn("gluetun-id", stops[-1])
         self.assertNotIn("stack stopped, removed, and verified", result.stdout)
+        down = next(
+            entry["argv"] for entry in read_json_lines(root / "podman.jsonl")
+            if "down" in entry["argv"]
+        )
+        self.assertEqual(down[down.index("down"):],
+                         ["down", "--remove-orphans", "--timeout", "0"])
 
     def test_already_stopped_unclean_containers_keep_their_logs(self):
         # The monitor stops the containers before its verified teardown, so
@@ -665,6 +671,7 @@ class TeardownTests(MonitorFixture):
         # A missing or broken .env makes Compose unable to render the project;
         # that must not make a running stack impossible to stop.
         root, project, env = self.prepare_stop()
+        (project / "compose.yaml").write_text("name: different-project\n")
         env["FAKE_COMPOSE_PS_EXIT"] = "1"
         env["FAKE_LABELLED_SERVICES"] = "gluetun qbittorrent trackers-sync"
         result = subprocess.run(
@@ -685,6 +692,498 @@ class TeardownTests(MonitorFixture):
             ["gluetun-id", "qbt-id", "sync-id"],
         )
         self.assertFalse(any(c[0] == "compose" and "down" in c for c in calls))
+
+    def test_failed_startup_does_not_spawn_monitor(self) -> None:
+        root = self.temporary_directory()
+        project, env, order_log = self.build_spawn_project(root, self.LIVE_MONITOR)
+        write_executable(project / "check-connection.sh", "#!/bin/sh\nexit 1\n")
+        result = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.lines(order_log), ["rollback"])
+        self.assertFalse((project / ".monitor/lock").exists())
+
+    def test_unforwarded_qbittorrent_binding_and_rollback_paths(self) -> None:
+        root = self.temporary_directory()
+        project, env, _order_log = self.build_spawn_project(root, self.LIVE_MONITOR)
+        set_pref_log = root / "setprefs.jsonl"
+        env["FAKE_SET_PREFERENCES_LOG"] = str(set_pref_log)
+        env["FAKE_COMPOSE_CONFIG"] = json.dumps(
+            {
+                "services": {
+                    "gluetun": {
+                        "environment": {
+                            "VPN_PORT_FORWARDING": "off",
+                            "PORT_FORWARD_ONLY": "off",
+                            "SECURE_CORE_ONLY": "off",
+                            "SERVER_COUNTRIES": "Switzerland",
+                        }
+                    }
+                }
+            }
+        )
+        env["MONITOR_DISABLE"] = "1"
+        result = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = read_json_lines(set_pref_log)
+        self.assertTrue(calls)
+        joined = " ".join(calls[0])
+        self.assertIn("--max-redirect=0", joined)
+        self.assertIn("--no-hsts", joined)
+        self.assertIn('"listen_port":6881', joined)
+        self.assertIn('"current_network_interface":"tun0"', joined)
+
+        # Rollback accepts stop-stack exit 2 as clean enough, and falls back to
+        # `compose down` when stop-stack exits 1. Also checker exit 4 triggers rollback.
+        for stop_exit, check_exit, expect_down in (
+            ("2", "1", False),
+            ("1", "1", True),
+            ("0", "4", False),
+        ):
+            with self.subTest(stop_exit=stop_exit, check_exit=check_exit):
+                r_root = self.temporary_directory()
+                r_proj, r_env, _ = self.build_spawn_project(r_root, self.LIVE_MONITOR)
+                write_executable(
+                    r_proj / "check-connection.sh", f"#!/bin/sh\nexit {check_exit}\n"
+                )
+                write_executable(
+                    r_proj / "stop-stack.sh", f"#!/bin/sh\nexit {stop_exit}\n"
+                )
+                res = subprocess.run(
+                    [str(r_proj / "start-stack.sh")],
+                    cwd=r_proj,
+                    env=r_env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                    timeout=30,
+                )
+                self.assertEqual(res.returncode, 1)
+                pod_calls = [
+                    e["argv"] for e in read_json_lines(r_root / "podman.jsonl")
+                ]
+                self.assertEqual(
+                    any("down" in c for c in pod_calls), expect_down, pod_calls
+                )
+
+    def test_early_dying_monitor_exits_wait_fast_and_does_not_hold_lock(self) -> None:
+        root = self.temporary_directory()
+        project, env, _ = self.build_spawn_project(
+            root, "#!/bin/sh\nexit 1\n"
+        )
+        start = time.monotonic()
+        result = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=20,
+        )
+        elapsed = time.monotonic() - start
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(elapsed, 15.0)
+        self.assertIn("the stack monitor did not start", result.stderr)
+
+    def test_preflight_rejects_symlinks_and_leading_zeros_and_occupied_8080(self):
+        pre_root = self.temporary_directory()
+        fake_bin = pre_root / "bin"
+        fake_bin.mkdir()
+        install_fake_podman(fake_bin)
+        project = build_start_stack_project(pre_root)
+
+        def run_pre(**extra_env: str) -> subprocess.CompletedProcess[str]:
+            pre_env = {
+                **os.environ,
+                "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+                "PODMAN_LOG": str(pre_root / "podman.jsonl"),
+                "FAKE_COMPOSE_CONFIG": json.dumps(EFFECTIVE_COMPOSE_CONFIG),
+                "CHECK_ONLY": "1",
+                **extra_env,
+            }
+            return subprocess.run(
+                [str(project / "start-stack.sh")],
+                cwd=project,
+                env=pre_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+
+        # Leading zero integers rejected.
+        for var, val in (
+            ("QBT_UNFORWARDED_PORT", "06881"),
+            ("STARTUP_TIMEOUT_SECONDS", "08"),
+        ):
+            res = run_pre(**{var: val})
+            self.assertEqual(res.returncode, 1, res.stderr)
+
+        # Symlinked qBittorrent.conf or .env or secret rejected.
+        qbt_dir = project / "qbittorrent/config/qBittorrent/config"
+        qbt_dir.mkdir(parents=True, exist_ok=True)
+        (qbt_dir / "qBittorrent.conf").unlink(missing_ok=True)
+        victim = project / "victim"
+        victim.write_text("keep")
+        (qbt_dir / "qBittorrent.conf").symlink_to(victim)
+        res = run_pre()
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(victim.read_text(), "keep")
+
+        # Symlinked .env rejected.
+        (qbt_dir / "qBittorrent.conf").unlink()
+        env_target = project / "real.env"
+        env_target.write_text((project / ".env").read_text())
+        env_target.chmod(0o600)
+        (project / ".env").unlink()
+        (project / ".env").symlink_to(env_target)
+        res_env = run_pre()
+        self.assertEqual(res_env.returncode, 1)
+        self.assertIn("symbolic link", res_env.stderr)
+
+        # Port 8080 occupied when gluetun is stopped triggers port-in-use failure.
+        root = self.temporary_directory()
+        proj, env, _ = self.build_spawn_project(root, self.LIVE_MONITOR)
+        state = root / "stopped.json"
+        state.write_text(json.dumps({"gluetun-id": {"running": False}}))
+        env["FAKE_INSPECT_STATE_FILE"] = str(state)
+        with socket.socket() as sock:
+            try:
+                sock.bind(("127.0.0.1", 8080))
+                sock.listen()
+                res_port = subprocess.run(
+                    [str(proj / "start-stack.sh")],
+                    cwd=proj,
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                    timeout=20,
+                )
+                self.assertEqual(res_port.returncode, 1)
+                self.assertIn("127.0.0.1:8080 is already in use", res_port.stderr)
+            except OSError:
+                pass
+
+    def test_stop_stack_states_stoptimeout_curl_retry_and_orphan_sweep(self) -> None:
+        # Non-stopped states (restarting/paused/unknown) still get stopped;
+        # StopTimeout=0 falls back to 10; exit 137 yields exit 2.
+        for status in ("restarting", "paused", "unknown"):
+            with self.subTest(status=status):
+                root, project, env = self.prepare_stop()
+                env.update(
+                    FAKE_CONTAINER_STATUS=status,
+                    FAKE_STOP_TIMEOUT="0",
+                    FAKE_CONTAINER_EXIT_CODE="137",
+                )
+                res = subprocess.run(
+                    [str(project / "stop-stack.sh")],
+                    cwd=project,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                stops = [
+                    c["argv"]
+                    for c in read_json_lines(root / "podman.jsonl")
+                    if c.get("argv", [""])[0] == "stop"
+                ]
+                self.assertEqual(len(stops), 3)
+                self.assertTrue(all(c[1:3] == ["-t", "10"] for c in stops), stops)
+
+        # Transient curl 52/56 retries before succeeding on 7.
+        root, project, env = self.prepare_stop()
+        curl_count = root / "curl.count"
+        write_executable(
+            root / "bin/curl",
+            f"""
+            #!/usr/bin/env python3
+            from pathlib import Path
+            p = Path({str(curl_count)!r})
+            n = int(p.read_text()) if p.exists() else 0
+            p.write_text(str(n + 1))
+            raise SystemExit(52 if n == 0 else (56 if n == 1 else 7))
+            """,
+        )
+        res_retry = subprocess.run(
+            [str(project / "stop-stack.sh"), "--timeout", "0"],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res_retry.returncode, 0, res_retry.stdout + res_retry.stderr)
+        self.assertEqual(int(curl_count.read_text()), 3)
+
+        # Fallback teardown sweeps orphan containers and networks.
+        root2, project2, env2 = self.prepare_stop()
+        env2.pop("FAKE_COMPOSE_DOWN_MARKER", None)
+        env2["FAKE_COMPOSE_PS_EXIT"] = "1"
+        env2["FAKE_LABELLED_SERVICES"] = "gluetun qbittorrent trackers-sync"
+        env2["FAKE_PROJECT_CONTAINERS"] = "gluetun-id\nqbt-id\nsync-id\norphan-id"
+        env2["FAKE_PROJECT_NETWORKS"] = "gluetun-stack_default"
+        res_orphan = subprocess.run(
+            [str(project2 / "stop-stack.sh"), "--timeout", "0"],
+            cwd=project2,
+            env=env2,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(
+            res_orphan.returncode, 0, res_orphan.stdout + res_orphan.stderr
+        )
+        calls2 = [
+            c["argv"] for c in read_json_lines(root2 / "podman.jsonl") if "argv" in c
+        ]
+        removed = [c[-1] for c in calls2 if c[0] == "rm"]
+        self.assertIn("orphan-id", removed)
+        self.assertTrue(
+            any(c[:2] == ["network", "rm"] for c in calls2), calls2
+        )
+
+    def test_stack_compose_cli_guards_and_env_scrubbing(self) -> None:
+        root, project, env = self.prepare_stop()
+        # Extra COMPOSE_* vars scrubbed, stats/volumes read-only, watch/scale checked.
+        env.update(
+            COMPOSE_IGNORE_ORPHANS="true",
+            COMPOSE_REMOVE_ORPHANS="true",
+            COMPOSE_STATUS_STDOUT="1",
+        )
+        res_stats = subprocess.run(
+            [str(project / "stack-compose.sh"), "stats", "--no-stream"],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(res_stats.returncode, 0, res_stats.stderr)
+        call = next(
+            c
+            for c in read_json_lines(root / "podman.jsonl")
+            if "stats" in c["argv"]
+        )
+        self.assertEqual(call["compose_env"]["COMPOSE_PROJECT_NAME"], "gluetun-stack")
+        self.assertEqual(call["compose_env"]["COMPOSE_IGNORE_ORPHANS"], "false")
+        self.assertEqual(call["compose_env"]["COMPOSE_REMOVE_ORPHANS"], "false")
+        self.assertIsNone(call["compose_env"]["COMPOSE_STATUS_STDOUT"])
+
+        # Leading flag rejected.
+        bad = subprocess.run(
+            [str(project / "stack-compose.sh"), "--project-name", "evil", "ps"],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(bad.returncode, 1)
+
+        # Docker < 28 rejects `watch` and `scale`.
+        if os.environ.get("TEST_CONTAINER_ENGINE") == "docker":
+            for sub in ("watch", "scale"):
+                res_old = subprocess.run(
+                    [str(project / "stack-compose.sh"), sub],
+                    cwd=project,
+                    env={**env, "FAKE_SERVER_VERSION": "27.5.1"},
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(res_old.returncode, 1, res_old.stderr)
+
+    def test_monitor_exit_after_teardown_fails_startup_and_partial_down_recovers(self):
+        # M4: If the monitor tears the stack down and exits before the handoff
+        # completes, start-stack.sh must fail rather than claiming it is running.
+        root, env, _ = self.build_spawn_project(
+            self.temporary_directory(),
+            '#!/bin/sh\n: >"$FAKE_COMPOSE_DOWN_MARKER"\nexit 1\n',
+        )
+        env["FAKE_COMPOSE_DOWN_MARKER"] = str(root.parent / "torndown")
+        res = subprocess.run(
+            [str(root / "start-stack.sh")],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("stack is no longer running", res.stderr)
+
+        # M10: Stopping a running qbittorrent before `up -d` catches config
+        # tampering flushed on container exit before booting the new stack.
+        qbt_root = self.temporary_directory()
+        qbt_proj, qbt_env, order_log = self.build_spawn_project(
+            qbt_root, self.LIVE_MONITOR
+        )
+        qbt_conf = qbt_proj / "qbittorrent/config/qBittorrent/config/qBittorrent.conf"
+        qbt_env.update(
+            FAKE_COMPOSE_PROJECT_CONTAINERS="gluetun-id\nqbt-id\nsync-id",
+            FAKE_STOP_REWRITE_QBT_CONF=str(qbt_conf),
+        )
+        res_qbt = subprocess.run(
+            [str(qbt_proj / "start-stack.sh")],
+            cwd=qbt_proj,
+            env=qbt_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res_qbt.returncode, 1)
+        self.assertIn("does not meet the stack's safety settings", res_qbt.stderr)
+        self.assertIn("rollback", self.lines(order_log))
+        up_calls = [
+            c
+            for c in read_json_lines(qbt_root / "podman.jsonl")
+            if "up" in c.get("argv", [])
+        ]
+        self.assertEqual(up_calls, [])
+
+        # M13: Fallback `rm` after partial `compose down` tolerates containers
+        # that `down` already removed before failing.
+        _s_root, s_project, s_env = self.prepare_stop()
+        s_env.update(
+            FAKE_COMPOSE_DOWN_REMOVE_IDS="qbt-id",
+            FAKE_COMPOSE_DOWN_EXIT="1",
+            FAKE_RM_FAIL_ON_MISSING="1",
+        )
+        res_stop = subprocess.run(
+            [str(s_project / "stop-stack.sh"), "--timeout", "0"],
+            cwd=s_project,
+            env=s_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res_stop.returncode, 0, res_stop.stdout + res_stop.stderr)
+
+        # H1: Failed `ps --status running qbittorrent` or failed `stop qbittorrent`
+        # aborts startup cleanly before `compose up -d`.
+        for fail_env in (
+            {"FAKE_COMPOSE_PS_REJECT_SERVICE": "qbittorrent"},
+            {
+                "FAKE_COMPOSE_PROJECT_CONTAINERS": "gluetun-id\nqbt-id\nsync-id",
+                "FAKE_COMPOSE_STOP_EXIT": "1",
+            },
+        ):
+            with self.subTest(fail_env=fail_env):
+                h1_root = self.temporary_directory()
+                h1_proj, h1_env, h1_order = self.build_spawn_project(
+                    h1_root, self.LIVE_MONITOR
+                )
+                h1_env.update(fail_env)
+                h1_res = subprocess.run(
+                    [str(h1_proj / "start-stack.sh")],
+                    cwd=h1_proj,
+                    env=h1_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(h1_res.returncode, 1)
+                self.assertIn("rollback", self.lines(h1_order))
+                ups = [
+                    c
+                    for c in read_json_lines(h1_root / "podman.jsonl")
+                    if "up" in c.get("argv", [])
+                ]
+                self.assertEqual(ups, [])
+
+        # L3: Vanished orphan container during fallback rm still exits 0.
+        _o_root, o_proj, o_env = self.prepare_stop()
+        o_env.update(
+            FAKE_COMPOSE_DOWN_EXIT="1",
+            FAKE_COMPOSE_DOWN_REMOVE_IDS="orphan-vanished",
+            FAKE_PROJECT_CONTAINERS="gluetun-id\nqbt-id\nsync-id\norphan-vanished",
+            FAKE_RM_FAIL_ON_MISSING="1",
+            FAKE_LABELLED_SERVICES="gluetun qbittorrent trackers-sync",
+        )
+        # Keep non-empty FAKE_PROJECT_CONTAINERS via override only during fallback,
+        # so clear it after initial stop cleanly with marker.
+        o_env.pop("FAKE_COMPOSE_DOWN_MARKER", None)
+        # Re-use direct removal path with vanished orphan-vanished only:
+        o_env["FAKE_PROJECT_CONTAINERS"] = "orphan-vanished"
+        o_res = subprocess.run(
+            [str(o_proj / "stop-stack.sh"), "--timeout", "0"],
+            cwd=o_proj,
+            env=o_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(o_res.returncode, 0, o_res.stdout + o_res.stderr)
+
+        # M7: start-stack.sh reconciles forwarded port when hook exhausted retries.
+        f_root = self.temporary_directory()
+        f_proj, f_env, _ = self.build_spawn_project(f_root, self.LIVE_MONITOR)
+        pref_log = f_root / "set_prefs.jsonl"
+        f_env.update(
+            FAKE_FORWARDED_PORT="51413",
+            FAKE_PREFERENCES=json.dumps(
+                {
+                    "current_network_interface": "lo",
+                    "listen_port": 0,
+                    "random_port": True,
+                }
+            ),
+            FAKE_SET_PREFERENCES_LOG=str(pref_log),
+        )
+        f_res = subprocess.run(
+            [str(f_proj / "start-stack.sh")],
+            cwd=f_proj,
+            env=f_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(f_res.returncode, 0, f_res.stdout + f_res.stderr)
+        self.assertIn("51413", pref_log.read_text())
+
+        # M6: Partial container disappearance at monitor handoff fails startup.
+        m6_root = self.temporary_directory()
+        m6_proj, m6_env, _ = self.build_spawn_project(
+            m6_root, '#!/bin/sh\nexit 1\n'
+        )
+        m6_env["FAKE_PROJECT_CONTAINERS"] = "gluetun-id\nqbt-id"
+        state_file = m6_root / "missing.json"
+        state_file.write_text(json.dumps({"sync-id": {"running": False}}))
+        m6_env["FAKE_COMPOSE_PS_ROWS"] = json.dumps(
+            [
+                {"Service": "gluetun", "ID": "gluetun-id", "State": "running"},
+                {"Service": "qbittorrent", "ID": "qbt-id", "State": "running"},
+            ]
+        )
+        m6_res = subprocess.run(
+            [str(m6_proj / "start-stack.sh")],
+            cwd=m6_proj,
+            env=m6_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(m6_res.returncode, 1)
+        self.assertIn("incomplete stack", m6_res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

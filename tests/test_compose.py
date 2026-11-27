@@ -152,7 +152,18 @@ class ComposeTests(ScriptTestCase):
                 "--quiet",
             ],
         )
-        self.assertTrue(all(value is None for value in call["compose_env"].values()))
+        expected_compose_env = {
+            "COMPOSE_FILE": None,
+            "COMPOSE_PROJECT_NAME": "gluetun-stack",
+            "COMPOSE_PROFILES": None,
+            "COMPOSE_ENV_FILES": None,
+            "COMPOSE_DISABLE_ENV_FILE": None,
+            "COMPOSE_PATH_SEPARATOR": None,
+            "COMPOSE_IGNORE_ORPHANS": "false",
+            "COMPOSE_REMOVE_ORPHANS": "false",
+            "COMPOSE_STATUS_STDOUT": None,
+        }
+        self.assertEqual(call["compose_env"], expected_compose_env)
         self.assertEqual(call["engine"], engine)
         self.assertEqual(call["target"], name)
         selector = "--context" if engine == "docker" else "--connection"
@@ -204,6 +215,42 @@ class ComposeTests(ScriptTestCase):
         self.assertTrue(all(HELPERS.is_safe_country_name(c) for c in countries))
         ranking = (REPO / "docs/proton-country-privacy-ranking.md").read_text()
         self.assertIn(default, ranking)
+
+    def test_compose_security_and_hardening_invariants(self) -> None:
+        gluetun = compose_service(REPO / "compose.yaml", "gluetun")
+        qbt = compose_service(REPO / "compose.yaml", "qbittorrent")
+        sync = compose_service(REPO / "compose.yaml", "trackers-sync")
+
+        self.assertEqual(gluetun["ports"], ["127.0.0.1:8080:8080/tcp"])
+        self.assertIn("wireguard_private_key", gluetun["secrets"])
+        self.assertEqual(qbt["network_mode"], "service:gluetun")
+        self.assertEqual(sync["network_mode"], "service:gluetun")
+        self.assertEqual(qbt["read_only"], "true")
+        self.assertEqual(sync["read_only"], "true")
+        self.assertEqual(sync["cap_drop"], ["ALL"])
+        self.assertEqual(sync["user"], '"65534:65534"')
+        self.assertIn("noexec,nosuid,nodev", qbt["tmpfs"][0])
+        self.assertIn("size=64m", qbt["tmpfs"][0])
+        self.assertIn("noexec,nosuid,nodev", sync["tmpfs"][0])
+        self.assertIn("size=1m", sync["tmpfs"][0])
+
+        qbt_env = compose_environment(REPO / "compose.yaml", "qbittorrent")
+        self.assertEqual(qbt_env["UMASK"], '"077"')
+
+        gluetun_env = compose_environment(REPO / "compose.yaml", "gluetun")
+        for key in (
+            "VPN_PORT_FORWARDING_UP_COMMAND",
+            "VPN_PORT_FORWARDING_DOWN_COMMAND",
+        ):
+            self.assertIn("--no-config", gluetun_env[key])
+            self.assertIn("--no-proxy", gluetun_env[key])
+            self.assertIn("--max-redirect=0", gluetun_env[key])
+        self.assertIn("--timeout=5", gluetun_env["VPN_PORT_FORWARDING_UP_COMMAND"])
+
+        compose_text = (REPO / "compose.yaml").read_text()
+        self.assertIn("@sha256:", gluetun["image"])
+        self.assertIn("@sha256:", qbt["image"])
+        self.assertIn("wireguard_private_key", compose_text)
 
 
 if __name__ == "__main__":

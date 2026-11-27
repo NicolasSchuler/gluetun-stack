@@ -201,7 +201,7 @@ def install_fake_podman(fake_bin: Path) -> None:
                 with counter.open("a") as handle:
                     handle.write("x\n")
                 if seen < int(appears_after):
-                    return ""
+                    return os.environ.get("FAKE_BT_LISTEN_FIRST", "")
             return listen_address
 
         # /proc/net/tcp rows, built the way the kernel writes them: each 32-bit
@@ -303,6 +303,9 @@ def install_fake_podman(fake_bin: Path) -> None:
             failing_marker = os.environ.get("FAKE_METADATA_FAILS_AFTER_ECHO")
             if failing_marker and Path(failing_marker).exists():
                 raise SystemExit(1)
+            if os.environ.get("FAKE_METADATA_OVERSIZED"):
+                print("x" * 300000)
+                raise SystemExit(0)
             if args[:3] == ["system", "connection", "list"]:
                 connections = json.loads(os.environ.get("FAKE_CONNECTIONS", "null"))
                 if connections is None:
@@ -315,7 +318,7 @@ def install_fake_podman(fake_bin: Path) -> None:
             elif args[:2] == ["context", "inspect"]:
                 if os.environ.get("FAKE_CONTEXT_EXIT"):
                     raise SystemExit(int(os.environ["FAKE_CONTEXT_EXIT"]))
-                name = args[2]
+                name = args[3] if len(args) > 3 and args[2] == "--" else args[2]
                 contexts = json.loads(os.environ.get("FAKE_DOCKER_CONTEXTS", "null"))
                 if contexts is None:
                     contexts = {
@@ -340,15 +343,19 @@ def install_fake_podman(fake_bin: Path) -> None:
                     raise SystemExit(int(os.environ["FAKE_MACHINE_INSPECT_EXIT"]))
                 print(os.environ.get("FAKE_MACHINE_ROOTFUL", "false"))
             elif args[:2] == ["compose", "version"]:
-                if engine != "docker-compose" and os.environ.get(
+                if engine == "docker" and os.environ.get(
                     "FAKE_COMPOSE_PLUGIN_MISSING"
                 ):
                     raise SystemExit(1)
                 version_key = ("FAKE_STANDALONE_VERSION" if engine == "docker-compose"
                                else "FAKE_COMPOSE_VERSION")
                 version = os.environ.get(version_key, "2.30.0")
-                print(version if "--short" in args else
-                      "Docker Compose version v" + version)
+                output = "Docker Compose version v" + version
+                if engine == "podman":
+                    output = os.environ.get(
+                        "FAKE_PODMAN_COMPOSE_VERSION_OUTPUT", output
+                    )
+                print(version if "--short" in args else output)
             raise SystemExit(0)
         # A deterministic health/removal sequence, advanced once per monitor
         # tick rather than by incidental inspect calls inside that tick.
@@ -358,7 +365,7 @@ def install_fake_podman(fake_bin: Path) -> None:
             sequence = json.loads(Path(sequence_path).read_text())
             counter = Path(os.environ["FAKE_MONITOR_TICK_FILE"])
             tick = int(counter.read_text()) if counter.exists() else 0
-            if args[0] == "compose" and "ps" in args and args[-1] == "gluetun":
+            if args[0] == "compose" and "ps" in args and args[-1] == "trackers-sync":
                 tick += 1
                 counter.write_text(str(tick))
             tick_state = sequence[min(max(0, tick - 1), len(sequence) - 1)]
@@ -369,22 +376,49 @@ def install_fake_podman(fake_bin: Path) -> None:
             "COMPOSE_ENV_FILES",
             "COMPOSE_DISABLE_ENV_FILE",
             "COMPOSE_PATH_SEPARATOR",
+            "COMPOSE_IGNORE_ORPHANS",
+            "COMPOSE_REMOVE_ORPHANS",
+            "COMPOSE_STATUS_STDOUT",
         )
-        with open(os.environ["PODMAN_LOG"], "a") as handle:
+        podman_log_path = Path(os.environ["PODMAN_LOG"])
+        with podman_log_path.open("a") as handle:
             record["compose_env"] = {
                 name: os.environ.get(name) for name in controls
             }
             handle.write(json.dumps(record) + "\n")
+
+        removed_containers_path = podman_log_path.parent / ".removed-containers"
+        removed_containers = set(
+            removed_containers_path.read_text().splitlines()
+            if removed_containers_path.exists()
+            else []
+        )
+        removed_networks_path = podman_log_path.parent / ".removed-networks"
+        removed_networks = set(
+            removed_networks_path.read_text().splitlines()
+            if removed_networks_path.exists()
+            else []
+        )
 
         command = args[0]
         unavailable = os.environ.get("FAKE_RUNTIME_UNREACHABLE", "")
         if unavailable in (engine, engine + ":" + str(target)):
             raise SystemExit(125)
         if command == "info":
+            if os.environ.get("FAKE_INFO_PID_FILE"):
+                Path(os.environ["FAKE_INFO_PID_FILE"]).write_text(str(os.getpid()))
+            if os.environ.get("FAKE_INFO_SLEEP"):
+                import time as _time
+
+                _time.sleep(float(os.environ["FAKE_INFO_SLEEP"]))
             if os.environ.get("FAKE_INFO_EXIT"):
                 raise SystemExit(int(os.environ["FAKE_INFO_EXIT"]))
             print(os.environ.get("FAKE_INFO_OS", "linux") if engine == "docker"
                   else os.environ.get("FAKE_INFO_ROOTLESS", "true"))
+        elif command == "version" and engine == "docker":
+            if os.environ.get("FAKE_SERVER_VERSION_EXIT"):
+                raise SystemExit(1)
+            print(os.environ.get("FAKE_SERVER_VERSION", "28.0.0"))
         elif command == "stop":
             # Only the short form is valid on every CLI the stack supports:
             # Docker before 28.0 rejects --timeout, later releases hide --time,
@@ -445,35 +479,127 @@ def install_fake_podman(fake_bin: Path) -> None:
             elif "down" in args:
                 # Teardown removes the project's containers, so every later
                 # listing must come back empty for the teardown verification.
+                raw_partial = os.environ.get("FAKE_COMPOSE_DOWN_REMOVE_IDS", "")
+                partial = [cid for cid in raw_partial.split() if cid]
+                if partial:
+                    removed_containers.update(partial)
+                    removed_containers_path.write_text(
+                        "\n".join(sorted(removed_containers)) + "\n"
+                    )
                 marker = os.environ.get("FAKE_COMPOSE_DOWN_MARKER")
                 if marker:
                     Path(marker).write_text("down")
-            elif "ps" in args and ("-q" in args or "-aq" in args):
+                if os.environ.get("FAKE_COMPOSE_DOWN_EXIT"):
+                    raise SystemExit(int(os.environ["FAKE_COMPOSE_DOWN_EXIT"]))
+            elif "stop" in args:
+                if os.environ.get("FAKE_COMPOSE_STOP_EXIT"):
+                    raise SystemExit(int(os.environ["FAKE_COMPOSE_STOP_EXIT"]))
+                rewrite_target = os.environ.get("FAKE_STOP_REWRITE_QBT_CONF")
+                if rewrite_target:
+                    target_path = Path(rewrite_target)
+                    text = target_path.read_text()
+                    target_path.write_text(
+                        text.replace(
+                            "WebUI\\CSRFProtection=true",
+                            "WebUI\\CSRFProtection=false",
+                        )
+                    )
+            elif "ps" in args and any(arg in args for arg in ("-q", "-aq", "-a")):
                 # A listing that could not be made is not an empty listing.
                 if os.environ.get("FAKE_COMPOSE_PS_EXIT"):
                     raise SystemExit(int(os.environ["FAKE_COMPOSE_PS_EXIT"]))
+                ps_count_file = os.environ.get("FAKE_COMPOSE_PS_COUNT_FILE")
+                ps_calls = 0
+                if ps_count_file:
+                    count_path = Path(ps_count_file)
+                    ps_calls = int(count_path.read_text()) if count_path.exists() else 0
+                    ps_calls += 1
+                    count_path.write_text(str(ps_calls))
+                oversized_after = int(
+                    os.environ.get("FAKE_COMPOSE_PS_OVERSIZED_AFTER", "0")
+                )
+                if os.environ.get("FAKE_COMPOSE_PS_OVERSIZED") and (
+                    oversized_after == 0 or ps_calls > oversized_after
+                ):
+                    print("x" * 300000)
+                    raise SystemExit(0)
+                if (
+                    os.environ.get("FAKE_COMPOSE_PS_REJECT_SERVICE")
+                    and os.environ["FAKE_COMPOSE_PS_REJECT_SERVICE"] in args
+                ):
+                    raise SystemExit(1)
+                if os.environ.get("FAKE_COMPOSE_PS_ROWS") and "--format" in args:
+                    raw_rows = os.environ["FAKE_COMPOSE_PS_ROWS"]
+                    if engine == "docker":
+                        for item in json.loads(raw_rows):
+                            print(json.dumps(item))
+                    else:
+                        print(raw_rows)
+                    raise SystemExit(0)
+                if (
+                    os.environ.get("FAKE_COMPOSE_PS_REJECT_NO_TRUNC")
+                    and "--no-trunc" in args
+                ):
+                    raise SystemExit(1)
                 marker = os.environ.get("FAKE_COMPOSE_DOWN_MARKER")
-                missing = (args[-1] in tick_state.get("missing", [])) or (
-                    os.environ.get("FAKE_PS_MISSING")
-                ) or (
+                missing = os.environ.get("FAKE_PS_MISSING") or (
                     marker and Path(marker).exists()
                 )
-                if not missing:
-                    service = args[-1]
-                    print({
-                        "gluetun": "gluetun-id",
-                        "qbittorrent": "qbt-id",
-                        "trackers-sync": "sync-id",
-                    }.get(service, os.environ.get(
-                        "FAKE_COMPOSE_PROJECT_CONTAINERS", ""
-                    )))
+                services = {
+                    "gluetun": "gluetun-id",
+                    "qbittorrent": "qbt-id",
+                    "trackers-sync": "sync-id",
+                }
+                status_filter = (
+                    args[args.index("--status") + 1]
+                    if "--status" in args and args.index("--status") + 1 < len(args)
+                    else ""
+                )
+                visible = {
+                    service: identifier for service, identifier in services.items()
+                    if not missing and service not in tick_state.get("missing", [])
+                    and identifier not in removed_containers
+                    and (
+                        status_filter != "running"
+                        and ("-a" in args or "-aq" in args or engine != "docker")
+                        or inspect_state(identifier)["running"]
+                    )
+                }
+                if "--format" in args:
+                    rows = [{"Service": service, "ID": identifier}
+                            for service, identifier in visible.items()
+                            if service in args]
+                    if engine == "docker":
+                        for row in rows:
+                            print(json.dumps(row))
+                    else:
+                        print(json.dumps(rows))
+                elif args[-1] in services:
+                    print(visible.get(args[-1], ""))
+                elif not missing:
+                    print(os.environ.get("FAKE_COMPOSE_PROJECT_CONTAINERS", ""))
         elif command == "inspect":
             # An engine that cannot be inspected says nothing about the
             # containers; it is not the same answer as "not running".
             if os.environ.get("FAKE_INSPECT_EXIT"):
                 raise SystemExit(int(os.environ["FAKE_INSPECT_EXIT"]))
+            if args[-1] in removed_containers:
+                print(f"Error: no such container: {args[-1]}", file=sys.stderr)
+                raise SystemExit(1)
+            if "--format" not in args:
+                print("{}")
+                raise SystemExit(0)
             template = args[args.index("--format") + 1]
-            if template == "{{.Image}}":
+            if "com.docker.compose.oneoff" in template:
+                labels = json.loads(os.environ.get("FAKE_CONTAINER_LABELS", "{}"))
+                targets = (
+                    args[args.index("--") + 1:]
+                    if "--" in args
+                    else args[args.index("--format") + 2:]
+                )
+                for cid in targets:
+                    print(f"{cid}={labels.get(cid, '')}")
+            elif template == "{{.Image}}":
                 print(os.environ.get("FAKE_GLUETUN_IMAGE", "sha256:fake-gluetun"))
             elif "range .HostConfig.Dns" in template:
                 if os.environ.get("FAKE_DNS_INSPECT_EXIT"):
@@ -516,16 +642,39 @@ def install_fake_podman(fake_bin: Path) -> None:
                 print("|".join(fields))
             elif ".State.Health.Status" in template:
                 print(inspect_state(args[-1])["health"])
+            elif ".Config.StopTimeout" in template:
+                print(os.environ.get("FAKE_STOP_TIMEOUT", "10"))
             elif ".State.Status" in template:
                 print(os.environ.get("FAKE_CONTAINER_STATUS", "running"))
             elif ".State.ExitCode" in template:
                 print(os.environ.get("FAKE_CONTAINER_EXIT_CODE", "0"))
             elif ".State.Running" in template:
                 print(str(inspect_state(args[-1])["running"]).lower())
+        elif command == "rm":
+            if os.environ.get("FAKE_RM_FAIL_ID") in args:
+                raise SystemExit(125)
+            ids = [arg for arg in args[1:] if not arg.startswith("-")]
+            if os.environ.get("FAKE_RM_FAIL_ON_MISSING") and any(
+                cid in removed_containers for cid in ids
+            ):
+                raise SystemExit(1)
+            removed_containers.update(ids)
+            removed_containers_path.write_text(
+                "\n".join(sorted(removed_containers)) + "\n"
+            )
+        elif command == "network" and len(args) > 1 and args[1] == "rm":
+            names = [arg for arg in args[2:] if not arg.startswith("-")]
+            removed_networks.update(names)
+            removed_networks_path.write_text(
+                "\n".join(sorted(removed_networks)) + "\n"
+            )
         elif command in ("ps", "network"):
             failure = os.environ.get("FAKE_LABEL_FAILURE", "")
             if failure and any(failure in argument for argument in args):
                 raise SystemExit(125)
+            if not any(argument.endswith("compose.project=gluetun-stack")
+                       for argument in args):
+                raise SystemExit(0)
             # Discovery by service label, used when Compose cannot render the
             # project: FAKE_LABELLED_SERVICES lists the services that exist.
             labelled = os.environ.get("FAKE_LABELLED_SERVICES", "").split()
@@ -535,23 +684,51 @@ def install_fake_podman(fake_bin: Path) -> None:
             if command == "ps" and not any(
                 "compose.service=" in argument for argument in args
             ):
-                containers = os.environ.get("FAKE_PROJECT_CONTAINERS", "")
+                running_orphans = [
+                    cid
+                    for cid in os.environ.get("FAKE_RUNNING_ORPHANS", "").splitlines()
+                    if cid and cid not in removed_containers
+                ]
+                containers = [
+                    cid
+                    for cid in os.environ.get(
+                        "FAKE_PROJECT_CONTAINERS", ""
+                    ).splitlines()
+                    if cid and cid not in removed_containers
+                ]
                 stopped = os.environ.get("FAKE_PROJECT_CONTAINERS_STOPPED")
                 if stopped and "-a" not in args:
-                    containers = ""
+                    containers = []
+                if any("status=running" in arg for arg in args):
+                    containers = running_orphans or containers
                 if not (marker and Path(marker).exists()) and containers:
-                    print(containers)
+                    print("\n".join(containers))
+            if command == "network" and len(args) > 1 and args[1] == "ls":
+                networks = [
+                    net
+                    for net in os.environ.get("FAKE_PROJECT_NETWORKS", "").split()
+                    if net and net not in removed_networks
+                ]
+                if not (marker and Path(marker).exists()) and networks:
+                    print("\n".join(networks))
             for argument in args:
-                if argument.startswith("label=com.docker.compose.service="):
+                if argument.startswith((
+                    "label=com.docker.compose.service=",
+                    "label=io.podman.compose.service=",
+                )):
                     service = argument.rsplit("=", 1)[1]
-                    if service in labelled:
-                        print({"gluetun": "gluetun-id", "qbittorrent": "qbt-id",
-                               "trackers-sync": "sync-id"}[service])
+                    cid = {"gluetun": "gluetun-id", "qbittorrent": "qbt-id",
+                           "trackers-sync": "sync-id"}.get(service)
+                    if service in labelled and cid not in removed_containers:
+                        print(cid)
         elif command == "port":
             print(os.environ["FAKE_PORTS"])
         elif command == "logs":
             print(os.environ.get("FAKE_CONTAINER_LOGS", ""))
         elif command == "run":
+            if "--cidfile" in args:
+                cid_path = Path(args[args.index("--cidfile") + 1])
+                cid_path.write_text("vm-probe-cid\n")
             # The checker's throwaway container outside the tunnel. Unless a
             # test says otherwise, the VM leaves through the Mac's own routing
             # and so shares the Mac's public address.
@@ -563,7 +740,13 @@ def install_fake_podman(fake_bin: Path) -> None:
         elif command == "exec":
             joined = " ".join(args)
             tun0_address = os.environ.get("FAKE_TUN0_ADDRESS", "10.2.0.2")
-            if "ip -6 route show" in joined:
+            if args[-2:] == ["readlink", "/proc/self/ns/net"]:
+                container = args[1]
+                if os.environ.get("FAKE_NAMESPACE_FAILURE") == container:
+                    raise SystemExit(1)
+                namespaces = json.loads(os.environ.get("FAKE_NAMESPACES", "{}"))
+                print(namespaces.get(container, "net:[4026531234]"))
+            elif "ip -6 route show" in joined:
                 # A plain Podman container really does carry a link-local route,
                 # so an empty table would be the unrealistic default.
                 routes = os.environ.get(
@@ -579,6 +762,28 @@ def install_fake_podman(fake_bin: Path) -> None:
                     )
                 if routes:
                     print(routes)
+            elif "ip -o addr show" in joined and "/proc/net/tcp" in joined:
+                if os.environ.get("FAKE_SOCKETS_EXIT"):
+                    raise SystemExit(int(os.environ["FAKE_SOCKETS_EXIT"]))
+                print(r"1: lo    inet 127.0.0.1/8 scope host lo\       "
+                      r"valid_lft forever preferred_lft forever")
+                print(r"2: eth0    inet 10.88.0.30/16 brd 10.88.255.255 scope "
+                      r"global eth0\       valid_lft forever preferred_lft forever")
+                if tun0_address:
+                    print(r"3: tun0    inet %s/32 scope global tun0\       "
+                          r"valid_lft forever preferred_lft forever" % tun0_address)
+                    print(r"3: tun0    inet6 %s/64 scope link proto kernel_ll \  "
+                          r"     valid_lft forever preferred_lft forever"
+                          % TUN0_LINK_LOCAL)
+                print("\n#SOCKETS")
+                listen_address = listen_address_for(tun0_address)
+                print(TCP_HEADER)
+                for row in listen_rows(4, tun0_address, listen_address):
+                    print(row)
+                if not os.environ.get("FAKE_NO_TCP6"):
+                    print(TCP6_HEADER)
+                    for row in listen_rows(6, tun0_address, listen_address):
+                        print(row)
             elif "ip -o addr show" in joined:
                 print(r"1: lo    inet 127.0.0.1/8 scope host lo\       "
                       r"valid_lft forever preferred_lft forever")
@@ -606,6 +811,13 @@ def install_fake_podman(fake_bin: Path) -> None:
                     print(TCP6_HEADER)
                     for row in listen_rows(6, tun0_address, listen_address):
                         print(row)
+            elif "/api/v2/app/setPreferences" in joined:
+                if os.environ.get("FAKE_SET_PREFERENCES_EXIT"):
+                    raise SystemExit(int(os.environ["FAKE_SET_PREFERENCES_EXIT"]))
+                pref_log = os.environ.get("FAKE_SET_PREFERENCES_LOG")
+                if pref_log:
+                    with open(pref_log, "a") as handle:
+                        handle.write(json.dumps(args) + "\n")
             elif "/api/v2/app/preferences" in joined:
                 if os.environ.get("FAKE_PREFERENCES_EXIT"):
                     raise SystemExit(int(os.environ["FAKE_PREFERENCES_EXIT"]))
@@ -637,7 +849,10 @@ def install_fake_podman(fake_bin: Path) -> None:
                 preferences = {k: v for k, v in preferences.items() if v is not None}
                 print(json.dumps(preferences))
             elif "/tmp/gluetun/forwarded_port" in joined:
-                print(os.environ.get("FAKE_FORWARDED_PORT", "6881"))
+                if os.environ.get("FAKE_FORWARDED_PORT_EXIT"):
+                    raise SystemExit(int(os.environ["FAKE_FORWARDED_PORT_EXIT"]))
+                if not os.environ.get("FAKE_FORWARDED_PORT_MISSING"):
+                    print(os.environ.get("FAKE_FORWARDED_PORT", "6881"))
             elif args[-1:] == [os.environ.get(
                 "IPV6_CHECK_URL", "https://api6.ipify.org"
             )]:
@@ -654,6 +869,9 @@ def install_fake_podman(fake_bin: Path) -> None:
                     Path(failing_marker).write_text("echo answered\n")
                 print(os.environ.get("FAKE_VPN_IP", "203.0.113.20"))
                 raise SystemExit(int(os.environ.get("FAKE_VPN_IPV4_EXIT", "0")))
+            else:
+                print(f"Error: unexpected fake exec: {joined}", file=sys.stderr)
+                raise SystemExit(125)
         """,
     )
     # Every fixture intercepts both engines and the standalone provider so a
@@ -834,7 +1052,8 @@ class CheckerFixture(ScriptTestCase):
             with open(os.environ["CURL_LOG"], "a") as handle:
                 handle.write(json.dumps(args) + "\n")
             if "-w" in args:
-                print("403", end="")
+                print(os.environ.get("FAKE_WEBUI_STATUS", "403"), end="")
+                raise SystemExit(int(os.environ.get("FAKE_WEBUI_EXIT", "0")))
             else:
                 print(os.environ.get("FAKE_HOST_IP", "198.51.100.10"))
                 raise SystemExit(int(os.environ.get("FAKE_HOST_IPV4_EXIT", "0")))
@@ -972,7 +1191,14 @@ class MonitorFixture(ScriptTestCase):
             r"""
             #!/usr/bin/env python3
             import os
+            import sys
             from pathlib import Path
+
+            if "-inet6" in sys.argv[1:]:
+                output = os.environ.get("FAKE_IPV6_ROUTE_OUTPUT", "")
+                if output:
+                    print(output)
+                raise SystemExit(0)
 
             counter = Path(os.environ["ROUTE_COUNTER"])
             seen = len(counter.read_text().splitlines()) if counter.exists() else 0
@@ -1122,7 +1348,7 @@ class TrackerSyncFixture(ScriptTestCase):
         root = self.temporary_directory()
         fake_bin = root / "bin"
         fake_bin.mkdir()
-        (root / "trackers.txt").write_text(tracker_list)
+        (root / "trackers.txt").write_bytes(tracker_list.encode())
         write_executable(
             fake_bin / "timeout",
             r"""
@@ -1157,23 +1383,35 @@ class TrackerSyncFixture(ScriptTestCase):
 
             url = args[-1]
             output = args[args.index("-O") + 1] if "-O" in args else None
-            posted = next(
-                (a[len("--post-data="):] for a in args
-                 if a.startswith("--post-data=")),
+            post_file = next(
+                (a[len("--post-file="):] for a in args
+                 if a.startswith("--post-file=")),
                 None,
             )
             state = Path(os.environ["PREFERENCES_STATE"])
 
-            if posted is not None:
+            if post_file is not None:
                 # Echo the applied preferences back, the way qBittorrent would.
+                posted = Path(post_file).read_text()
                 state.write_text(urllib.parse.parse_qs(posted)["json"][0])
             elif url.endswith("/api/v2/app/preferences"):
-                body = state.read_text() if state.exists() else "{}"
-                Path(output).write_text(body)
+                body = os.environ.get(
+                    "FAKE_PREFERENCES_READBACK",
+                    state.read_text() if state.exists() else "{}",
+                )
+                if output and output != "-":
+                    Path(output).write_text(body)
+                else:
+                    sys.stdout.write(body)
             elif url.endswith("/api/v2/app/version"):
-                Path(output).write_text("5.2.3")
+                if output and output != "-":
+                    Path(output).write_text("5.2.3")
+                else:
+                    sys.stdout.write("5.2.3")
             else:
-                sys.stdout.write(Path(os.environ["TRACKER_FIXTURE"]).read_text())
+                sys.stdout.buffer.write(
+                    Path(os.environ["TRACKER_FIXTURE"]).read_bytes()
+                )
             """,
         )
         env = os.environ.copy()
@@ -1203,7 +1441,7 @@ class TrackerSyncFixture(ScriptTestCase):
             argument
             for call in calls
             for argument in call
-            if argument.startswith("--post-data=")
+            if argument.startswith("--post-file=")
         ]
 
 

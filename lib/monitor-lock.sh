@@ -17,15 +17,28 @@ monitor_ready_file=$monitor_lock_dir/ready
 monitor_log_file=$monitor_state_dir/monitor.log
 
 # Constant for the life of a process and different for a recycled pid. Empty
-# when ps cannot provide it; the matching function then also requires the
-# recorded empty value and still verifies the command.
-monitor_process_started() {
+# when ps cannot provide it; pinned to C/UTC with an explicit prefix so
+# timezone or locale changes do not alter the string while the monitor runs,
+# while still recognizing unprefixed timestamps from an earlier upgrade.
+monitor_process_started_utc() {
+  LC_ALL=C TZ=UTC ps -p "$1" -o lstart= 2>/dev/null | tr -s ' ' | sed 's/^ *//; s/ *$//'
+}
+
+monitor_process_started_local() {
   ps -p "$1" -o lstart= 2>/dev/null | tr -s ' ' | sed 's/^ *//; s/ *$//'
 }
 
+monitor_process_started() {
+  monitor_utc_started=$(monitor_process_started_utc "$1")
+  [ -n "$monitor_utc_started" ] || return 0
+  printf 'UTC:%s\n' "$monitor_utc_started"
+}
+
 monitor_record_process() {
+  monitor_started=$(monitor_process_started "$1")
+  [ -n "$monitor_started" ] || return 1
+  printf '%s\n' "$monitor_started" >"$3"
   printf '%s\n' "$1" >"$2"
-  monitor_process_started "$1" >"$3"
 }
 
 # Prints the pid only when FILES identify a live non-zombie process whose
@@ -34,7 +47,7 @@ monitor_record_process() {
 monitor_process_holder() {
   monitor_holder=$(cat "$1" 2>/dev/null) || return 1
   case "$monitor_holder" in
-    ''|*[!0-9]*) return 1 ;;
+    ''|*[!0-9]*|0*) return 1 ;;
   esac
   kill -0 "$monitor_holder" 2>/dev/null || return 1
   case "$(ps -p "$monitor_holder" -o state= 2>/dev/null)" in
@@ -44,8 +57,23 @@ monitor_process_holder() {
     *"$3"*) ;;
     *) return 1 ;;
   esac
-  [ "$(monitor_process_started "$monitor_holder")" = "$(cat "$2" 2>/dev/null)" ] ||
-    return 1
+  monitor_expected_started=$(cat "$2" 2>/dev/null) || return 1
+  [ -n "$monitor_expected_started" ] || return 1
+  case "$monitor_expected_started" in
+    UTC:*)
+      monitor_actual_started=$(monitor_process_started "$monitor_holder")
+      [ -n "$monitor_actual_started" ] &&
+        [ "$monitor_actual_started" = "$monitor_expected_started" ] || return 1
+      ;;
+    *)
+      monitor_utc_actual=$(monitor_process_started_utc "$monitor_holder")
+      monitor_local_actual=$(monitor_process_started_local "$monitor_holder")
+      if { [ -z "$monitor_utc_actual" ] || [ "$monitor_utc_actual" != "$monitor_expected_started" ]; } &&
+        { [ -z "$monitor_local_actual" ] || [ "$monitor_local_actual" != "$monitor_expected_started" ]; }; then
+        return 1
+      fi
+      ;;
+  esac
   printf '%s\n' "$monitor_holder"
 }
 
@@ -105,11 +133,11 @@ monitor_stop() {
     monitor_wait=$((monitor_wait + 1))
   done
   if monitor_lock_holder >/dev/null || monitor_checker_holder >/dev/null; then
-    if monitor_pid=$(monitor_lock_holder); then
-      kill -9 "$monitor_pid" 2>/dev/null || :
+    if monitor_kill_pid=$(monitor_lock_holder); then
+      kill -9 "$monitor_kill_pid" 2>/dev/null || :
     fi
-    if checker_pid=$(monitor_checker_holder); then
-      kill -9 "$checker_pid" 2>/dev/null || :
+    if checker_kill_pid=$(monitor_checker_holder); then
+      kill -9 "$checker_kill_pid" 2>/dev/null || :
     fi
     sleep 1
   fi

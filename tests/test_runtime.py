@@ -340,6 +340,33 @@ class RuntimeTests(ScriptTestCase):
         self.assertFalse(any("up" in c["argv"] for c in calls))
         self.assertFalse((project / ".runtime.json").exists())
 
+    def test_old_docker_server_is_rejected_for_start_but_can_be_stopped(self):
+        root, project, env = self.prepare()
+        self.save_runtime(project)
+        env.update(CHECK_ONLY="1", FAKE_SERVER_VERSION="27.5.1")
+        startup = self.run_script(project, env, "start-stack.sh")
+        self.assertEqual(startup.returncode, 1, startup.stderr)
+        self.assertIn("Docker Engine 28.0.0 or newer", startup.stderr)
+        checker = self.run_script(project, env, "check-connection.sh")
+        self.assertEqual(checker.returncode, 1, checker.stderr)
+        self.assertIn("loopback-only publication", checker.stderr)
+        calls = self.assert_routed(root)
+        self.assertFalse(any(c["argv"][0] == "compose" for c in calls))
+        stopped = self.run_script(project, env, "stop-stack.sh", "--timeout", "0")
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+
+    def test_python_podman_compose_provider_is_rejected_before_rendering(self):
+        root, project, env = self.prepare()
+        env.update(
+            CHECK_ONLY="1",
+            FAKE_PODMAN_COMPOSE_VERSION_OUTPUT="podman-compose version 1.5.0",
+        )
+        result = self.run_script(project, env, "start-stack.sh")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("PODMAN_COMPOSE_PROVIDER", result.stderr)
+        calls = self.assert_routed(root, "podman", "podman-machine-default")
+        self.assertFalse(any(c["argv"][0] == "compose" for c in calls))
+
     def test_podman_preflight_still_refuses_rootful_connections(self):
         root, project, env = self.prepare()
         env.update(CHECK_ONLY="1", FAKE_INFO_ROOTLESS="false")
@@ -488,6 +515,7 @@ class RuntimeTests(ScriptTestCase):
         root, project, env = self.prepare()
         self.save_runtime(project)
         (project / ".env").unlink()
+        (project / "compose.yaml").unlink()
         env["FAKE_COMPOSE_PS_EXIT"] = "1"
         env["FAKE_LABELLED_SERVICES"] = "gluetun qbittorrent trackers-sync"
         result = self.run_script(project, env, "stop-stack.sh", "--timeout", "0")
@@ -618,6 +646,94 @@ class RuntimeTests(ScriptTestCase):
         self.assertFalse(
             any("config" in c["argv"] for c in read_json_lines(root / "engine.jsonl"))
         )
+
+    def test_uninitialized_compose_provider_env_cannot_bypass_podman_guard(self):
+        _root, project, env = self.prepare()
+        self.save_runtime(project, "podman", "podman-machine-default")
+        env.update(
+            CHECK_ONLY="1",
+            FAKE_MACHINE_ROOTFUL="true",
+            stack_compose_provider="podman",
+        )
+        result = self.run_script(project, env, "start-stack.sh")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("rootless socket", result.stderr)
+
+    def test_outdated_docker_compose_plugin_falls_back_to_modern_standalone(self):
+        root, project, env = self.prepare()
+        self.save_runtime(project, "docker", "colima")
+        env.update(FAKE_COMPOSE_VERSION="1.29.2", FAKE_STANDALONE_VERSION="2.30.0")
+        result = self.run_script(project, env, "stack-compose.sh", "config", "--quiet")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = read_json_lines(root / "engine.jsonl")
+        cfg = next(c for c in calls if "config" in c["argv"])
+        self.assertEqual(cfg["engine"], "docker-compose")
+
+    def test_stack_runtime_target_mismatch_and_podman_explicit_stop(self):
+        _root, project, env = self.prepare()
+        self.save_runtime(project, "docker", "colima")
+        env["STACK_RUNTIME_PROJECT"] = str(project)
+        env["STACK_RUNTIME_TARGET"] = json.dumps(
+            {"engine": "podman", "name": "other", "endpoint": "unix:///tmp/other.sock"}
+        )
+        res = self.run_script(project, env, "stack-compose.sh", "config", "--quiet")
+        self.assertNotEqual(res.returncode, 0)
+
+        # Lost record with explicit --runtime podman stops Podman target.
+        root2, project2, env2 = self.prepare()
+        res_stop = self.run_script(
+            project2, env2, "stop-stack.sh", "--timeout", "0", "--runtime", "podman"
+        )
+        self.assertEqual(res_stop.returncode, 0, res_stop.stdout + res_stop.stderr)
+        self.assert_routed(root2, "podman", "podman-machine-default")
+
+    def test_occupied_legacy_podman_blocks_docker_switch(self):
+        _root, project, env = self.prepare()
+        env.update(
+            FAKE_PROJECT_CONTAINERS="legacy-container",
+            FAKE_PROJECT_CONTAINERS_STOPPED="1",
+        )
+        res = self.run_script(
+            project, env, "start-stack.sh", "--runtime", "docker", "--context", "colima"
+        )
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse((project / ".runtime.json").exists())
+
+    def test_compose_no_trunc_tracks_version_and_metadata_is_bounded(self):
+        # M1: Compose 2.22 omits --no-trunc while 2.23+ includes it.
+        from support import HELPERS
+
+        self.assertFalse(HELPERS.compose_supports_no_trunc("2.22.5"))
+        self.assertTrue(HELPERS.compose_supports_no_trunc("2.23.0"))
+
+        root, project, env = self.prepare()
+        self.save_runtime(project, "docker", "colima")
+        env.update(
+            FAKE_COMPOSE_VERSION="2.22.5",
+            FAKE_COMPOSE_PS_REJECT_NO_TRUNC="1",
+            MONITOR_MAX_TICKS="1",
+        )
+        write_executable(project / "check-connection.sh", "#!/bin/sh\nexit 0\n")
+        res = self.run_script(project, env, "monitor-stack.sh")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        ps_calls = [
+            c["argv"]
+            for c in read_json_lines(root / "engine.jsonl")
+            if c["argv"][0] == "compose" and "ps" in c["argv"]
+        ]
+        self.assertTrue(ps_calls)
+        self.assertTrue(all("--no-trunc" not in c for c in ps_calls), ps_calls)
+
+        # M5: Oversized metadata output fails via bounded-output instead of
+        # buffering unboundedly.
+        _root2, project2, env2 = self.prepare()
+        self.save_runtime(project2, "docker", "colima")
+        env2["FAKE_METADATA_OVERSIZED"] = "1"
+        res_meta = self.run_script(
+            project2, env2, "stack-compose.sh", "config", "--quiet"
+        )
+        self.assertNotEqual(res_meta.returncode, 0)
+        self.assertIn("exceeds", res_meta.stderr)
 
 
 if __name__ == "__main__":
