@@ -16,6 +16,7 @@ from support import (
     ScriptTestCase,
     build_start_stack_project,
     install_fake_podman,
+    install_fake_runtime_curl,
     read_json_lines,
     write_executable,
 )
@@ -32,19 +33,7 @@ class RuntimeTests(ScriptTestCase):
         fake_bin.mkdir()
         install_fake_podman(fake_bin)
         write_executable(project / "update-geoip.sh", "#!/bin/sh\nexit 0\n")
-        write_executable(
-            fake_bin / "curl",
-            """
-            #!/usr/bin/env python3
-            import os, sys
-            if "-w" in sys.argv:
-                print("403", end="")
-            elif sys.argv[-1].startswith("http://127.0.0.1:"):
-                raise SystemExit(7)
-            else:
-                print("198.51.100.10")
-            """,
-        )
+        install_fake_runtime_curl(fake_bin)
         env = {
             **os.environ,
             "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
@@ -80,7 +69,7 @@ class RuntimeTests(ScriptTestCase):
 
     def run_script(self, project, env, script, *args):
         return subprocess.run(
-            [str(project / script), *args],
+            ["/bin/sh", str(project / script), *args],
             cwd=project,
             env=env,
             capture_output=True,

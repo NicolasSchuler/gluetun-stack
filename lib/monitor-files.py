@@ -4,13 +4,11 @@
 
 from __future__ import annotations
 
-import argparse
 import fcntl
 import os
 import stat
 import sys
 from contextlib import suppress
-from pathlib import Path
 
 MONITOR_GUARD_FD = 8
 LIFECYCLE_GUARD_FD = 9
@@ -24,7 +22,7 @@ def check_owner(descriptor: int, *, regular: bool = False) -> None:
         raise ValueError("monitor files must be regular, unshared files")
 
 
-def open_directory(path: str | Path, *, parent: int | None = None) -> int:
+def open_directory(path: str, *, parent: int | None = None) -> int:
     descriptor = os.open(
         path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
     )
@@ -102,30 +100,45 @@ def rotate_log(descriptor: int) -> None:
         handle.truncate()
 
 
+def _parse_monitor_args(argv: list[str]) -> tuple[str, str, bool]:
+    require_unlocked = False
+    positional: list[str] = []
+    for item in argv:
+        if item == "--require-unlocked":
+            require_unlocked = True
+        elif item in ("-h", "--help"):
+            print("Usage: monitor-files.py DIRECTORY ACTION [--require-unlocked]")
+            raise SystemExit(0)
+        elif item.startswith("-"):
+            raise ValueError(f"unknown option: {item}")
+        else:
+            positional.append(item)
+    if len(positional) != 2:
+        raise ValueError("expected DIRECTORY and ACTION")
+    directory_arg, action = positional
+    if action not in ("prepare", "inspect-lock", "clear-lock", "run", "rotate"):
+        raise ValueError(f"unsupported action: {action}")
+    return directory_arg, action, require_unlocked
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path)
-    parser.add_argument(
-        "action", choices=("prepare", "inspect-lock", "clear-lock", "run", "rotate")
-    )
-    parser.add_argument("--require-unlocked", action="store_true")
-    args = parser.parse_args()
     try:
-        args.directory.mkdir(mode=0o700, exist_ok=True)
-        directory = open_directory(args.directory)
+        directory_arg, action, require_unlocked = _parse_monitor_args(sys.argv[1:])
+        os.makedirs(directory_arg, mode=0o700, exist_ok=True)  # noqa: PTH103
+        directory = open_directory(directory_arg)
         if directory in (MONITOR_GUARD_FD, LIFECYCLE_GUARD_FD):
             moved = fcntl.fcntl(directory, fcntl.F_DUPFD_CLOEXEC, 10)
             os.close(directory)
             directory = moved
         directory_open = True
         try:
-            if args.action in ("run", "clear-lock"):
+            if action in ("run", "clear-lock"):
                 # POSIX record locks survive exec but are not inherited by children.
                 # Keep this file permanently: unlinking it would allow two owners
                 # to lock different inodes. Pin the descriptor before locking so
                 # closing the original FD never drops the record lock.
                 guard = open_file(directory, "monitor.guard", create=True)
-                if args.action == "run" and guard != MONITOR_GUARD_FD:
+                if action == "run" and guard != MONITOR_GUARD_FD:
                     os.dup2(guard, MONITOR_GUARD_FD)
                     os.close(guard)
                     guard = MONITOR_GUARD_FD
@@ -133,13 +146,13 @@ def main() -> int:
                     fcntl.lockf(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     os.close(guard)
-                    if args.action == "clear-lock":
+                    if action == "clear-lock":
                         raise ValueError(
                             "a monitor still owns the process lock"
                         ) from None
                     print("PASS: a stack monitor already owns the process lock")
                     return 0
-                if args.action == "clear-lock":
+                if action == "clear-lock":
                     try:
                         check_lock(directory)
                         clear_lock(directory)
@@ -147,14 +160,14 @@ def main() -> int:
                         os.close(guard)
                     return 0
                 os.set_inheritable(guard, True)
-            if args.action == "inspect-lock":
+            if action == "inspect-lock":
                 try:
                     guard = open_file(directory, "monitor.guard")
                 except FileNotFoundError:
                     guard = None
                 if guard is not None:
                     try:
-                        if args.require_unlocked:
+                        if require_unlocked:
                             try:
                                 fcntl.lockf(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
                             except BlockingIOError:
@@ -167,13 +180,15 @@ def main() -> int:
                 return 0
             check_lock(directory)
             descriptor = open_file(
-                directory, "monitor.log", create=True, append=args.action == "run"
+                directory, "monitor.log", create=True, append=action == "run"
             )
             descriptor_open = True
             try:
-                if args.action == "rotate":
+                if action == "rotate":
                     rotate_log(descriptor)
-                elif args.action == "run":
+                elif action == "run":
+                    from pathlib import Path
+
                     os.dup2(descriptor, 1)
                     os.dup2(descriptor, 2)
                     if descriptor not in (1, 2):

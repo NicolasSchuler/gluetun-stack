@@ -605,7 +605,9 @@ class MonitorTests(MonitorFixture):
         flooder = threading.Thread(target=flood)
         flooder.start()
         self.addCleanup(flooder.join)
-        result = self.run_monitor(project, fake_bin, root, MONITOR_MAX_TICKS="4")
+        result = self.run_monitor(
+            project, fake_bin, root, virtual_clock=False, MONITOR_MAX_TICKS="4"
+        )
         flooder.join()
 
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1019,8 +1021,12 @@ class MonitorTests(MonitorFixture):
         t.start()
         self.addCleanup(t.join)
         result = self.run_monitor(
-            project, root / "bin", root,
-            MONITOR_TICK_SECONDS="1", MONITOR_MAX_TICKS="4",
+            project,
+            root / "bin",
+            root,
+            virtual_clock=False,
+            MONITOR_TICK_SECONDS="1",
+            MONITOR_MAX_TICKS="4",
             MONITOR_MAX_CONSECUTIVE_UNKNOWN="10",
         )
         t.join()

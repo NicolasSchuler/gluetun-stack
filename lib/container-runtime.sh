@@ -41,21 +41,7 @@ stack_metadata_command() {
 }
 
 stack_runtime_endpoint() {
-  stack_runtime_valid_name "$2" || {
-    stack_runtime_error 'invalid runtime target name'
-    return 2
-  }
-  case "$1" in
-    podman)
-      stack_metadata=$(stack_metadata_command podman system connection list --format json) ||
-        return 2
-      ;;
-    docker)
-      stack_metadata=$(stack_metadata_command docker context inspect -- "$2") || return 2
-      ;;
-    *) stack_runtime_error 'runtime must be podman or docker'; return 2 ;;
-  esac
-  printf '%s\n' "$stack_metadata" | stack_runtime_helper runtime-endpoint -- "$1" "$2"
+  stack_runtime_helper runtime-resolve-endpoint -- "$1" "$2"
 }
 
 stack_runtime_set_fields() {
@@ -85,45 +71,13 @@ stack_runtime_init() {
   stack_compose_provider=''
   stack_compose_no_trunc=0
   stack_podman_machine=''
-  stack_runtime_previous=$(stack_runtime_helper runtime-load -- "$project_dir/.runtime.json") ||
+  stack_init_out=$(stack_runtime_helper runtime-init -- "$project_dir" "${1:-}" "${2:-}") ||
     return 2
-  stack_requested_engine=${1:-}
-  stack_requested_name=${2:-}
-  if [ -n "$stack_requested_engine" ]; then
-    case "$stack_requested_engine" in
-      docker|podman) ;;
-      *) stack_runtime_error 'runtime must be podman or docker'; return 2 ;;
-    esac
-    [ -n "$stack_requested_name" ] || {
-      stack_runtime_error 'an explicit context or connection is required'
-      return 2
-    }
-    stack_requested_endpoint=$(stack_runtime_endpoint "$stack_requested_engine" "$stack_requested_name") ||
-      return 2
-    stack_selected=$(stack_runtime_helper runtime-record -- "$stack_requested_engine" \
-      "$stack_requested_name" "$stack_requested_endpoint") || return 2
-  elif [ -n "$stack_runtime_previous" ]; then
-    stack_selected=$stack_runtime_previous
-  else
-    stack_default_endpoint=$(stack_runtime_endpoint podman podman-machine-default) || {
-      stack_runtime_error 'no saved runtime; configure podman-machine-default or select Docker with start-stack.sh --runtime docker --context NAME'
-      return 2
-    }
-    stack_selected=$(stack_runtime_helper runtime-record -- podman podman-machine-default \
-      "$stack_default_endpoint") || return 2
-  fi
-
-  # Children inherit a snapshot, never a new choice from ambient CLI defaults.
-  # A different checkout's exported snapshot cannot redirect this checkout.
-  if [ -z "$stack_requested_engine" ] &&
-    [ "${STACK_RUNTIME_PROJECT:-}" = "$project_dir" ] &&
-    [ -n "${STACK_RUNTIME_TARGET:-}" ] &&
-    [ "$STACK_RUNTIME_TARGET" != "$stack_selected" ]; then
-    stack_runtime_error 'saved runtime changed while an operation was active'
-    return 2
-  fi
-  stack_runtime_set_fields "$stack_selected" || return 2
-  stack_runtime_verify_endpoint || return 2
+  stack_runtime_engine=$(printf '%s\n' "$stack_init_out" | sed -n '1p')
+  stack_runtime_name=$(printf '%s\n' "$stack_init_out" | sed -n '2p')
+  stack_runtime_endpoint_value=$(printf '%s\n' "$stack_init_out" | sed -n '3p')
+  stack_runtime_json=$(printf '%s\n' "$stack_init_out" | sed -n '4p')
+  stack_runtime_previous=$(printf '%s\n' "$stack_init_out" | sed -n '5p')
   STACK_RUNTIME_TARGET=$stack_runtime_json
   STACK_RUNTIME_PROJECT=$project_dir
   export STACK_RUNTIME_TARGET STACK_RUNTIME_PROJECT
@@ -153,13 +107,13 @@ stack_bounded_command() {
     "$stack_command_seconds" "$stack_command_bytes" "$@"
 }
 
-stack_engine_bounded() (
+stack_engine_bounded() {
   stack_command_seconds=$1
   stack_command_bytes=$2
   shift 2
-  stack_runtime_verify_endpoint || exit $?
-  stack_engine_command stack_bounded_command "$@"
-)
+  stack_runtime_helper verified-engine "$stack_command_seconds" "$stack_command_bytes" \
+    "$stack_runtime_engine" "$stack_runtime_name" "$stack_runtime_endpoint_value" -- "$@"
+}
 
 # Shared by start-stack.sh and stop-stack.sh. Docker always names a context;
 # Podman defaults to the connection earlier releases used.
@@ -257,52 +211,14 @@ stack_stop_immediately() {
 
 stack_compose_ready() {
   [ -z "${stack_compose_provider:-}" ] || return 0
-  if [ "$stack_runtime_engine" = podman ]; then
-    stack_podman_machine=''
-    case "$stack_runtime_endpoint_value" in
-      ssh://*)
-        stack_machines=$(stack_metadata_command podman machine list --format json) || return 2
-        stack_podman_machine=$(printf '%s\n' "$stack_machines" |
-          stack_runtime_helper podman-machine-name -- "$stack_runtime_endpoint_value") || return 2
-        ;;
-    esac
-    stack_podman_compose_target || return 2
-    stack_runtime_verify_endpoint || return 2
-    if ! stack_compose_version=$(stack_metadata_command podman --connection "$stack_runtime_name" \
-        compose version) ||
-      ! printf '%s\n' "$stack_compose_version" | stack_runtime_helper compose-version; then
-      stack_runtime_error 'Podman requires a Docker Compose provider version 2.20 or newer; set PODMAN_COMPOSE_PROVIDER to the modern docker-compose executable'
-      return 2
-    fi
-    if printf '%s\n' "$stack_compose_version" | stack_runtime_helper compose-ps-no-trunc; then
-      stack_compose_no_trunc=1
-    else
-      stack_compose_no_trunc=0
-    fi
-    stack_compose_provider=podman
-    return 0
-  fi
-  if stack_compose_version=$(stack_metadata_command docker compose version 2>/dev/null) &&
-    printf '%s\n' "$stack_compose_version" | stack_runtime_helper compose-version; then
-    if printf '%s\n' "$stack_compose_version" | stack_runtime_helper compose-ps-no-trunc; then
-      stack_compose_no_trunc=1
-    else
-      stack_compose_no_trunc=0
-    fi
-    stack_compose_provider=plugin
-  elif command -v docker-compose >/dev/null 2>&1 &&
-    stack_compose_version=$(stack_metadata_command docker-compose version 2>/dev/null) &&
-    printf '%s\n' "$stack_compose_version" | stack_runtime_helper compose-version; then
-    if printf '%s\n' "$stack_compose_version" | stack_runtime_helper compose-ps-no-trunc; then
-      stack_compose_no_trunc=1
-    else
-      stack_compose_no_trunc=0
-    fi
-    stack_compose_provider=standalone
-  else
-    stack_runtime_error 'install Docker Compose 2.20 or newer (plugin or modern standalone)'
-    return 1
-  fi
+  stack_ready_status=0
+  stack_ready_out=$(stack_runtime_helper compose-ready -- \
+    "$stack_runtime_engine" "$stack_runtime_name" "$stack_runtime_endpoint_value") ||
+    stack_ready_status=$?
+  [ "$stack_ready_status" -eq 0 ] || return "$stack_ready_status"
+  stack_compose_provider=$(printf '%s\n' "$stack_ready_out" | sed -n '1p')
+  stack_compose_no_trunc=$(printf '%s\n' "$stack_ready_out" | sed -n '2p')
+  stack_podman_machine=$(printf '%s\n' "$stack_ready_out" | sed -n '3p')
 }
 
 stack_podman_compose_target() {

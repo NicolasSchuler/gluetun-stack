@@ -67,12 +67,17 @@ stack_compose() {
   stack_compose_run stack_clean_env "$@"
 }
 
-stack_compose_bounded() (
+stack_compose_bounded() {
   stack_command_seconds=$1
   stack_command_bytes=$2
-  shift 2
-  stack_compose_run stack_bounded_command "$@"
-)
+  stack_compose_env_file=$3
+  shift 3
+  stack_compose_ready || return 1
+  stack_runtime_helper verified-compose "$stack_command_seconds" "$stack_command_bytes" \
+    "$stack_compose_provider" "$stack_runtime_engine" "$stack_runtime_name" \
+    "$stack_runtime_endpoint_value" "${stack_podman_machine:-}" \
+    "$project_dir" "$stack_compose_env_file" -- "$@"
+}
 
 # One Compose listing for the services monitored as a unit. Include stopped
 # containers so a restart stays distinguishable from a missing service.
@@ -85,14 +90,17 @@ stack_read_service_ids() {
     stack_inventory_json=$(stack_compose_bounded 15 262144 "$project_dir/.env" ps -a \
       --format json gluetun qbittorrent trackers-sync) || return 2
   fi
-  if stack_missing_ids=$(printf '%s' "$stack_inventory_json" |
-      stack_runtime_helper compose-needs-labels 2>/dev/null); then
+  stack_inv_status=0
+  stack_inventory=$(printf '%s' "$stack_inventory_json" |
+    stack_runtime_helper compose-inventory --check-labels 2>/dev/null) ||
+    stack_inv_status=$?
+  if [ "$stack_inv_status" -eq 3 ]; then
     stack_labels_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-compose-labels.XXXXXX")
     set --
     while IFS= read -r stack_cid; do
       [ -z "$stack_cid" ] || set -- "$@" "$stack_cid"
     done <<EOF
-$stack_missing_ids
+$stack_inventory
 EOF
     if [ "$#" -gt 0 ]; then
       if ! stack_engine_bounded 10 65536 inspect \
@@ -108,9 +116,8 @@ EOF
       return 2
     }
     rm -f "$stack_labels_file"
-  else
-    stack_inventory=$(printf '%s' "$stack_inventory_json" |
-      stack_runtime_helper compose-inventory) || return 2
+  elif [ "$stack_inv_status" -ne 0 ]; then
+    return 2
   fi
   IFS=' ' read -r gluetun_id qbt_id sync_id <<EOF
 $stack_inventory

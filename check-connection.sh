@@ -286,9 +286,11 @@ check_prepare() {
     esac
   fi
 
-  printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+  printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
     "$gluetun_id" "$qbt_id" "$sync_id" "$detected_vpn_mode" \
-    "$webui_unknown" "$webui_failed" "$configured_countries" >"$STACK_CHECKER_STATE_FILE"
+    "$webui_unknown" "$webui_failed" "$configured_countries" \
+    "$stack_runtime_engine" "$stack_runtime_name" \
+    "$stack_runtime_endpoint_value" "$stack_runtime_json" >"$STACK_CHECKER_STATE_FILE"
 }
 
 # Every in-namespace request below uses GNU wget (the Gluetun image installs
@@ -667,24 +669,26 @@ if [ "${STACK_CHECKER_PHASE:-}" = "prepare" ]; then
   exit 0
 fi
 if [ "${STACK_CHECKER_PHASE:-}" = "qbittorrent" ]; then
-  stack_runtime_init || unknown 'could not resolve the selected container runtime'
+  [ -n "${stack_runtime_engine:-}" ] ||
+    stack_runtime_init || unknown 'could not resolve the selected container runtime'
   check_qbittorrent
   exit 0
 fi
 if [ "${STACK_CHECKER_PHASE:-}" = "ipv6" ]; then
-  stack_runtime_init || unknown 'could not resolve the selected container runtime'
+  [ -n "${stack_runtime_engine:-}" ] ||
+    stack_runtime_init || unknown 'could not resolve the selected container runtime'
   check_ipv6_egress
   exit 0
 fi
 if [ "${STACK_CHECKER_PHASE:-}" = "ipv4" ]; then
-  stack_runtime_init || unknown 'could not resolve the selected container runtime'
+  [ -n "${stack_runtime_engine:-}" ] ||
+    stack_runtime_init || unknown 'could not resolve the selected container runtime'
   check_ipv4_egress
   exit 0
 fi
 
 # Run all four phases in private worker process groups so signals abort stalled
 # foreground engine/network calls at once without touching pipeline peers.
-stack_runtime_init || unknown 'could not resolve the selected container runtime'
 checker_state_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-checker-state.XXXXXX")
 prepare_status=0
 STACK_CHECKER_STATE_FILE="$checker_state_file" python3 "$helpers" checker-worker "$project_dir" prepare &
@@ -704,9 +708,17 @@ detected_vpn_mode=$(sed -n '4p' "$checker_state_file")
 webui_unknown=$(sed -n '5p' "$checker_state_file")
 webui_failed=$(sed -n '6p' "$checker_state_file")
 configured_countries=$(sed -n '7p' "$checker_state_file")
+stack_runtime_engine=$(sed -n '8p' "$checker_state_file")
+stack_runtime_name=$(sed -n '9p' "$checker_state_file")
+stack_runtime_endpoint_value=$(sed -n '10p' "$checker_state_file")
+stack_runtime_json=$(sed -n '11p' "$checker_state_file")
+STACK_RUNTIME_TARGET=$stack_runtime_json
+STACK_RUNTIME_PROJECT=$project_dir
 rm -f "$checker_state_file"
 checker_state_file=''
-export gluetun_id qbt_id sync_id detected_vpn_mode configured_countries curl_available
+export gluetun_id qbt_id sync_id detected_vpn_mode configured_countries curl_available \
+  stack_runtime_engine stack_runtime_name stack_runtime_endpoint_value stack_runtime_json \
+  STACK_RUNTIME_TARGET STACK_RUNTIME_PROJECT
 
 qbt_status=0
 python3 "$helpers" checker-worker "$project_dir" qbittorrent &

@@ -206,7 +206,7 @@ class StartupTests(MonitorFixture):
             timeout=60,
         )
         self.assertEqual(disabled.returncode, 0, disabled.stderr)
-        time.sleep(1.5)
+        time.sleep(0.2)
         self.assertEqual(self.lines(order_log), ["check", "monitor", "check"])
 
     def test_startup_replaces_monitor_with_selected_mode(self):

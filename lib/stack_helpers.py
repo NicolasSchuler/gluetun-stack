@@ -12,30 +12,16 @@ qBittorrent settings checked both at startup and on the running stack.
 
 from __future__ import annotations
 
-import argparse
-import configparser
-import fcntl
-import gzip
-import ipaddress
 import json
-import math
 import os
 import re
-import secrets
-import select
-import signal
-import socket
-import stat
-import subprocess
 import sys
-import time
-import unicodedata
-import zlib
-from contextlib import suppress
-from datetime import date
-from pathlib import Path
-from typing import Any
-from urllib.parse import urlsplit
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from datetime import date
+    from pathlib import Path
+    from typing import Any
 
 # --------------------------------------------------------------------------
 # Country labels and the Gluetun Proton catalog
@@ -93,10 +79,12 @@ def _open_dir_fd(name: str | Path, *, parent: int | None = None) -> int:
 
 def open_parent_directory(path: Path) -> tuple[int, str]:
     """Open path's parent directory without following symlinks in workspace paths."""
+    from pathlib import Path as _Path
+
     if not path.name or path.name in (".", ".."):
         raise ValueError("expected a regular file path")
     parent = path.parent
-    cwd = Path.cwd()
+    cwd = _Path.cwd()
     rel_parts: tuple[str, ...] | None = None
     if not path.is_absolute():
         rel_parts = parent.parts
@@ -195,6 +183,8 @@ def printable(value: object) -> str:
     printed to the operator's terminal; an escape sequence there must not be
     able to rewrite what the terminal shows.
     """
+    import unicodedata
+
     text = value if isinstance(value, str) else str(value)
     return "".join(
         character
@@ -357,6 +347,9 @@ def write_managed_env(env_path: Path, managed: dict[str, str]) -> None:
     Written through a fresh restricted temporary file so .env is replaced
     atomically and is never briefly readable by anyone else.
     """
+    import secrets
+    from contextlib import suppress
+
     for key, value in managed.items():
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
             raise ValueError(f"invalid dotenv key: {key!r}")
@@ -525,6 +518,8 @@ def _qt_unescape_ini_key(raw: str) -> str:
 
 
 def qbt_config_problems(config_text: str) -> list[str]:
+    import configparser
+
     config = configparser.ConfigParser(
         interpolation=None, delimiters=("=",), default_section=""
     )
@@ -601,6 +596,9 @@ def qbt_config_problems(config_text: str) -> list[str]:
 
 def _recover_interrupted_seed_link(directory: int, leaf: str, descriptor: int) -> None:
     """Clean up an orphaned temp link left if a prior seed install crashed."""
+    import stat
+    from contextlib import suppress
+
     info = os.fstat(descriptor)
     if info.st_nlink != 2:
         return
@@ -643,6 +641,10 @@ def qbt_prepare_config(
     root: Path, relative_path: Path, seed: Path
 ) -> tuple[bool, list[str]]:
     """Safely install seed if missing, enforce 0600, and validate settings."""
+    import secrets
+    from contextlib import suppress
+    from pathlib import Path as _Path
+
     if (
         relative_path.is_absolute()
         or ".." in relative_path.parts
@@ -718,7 +720,7 @@ def qbt_prepare_config(
         raw = _read_qbt_config_fd(current, leaf, descriptor)
         problems = qbt_config_problems(raw.decode("utf-8"))
 
-        new_leaf = f"{Path(leaf).stem}_new{Path(leaf).suffix}"
+        new_leaf = f"{_Path(leaf).stem}_new{_Path(leaf).suffix}"
         try:
             new_fd = os.open(
                 new_leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=current
@@ -823,12 +825,11 @@ def evaluate_preferences(preferences: object) -> tuple[list[str], list[str]]:
 # Addresses, routes, and sockets observed in the namespace
 # --------------------------------------------------------------------------
 
-GLOBAL_UNICAST = ipaddress.IPv6Network("2000::/3")
-
-
 def canonical_ipv4(text: str) -> str | None:
     """Python rejects ambiguous leading-zero forms, so equal strings are equal
     addresses rather than two potentially misleading spellings."""
+    import ipaddress
+
     try:
         return str(ipaddress.IPv4Address(text.strip()))
     except ipaddress.AddressValueError:
@@ -836,6 +837,8 @@ def canonical_ipv4(text: str) -> str | None:
 
 
 def canonical_ipv6(text: str) -> str | None:
+    import ipaddress
+
     try:
         address = ipaddress.IPv6Address(text.strip())
     except ipaddress.AddressValueError:
@@ -851,6 +854,9 @@ def ipv6_global_routes(table: str) -> list[str]:
     parser cannot read raises, because skipping it would produce the same empty
     result as the normal passing state.
     """
+    import ipaddress
+
+    global_unicast = ipaddress.IPv6Network("2000::/3")
     found = []
     saw_throw = False
     for line in table.splitlines():
@@ -888,7 +894,7 @@ def ipv6_global_routes(table: str) -> list[str]:
             raise ValueError(
                 f"unreadable IPv6 route destination: {destination!r}"
             ) from None
-        if network.overlaps(GLOBAL_UNICAST):
+        if network.overlaps(global_unicast):
             found.append(line)
     if found:
         return found
@@ -905,6 +911,8 @@ def listen_binding(addresses: str, sockets: str, port: int) -> str:
     families of tun0 count: libtorrent binds the interface's link-local IPv6
     alongside its IPv4.
     """
+    import ipaddress
+
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("listen port must be between 1 and 65535")
     socket_lines = sockets.splitlines()
@@ -970,6 +978,8 @@ def listen_binding(addresses: str, sockets: str, port: int) -> str:
 
 def port_in_use(port: int, host: str = "127.0.0.1") -> bool:
     """True when something already accepts connections on host:port."""
+    import socket
+
     try:
         with socket.create_connection((host, port), timeout=2):
             return True
@@ -983,6 +993,8 @@ def port_in_use(port: int, host: str = "127.0.0.1") -> bool:
 
 
 def geoip_is_fresh(path: Path, max_age_days: int) -> bool:
+    import time
+
     if max_age_days <= 0:
         return False
     age_seconds = max(0.0, time.time() - path.stat().st_mtime)
@@ -991,10 +1003,12 @@ def geoip_is_fresh(path: Path, max_age_days: int) -> bool:
 
 def geoip_release_candidates(today: date) -> list[str]:
     """DB-IP publishes monthly; the previous release covers the first days."""
+    from datetime import date as _date
+
     previous = (
-        date(today.year - 1, 12, 1)
+        _date(today.year - 1, 12, 1)
         if today.month == 1
-        else date(today.year, today.month - 1, 1)
+        else _date(today.year, today.month - 1, 1)
     )
     return [f"{today:%Y-%m}", f"{previous:%Y-%m}"]
 
@@ -1010,6 +1024,9 @@ def _copy_compressed(compressed: Any, output: Any, limit: int) -> None:
 
 def gunzip_bounded(source: Path, destination: Path, limit: int) -> None:
     """Streams a gzip archive out, aborting past LIMIT expanded bytes."""
+    import gzip
+    import zlib
+
     created = False
     try:
         with gzip.open(source, "rb") as compressed, destination.open("xb") as output:
@@ -1029,6 +1046,10 @@ def copy_bounded(source: Path, destination: Path, limit: int) -> None:
 
 def geoip_install(source: Path, destination: Path) -> None:
     """Atomically install a validated database to exact non-dir/non-symlink path."""
+    import secrets
+    import stat
+    from contextlib import suppress
+
     data = read_safe_bytes(source, max_bytes=1024 * 1024 * 1024)
     directory = open_runtime_directory(destination.parent)
     leaf = destination.name
@@ -1075,6 +1096,9 @@ LIFECYCLE_SCRIPTS = {"start-stack.sh", "stop-stack.sh", "stack-compose.sh"}
 
 def runtime_record(engine: object, name: object, endpoint: object) -> dict[str, str]:
     """Validate a CLI target without printing untrusted endpoint contents."""
+    import unicodedata
+    from urllib.parse import urlsplit
+
     if engine not in ("podman", "docker"):
         raise ValueError("unsupported runtime engine")
     if not isinstance(name, str) or RUNTIME_NAME.fullmatch(name) is None:
@@ -1124,6 +1148,8 @@ def read_runtime_input() -> dict[str, str]:
 
 
 def check_private_owner(info: os.stat_result, *, regular: bool = False) -> None:
+    import stat
+
     if info.st_uid != os.getuid():
         raise ValueError("runtime state must belong to the current user")
     if regular and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
@@ -1174,6 +1200,9 @@ def runtime_load(path: Path) -> dict[str, str] | None:
 
 
 def runtime_save(path: Path, record: dict[str, str]) -> None:
+    import secrets
+    from contextlib import suppress
+
     directory = open_runtime_directory(path.parent)
     temporary = ".runtime-" + secrets.token_hex(16)
     try:
@@ -1232,6 +1261,8 @@ def runtime_endpoint(engine: str, name: str, records: object) -> str | None:
 
 def podman_machine_name(endpoint: str, machines: object) -> str:
     """Match the explicit local SSH connection to its machine API preference."""
+    from urllib.parse import urlsplit
+
     endpoint = runtime_record("podman", "machine", endpoint)["endpoint"]
     parsed = urlsplit(endpoint)
     if parsed.scheme != "ssh" or parsed.port is None:
@@ -1291,8 +1322,54 @@ class _BoundedSignal(BaseException):
         self.signum = signum
 
 
-def bounded_output(command: list[str], seconds: float, byte_limit: int) -> int:
+class _CommandTimeout(Exception):
+    def __init__(self, timeout: float) -> None:
+        self.timeout = timeout
+        super().__init__(f"command exceeded its {timeout:g}s deadline")
+
+
+ROUTING_ENV_VARS = (
+    "CONTAINER_HOST",
+    "CONTAINER_CONNECTION",
+    "CONTAINER_SSHKEY",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_CERT_PATH",
+)
+COMPOSE_SCRUB_VARS = (
+    "COMPOSE_FILE",
+    "COMPOSE_PROFILES",
+    "COMPOSE_ENV_FILES",
+    "COMPOSE_DISABLE_ENV_FILE",
+    "COMPOSE_PATH_SEPARATOR",
+    "COMPOSE_STATUS_STDOUT",
+)
+
+
+def _clean_routing_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for name in ROUTING_ENV_VARS:
+        env.pop(name, None)
+    return env
+
+
+def _run_bounded(
+    command: list[str],
+    seconds: float,
+    byte_limit: int,
+    *,
+    env: dict[str, str] | None = None,
+    stderr: int | None = None,
+) -> tuple[int, bytes]:
     """Capture a subprocess's complete stdout within time and size limits."""
+    import math
+    import select
+    import signal
+    import subprocess
+    import time
+    from contextlib import suppress
+
     if (
         not command
         or not math.isfinite(seconds)
@@ -1310,7 +1387,11 @@ def bounded_output(command: list[str], seconds: float, byte_limit: int) -> int:
     previous_int = signal.signal(signal.SIGINT, handle_signal)
     try:
         with subprocess.Popen(  # noqa: S603
-            command, stdout=subprocess.PIPE, start_new_session=True
+            command,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            env=env,
+            start_new_session=True,
         ) as process:
             if process.stdout is None:
                 raise OSError("could not capture command output")
@@ -1323,12 +1404,12 @@ def bounded_output(command: list[str], seconds: float, byte_limit: int) -> int:
                         raise _BoundedSignal(signal.SIGTERM)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise subprocess.TimeoutExpired(command[0], seconds)
+                        raise _CommandTimeout(seconds)
                     wait_slice = min(remaining, 0.25) if parent_pid > 1 else remaining
                     readable, _, _ = select.select([descriptor], [], [], wait_slice)
                     if not readable:
                         if time.monotonic() >= deadline:
-                            raise subprocess.TimeoutExpired(command[0], seconds)
+                            raise _CommandTimeout(seconds)
                         continue
                     chunk = os.read(descriptor, min(8192, byte_limit + 1 - len(output)))
                     if not chunk:
@@ -1341,7 +1422,7 @@ def bounded_output(command: list[str], seconds: float, byte_limit: int) -> int:
                         raise _BoundedSignal(signal.SIGTERM)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise subprocess.TimeoutExpired(command[0], seconds)
+                        raise _CommandTimeout(seconds)
                     wait_slice = min(remaining, 0.25) if parent_pid > 1 else remaining
                     try:
                         status = process.wait(timeout=wait_slice)
@@ -1355,16 +1436,332 @@ def bounded_output(command: list[str], seconds: float, byte_limit: int) -> int:
                         os.killpg(process.pid, signal.SIGKILL)
                     with suppress(OSError):
                         process.wait(timeout=5)
-            if status == 0:
-                if b"\0" in output:
-                    raise ValueError("command output contains a NUL byte")
-                sys.stdout.buffer.write(output)
-            return 128 + abs(status) if status < 0 else status
+            if status == 0 and b"\0" in output:
+                raise ValueError("command output contains a NUL byte")
+            return (128 + abs(status) if status < 0 else status), bytes(output)
     except _BoundedSignal as exc:
-        return 128 + exc.signum
+        return 128 + exc.signum, b""
     finally:
         signal.signal(signal.SIGTERM, previous_term)
         signal.signal(signal.SIGINT, previous_int)
+
+
+def bounded_output(
+    command: list[str],
+    seconds: float,
+    byte_limit: int,
+    *,
+    env: dict[str, str] | None = None,
+) -> int:
+    """Capture a subprocess's complete stdout within time and size limits."""
+    status, output = _run_bounded(command, seconds, byte_limit, env=env)
+    if status == 0:
+        sys.stdout.buffer.write(output)
+    return status
+
+
+def _runtime_error(message: str) -> int:
+    print(f"Runtime: {message}", file=sys.stderr)
+    return 2
+
+
+def _resolve_live_endpoint(engine: str, name: str) -> tuple[int, str]:
+    if engine not in ("podman", "docker"):
+        return _runtime_error("runtime must be podman or docker"), ""
+    if RUNTIME_NAME.fullmatch(name) is None:
+        return _runtime_error("invalid runtime target name"), ""
+    cmd = (
+        ["podman", "system", "connection", "list", "--format", "json"]
+        if engine == "podman"
+        else ["docker", "context", "inspect", "--", name]
+    )
+    try:
+        status, raw = _run_bounded(cmd, 10.0, 262144, env=_clean_routing_env())
+    except _CommandTimeout as exc:
+        fail(str(exc), 2)
+        return 2, ""
+    except (OSError, ValueError) as exc:
+        fail(f"bounded-output: {exc}", 2)
+        return 2, ""
+    if status != 0:
+        return 2, ""
+    try:
+        records = json.loads(raw.decode("utf-8"))
+        endpoint = runtime_endpoint(engine, name, records)
+    except (UnicodeDecodeError, ValueError, TypeError) as exc:
+        detail = (
+            "invalid runtime metadata"
+            if isinstance(exc, (UnicodeDecodeError, json.JSONDecodeError))
+            else str(exc)
+        )
+        fail(f"runtime-endpoint: {detail}", 2)
+        return 2, ""
+    if endpoint is None:
+        return 3, ""
+    return 0, endpoint
+
+
+def _verify_live_endpoint(engine: str, name: str, expected: str) -> int:
+    status, current = _resolve_live_endpoint(engine, name)
+    if status != 0:
+        return _runtime_error(f"could not resolve {engine} target {name}")
+    if current != expected:
+        print(
+            "Runtime: the selected context/connection now points to another "
+            "endpoint; restore the saved target",
+            file=sys.stderr,
+        )
+        return 3
+    return 0
+
+
+def _verify_podman_machine_rootless(machine: str) -> int:
+    if not machine:
+        return 0
+    try:
+        status, raw = _run_bounded(
+            ["podman", "machine", "inspect", "--format", "{{.Rootful}}", "--", machine],
+            10.0,
+            262144,
+            env=_clean_routing_env(),
+        )
+    except _CommandTimeout as exc:
+        return fail(str(exc), 2)
+    except (OSError, ValueError) as exc:
+        return fail(f"bounded-output: {exc}", 2)
+    if status != 0:
+        return 2
+    if raw.decode("utf-8", errors="replace").strip() != "false":
+        return _runtime_error(
+            "Podman Compose requires the selected machine to forward its rootless "
+            "socket; verify the machine Rootful setting before using Compose"
+        )
+    return 0
+
+
+def _cmd_runtime_init(
+    project_dir: str, requested_engine: str, requested_name: str
+) -> int:
+    from pathlib import Path as _Path
+
+    previous = runtime_load(_Path(project_dir) / ".runtime.json")
+    previous_json = (
+        json.dumps(previous, separators=(",", ":")) if previous is not None else ""
+    )
+    already_verified = False
+    if requested_engine:
+        if requested_engine not in ("docker", "podman"):
+            return _runtime_error("runtime must be podman or docker")
+        if not requested_name:
+            return _runtime_error("an explicit context or connection is required")
+        status, endpoint = _resolve_live_endpoint(requested_engine, requested_name)
+        if status != 0:
+            return 2
+        selected = runtime_record(requested_engine, requested_name, endpoint)
+        already_verified = True
+    elif previous is not None:
+        selected = previous
+    else:
+        status, endpoint = _resolve_live_endpoint("podman", "podman-machine-default")
+        if status != 0:
+            return _runtime_error(
+                "no saved runtime; configure podman-machine-default or select Docker "
+                "with start-stack.sh --runtime docker --context NAME"
+            )
+        selected = runtime_record("podman", "podman-machine-default", endpoint)
+        already_verified = True
+
+    selected_json = json.dumps(selected, separators=(",", ":"))
+    if (
+        not requested_engine
+        and os.environ.get("STACK_RUNTIME_PROJECT") == project_dir
+        and os.environ.get("STACK_RUNTIME_TARGET")
+        and os.environ["STACK_RUNTIME_TARGET"] != selected_json
+    ):
+        return _runtime_error("saved runtime changed while an operation was active")
+    if not already_verified:
+        verify_status = _verify_live_endpoint(
+            selected["engine"], selected["name"], selected["endpoint"]
+        )
+        if verify_status != 0:
+            return 2
+    print(selected["engine"])
+    print(selected["name"])
+    print(selected["endpoint"])
+    print(selected_json)
+    print(previous_json)
+    return 0
+
+
+def _cmd_compose_ready(engine: str, name: str, expected_endpoint: str) -> int:
+    import shutil
+    import subprocess
+
+    clean_env = _clean_routing_env()
+    if engine == "podman":
+        podman_machine = ""
+        if expected_endpoint.startswith("ssh://"):
+            try:
+                status, raw = _run_bounded(
+                    ["podman", "machine", "list", "--format", "json"],
+                    10.0,
+                    262144,
+                    env=clean_env,
+                )
+            except _CommandTimeout as exc:
+                return fail(str(exc), 2)
+            except (OSError, ValueError) as exc:
+                return fail(f"bounded-output: {exc}", 2)
+            if status != 0:
+                return 2
+            try:
+                machines = json.loads(raw.decode("utf-8"))
+                podman_machine = podman_machine_name(expected_endpoint, machines)
+            except (UnicodeDecodeError, ValueError, TypeError) as exc:
+                detail = (
+                    "invalid Podman machine metadata"
+                    if isinstance(exc, (UnicodeDecodeError, json.JSONDecodeError))
+                    else str(exc)
+                )
+                return fail(f"podman-machine-name: {detail}", 2)
+        if _verify_podman_machine_rootless(podman_machine) != 0:
+            return 2
+        if _verify_live_endpoint(engine, name, expected_endpoint) != 0:
+            return 2
+        try:
+            status, raw = _run_bounded(
+                ["podman", "--connection", name, "compose", "version"],
+                10.0,
+                262144,
+                env=clean_env,
+            )
+        except _CommandTimeout as exc:
+            return fail(str(exc), 2)
+        except (OSError, ValueError) as exc:
+            return fail(f"bounded-output: {exc}", 2)
+        version_text = raw.decode("utf-8", errors="replace")
+        if status != 0 or not modern_compose_version(version_text):
+            return _runtime_error(
+                "Podman requires a Docker Compose provider version 2.20 or newer; "
+                "set PODMAN_COMPOSE_PROVIDER to the modern docker-compose executable"
+            )
+        no_trunc = "1" if compose_supports_no_trunc(version_text) else "0"
+        print(f"podman\n{no_trunc}\n{podman_machine}")
+        return 0
+
+    try:
+        status, raw = _run_bounded(
+            ["docker", "compose", "version"],
+            10.0,
+            262144,
+            env=clean_env,
+            stderr=subprocess.DEVNULL,
+        )
+    except (_CommandTimeout, OSError, ValueError):
+        status, raw = 1, b""
+    version_text = raw.decode("utf-8", errors="replace")
+    if status == 0 and modern_compose_version(version_text):
+        no_trunc = "1" if compose_supports_no_trunc(version_text) else "0"
+        print(f"plugin\n{no_trunc}\n")
+        return 0
+
+    if shutil.which("docker-compose"):
+        try:
+            status, raw = _run_bounded(
+                ["docker-compose", "version"],
+                10.0,
+                262144,
+                env=clean_env,
+                stderr=subprocess.DEVNULL,
+            )
+        except (_CommandTimeout, OSError, ValueError):
+            status, raw = 1, b""
+        version_text = raw.decode("utf-8", errors="replace")
+        if status == 0 and modern_compose_version(version_text):
+            no_trunc = "1" if compose_supports_no_trunc(version_text) else "0"
+            print(f"standalone\n{no_trunc}\n")
+            return 0
+
+    print(
+        "Runtime: install Docker Compose 2.20 or newer (plugin or modern standalone)",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def _cmd_verified_engine(
+    seconds: float,
+    byte_limit: int,
+    engine: str,
+    name: str,
+    expected_endpoint: str,
+    arguments: list[str],
+) -> int:
+    verify_status = _verify_live_endpoint(engine, name, expected_endpoint)
+    if verify_status != 0:
+        return verify_status
+    if engine == "podman":
+        command = ["podman", "--connection", name, *arguments]
+    elif engine == "docker":
+        command = ["docker", "--context", name, *arguments]
+    else:
+        return _runtime_error("no container runtime is selected")
+    return bounded_output(command, seconds, byte_limit, env=_clean_routing_env())
+
+
+def _cmd_verified_compose(
+    seconds: float,
+    byte_limit: int,
+    provider: str,
+    engine: str,
+    name: str,
+    expected_endpoint: str,
+    podman_machine: str,
+    project_dir: str,
+    env_file: str,
+    arguments: list[str],
+) -> int:
+    if _verify_live_endpoint(engine, name, expected_endpoint) != 0:
+        return 2
+    base_args = [
+        "--project-name",
+        "gluetun-stack",
+        "--file",
+        f"{project_dir}/compose.yaml",
+        "--file",
+        f"{project_dir}/compose.{engine}.yaml",
+        "--env-file",
+        env_file,
+        *arguments,
+    ]
+    if provider == "podman":
+        if _verify_podman_machine_rootless(podman_machine) != 0:
+            return 2
+        command = ["podman", "--connection", name, "compose", *base_args]
+    elif provider == "plugin":
+        command = ["docker", "--context", name, "compose", *base_args]
+    elif provider == "standalone":
+        command = ["docker-compose", *base_args]
+    else:
+        return _runtime_error("unsupported Compose provider")
+
+    env = _clean_routing_env()
+    for var in COMPOSE_SCRUB_VARS:
+        env.pop(var, None)
+    env["COMPOSE_PROJECT_NAME"] = "gluetun-stack"
+    env["COMPOSE_IGNORE_ORPHANS"] = "false"
+    env["COMPOSE_REMOVE_ORPHANS"] = "false"
+    if engine == "docker":
+        env["DOCKER_CONTEXT"] = name
+        env["DOCKER_HOST"] = expected_endpoint
+        env["DOCKER_TLS_VERIFY"] = ""
+        env["DOCKER_CERT_PATH"] = ""
+    else:
+        env["CONTAINER_CONNECTION"] = name
+        env["DOCKER_CONTEXT"] = ""
+        env["DOCKER_TLS_VERIFY"] = ""
+        env["DOCKER_CERT_PATH"] = ""
+    return bounded_output(command, seconds, byte_limit, env=env)
 
 
 def lifecycle_guard(project: Path, *, create: bool) -> int:
@@ -1385,6 +1782,8 @@ def lifecycle_guard(project: Path, *, create: bool) -> int:
 
 def inherited_lifecycle_guard(guard: int) -> bool:
     """Prove FD9 is the named guard and owns or can acquire its flock."""
+    import fcntl
+
     try:
         inherited = os.fstat(LIFECYCLE_DESCRIPTOR)
         check_private_owner(inherited, regular=True)
@@ -1412,9 +1811,12 @@ def lifecycle_check(project: Path) -> bool:
 
 
 def lifecycle_exec(project: Path, script: str, arguments: list[str]) -> None:
+    import fcntl
+    from pathlib import Path as _Path
+
     project = project.resolve()
-    script_path = Path(script)
-    in_project = script_path == Path(script_path.name) or (
+    script_path = _Path(script)
+    in_project = script_path == _Path(script_path.name) or (
         script_path.is_absolute() and script_path.parent.resolve() == project
     )
     if script_path.name not in LIFECYCLE_SCRIPTS or not in_project:
@@ -1444,9 +1846,12 @@ def lifecycle_exec(project: Path, script: str, arguments: list[str]) -> None:
 
 
 def checker_exec(project: Path, script: str) -> None:
+    from contextlib import suppress
+    from pathlib import Path as _Path
+
     project = project.resolve()
-    script_path = Path(script)
-    in_project = script_path == Path(script_path.name) or (
+    script_path = _Path(script)
+    in_project = script_path == _Path(script_path.name) or (
         script_path.is_absolute() and script_path.parent.resolve() == project
     )
     if script_path.name != "check-connection.sh" or not in_project:
@@ -1470,6 +1875,8 @@ def checker_exec(project: Path, script: str) -> None:
 
 
 def checker_worker(project: Path, phase: str) -> None:
+    from contextlib import suppress
+
     if phase not in ("prepare", "qbittorrent", "ipv6", "ipv4"):
         raise ValueError("invalid checker worker phase")
     project = project.resolve()
@@ -1500,45 +1907,143 @@ def fail(message: str, status: int = 1) -> int:
     return status
 
 
-def run(args: argparse.Namespace) -> int:
-    command = args.command
+def _strip_separator(args: list[str]) -> list[str]:
+    return args[1:] if args and args[0] == "--" else args
+
+
+def _expect_args(command: str, args: list[str], count: int) -> list[str]:
+    clean = _strip_separator(args)
+    if len(clean) != count:
+        raise ValueError(f"{command} expects {count} argument(s)")
+    return clean
+
+
+def _parse_countries_for_mode(raw: list[str]) -> tuple[str, str, str]:
+    values: dict[str, str] = {}
+    index = 0
+    while index < len(raw):
+        item = raw[index]
+        if item.startswith("--"):
+            key, sep, val = item.partition("=")
+            if key not in ("--catalog", "--mode", "--selected"):
+                raise ValueError(f"unknown option: {key}")
+            if not sep:
+                index += 1
+                if index >= len(raw):
+                    raise ValueError(f"{key} requires a value")
+                val = raw[index]
+            values[key[2:]] = val
+        else:
+            raise ValueError(f"unexpected argument: {item}")
+        index += 1
+    if not all(k in values for k in ("catalog", "mode", "selected")):
+        raise ValueError("--catalog, --mode, and --selected are required")
+    if values["mode"] not in VPN_MODES:
+        raise ValueError(f"unsupported mode: {values['mode']}")
+    return values["catalog"], values["mode"], values["selected"]
+
+
+def _dispatch(command: str, raw: list[str]) -> int:
     if command == "runtime-load":
-        record = runtime_load(args.file)
+        from pathlib import Path as _Path
+
+        (file_arg,) = _expect_args(command, raw, 1)
+        record = runtime_load(_Path(file_arg))
         if record is not None:
             print(json.dumps(record, separators=(",", ":")))
     elif command == "runtime-record":
-        record = runtime_record(args.engine, args.name, args.endpoint)
-        print(json.dumps(record, separators=(",", ":")))
+        engine, name, endpoint = _expect_args(command, raw, 3)
+        print(json.dumps(runtime_record(engine, name, endpoint), separators=(",", ":")))
     elif command == "runtime-fields":
+        _expect_args(command, raw, 0)
         record = read_runtime_input()
         print("\n".join(record[key] for key in ("engine", "name", "endpoint")))
     elif command == "runtime-save":
-        runtime_save(args.file, read_runtime_input())
+        from pathlib import Path as _Path
+
+        (file_arg,) = _expect_args(command, raw, 1)
+        runtime_save(_Path(file_arg), read_runtime_input())
     elif command == "runtime-endpoint":
+        engine, name = _expect_args(command, raw, 2)
         try:
             records = json.load(sys.stdin)
         except ValueError:
             raise ValueError("invalid runtime metadata") from None
-        endpoint = runtime_endpoint(args.engine, args.name, records)
+        endpoint = runtime_endpoint(engine, name, records)
         if endpoint is None:
             return 3
         print(endpoint)
+    elif command == "runtime-resolve-endpoint":
+        engine, name = _expect_args(command, raw, 2)
+        status, endpoint = _resolve_live_endpoint(engine, name)
+        if status == 0:
+            print(endpoint)
+        return status
+    elif command == "runtime-init":
+        project_dir, req_engine, req_name = _expect_args(command, raw, 3)
+        return _cmd_runtime_init(project_dir, req_engine, req_name)
+    elif command == "compose-ready":
+        engine, name, endpoint = _expect_args(command, raw, 3)
+        return _cmd_compose_ready(engine, name, endpoint)
+    elif command == "verified-engine":
+        clean = _strip_separator(raw)
+        if len(clean) < 6:
+            raise ValueError("verified-engine requires limits, target, and command")
+        seconds = float(clean[0])
+        byte_limit = int(clean[1])
+        engine, name, endpoint = clean[2], clean[3], clean[4]
+        cmd_args = _strip_separator(clean[5:])
+        return _cmd_verified_engine(
+            seconds, byte_limit, engine, name, endpoint, cmd_args
+        )
+    elif command == "verified-compose":
+        clean = _strip_separator(raw)
+        if len(clean) < 10:
+            raise ValueError("verified-compose requires limits, target, and command")
+        seconds = float(clean[0])
+        byte_limit = int(clean[1])
+        provider, engine, name, endpoint, machine, pdir, efile = clean[2:9]
+        cmd_args = _strip_separator(clean[9:])
+        return _cmd_verified_compose(
+            seconds,
+            byte_limit,
+            provider,
+            engine,
+            name,
+            endpoint,
+            machine,
+            pdir,
+            efile,
+            cmd_args,
+        )
     elif command == "podman-machine-name":
+        (endpoint,) = _expect_args(command, raw, 1)
         try:
             machines = json.load(sys.stdin)
         except ValueError:
             raise ValueError("invalid Podman machine metadata") from None
-        print(podman_machine_name(args.endpoint, machines))
+        print(podman_machine_name(endpoint, machines))
     elif command == "compose-version":
+        _expect_args(command, raw, 0)
         return 0 if modern_compose_version(sys.stdin.read()) else 1
     elif command == "compose-ps-no-trunc":
+        _expect_args(command, raw, 0)
         return 0 if compose_supports_no_trunc(sys.stdin.read()) else 1
     elif command == "checker-exec":
-        checker_exec(args.project, args.script)
+        from pathlib import Path as _Path
+
+        project, script = _expect_args(command, raw, 2)
+        checker_exec(_Path(project), script)
     elif command == "checker-worker":
-        checker_worker(args.project, args.phase)
+        from pathlib import Path as _Path
+
+        project, phase = _expect_args(command, raw, 2)
+        checker_worker(_Path(project), phase)
     elif command == "docker-loopback-version":
-        version = re.fullmatch(r"(\d+)\.\d+\.\d+(?:[-+][A-Za-z0-9_.-]+)?", args.version)
+        (version_arg,) = _expect_args(command, raw, 1)
+        version = re.fullmatch(
+            r"(\d+)\.\d+\.\d+(?:[-+][A-Za-z0-9_.-]+)?", version_arg
+        )
         if not version:
             return fail("could not determine the Docker server version", 2)
         if int(version[1]) < 28:
@@ -1547,63 +2052,119 @@ def run(args: argparse.Namespace) -> int:
                 "for loopback-only publication"
             )
     elif command == "bounded-output":
-        return bounded_output(args.arguments, args.seconds, args.byte_limit)
+        clean = _strip_separator(raw)
+        if len(clean) < 2:
+            raise ValueError("bounded-output requires seconds and byte_limit")
+        return bounded_output(clean[2:], float(clean[0]), int(clean[1]))
     elif command == "lifecycle-check":
-        return 0 if lifecycle_check(args.project) else 1
+        from pathlib import Path as _Path
+
+        (project,) = _expect_args(command, raw, 1)
+        return 0 if lifecycle_check(_Path(project)) else 1
     elif command == "lifecycle-exec":
-        lifecycle_exec(args.project, args.script, args.arguments)
+        from pathlib import Path as _Path
+
+        clean = _strip_separator(raw)
+        if len(clean) < 2:
+            raise ValueError("lifecycle-exec requires project and script")
+        lifecycle_exec(_Path(clean[0]), clean[1], clean[2:])
     elif command == "compose-settings":
+        _expect_args(command, raw, 0)
         print("\n".join(compose_settings(json.load(sys.stdin))))
     elif command == "compose-countries":
+        _expect_args(command, raw, 0)
         environment = json.load(sys.stdin)["services"]["gluetun"]["environment"]
         countries = environment.get("SERVER_COUNTRIES")
         print("" if countries is None else countries)
     elif command == "compose-needs-labels":
+        _expect_args(command, raw, 0)
         needed = compose_needs_label_ids(sys.stdin.read())
         if not needed:
             return 1
         print("\n".join(needed))
     elif command == "compose-inventory":
+        labels_file: str | None = None
+        check_labels = False
+        idx = 0
+        while idx < len(raw):
+            item = raw[idx]
+            if item == "--check-labels":
+                check_labels = True
+            elif item == "--labels-file":
+                idx += 1
+                if idx >= len(raw):
+                    raise ValueError("--labels-file requires a path")
+                labels_file = raw[idx]
+            elif item.startswith("--labels-file="):
+                labels_file = item.split("=", 1)[1]
+            else:
+                raise ValueError(f"unexpected argument: {item}")
+            idx += 1
+        raw_text = sys.stdin.read()
+        if check_labels:
+            needed = compose_needs_label_ids(raw_text)
+            if needed:
+                print("\n".join(needed))
+                return 3
         extra_oneoff: dict[str, bool] = {}
-        if args.labels_file is not None:
-            for line in args.labels_file.read_text().splitlines():
+        if labels_file is not None:
+            from pathlib import Path as _Path
+
+            for line in _Path(labels_file).read_text().splitlines():
                 cid, sep, value = line.partition("=")
                 if sep and cid.strip():
                     extra_oneoff[cid.strip()] = value.strip().lower() == "true"
-        print(" ".join(compose_inventory(sys.stdin.read(), extra_oneoff)))
+        print(" ".join(compose_inventory(raw_text, extra_oneoff)))
     elif command == "validate-countries":
-        countries = [item.strip(" \t") for item in args.value.split(",")]
+        (value,) = _expect_args(command, raw, 1)
+        countries = [item.strip(" \t") for item in value.split(",")]
         if not countries or any(
             not item or not is_safe_country_name(item) for item in countries
         ):
             return 1
     elif command == "countries-for-mode":
+        from pathlib import Path as _Path
+
+        catalog_arg, mode_arg, selected_arg = _parse_countries_for_mode(raw)
         # 3 means "no answer": the preflight is advisory until Gluetun has
         # written a usable catalog, so a missing or unusable one is skipped.
         try:
-            offered = set(countries_from_catalog(args.catalog, args.mode))
+            offered = set(countries_from_catalog(_Path(catalog_arg), mode_arg))
         except CatalogError as exc:
             return fail(str(exc), 3)
-        selected = split_countries(args.selected)
+        selected = split_countries(selected_arg)
         missing = [country for country in selected if country not in offered]
         if len(missing) == len(selected):
             return fail(
-                f"none of the selected countries offers a {args.mode} server: "
+                f"none of the selected countries offers a {mode_arg} server: "
                 f"{', '.join(selected)}"
             )
         if missing:
             print(", ".join(missing))
     elif command == "write-env":
-        managed = dict(item.split("=", 1) for item in args.assignments)
-        write_managed_env(args.file, managed)
+        from pathlib import Path as _Path
+
+        clean = _strip_separator(raw)
+        if len(clean) < 2:
+            raise ValueError("write-env requires a file and assignments")
+        managed = dict(item.split("=", 1) for item in clean[1:])
+        write_managed_env(_Path(clean[0]), managed)
     elif command == "env-value":
-        value = dotenv_value(args.file, args.key)
+        from pathlib import Path as _Path
+
+        file_arg, key_arg = _expect_args(command, raw, 2)
+        value = dotenv_value(_Path(file_arg), key_arg)
         if value is None:
             return 1
         print(value)
     elif command == "qbt-config":
+        from pathlib import Path as _Path
+
+        (file_arg,) = _expect_args(command, raw, 1)
         try:
-            config_text = read_safe_text(args.file, max_bytes=MAX_QBT_CONFIG_BYTES)
+            config_text = read_safe_text(
+                _Path(file_arg), max_bytes=MAX_QBT_CONFIG_BYTES
+            )
         except UnicodeDecodeError as exc:
             return fail(f"qBittorrent configuration is not valid UTF-8: {exc}")
         problems = qbt_config_problems(config_text)
@@ -1611,9 +2172,12 @@ def run(args: argparse.Namespace) -> int:
             print(problem, file=sys.stderr)
         return 1 if problems else 0
     elif command == "qbt-prepare-config":
+        from pathlib import Path as _Path
+
+        root_arg, rel_arg, seed_arg = _expect_args(command, raw, 3)
         try:
             installed, problems = qbt_prepare_config(
-                args.root, args.relative_path, args.seed
+                _Path(root_arg), _Path(rel_arg), _Path(seed_arg)
             )
         except UnicodeDecodeError as exc:
             return fail(f"qBittorrent configuration is not valid UTF-8: {exc}")
@@ -1623,154 +2187,99 @@ def run(args: argparse.Namespace) -> int:
             print(problem, file=sys.stderr)
         return 1 if problems else 0
     elif command == "qbt-preferences":
+        _expect_args(command, raw, 0)
         try:
             fields, violations = evaluate_preferences(json.load(sys.stdin))
         except (PreferencesError, ValueError, RecursionError) as exc:
             return fail(str(exc), 2)
         print("\n".join(fields + violations))
     elif command == "canonical-ipv4":
-        address = canonical_ipv4(args.value)
+        (value,) = _expect_args(command, raw, 1)
+        address = canonical_ipv4(value)
         if address is None:
             return 1
         print(address)
     elif command == "canonical-ipv6":
-        address = canonical_ipv6(args.value)
+        (value,) = _expect_args(command, raw, 1)
+        address = canonical_ipv6(value)
         if address is None:
             return 1
         print(address)
     elif command == "ipv6-global-routes":
+        _expect_args(command, raw, 0)
         routes = ipv6_global_routes(sys.stdin.read())
         sys.stdout.writelines(f"{line}\n" for line in routes)
     elif command == "listen-binding":
+        (port_arg,) = _expect_args(command, raw, 1)
         addresses, sep, sockets = sys.stdin.read().partition("\n#SOCKETS\n")
         if sep != "\n#SOCKETS\n":
             raise ValueError("missing #SOCKETS delimiter")
-        print(listen_binding(addresses, sockets, args.port))
+        print(listen_binding(addresses, sockets, int(port_arg)))
     elif command == "proton-server":
-        match = proton_server(args.catalog, args.address)
+        from pathlib import Path as _Path
+
+        catalog_arg, addr_arg = _expect_args(command, raw, 2)
+        match = proton_server(_Path(catalog_arg), addr_arg)
         if match is None:
             return 2
         print("\n".join(match))
     elif command == "port-in-use":
-        return 0 if port_in_use(args.port) else 1
+        (port_arg,) = _expect_args(command, raw, 1)
+        return 0 if port_in_use(int(port_arg)) else 1
     elif command == "geoip-fresh":
-        return 0 if geoip_is_fresh(args.database, args.max_age_days) else 1
+        from pathlib import Path as _Path
+
+        db_arg, days_arg = _expect_args(command, raw, 2)
+        return 0 if geoip_is_fresh(_Path(db_arg), int(days_arg)) else 1
     elif command == "geoip-releases":
-        print("\n".join(geoip_release_candidates(date.today())))
+        from datetime import date as _date
+
+        _expect_args(command, raw, 0)
+        print("\n".join(geoip_release_candidates(_date.today())))
     elif command == "geoip-install":
-        geoip_install(args.source, args.destination)
+        from pathlib import Path as _Path
+
+        src_arg, dst_arg = _expect_args(command, raw, 2)
+        geoip_install(_Path(src_arg), _Path(dst_arg))
     elif command == "gunzip-bounded":
-        gunzip_bounded(args.source, args.destination, args.limit)
+        from pathlib import Path as _Path
+
+        src_arg, dst_arg, limit_arg = _expect_args(command, raw, 3)
+        gunzip_bounded(_Path(src_arg), _Path(dst_arg), int(limit_arg))
+    else:
+        return fail(f"unknown command: {command}", 2)
     return 0
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    commands = parser.add_subparsers(dest="command", required=True)
-
-    def add_command(name: str, **kwargs: Any) -> argparse.ArgumentParser:
-        return commands.add_parser(name, add_help=False, **kwargs)
-
-    for name in ("runtime-load", "runtime-save"):
-        add_command(name).add_argument("file", type=Path)
-    record = add_command("runtime-record")
-    record.add_argument("engine")
-    record.add_argument("name")
-    record.add_argument("endpoint")
-    add_command("runtime-fields")
-    endpoint = add_command("runtime-endpoint")
-    endpoint.add_argument("engine")
-    endpoint.add_argument("name")
-    add_command("podman-machine-name").add_argument("endpoint")
-    add_command("compose-version")
-    add_command("compose-ps-no-trunc")
-    checker = add_command("checker-exec")
-    checker.add_argument("project", type=Path)
-    checker.add_argument("script")
-    cworker = add_command("checker-worker")
-    cworker.add_argument("project", type=Path)
-    cworker.add_argument("phase")
-    add_command("docker-loopback-version").add_argument("version")
-    bounded = add_command("bounded-output")
-    bounded.add_argument("seconds", type=float)
-    bounded.add_argument("byte_limit", type=int)
-    bounded.add_argument("arguments", nargs=argparse.REMAINDER)
-    add_command("lifecycle-check").add_argument("project", type=Path)
-    lifecycle = add_command("lifecycle-exec")
-    lifecycle.add_argument("project", type=Path)
-    lifecycle.add_argument("script")
-    lifecycle.add_argument("arguments", nargs=argparse.REMAINDER)
-    add_command("compose-settings", help="stdin: compose config JSON")
-    add_command("compose-countries", help="stdin: compose config JSON")
-    add_command("compose-needs-labels", help="stdin: Compose container listing")
-    inventory = add_command("compose-inventory", help="stdin: Compose listing")
-    inventory.add_argument("--labels-file", type=Path)
-    countries = add_command("validate-countries")
-    countries.add_argument("value")
-    for_mode = add_command("countries-for-mode")
-    for_mode.add_argument("--catalog", type=Path, required=True)
-    for_mode.add_argument("--mode", choices=VPN_MODES, required=True)
-    for_mode.add_argument("--selected", required=True)
-    write_env = add_command("write-env")
-    write_env.add_argument("file", type=Path)
-    write_env.add_argument("assignments", nargs="+", metavar="KEY=VALUE")
-    env_value = add_command("env-value")
-    env_value.add_argument("file", type=Path)
-    env_value.add_argument("key")
-    qbt_config = add_command("qbt-config")
-    qbt_config.add_argument("file", type=Path)
-    qbt_prepare = add_command("qbt-prepare-config")
-    qbt_prepare.add_argument("root", type=Path)
-    qbt_prepare.add_argument("relative_path", type=Path)
-    qbt_prepare.add_argument("seed", type=Path)
-    add_command("qbt-preferences", help="stdin: preferences JSON")
-    for name in ("canonical-ipv4", "canonical-ipv6"):
-        add_command(name).add_argument("value")
-    add_command("ipv6-global-routes", help="stdin: ip -6 route show")
-    binding = add_command(
-        "listen-binding", help="stdin: ip -o addr, #SOCKETS, /proc/net/tcp*"
-    )
-    binding.add_argument("port", type=int)
-    server = add_command("proton-server")
-    server.add_argument("catalog", type=Path)
-    server.add_argument("address")
-    add_command("port-in-use").add_argument("port", type=int)
-    fresh = add_command("geoip-fresh")
-    fresh.add_argument("database", type=Path)
-    fresh.add_argument("max_age_days", type=int)
-    add_command("geoip-releases")
-    ginstall = add_command("geoip-install")
-    ginstall.add_argument("source", type=Path)
-    ginstall.add_argument("destination", type=Path)
-    gunzip = add_command("gunzip-bounded")
-    gunzip.add_argument("source", type=Path)
-    gunzip.add_argument("destination", type=Path)
-    gunzip.add_argument("limit", type=int)
-    return parser.parse_args(argv)
-
-
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
+    arguments = sys.argv[1:] if argv is None else argv
+    if not arguments or arguments[0] in ("-h", "--help"):
+        print(
+            "Usage: stack_helpers.py <command> [args...]",
+            file=sys.stdout if arguments else sys.stderr,
+        )
+        return 0 if arguments else 2
+    command, rest = arguments[0], arguments[1:]
     try:
-        return run(args)
+        return _dispatch(command, rest)
     except CatalogError as exc:
         return fail(str(exc))
-    except subprocess.TimeoutExpired as exc:
-        return fail(f"command exceeded its {exc.timeout:g}s deadline", 2)
-    except (
-        EOFError,
-        OSError,
-        ValueError,
-        KeyError,
-        TypeError,
-        zlib.error,
-        RecursionError,
-    ) as exc:
+    except _CommandTimeout as exc:
+        return fail(str(exc), 2)
+    except Exception as exc:
+        if not (
+            isinstance(
+                exc,
+                (EOFError, OSError, ValueError, KeyError, TypeError, RecursionError),
+            )
+            or (type(exc).__module__ == "zlib" and type(exc).__name__ == "error")
+        ):
+            raise
         # Messages name the problem without echoing input values back. The
         # dotenv reader keeps its old contract: 1 is an absent key, 2 is input
         # that could not be read.
         runtime_command = (
-            args.command.startswith("runtime-") or args.command == "podman-machine-name"
+            command.startswith("runtime-") or command == "podman-machine-name"
         )
         # OSError contains paths and JSON errors contain input offsets; runtime
         # errors stay bounded and never echo an invalid target or record body.
@@ -1779,8 +2288,8 @@ def main(argv: list[str] | None = None) -> int:
             if runtime_command and isinstance(exc, OSError)
             else str(exc)
         )
-        status = 2 if args.command == "env-value" or runtime_command else 1
-        return fail(f"{args.command}: {detail}", status)
+        status = 2 if command == "env-value" or runtime_command else 1
+        return fail(f"{command}: {detail}", status)
 
 
 if __name__ == "__main__":
