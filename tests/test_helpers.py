@@ -959,13 +959,16 @@ class SmallHelperTests(ScriptTestCase):
         udp_53 = f"{hdr}\n   0: 0100007F:0035 00000000:0000 07 0"
         v4_fw = (
             "-P INPUT DROP\n-P FORWARD DROP\n-P OUTPUT DROP\n"
-            "-A OUTPUT ! -d 127.0.0.0/8 ! -o tun0 -p udp -m udp --dport 53 -j DROP\n"
-            "-A OUTPUT ! -d 127.0.0.0/8 ! -o tun0 -p tcp -m tcp --dport 53 -j DROP"
+            "-A OUTPUT -o lo -j ACCEPT\n"
+            "-A OUTPUT ! -o tun0 -p udp -m udp --dport 53 -j DROP\n"
+            "-A OUTPUT ! -o tun0 -p tcp -m tcp --dport 53 -j DROP\n"
+            "-A OUTPUT -s 10.89.0.2/32 -d 10.89.0.0/24 -o eth0 -j ACCEPT"
         )
         v6_fw = (
             "-P INPUT DROP\n-P FORWARD DROP\n-P OUTPUT DROP\n"
-            "-A OUTPUT ! -d ::1/128 ! -o tun0 -p udp --dport 53 -j DROP\n"
-            "-A OUTPUT ! -d ::1/128 ! -o tun0 -p tcp --dport 53 -j DROP"
+            "-A OUTPUT -o lo -j ACCEPT\n"
+            "-A OUTPUT ! -o tun0 -p udp --dport 53 -j DROP\n"
+            "-A OUTPUT ! -o tun0 -p tcp --dport 53 -j DROP"
         )
         self.assertEqual(
             HELPERS.namespace_containment(
@@ -995,9 +998,17 @@ class SmallHelperTests(ScriptTestCase):
                 ).startswith("fail "),
                 bad_resolv,
             )
+        shadowed_v4 = (
+            "-P INPUT DROP\n-P FORWARD DROP\n-P OUTPUT DROP\n"
+            "-A OUTPUT -o lo -j ACCEPT\n"
+            "-A OUTPUT -s 10.89.0.2/32 -d 10.89.0.0/24 -o eth0 -j ACCEPT\n"
+            "-A OUTPUT ! -o tun0 -p udp -m udp --dport 53 -j DROP\n"
+            "-A OUTPUT ! -o tun0 -p tcp -m tcp --dport 53 -j DROP"
+        )
         for bad_v4 in (
             v4_fw.replace("-P OUTPUT DROP", "-P OUTPUT ACCEPT"),
             v4_fw.replace("--dport 53 -j DROP", "-s 1.2.3.4 --dport 53 -j DROP"),
+            shadowed_v4,
         ):
             self.assertTrue(
                 HELPERS.namespace_containment(

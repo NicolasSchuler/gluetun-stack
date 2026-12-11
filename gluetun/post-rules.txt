@@ -1,15 +1,15 @@
 # Gluetun custom post-firewall rules, mounted read-only at /iptables/post-rules.txt.
 #
-# Gluetun's firewall permits traffic to eth0's local bridge subnet so published
-# ports remain reachable. On a Podman Compose bridge, Netavark runs aardvark-dns
-# on that bridge gateway (for example 10.89.0.1:53) outside Gluetun's network
-# namespace, and Gluetun's localdns middleware forwards local and non-ICANN TLDs
-# (.onion, .i2p, .local, .lan) to any private nameserver initially present in
-# /etc/resolv.conf. Inserting these drop rules ahead of the local-subnet accept
-# rules prevents any DNS query from leaving the namespace outside tun0, even
-# while the tunnel is down.
+# Gluetun's firewall puts `-A OUTPUT -o lo -j ACCEPT` at rule 1, followed by
+# conntrack and eth0 local-subnet ACCEPT rules. On a Podman Compose bridge,
+# Netavark runs aardvark-dns on that bridge gateway (for example 10.89.0.1:53)
+# outside Gluetun's network namespace. Inserting non-tun0 port-53 DROP rules at
+# OUTPUT position 2 (immediately after `-o lo -j ACCEPT` and ahead of conntrack
+# and local-subnet ACCEPT rules) keeps loopback DoT/127.0.0.11 intact, blocks
+# any DNS packet from leaving outside tun0, and avoids negated `-d` CIDRs that
+# Gluetun v3.41.3's rule-deletion parser (`netip.ParsePrefix`) rejects.
 
-iptables -I OUTPUT ! -o tun0 ! -d 127.0.0.0/8 -p udp --dport 53 -j DROP
-iptables -I OUTPUT ! -o tun0 ! -d 127.0.0.0/8 -p tcp --dport 53 -j DROP
-ip6tables -I OUTPUT ! -o tun0 ! -d ::1/128 -p udp --dport 53 -j DROP
-ip6tables -I OUTPUT ! -o tun0 ! -d ::1/128 -p tcp --dport 53 -j DROP
+iptables -I OUTPUT 2 ! -o tun0 -p udp --dport 53 -j DROP
+iptables -I OUTPUT 2 ! -o tun0 -p tcp --dport 53 -j DROP
+ip6tables -I OUTPUT 2 ! -o tun0 -p udp --dport 53 -j DROP
+ip6tables -I OUTPUT 2 ! -o tun0 -p tcp --dport 53 -j DROP

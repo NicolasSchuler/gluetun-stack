@@ -1122,16 +1122,13 @@ def _has_sequence(tokens: list[str], sequence: tuple[str, ...]) -> bool:
     )
 
 
-def _has_nontunnel_dns_drop_rule(
-    lines: list[str], *, proto: str, loopback_cidrs: tuple[str, ...]
-) -> bool:
+def _has_nontunnel_dns_drop_rule(lines: list[str], *, proto: str) -> bool:
     allowed_base = {
         "-A",
         "OUTPUT",
         "!",
         "-o",
         "tun0",
-        "-d",
         "-p",
         proto,
         "-m",
@@ -1139,22 +1136,30 @@ def _has_nontunnel_dns_drop_rule(
         "53",
         "-j",
         "DROP",
-        *loopback_cidrs,
     }
+    saw_lo_accept = False
     for line in lines:
         tokens = line.split()
         if tokens[:2] != ["-A", "OUTPUT"]:
             continue
-        if not set(tokens).issubset(allowed_base):
+        if tokens == ["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"]:
+            saw_lo_accept = True
             continue
         if (
-            _has_sequence(tokens, ("!", "-o", "tun0"))
-            and any(_has_sequence(tokens, ("!", "-d", cidr)) for cidr in loopback_cidrs)
+            saw_lo_accept
+            and set(tokens).issubset(allowed_base)
+            and _has_sequence(tokens, ("!", "-o", "tun0"))
             and _has_sequence(tokens, ("-p", proto))
             and _has_sequence(tokens, ("--dport", "53"))
             and _has_sequence(tokens, ("-j", "DROP"))
         ):
             return True
+        if _has_sequence(tokens, ("-j", "ACCEPT")) and not _has_sequence(
+            tokens, ("-o", "tun0")
+        ):
+            # A non-loopback, non-tun0 ACCEPT rule ahead of the port-53 DROP
+            # (such as Gluetun's eth0 local-subnet rule) would shadow it.
+            return False
     return False
 
 
@@ -1166,14 +1171,11 @@ def _firewall_rule_problem(rules_text: str, *, ipv6: bool) -> str | None:
     for chain in ("INPUT", "OUTPUT", "FORWARD"):
         if f"-P {chain} DROP" not in lines:
             return f"Gluetun's {family} firewall policy for {chain} is not DROP"
-    loopbacks = ("::1/128", "::1") if ipv6 else ("127.0.0.0/8",)
     for proto in ("udp", "tcp"):
-        if not _has_nontunnel_dns_drop_rule(
-            lines, proto=proto, loopback_cidrs=loopbacks
-        ):
+        if not _has_nontunnel_dns_drop_rule(lines, proto=proto):
             return (
                 f"Gluetun's {family} firewall is missing the non-tunnel "
-                f"{proto.upper()} port-53 drop rule"
+                f"{proto.upper()} port-53 drop rule ahead of non-tunnel ACCEPT rules"
             )
     return None
 

@@ -218,9 +218,9 @@ DEFAULT_IPTABLES_RULES = (
     "-P INPUT DROP\n"
     "-P FORWARD DROP\n"
     "-P OUTPUT DROP\n"
-    "-A OUTPUT ! -d 127.0.0.0/8 ! -o tun0 -p tcp -m tcp --dport 53 -j DROP\n"
-    "-A OUTPUT ! -d 127.0.0.0/8 ! -o tun0 -p udp -m udp --dport 53 -j DROP\n"
     "-A OUTPUT -o lo -j ACCEPT\n"
+    "-A OUTPUT ! -o tun0 -p tcp -m tcp --dport 53 -j DROP\n"
+    "-A OUTPUT ! -o tun0 -p udp -m udp --dport 53 -j DROP\n"
     "-A OUTPUT -o tun0 -j ACCEPT"
 )
 
@@ -228,9 +228,9 @@ DEFAULT_IP6TABLES_RULES = (
     "-P INPUT DROP\n"
     "-P FORWARD DROP\n"
     "-P OUTPUT DROP\n"
-    "-A OUTPUT ! -d ::1/128 ! -o tun0 -p tcp -m tcp --dport 53 -j DROP\n"
-    "-A OUTPUT ! -d ::1/128 ! -o tun0 -p udp -m udp --dport 53 -j DROP\n"
-    "-A OUTPUT -o lo -j ACCEPT"
+    "-A OUTPUT -o lo -j ACCEPT\n"
+    "-A OUTPUT ! -o tun0 -p tcp -m tcp --dport 53 -j DROP\n"
+    "-A OUTPUT ! -o tun0 -p udp -m udp --dport 53 -j DROP"
 )
 
 

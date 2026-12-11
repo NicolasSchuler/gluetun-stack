@@ -259,14 +259,28 @@ class ComposeTests(ScriptTestCase):
             gluetun["volumes"],
         )
         post_rules = (REPO / "gluetun/post-rules.txt").read_text().splitlines()
-        v4_rules = ["-P INPUT DROP", "-P FORWARD DROP", "-P OUTPUT DROP"]
-        v6_rules = ["-P INPUT DROP", "-P FORWARD DROP", "-P OUTPUT DROP"]
+        v4_rules = [
+            "-P INPUT DROP",
+            "-P FORWARD DROP",
+            "-P OUTPUT DROP",
+            "-A OUTPUT -o lo -j ACCEPT",
+        ]
+        v6_rules = [
+            "-P INPUT DROP",
+            "-P FORWARD DROP",
+            "-P OUTPUT DROP",
+            "-A OUTPUT -o lo -j ACCEPT",
+        ]
         for line in post_rules:
             stripped = line.strip()
-            if stripped.startswith("iptables -I "):
-                v4_rules.append("-A " + stripped.removeprefix("iptables -I "))
-            elif stripped.startswith("ip6tables -I "):
-                v6_rules.append("-A " + stripped.removeprefix("ip6tables -I "))
+            if stripped.startswith("iptables -I OUTPUT 2 "):
+                rule_tail = stripped.removeprefix("iptables -I OUTPUT 2 ")
+                self.assertNotIn("! -d", rule_tail)
+                v4_rules.insert(4, "-A OUTPUT " + rule_tail)
+            elif stripped.startswith("ip6tables -I OUTPUT 2 "):
+                rule_tail = stripped.removeprefix("ip6tables -I OUTPUT 2 ")
+                self.assertNotIn("! -d", rule_tail)
+                v6_rules.insert(4, "-A OUTPUT " + rule_tail)
         tcp_53 = (
             "  sl  local_address rem_address   st\n"
             "   0: 0100007F:0035 00000000:0000 0A 0"
