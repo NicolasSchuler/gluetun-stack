@@ -25,7 +25,7 @@ You set `DOWNLOADS_PATH`, `TZ` and optionally [`HOST_IP_CHECK_URL` / `IP_CHECK_U
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `DOWNLOADS_PATH` | none; required | Absolute path of your downloads folder, mounted at `/downloads`. It must exist, be writable and be shared with the container VM. |
+| `DOWNLOADS_PATH` | none; required | Absolute path of your downloads folder, mounted at `/downloads`. It must exist, be writable and be shared with the container VM. Choose a dedicated directory. Preflight rejects the checkout, its parents and protected subdirectories such as `secrets/`, `.monitor/` and `qbittorrent/`, including aliases. |
 | `TZ` | `Europe/Berlin` | IANA timezone for Gluetun and qBittorrent, such as `America/New_York`. |
 | `VPN_MODE` | none | A readable label for the mode; editing it alone changes nothing. |
 | `VPN_PORT_FORWARDING`, `PORT_FORWARD_ONLY`, `SECURE_CORE_ONLY` | `on`, `on`, `off` | The Gluetun switches the mode is read back from. Change them through `VPN_MODE`. |
@@ -172,7 +172,7 @@ Private trackers are not supported, because this service adds public trackers to
 
 If `qbittorrent/config/qBittorrent/config/qBittorrent.conf` is missing, `./start-stack.sh` installs the tracked seed `qbittorrent/defaults/qBittorrent.conf` there. It never overwrites an existing file, and re-applies mode `600` on every run. The seed has DHT and peer exchange (PeX) on for public torrents, and no password hash, cookies, torrent state or personal paths.
 
-Each start checks the file, and `qBittorrent_new.conf` if it exists; each live check reads the running values over the Web API. Both cover every setting below unless noted:
+Startup checks the active profile and any pending `qBittorrent_new.conf`. Match the seed's section names and capitalization exactly. Each live check reads the running values over the Web API. The following settings apply to both checks unless noted.
 
 - Anonymous mode: on.
 - Local Peer Discovery: off.
@@ -181,7 +181,8 @@ Each start checks the file, and `qBittorrent_new.conf` if it exists; each live c
 - NAT-PMP and qBittorrent's own port forwarding (`Connection\NAT-PMP`, `[Network] PortForwardingEnabled`): off; checked at start only.
 - CSRF protection, clickjacking protection and Host header validation: on.
 - Bypass authentication for clients on localhost (`WebUI\LocalHostAuth=false`): on, so Gluetun's port-forward hook and the tracker sync can use the Web API without a password; checked at start only.
-- Bypass authentication for whitelisted subnets: off, so that access reaches no further.
+- Keep the subnet authentication bypass disabled.
+- Keep reverse-proxy support disabled. The stack relies on the direct client's address to restrict password-free access to namespace loopback. Older profiles may omit `WebUI\ReverseProxySupportEnabled` because its default is off.
 - Network interface: `lo` or `tun0` in the file; `tun0` when running, where `lo` means not ready.
 - Explicit interface address and tracker announce IP (`Session\InterfaceAddress`, `Session\AnnounceIP`): empty, so qBittorrent derives the source address from `tun0` and never embeds a static IP in tracker announces.
 - BitTorrent proxy (`Network\Proxy\Type`): `None` (disabled), so peer or tracker traffic cannot bypass interface binding through an external proxy.
@@ -201,10 +202,11 @@ These live in `compose.yaml` or a runtime overlay, and `.env` cannot change them
 | Gluetun healthcheck | `start_period: 60s`, `interval: 5s`, `timeout: 5s`, `retries: 3` | `start_period` only | For a slow first Proton handshake; see [dependency failed to start](troubleshooting.md#dependency-unhealthy). |
 | `stop_grace_period` | `30m` qBittorrent, `35s` trackers-sync | Yes | How long `./stop-stack.sh` waits for a clean exit. |
 | Log limits | Podman `k8s-file`, `10mb`; Docker `local`, `10m`, 3 files | Yes | Bounds container logs on disk. |
-| DNS and firewall containment | `dns: [1.1.1.1]`, `dns_search: ["."]`, `gluetun/post-rules.txt`, DNS over TLS to `cloudflare,google`, caching on, IPv6 upstream off, `BLOCK_MALICIOUS=on` | With care | See [DNS and privacy](architecture.md#dns-and-privacy). |
+| DNS and firewall containment | `dns: [1.1.1.1]`, `dns_search: ["."]`, `gluetun/post-rules.txt`, DNS over TLS to `cloudflare,quad9`, caching on, IPv6 upstream off, `BLOCK_MALICIOUS=on` | With care | See [DNS and privacy](architecture.md#dns-and-privacy). |
 | Published port | `127.0.0.1:8080:8080/tcp` | No | The only one; it must match `QBT_WEBUI_PORT`. The live check fails on any other set. |
 | `restart` | `"no"` across `compose.yaml` and both overlays | No | Neither Docker nor Podman restores the stack unverified after a reboot or VM restart. See [After a reboot or VM restart](maintenance.md#after-a-reboot-or-vm-restart). |
-| Gluetun control server | `127.0.0.1:8000`, every route closed by `gluetun/control-server-auth.toml` | No | Its routes can stop the VPN. Do not open it without per-route authentication and TLS. |
+| Gluetun HTTP proxy | `HTTPPROXY=off` | No | The checker accepts the pinned image's disabled empty default on existing containers. |
+| Gluetun control server | `127.0.0.1:8000`, every route closed by `gluetun/control-server-auth.toml` | No | Startup requires the deny-all role. The live check requires HTTP 401 on a read-only status request. |
 | `VPN_SERVICE_PROVIDER`, `VPN_TYPE`, `VPN_INTERFACE` | `protonvpn`, `wireguard`, `tun0` | No | The key, the modes and the live check assume them. |
 | `QBT_TORRENTING_PORT` | not set | No | The image would re-apply that fixed port after every restart, breaking forwarded-port sync. |
 | Images | pinned by digest | Only by the bump procedure | See [Bump a pinned image](../CONTRIBUTING.md#bump-a-pinned-image). |

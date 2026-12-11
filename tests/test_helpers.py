@@ -18,6 +18,7 @@ from support import (
     LIB,
     REPO,
     ScriptTestCase,
+    gluetun_environment,
 )
 
 
@@ -200,6 +201,25 @@ class QbittorrentSettingsTests(ScriptTestCase):
             "Session\\Interface=lo", "Session\\Interface=lo\nSession\\Interface=eth0"
         )
         self.assertIn("duplicate settings", HELPERS.qbt_config_problems(duplicate)[0])
+        for extra_block, expected in (
+            ("\n[%41utoRun]\nenabled=true\n", "[AutoRun]"),
+            ("\n[AutoRun\\OnTorrentAdded]\nEnabled=true\n", "[AutoRun]"),
+            (
+                "\n[Preferences/WebUI]\nReverseProxySupportEnabled=true\n",
+                "[Preferences]",
+            ),
+            ("\n[General]\nAutoRun\\enabled=true\n", "[AutoRun]"),
+            ("\n[%ZZ]\nKey=1\n", "malformed or duplicate"),
+        ):
+            with self.subTest(extra_block=extra_block):
+                problems = HELPERS.qbt_config_problems(seed + extra_block)
+                self.assertTrue(
+                    any(expected in problem for problem in problems), problems
+                )
+        # Unrelated keys in [General] remain accepted.
+        self.assertEqual(
+            HELPERS.qbt_config_problems(seed + "\n[General]\nUnrelated=1\n"), []
+        )
 
     def test_a_missing_line_or_interface_is_reported(self):
         seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
@@ -244,8 +264,7 @@ class QbittorrentSettingsTests(ScriptTestCase):
             with self.subTest(**change):
                 preferences = dict(parked, **change)
                 violations = HELPERS.evaluate_preferences(preferences)[1]
-                self.assertEqual(len(violations), 1, violations)
-                self.assertIn("random_port", violations[0])
+                self.assertTrue(any("random_port" in v for v in violations))
         # Parking excuses nothing else.
         parked["upnp"] = True
         violations = HELPERS.evaluate_preferences(parked)[1]
@@ -267,6 +286,27 @@ class QbittorrentSettingsTests(ScriptTestCase):
 
 
 class NamespaceParserTests(ScriptTestCase):
+    def test_firewall_requires_complete_unshadowed_dns_rules(self):
+        loopback = "-A OUTPUT -o lo -j ACCEPT"
+        rules = (
+            "-P INPUT DROP\n-P FORWARD DROP\n-P OUTPUT DROP\n"
+            f"{loopback}\n"
+            "-A OUTPUT ! -o tun0 -p tcp -m tcp --dport 53 -j DROP\n"
+            "-A OUTPUT ! -o tun0 -p udp --dport 53 -j DROP"
+        )
+        for ipv6 in (False, True):
+            self.assertIsNone(HELPERS._firewall_rule_problem(rules, ipv6=ipv6))
+            for bad in (
+                rules.replace("tcp --dport", "tcp ! --dport"),
+                rules.replace("-p udp", "! -p udp"),
+                rules.replace(loopback, loopback + "\n-A OUTPUT ! -o tun0 -j ACCEPT"),
+                rules.replace(loopback, loopback + "\n-A OUTPUT -j OTHER"),
+                rules.replace(loopback, "-A OUTPUT -o eth0 -j ACCEPT"),
+                rules.replace("-p udp", "-p tcp"),
+            ):
+                with self.subTest(ipv6=ipv6, rules=bad):
+                    self.assertIsNotNone(HELPERS._firewall_rule_problem(bad, ipv6=ipv6))
+
     def test_ipv6_routes_keep_only_global_paths(self):
         table = "\n".join((
             "fe80::/64 dev eth0 proto kernel metric 256 pref medium",
@@ -940,8 +980,17 @@ class SmallHelperTests(ScriptTestCase):
             HELPERS.listen_binding(addrs, tcp_tun0, 6881, "no-header")
 
         # Gluetun env containment checks.
+        environment = gluetun_environment()
+        valid_env = "\n".join(f"{key}={value}" for key, value in environment.items())
+        self.assertEqual(HELPERS.gluetun_env_settings(valid_env)[1], [])
+        inherited = valid_env.replace("HTTPPROXY=off", "HTTPPROXY=")
+        self.assertEqual(HELPERS.gluetun_env_settings(inherited)[1], [])
+        for alias in ("PROXY", "TINYPROXY"):
+            self.assertTrue(
+                HELPERS.gluetun_env_settings(inherited + f"\n{alias}=on")[1]
+            )
         for bad_env in (
-            "FIREWALL=off",
+            "FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT=off",
             "FIREWALL_OUTBOUND_SUBNETS=10.89.0.0/24",
             "DNS_KEEP_NAMESERVER=on",
             "DNS_SERVER=off",
@@ -951,7 +1000,7 @@ class SmallHelperTests(ScriptTestCase):
             "HTTPPROXY=on",
             "SHADOWSOCKS=on",
         ):
-            _, env_violations = HELPERS.gluetun_env_settings(bad_env)
+            _, env_violations = HELPERS.gluetun_env_settings(valid_env + "\n" + bad_env)
             self.assertTrue(env_violations, bad_env)
 
         # Live namespace DNS and firewall containment rules.

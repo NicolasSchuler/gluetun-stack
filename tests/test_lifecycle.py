@@ -244,6 +244,83 @@ class StartupTests(MonitorFixture):
 
 
 class PreflightTests(PreflightFixture):
+    def test_downloads_must_be_separate_from_host_controls(self):
+        project, fake_bin = self.prepared_project()
+        alias = project.parent / "alias"
+        alias.symlink_to(project / "secrets", target_is_directory=True)
+        nested = project / "secrets/nested"
+        nested.mkdir()
+        protected = [project, project.parent, alias, nested, project / ".monitor"]
+        if (project / "SECRETS").exists():
+            protected.append(project / "SECRETS")
+        for path in protected:
+            with self.subTest(path=path):
+                result = self.run_preflight(
+                    project, fake_bin, FAKE_DOWNLOADS_PATH=str(path)
+                )
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("DOWNLOADS_PATH", result.stderr)
+        sibling = project.parent / "outside downloads"
+        sibling.mkdir()
+        result = self.run_preflight(project, fake_bin, FAKE_DOWNLOADS_PATH=str(sibling))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        external_state = sibling / "private-state"
+        external_state.mkdir()
+        (project / "state").symlink_to(external_state, target_is_directory=True)
+        result = self.run_preflight(project, fake_bin, FAKE_DOWNLOADS_PATH=str(sibling))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("protected directory state", result.stderr)
+        (project / "state").unlink()
+        (project / "state").symlink_to(
+            sibling / "future-state", target_is_directory=True
+        )
+        result = self.run_preflight(project, fake_bin, FAKE_DOWNLOADS_PATH=str(sibling))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("protected directory state", result.stderr)
+
+    def test_control_policy_must_be_present_and_deny_all(self):
+        project, fake_bin = self.prepared_project()
+        auth = project / "gluetun/control-server-auth.toml"
+        original = auth.read_text()
+        for content in (
+            None,
+            "",
+            "secret-sentinel = [",
+            original.replace("routes = []", 'routes = ["GET /v1/vpn/status"]'),
+            original + '\n[[roles]]\nname = "secret-sentinel"\n',
+            "symlink",
+        ):
+            with self.subTest(content=content):
+                auth.unlink(missing_ok=True)
+                if content == "symlink":
+                    auth.symlink_to(REPO / "gluetun/control-server-auth.toml")
+                elif content is not None:
+                    auth.write_text(content)
+                result = self.run_preflight(project, fake_bin)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(auth.name, result.stderr)
+                self.assertNotIn("secret-sentinel", result.stderr)
+
+    def test_both_profiles_reject_wrong_section_case_and_reverse_proxy(self):
+        project, fake_bin = self.prepared_project()
+        self.assertEqual(self.run_preflight(project, fake_bin).returncode, 0)
+        active = project / "qbittorrent/config/qBittorrent/config/qBittorrent.conf"
+        seed = active.read_text()
+        for profile in (active, active.with_name("qBittorrent_new.conf")):
+            for content in (
+                seed.replace("[BitTorrent]", "[bittorrent]"),
+                seed.replace(
+                    "ReverseProxySupportEnabled=false",
+                    "ReverseProxySupportEnabled=true",
+                ),
+            ):
+                with self.subTest(profile=profile.name):
+                    profile.write_text(content)
+                    result = self.run_preflight(project, fake_bin)
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn("qBittorrent", result.stderr)
+                    profile.write_text(seed)
+
     def test_recording_a_selection_preserves_the_rest_of_the_file(self) -> None:
         project, fake_bin = self.prepared_project()
         env_file = project / ".env"

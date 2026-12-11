@@ -96,9 +96,11 @@ A **failed check** if one of these does not hold:
 - the saved runtime is local rootless Podman, or Linux Docker with Docker Engine 28.0.0 or newer;
 - Gluetun's container DNS upstream is `1.1.1.1` with `dns_search` `.` on both Podman and Docker, and its firewall and DNS environment settings are intact;
 - Gluetun's `/etc/resolv.conf` points exclusively to `127.0.0.1` without search domains, and live `iptables`/`ip6tables` enforce default `DROP` policies and non-tunnel port-`53` `DROP` rules;
+- if only a wildcard IPv6 listener is visible for either DNS transport, a TCP connection and UDP lookup of `example.org.` succeed through `127.0.0.1:53` (an inconclusive probe gives Could not check);
 - Gluetun's settings match a known VPN mode, and `VPN_MODE` if set;
 - all three containers share one network namespace;
 - the only published port is `127.0.0.1:8080`;
+- Gluetun uses its loopback control address and mounted deny-all policy, and an unauthenticated `GET /v1/vpn/status` returns HTTP 401 (a `2xx` response fails the check; other responses or transport failures give Could not check);
 - the Web UI answers your Mac with HTTP 403 without a password (no answer gives Could not check);
 - qBittorrent's [running safety settings](configuration.md#qbittorrent-settings-the-stack-enforces) hold: encryption required, no UPnP, no autorun, anonymous mode, empty announce and interface addresses, and proxy disabled;
 - qBittorrent is set to `tun0`, the tunnel interface, with a valid port, unless it is parked on `lo`;
@@ -108,7 +110,7 @@ A **failed check** if one of these does not hold:
 
 A **leak** if a [tripwire](#leak-tripwires) fires.
 
-**Could not check** if the VM or the Web UI does not answer, a qBittorrent setting is missing, `IPV6_CHECK_URL` is empty when a global or NAT64 IPv6 route exists, the IPv6 probe fails, or an address cannot be measured.
+**Could not check** if checker state cannot be created or read, the VM or Web UI does not answer, the control response is inconclusive, a qBittorrent setting is missing, `IPV6_CHECK_URL` is empty when a global or NAT64 IPv6 route exists, the IPv6 probe fails, or an address cannot be measured.
 Two checks never fail and only warn: a missing automatic tracker list in qBittorrent, and a Proton exit server outside your selected countries, except in Secure Core.
 
 </details>
@@ -146,9 +148,10 @@ On both, qBittorrent starts as root only to set up its profile folder, then talk
 
 ## Trust boundaries
 
-The stack relies on four outside parties it cannot verify:
+The stack relies on several outside services. Each sees different information.
 
 - **Proton VPN** sees your real address, as the other end of the tunnel, and where your traffic goes. In the live check, its server list feeds only the informational server lookup.
+- **The configured DNS resolvers** can see the names Gluetun asks them to resolve. When an IPv6 wildcard leaves IPv4 support uncertain, the checker asks Gluetun for `example.org.` over loopback. That query can reach the same upstream resolvers.
 - **The ngosang tracker list.** At start and every 24 hours, the tracker sync downloads `trackers_best.txt` from [ngosang/trackerslist](https://github.com/ngosang/trackerslist) through the tunnel as the tracker list for new torrents. HTTPS and format checks cannot vouch for it: that project decides which trackers learn your torrents and VPN exit address.
 - **The IP echo service**, ipify unless you set `IP_CHECK_URL` or split the untunneled legs with `HOST_IP_CHECK_URL`, sees every leg routed to it. Setting `HOST_IP_CHECK_URL` to your own server keeps your real address off third-party logs while ipify sees only Proton's shared exit address; see [Your own IP echo service](configuration.md#your-own-ip-echo-service).
 - **DB-IP.** When your DB-IP Lite copy is over a month old, `./start-stack.sh` downloads a new one from your Mac, outside the tunnel. Lookups are local, so DB-IP sees the download, not your lookups.
@@ -175,7 +178,8 @@ It checks that:
 - a runtime switch leaves no stack or monitor on the old runtime;
 - `.env` exists, is not a symbolic link, and has mode 600;
 - `secrets/` has mode 700, and `secrets/wireguard_private_key` is non-empty, not a symbolic link, and mode 600;
-- `DOWNLOADS_PATH` is an absolute path to an existing, writable folder on your Mac;
+- `DOWNLOADS_PATH` points to an existing, writable directory separate from the checkout's code, secrets and runtime state. See [downloads configuration](configuration.md#the-env-file).
+- `gluetun/control-server-auth.toml` is a regular, user-owned file containing the deny-all role alone.
 - `qbittorrent/sync-trackers.sh` passes a shell syntax check;
 - qBittorrent's configuration file has the [enforced settings](configuration.md#qbittorrent-settings-the-stack-enforces);
 - `QBT_UNFORWARDED_PORT` and `STARTUP_TIMEOUT_SECONDS` are valid, and `VPN_MODE` names a known mode;
@@ -210,7 +214,7 @@ With the stack running, these commands show the key facts without changing anyth
 curl -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/api/v2/app/version
 
 # Expect 401: Gluetun's control server refuses every request
-./stack-compose.sh exec gluetun wget -t 1 -qSO- http://127.0.0.1:8000/v1/publicip/ip
+./stack-compose.sh exec gluetun wget --no-config --no-proxy --max-redirect=0 -T 4 -t 1 -qS -O /dev/null http://127.0.0.1:8000/v1/vpn/status
 ```
 
 ## Go deeper

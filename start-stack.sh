@@ -244,7 +244,7 @@ rollback_startup() {
       0|2) ;;
       *)
         printf 'WARN: verified teardown failed; retrying Compose removal directly\n' >&2
-        stack_compose "$project_dir/$env_file" down --timeout 0 --remove-orphans ||
+        stack_compose_bounded 15 262144 "$project_dir/$env_file" down --timeout 0 --remove-orphans ||
           printf 'FAIL: automatic rollback was incomplete; run ./stop-stack.sh --timeout 0 now\n' >&2
         startup_status=1
         ;;
@@ -538,6 +538,11 @@ case "$downloads_path" in
 esac
 [ -d "$downloads_path" ] || fail "download directory does not exist: $downloads_path"
 [ -w "$downloads_path" ] || fail "download directory is not writable: $downloads_path"
+helper validate-host-paths -- "$downloads_path" ||
+  fail "check DOWNLOADS_PATH and gluetun/control-server-auth.toml"
+# Keep the validated source even if a later mode change affects interpolation.
+export DOWNLOADS_PATH="$downloads_path"
+pass "downloads are separate from protected paths and the control policy denies access"
 
 tracker_sync_script=qbittorrent/sync-trackers.sh
 [ -r "$tracker_sync_script" ] || fail "$tracker_sync_script is missing or unreadable"

@@ -268,6 +268,61 @@ def compose_settings(config: dict[str, Any]) -> list[str]:
 STACK_SERVICES = ("gluetun", "qbittorrent", "trackers-sync")
 
 
+def validate_host_paths(downloads: Path) -> None:
+    """Keep the /downloads bind separate from host code, credentials and state."""
+    import tomllib
+    from pathlib import Path as _Path
+
+    project = _Path.cwd().resolve(strict=True)
+    downloads = downloads.resolve(strict=True)
+    if not downloads.is_dir():
+        raise ValueError("DOWNLOADS_PATH must be a directory")
+    if any(downloads.samefile(path) for path in (project, *project.parents)):
+        raise ValueError("DOWNLOADS_PATH must not contain the checkout")
+
+    # Compare identities as well as resolving symlinks. APFS can present the
+    # same directory under differently capitalized names.
+    for name in (
+        ".devcontainer",
+        ".git",
+        ".github",
+        ".monitor",
+        "contrib",
+        "docs",
+        "geoip",
+        "gluetun",
+        "lib",
+        "qbittorrent",
+        "secrets",
+        "state",
+        "tests",
+    ):
+        protected = project / name
+        is_symlink = protected.is_symlink()
+        exists = protected.exists()
+        if not exists and not is_symlink:
+            continue
+        overlaps = exists and any(
+            protected.samefile(path) for path in (downloads, *downloads.parents)
+        )
+        if not overlaps and is_symlink:
+            target = protected.resolve(strict=False)
+            overlaps = any(
+                path.exists() and downloads.samefile(path)
+                for path in (target, *target.parents)
+            )
+        if overlaps:
+            raise ValueError(f"DOWNLOADS_PATH overlaps protected directory {name}")
+
+    auth_file = _Path("gluetun/control-server-auth.toml")
+    try:
+        policy = tomllib.loads(read_safe_text(auth_file, max_bytes=16384))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"restore a regular, readable {auth_file}") from exc
+    if policy != {"roles": [{"name": "deny-all", "auth": "none", "routes": []}]}:
+        raise ValueError(f"restore the deny-all policy in {auth_file}")
+
+
 def _parse_compose_rows(text: str) -> list[dict[str, Any]]:
     try:
         rows = json.loads(text)
@@ -520,6 +575,7 @@ QBT_SETTINGS: tuple[tuple[str | None, str | None, object], ...] = (
     ),
     (None, "random_port", False),
     (None, "web_ui_upnp", False),
+    (None, "web_ui_reverse_proxy_enabled", False),
     # "Run external program" turns Web API access into code execution in the
     # qBittorrent container, so neither trigger may be armed.
     (None, "autorun_enabled", False),
@@ -551,26 +607,44 @@ def qbt_config_problems(config_text: str) -> list[str]:
     config = configparser.ConfigParser(
         interpolation=None, delimiters=("=",), default_section=""
     )
-    config.optionxform = str
+    config.optionxform = lambda optionstr: optionstr
     try:
         config.read_string(config_text)
     except configparser.Error:
         return ["qBittorrent configuration contains malformed or duplicate settings"]
 
-    protected_sections = {"bittorrent", "preferences", "network", "autorun"}
+    protected_sections = {
+        name.lower(): name
+        for name in ("BitTorrent", "Preferences", "Network", "AutoRun")
+    }
     normalized: dict[tuple[str, str], tuple[str, str]] = {}
     for section in config.sections():
-        sec_norm = section.strip().lower()
+        try:
+            sec_unescaped = _qt_unescape_ini_key(section).strip()
+        except ValueError:
+            return [
+                "qBittorrent configuration contains malformed or duplicate settings"
+            ]
+        sec_norm = sec_unescaped.lower()
+        sec_root = sec_norm.split("\\", 1)[0]
+        if sec_root in protected_sections and section != protected_sections[sec_root]:
+            return [f"expected qBittorrent section [{protected_sections[sec_root]}]"]
         for option, value in config.items(section):
             try:
                 opt_norm = _qt_unescape_ini_key(option).strip().lower()
             except ValueError:
-                if sec_norm in protected_sections:
+                if sec_norm in protected_sections or sec_norm == "general":
                     return [
                         "qBittorrent configuration contains "
                         "malformed or duplicate settings"
                     ]
                 continue
+            if sec_norm == "general":
+                opt_root = opt_norm.split("\\", 1)[0]
+                if opt_root in protected_sections:
+                    return [
+                        f"expected qBittorrent section [{protected_sections[opt_root]}]"
+                    ]
             key_pair = (sec_norm, opt_norm)
             if key_pair in normalized:
                 return [
@@ -609,6 +683,7 @@ def qbt_config_problems(config_text: str) -> list[str]:
         problems.append("qBittorrent must be bound to lo or tun0 before startup")
     for section, key in (
         ("Preferences", "WebUI\\UseUPnP"),
+        ("Preferences", "WebUI\\ReverseProxySupportEnabled"),
         ("Preferences", "AutoRun\\enabled"),
         ("Preferences", "AutoRun\\OnTorrentAdded\\Enabled"),
         ("AutoRun", "enabled"),
@@ -850,20 +925,19 @@ def evaluate_preferences(preferences: object) -> tuple[list[str], list[str]]:
                 f"qBittorrent preference {key} has an unsafe value, "
                 f"expected {json.dumps(expected)}"
             )
-    if missing and has_iface and raw_iface not in ("tun0", "lo"):
+    if has_iface and raw_iface not in ("tun0", "lo"):
         violations.append(
             "qBittorrent preference current_network_interface has an unsafe value, "
             "expected 'tun0' or 'lo'"
         )
     if (
-        missing
-        and has_port
+        has_port
         and not (definitely_parked or (not has_iface and same_value(raw_port, 0)))
         and (type(raw_port) is not int or not 1 <= raw_port <= 65535)
     ):
         violations.append(
             "qBittorrent preference listen_port has an invalid port, "
-            "expected integer 1..65535"
+            "expected integer 1..65535 or 0 while parked"
         )
     if missing and not violations:
         raise PreferencesError(f"preference {missing[0]!r} is missing")
@@ -1079,8 +1153,17 @@ def gluetun_env_settings(env_text: str) -> tuple[list[str], list[str]]:
             env[key] = value
 
     violations: list[str] = []
-    if env.get("FIREWALL", "on") != "on":
-        violations.append("Gluetun FIREWALL must be 'on'")
+    firewall_key = "FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT"
+    if env.get(firewall_key) != "on":
+        violations.append(f"Gluetun {firewall_key} must be 'on'")
+    if env.get("HTTP_CONTROL_SERVER_ADDRESS") != "127.0.0.1:8000":
+        violations.append("Gluetun control server must bind to 127.0.0.1:8000")
+    if (
+        env.get("HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH")
+        != "/gluetun-control/control-server-auth.toml"
+        or env.get("HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE", "{}") != "{}"
+    ):
+        violations.append("Gluetun must use only the mounted deny-all control policy")
     for empty_key in (
         "FIREWALL_OUTBOUND_SUBNETS",
         "FIREWALL_INPUT_PORTS",
@@ -1101,9 +1184,12 @@ def gluetun_env_settings(env_text: str) -> tuple[list[str], list[str]]:
     for ipv6_key in ("DNS_UPSTREAM_IPV6", "DOT_IPV6"):
         if env.get(ipv6_key, "off") != "off":
             violations.append(f"Gluetun {ipv6_key} must be 'off'")
-    for proxy_key in ("HTTPPROXY", "SHADOWSOCKS"):
-        if env.get(proxy_key, "off") != "off":
-            violations.append(f"Gluetun {proxy_key} must be 'off'")
+    # The pinned image leaves HTTPPROXY empty, which defaults to disabled.
+    proxy = env.get("HTTPPROXY") or env.get("PROXY") or env.get("TINYPROXY") or "off"
+    if proxy != "off":
+        violations.append("Gluetun HTTPPROXY must be 'off'")
+    if env.get("SHADOWSOCKS", "off") != "off":
+        violations.append("Gluetun SHADOWSOCKS must be 'off'")
 
     fields = [
         printable(env.get("VPN_PORT_FORWARDING", "")),
@@ -1114,53 +1200,22 @@ def gluetun_env_settings(env_text: str) -> tuple[list[str], list[str]]:
     return fields, violations
 
 
-def _has_sequence(tokens: list[str], sequence: tuple[str, ...]) -> bool:
-    width = len(sequence)
-    return any(
-        tuple(tokens[idx : idx + width]) == sequence
-        for idx in range(len(tokens) - width + 1)
-    )
+def _has_dns_drop_rules(lines: list[str]) -> bool:
+    """Check the exact OUTPUT prefix installed by gluetun/post-rules.txt."""
+    rules = (line.split() for line in lines)
+    output = [rule for rule in rules if rule[:2] == ["-A", "OUTPUT"]]
+    if not output or output[0] != ["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"]:
+        return False
 
-
-def _has_nontunnel_dns_drop_rule(lines: list[str], *, proto: str) -> bool:
-    allowed_base = {
-        "-A",
-        "OUTPUT",
-        "!",
-        "-o",
-        "tun0",
-        "-p",
-        proto,
-        "-m",
-        "--dport",
-        "53",
-        "-j",
-        "DROP",
-    }
-    saw_lo_accept = False
-    for line in lines:
-        tokens = line.split()
-        if tokens[:2] != ["-A", "OUTPUT"]:
-            continue
-        if tokens == ["-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"]:
-            saw_lo_accept = True
-            continue
-        if (
-            saw_lo_accept
-            and set(tokens).issubset(allowed_base)
-            and _has_sequence(tokens, ("!", "-o", "tun0"))
-            and _has_sequence(tokens, ("-p", proto))
-            and _has_sequence(tokens, ("--dport", "53"))
-            and _has_sequence(tokens, ("-j", "DROP"))
-        ):
-            return True
-        if _has_sequence(tokens, ("-j", "ACCEPT")) and not _has_sequence(
-            tokens, ("-o", "tun0")
-        ):
-            # A non-loopback, non-tun0 ACCEPT rule ahead of the port-53 DROP
-            # (such as Gluetun's eth0 local-subnet rule) would shadow it.
+    # iptables -S may include the explicit match module. Match whole rules
+    # so a second negation, extra constraint or earlier jump cannot pass.
+    for proto in ("tcp", "udp"):
+        prefix = ["-A", "OUTPUT", "!", "-o", "tun0", "-p", proto]
+        suffix = ["--dport", "53", "-j", "DROP"]
+        supported = (prefix + suffix, [*prefix, "-m", proto, *suffix])
+        if not any(rule in supported for rule in output[1:3]):
             return False
-    return False
+    return True
 
 
 def _firewall_rule_problem(rules_text: str, *, ipv6: bool) -> str | None:
@@ -1171,46 +1226,37 @@ def _firewall_rule_problem(rules_text: str, *, ipv6: bool) -> str | None:
     for chain in ("INPUT", "OUTPUT", "FORWARD"):
         if f"-P {chain} DROP" not in lines:
             return f"Gluetun's {family} firewall policy for {chain} is not DROP"
-    for proto in ("udp", "tcp"):
-        if not _has_nontunnel_dns_drop_rule(lines, proto=proto):
-            return (
-                f"Gluetun's {family} firewall is missing the non-tunnel "
-                f"{proto.upper()} port-53 drop rule ahead of non-tunnel ACCEPT rules"
-            )
+    if not _has_dns_drop_rules(lines):
+        return (
+            f"Gluetun's {family} firewall must start OUTPUT with loopback ACCEPT "
+            "and the non-tunnel TCP and UDP port-53 drop rules"
+        )
     return None
 
 
-def _port_53_listening_on_loopback(tcp_sockets: str, udp_sockets: str) -> bool:
-    tcp_lines = tcp_sockets.splitlines()
-    udp_lines = udp_sockets.splitlines()
-    if not _has_proc_socket_header(tcp_lines) or not _has_proc_socket_header(udp_lines):
+def _dns_listener(sockets: str, *, udp: bool) -> str:
+    """An IPv6 wildcard may accept IPv4, but /proc does not show IPV6_V6ONLY."""
+    lines = sockets.splitlines()
+    if not _has_proc_socket_header(lines):
         raise ValueError("missing /proc/net socket header")
-    tcp_ok = False
-    for line in tcp_lines:
+    state = "07" if udp else "0A"
+    result = "absent"
+    for line in lines:
         fields = line.split()
-        if len(fields) < 4 or not fields[0].endswith(":") or fields[3] != "0A":
+        if len(fields) < 4 or not fields[0].endswith(":") or fields[3] != state:
             continue
         local, _, hex_port = fields[1].rpartition(":")
-        if int(hex_port, 16) != 53:
+        _, _, remote_port = fields[2].rpartition(":")
+        if int(hex_port, 16) != 53 or int(remote_port, 16) != 0:
             continue
-        addr = _decode_proc_socket_address(local)
-        if addr.is_loopback or addr.is_unspecified:
-            tcp_ok = True
-            break
-    udp_ok = False
-    for line in udp_lines:
-        fields = line.split()
-        if len(fields) < 4 or not fields[0].endswith(":") or fields[3] != "07":
-            continue
-        local, _, hex_port = fields[1].rpartition(":")
-        _, _, rem_port = fields[2].rpartition(":")
-        if int(hex_port, 16) != 53 or int(rem_port, 16) != 0:
-            continue
-        addr = _decode_proc_socket_address(local)
-        if addr.is_loopback or addr.is_unspecified:
-            udp_ok = True
-            break
-    return tcp_ok and udp_ok
+        address = _decode_proc_socket_address(local)
+        if str(address) == "127.0.0.1" or (
+            address.version == 4 and address.is_unspecified
+        ):
+            return "ipv4"
+        if address.is_unspecified:
+            result = "wildcard"
+    return result
 
 
 def namespace_containment(
@@ -1222,8 +1268,8 @@ def namespace_containment(
 ) -> str:
     """Validate live kill-switch firewall rules and /etc/resolv.conf DoT ownership.
 
-    Returns "ok", "not-ready <reason>", or "fail <reason>". Firewall checks
-    precede DoT readiness so a disabled kill switch fails immediately even
+    Returns ok, probe-ipv4, not-ready with a reason, or fail with a reason.
+    Firewall checks precede DoT readiness so a disabled kill switch fails even
     while DNS is still bootstrapping.
     """
     v4_problem = _firewall_rule_problem(iptables_rules, ipv6=False)
@@ -1256,12 +1302,16 @@ def namespace_containment(
         return "fail namespace /etc/resolv.conf contains an unexpected directive"
 
     if nameservers == ["127.0.0.1"]:
-        if not _port_53_listening_on_loopback(tcp_sockets, udp_sockets):
+        listeners = (
+            _dns_listener(tcp_sockets, udp=False),
+            _dns_listener(udp_sockets, udp=True),
+        )
+        if "absent" in listeners:
             return (
                 "not-ready Gluetun's local DNS-over-TLS server is not "
                 "listening on 127.0.0.1:53 yet"
             )
-        return "ok"
+        return "probe-ipv4" if "wildcard" in listeners else "ok"
     if nameservers == ["1.1.1.1"]:
         return (
             "not-ready Gluetun's DNS-over-TLS server is not active yet "
@@ -1758,11 +1808,11 @@ def _runtime_error(message: str) -> int:
     return 2
 
 
-def _resolve_live_endpoint(engine: str, name: str) -> tuple[int, str]:
+def _resolve_live_endpoint(engine: str, name: str) -> tuple[int, str, str]:
     if engine not in ("podman", "docker"):
-        return _runtime_error("runtime must be podman or docker"), ""
+        return _runtime_error("runtime must be podman or docker"), "", ""
     if RUNTIME_NAME.fullmatch(name) is None:
-        return _runtime_error("invalid runtime target name"), ""
+        return _runtime_error("invalid runtime target name"), "", ""
     cmd = (
         ["podman", "system", "connection", "list", "--format", "json"]
         if engine == "podman"
@@ -1772,12 +1822,12 @@ def _resolve_live_endpoint(engine: str, name: str) -> tuple[int, str]:
         status, raw = _run_bounded(cmd, 10.0, 262144, env=_clean_routing_env())
     except _CommandTimeout as exc:
         fail(str(exc), 2)
-        return 2, ""
+        return 2, "", ""
     except (OSError, ValueError) as exc:
         fail(f"bounded-output: {exc}", 2)
-        return 2, ""
+        return 2, "", ""
     if status != 0:
-        return 2, ""
+        return 2, "", ""
     try:
         records = json.loads(raw.decode("utf-8"))
         endpoint = runtime_endpoint(engine, name, records)
@@ -1788,23 +1838,41 @@ def _resolve_live_endpoint(engine: str, name: str) -> tuple[int, str]:
             else str(exc)
         )
         fail(f"runtime-endpoint: {detail}", 2)
-        return 2, ""
+        return 2, "", ""
     if endpoint is None:
-        return 3, ""
-    return 0, endpoint
+        return 3, "", ""
+    # Keep only the identity *path* from this verified metadata snapshot.
+    # An emergency Podman call can then use the exact SSH URL and identity
+    # without resolving a mutable connection name again.
+    identity = ""
+    if engine == "podman" and endpoint.startswith("ssh://"):
+        row = next(item for item in records if item["Name"] == name)
+        candidate = row.get("Identity")
+        if (
+            isinstance(candidate, str)
+            and candidate.startswith("/")
+            and candidate.isprintable()
+        ):
+            identity = candidate
+    return 0, endpoint, identity
+
+
+def _endpoint_changed() -> int:
+    # The Compose wrapper distinguishes a mismatch from unavailable metadata.
+    print(
+        "Runtime: the selected context/connection now points to another "
+        "endpoint; restore the saved target",
+        file=sys.stderr,
+    )
+    return 3
 
 
 def _verify_live_endpoint(engine: str, name: str, expected: str) -> int:
-    status, current = _resolve_live_endpoint(engine, name)
+    status, current, _ = _resolve_live_endpoint(engine, name)
     if status != 0:
         return _runtime_error(f"could not resolve {engine} target {name}")
     if current != expected:
-        print(
-            "Runtime: the selected context/connection now points to another "
-            "endpoint; restore the saved target",
-            file=sys.stderr,
-        )
-        return 3
+        return _endpoint_changed()
     return 0
 
 
@@ -1841,29 +1909,28 @@ def _cmd_runtime_init(
     previous_json = (
         json.dumps(previous, separators=(",", ":")) if previous is not None else ""
     )
-    already_verified = False
     if requested_engine:
         if requested_engine not in ("docker", "podman"):
             return _runtime_error("runtime must be podman or docker")
         if not requested_name:
             return _runtime_error("an explicit context or connection is required")
-        status, endpoint = _resolve_live_endpoint(requested_engine, requested_name)
-        if status != 0:
-            return 2
-        selected = runtime_record(requested_engine, requested_name, endpoint)
-        already_verified = True
+        engine, name = requested_engine, requested_name
     elif previous is not None:
-        selected = previous
+        engine, name = previous["engine"], previous["name"]
     else:
-        status, endpoint = _resolve_live_endpoint("podman", "podman-machine-default")
-        if status != 0:
+        engine, name = "podman", "podman-machine-default"
+
+    status, endpoint, identity = _resolve_live_endpoint(engine, name)
+    if status != 0:
+        if previous is None and not requested_engine:
             return _runtime_error(
                 "no saved runtime; configure podman-machine-default or select Docker "
                 "with start-stack.sh --runtime docker --context NAME"
             )
-        selected = runtime_record("podman", "podman-machine-default", endpoint)
-        already_verified = True
-
+        return _runtime_error(f"could not resolve {engine} target {name}")
+    selected = runtime_record(engine, name, endpoint)
+    if not requested_engine and previous is not None and selected != previous:
+        return _endpoint_changed()
     selected_json = json.dumps(selected, separators=(",", ":"))
     if (
         not requested_engine
@@ -1872,17 +1939,12 @@ def _cmd_runtime_init(
         and os.environ["STACK_RUNTIME_TARGET"] != selected_json
     ):
         return _runtime_error("saved runtime changed while an operation was active")
-    if not already_verified:
-        verify_status = _verify_live_endpoint(
-            selected["engine"], selected["name"], selected["endpoint"]
-        )
-        if verify_status != 0:
-            return verify_status
     print(selected["engine"])
     print(selected["name"])
     print(selected["endpoint"])
     print(selected_json)
     print(previous_json)
+    print(identity)
     return 0
 
 
@@ -2268,7 +2330,7 @@ def _dispatch(command: str, raw: list[str]) -> int:
         print(endpoint)
     elif command == "runtime-resolve-endpoint":
         engine, name = _expect_args(command, raw, 2)
-        status, endpoint = _resolve_live_endpoint(engine, name)
+        status, endpoint, _ = _resolve_live_endpoint(engine, name)
         if status == 0:
             print(endpoint)
         return status
@@ -2450,6 +2512,11 @@ def _dispatch(command: str, raw: list[str]) -> int:
         if value is None:
             return 1
         print(value)
+    elif command == "validate-host-paths":
+        from pathlib import Path as _Path
+
+        (downloads,) = _expect_args(command, raw, 1)
+        validate_host_paths(_Path(downloads))
     elif command == "qbt-config":
         from pathlib import Path as _Path
 
@@ -2502,6 +2569,15 @@ def _dispatch(command: str, raw: list[str]) -> int:
         _expect_args(command, raw, 0)
         routes = ipv6_global_routes(sys.stdin.read())
         sys.stdout.writelines(f"{line}\n" for line in routes)
+    elif command == "control-status":
+        _expect_args(command, raw, 0)
+        # Discard response headers and never echo their values on errors.
+        status = re.match(
+            r"[ \t]*HTTP/1\.[01] ([1-5][0-9]{2})(?:\s|$)", sys.stdin.read()
+        )
+        if not status:
+            return 2
+        print(status[1])
     elif command == "gluetun-settings":
         _expect_args(command, raw, 0)
         fields, violations = gluetun_env_settings(sys.stdin.read())

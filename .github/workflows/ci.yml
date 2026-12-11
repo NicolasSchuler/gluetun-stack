@@ -67,4 +67,6 @@ jobs:
         env:
           PYTHONPATH: tests
           TEST_CONTAINER_ENGINE: docker
-        run: python3 tests/run_tests.py -v test_checker test_lifecycle test_monitor test_compose
+        run: >-
+          python3 tests/run_tests.py -v test_checker test_lifecycle test_monitor
+          test_compose test_runtime.ProductionHelperTests

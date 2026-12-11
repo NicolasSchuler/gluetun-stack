@@ -1,15 +1,15 @@
 # Gluetun control-server authentication, mounted read-only and selected by
 # HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH in compose.yaml.
 #
-# Nothing in this stack uses the control server: verification reads Gluetun's
-# status files, and the healthcheck uses the separate health server. Without
-# authentication, Gluetun v3.41.3 leaves routes such as `GET /v1/publicip/ip`
+# Only the checker's unauthenticated GET tests this policy. The healthcheck
+# uses the separate health server. Without authentication, the pinned
+# release leaves routes such as `GET /v1/publicip/ip`
 # and `PUT /v1/vpn/status` (stop the VPN) open to anything in the namespace.
 #
 # An empty file is not enough: when no role is configured, v3.41.3 falls back
 # to a built-in "public" role covering exactly those routes. One role that
 # covers no route replaces that default, and every route then answers 401.
-# To use a route, add a role with `auth = "apikey"` for just that route.
+# Startup requires this exact deny-all policy.
 
 [[roles]]
 name = "deny-all"

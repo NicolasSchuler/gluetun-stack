@@ -20,12 +20,11 @@ ruff check .
 shellcheck -s sh ./*.sh lib/*.sh qbittorrent/sync-trackers.sh
 ```
 
-The second command repeats the checker, lifecycle, monitor and Compose tests
-with the fake Docker engine; ShellCheck takes all scripts at once so sourced
-helpers resolve. CI runs the offline tests on macOS with Python 3.11 and 3.13
-for each push to `main` and pull request, and runs `ruff` (version-pinned) and
-`shellcheck` (from Homebrew) on Python 3.13; see the
-[CI workflow](./.github/workflows/ci.yml).
+The second command repeats the safety tests with the fake Docker engine.
+Pass all scripts to ShellCheck together so it can resolve sourced helpers.
+The [CI workflow](./.github/workflows/ci.yml) runs the offline tests on macOS
+with Python 3.11 and 3.13 for each push to `main` and pull request. It also
+runs `ruff` (version-pinned) and `shellcheck` (from Homebrew) on Python 3.13.
 
 For faster local runs across CPU cores, `python3 tests/run_tests.py` (or with
 `TEST_CONTAINER_ENGINE=docker` and module names) runs the same `unittest`
@@ -59,6 +58,17 @@ subject's file; each test's comment names what it pins.
 | `test_helpers.py` | `lib/`: mode table, country grammar, dotenv reader, managed `.env` block, qBittorrent settings, namespace parsers. |
 | `test_geoip.py` | MMDB reader, decoding budgets, bounded DB-IP download. |
 | `test_trackers.py` | Tracker sync validation. |
+
+The fast fixtures can emulate engine and Compose verification. CI also runs
+`ProductionHelperTests` on both runtimes with those shortcuts disabled. These
+tests exercise the production subprocesses against fake external commands,
+including a full startup, endpoint changes during shutdown and timeouts.
+When updating Gluetun, compare the pinned image environment on both Mac CPU
+architectures with `GLUETUN_IMAGE_DEFAULTS` in `tests/support.py`. The fixture
+applies service overrides from `compose.yaml` before the checker reads it.
+
+Run the additional Docker integration cases locally with
+`TEST_CONTAINER_ENGINE=docker python3 tests/run_tests.py test_runtime.ProductionHelperTests`.
 
 Test-only variables: `TEST_CONTAINER_ENGINE=docker` routes tests through the
 fake Docker engine with a saved `colima` context. `MONITOR_MAX_TICKS` makes the
@@ -149,7 +159,7 @@ Then confirm by hand:
    `gluetun/control-server-auth.toml`.
 
    ```sh
-   ./stack-compose.sh exec gluetun wget -t 1 -qSO- http://127.0.0.1:8000/v1/publicip/ip
+   ./stack-compose.sh exec gluetun wget --no-config --no-proxy --max-redirect=0 -T 4 -t 1 -qS -O /dev/null http://127.0.0.1:8000/v1/vpn/status
    ```
 
 3. `./check-connection.sh` exits `0`, which with the default IP echo service

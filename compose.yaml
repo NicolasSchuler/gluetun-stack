@@ -42,8 +42,7 @@ services:
       test: ["CMD", "/gluetun-entrypoint", "healthcheck"]
       interval: 5s
       timeout: 5s
-      # The image defines no HEALTHCHECK of its own, so this is what the
-      # dependents' service_healthy conditions wait on. Compose aborts the whole
+      # Extend the image's 10-second start period. Compose aborts the whole
       # `up` once a dependency reports unhealthy, so the grace period has to
       # cover a slow first Proton handshake rather than a typical one.
       start_period: 60s
@@ -52,6 +51,7 @@ services:
       VPN_SERVICE_PROVIDER: protonvpn
       VPN_TYPE: wireguard
       VPN_INTERFACE: tun0
+      HTTPPROXY: "off"
       VPN_PORT_FORWARDING: "${VPN_PORT_FORWARDING:-on}"
       # Retries here are wanted: Gluetun can hold a forwarded port before
       # qBittorrent's Web API is listening, and this is the call that keeps the
@@ -80,12 +80,11 @@ services:
       # file below: its default routes report the exit address and can stop
       # the VPN without credentials.
       HTTP_CONTROL_SERVER_ADDRESS: 127.0.0.1:8000
-      # Nothing in this stack calls the control server, so every route is
-      # closed; see gluetun/control-server-auth.toml for why that file cannot
-      # simply be empty.
+      # The checker expects an unauthenticated GET to return 401. See
+      # gluetun/control-server-auth.toml for why it cannot simply be empty.
       HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH: /gluetun-control/control-server-auth.toml
       DNS_UPSTREAM_RESOLVER_TYPE: dot
-      DNS_UPSTREAM_RESOLVERS: cloudflare,google
+      DNS_UPSTREAM_RESOLVERS: cloudflare,quad9
       DNS_CACHING: "on"
       DNS_UPSTREAM_IPV6: "off"
       BLOCK_MALICIOUS: "on"

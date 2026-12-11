@@ -10,6 +10,20 @@ from support import (
 
 
 class TrackerSyncTests(TrackerSyncFixture):
+    def test_lost_confirmation_after_write_leaves_the_update_uncertain(self):
+        for flag, diagnostic in (
+            ("FAKE_LOST_POST_RESPONSE", "update was not confirmed"),
+            ("FAKE_LOST_READBACK", "list may have changed"),
+        ):
+            with self.subTest(flag=flag):
+                result, calls = self.run_sync(
+                    "https://tracker.example/announce\n", **{flag: "1"}
+                )
+                self.assertEqual(len(self.posted_preferences(calls)), 1)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(diagnostic, result.stdout)
+                self.assertNotIn("synchronized and verified", result.stdout)
+
     def test_a_valid_list_is_applied_and_verified(self) -> None:
         result, calls = self.run_sync(
             "udp://tracker-one.example:1337/announce\n"

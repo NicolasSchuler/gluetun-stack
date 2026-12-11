@@ -73,7 +73,7 @@ active_check_pid=''
 checker_state_file=''
 
 cleanup_checker_tmp() {
-  [ -z "${checker_state_file:-}" ] || rm -f "$checker_state_file"
+  [ -z "${checker_state_file:-}" ] || rm -f "$checker_state_file" || :
 }
 
 cleanup_checker_signal() {
@@ -101,8 +101,7 @@ trap 'cleanup_checker_signal 143' TERM
 # exit address equal to the Mac's public address means traffic is leaving
 # through the host connection instead of the tunnel, so the stack is torn down
 # before the leak continues. A zero stop timeout skips qBittorrent's 30-minute
-# graceful stop, and stopping the containers explicitly keeps Podman's
-# `unless-stopped` restart policy from bringing the leak straight back. Exits 3
+# graceful stop. Both runtimes leave stopped containers down. Exits 3
 # once all running project containers are gone, or 4 if any could not be stopped
 # or verified absent.
 emergency_shutdown() {
@@ -123,7 +122,7 @@ emergency_shutdown() {
   if ! stack_compose_bounded 15 65536 "$project_dir/.env" down --timeout 0 --remove-orphans >/dev/null 2>&1; then
     printf 'WARN: the containers are stopped but Compose removal did not complete\n' >&2
     for label in com.docker.compose.project io.podman.compose.project; do
-      running_project=$(stack_engine_pinned ps -q --filter "label=$label=$stack_project_name" \
+      running_project=$(stack_emergency_engine ps -q --filter "label=$label=$stack_project_name" \
         --filter "status=running" 2>/dev/null) || {
         printf 'FAIL: could not verify whether project containers are still running; run ./stop-stack.sh --timeout 0 now\n' >&2
         exit 4
@@ -250,7 +249,7 @@ $gluetun_report
 EOF
   if [ -n "$gluetun_violations" ]; then
     printf '%s\n' "$gluetun_violations" | sed 's/^/FAIL: /' >&2
-    fail "Gluetun's running environment weakens firewall or DNS containment"
+    fail "Gluetun's firewall, DNS or control-server settings are unsafe"
   fi
   detected_vpn_mode=$(vpn_mode_from_flags "$vpn_port_forwarding" "$port_forward_only" "$secure_core_only") ||
     fail "Gluetun has an unsupported VPN mode configuration: port-forwarding=$vpn_port_forwarding, port-forward-only=$port_forward_only, secure-core-only=$secure_core_only"
@@ -301,11 +300,11 @@ EOF
   # connections with a bridge address instead, so that trust stops at the Mac —
   # but that is Podman's behaviour rather than something this stack controls, so
   # it is asserted here instead of assumed.
-  webui_unknown=0
-  webui_failed=0
+  http_unknown=0
+  http_failed=0
   if [ "$curl_available" -eq 0 ]; then
     printf 'UNKNOWN: curl is not installed; the Web UI authentication probe from the Mac was not made\n' >&2
-    webui_unknown=1
+    http_unknown=1
   else
     webui_status=$(helper bounded-output 22 64 curl --disable --noproxy '*' -s -o /dev/null -w '%{http_code}' \
       --connect-timeout 10 --max-time 20 -g -- \
@@ -316,21 +315,44 @@ EOF
       # open rather than answering it.
       000)
         printf 'UNKNOWN: the Web UI did not answer a probe from the Mac; its authentication was not checked\n' >&2
-        webui_unknown=1
+        http_unknown=1
         ;;
       *)
         printf 'FAIL: an unauthenticated host request to the Web UI returned HTTP %s, expected 403\n' \
           "$webui_status" >&2
-        webui_failed=1
+        http_failed=1
         ;;
     esac
   fi
 
-  printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+  # GNU wget returns a nonzero status on 401. Capture just the headers,
+  # including error responses, without ever printing a response body.
+  control_status=''
+  if control_headers=$(stack_engine_bounded 10 16384 exec "$gluetun_id" sh -c '
+    timeout -k 2 5 wget --no-config --no-proxy --no-hsts -t 1 --max-redirect=0 \
+      -T 4 -qS -O /dev/null http://127.0.0.1:8000/v1/vpn/status 2>&1 || [ "$?" -eq 6 ]
+  ' 2>/dev/null); then
+    control_status=$(printf '%s\n' "$control_headers" | helper control-status) || control_status=''
+  fi
+  case "$control_status" in
+    401) pass "Gluetun refused the unauthenticated control request" ;;
+    2??)
+      printf 'FAIL: Gluetun allowed an unauthenticated control request (HTTP %s)\n' "$control_status" >&2
+      http_failed=1
+      ;;
+    *)
+      printf 'UNKNOWN: could not verify Gluetun control authentication (expected HTTP 401)\n' >&2
+      http_unknown=1
+      ;;
+  esac
+
+  printf '%s\n' \
     "$gluetun_id" "$qbt_id" "$sync_id" "$detected_vpn_mode" \
-    "$webui_unknown" "$webui_failed" "$configured_countries" \
+    "$http_unknown" "$http_failed" "$configured_countries" \
     "$stack_runtime_engine" "$stack_runtime_name" \
-    "$stack_runtime_endpoint_value" "$stack_runtime_json" >"$STACK_CHECKER_STATE_FILE"
+    "$stack_runtime_endpoint_value" "$stack_runtime_json" "$stack_runtime_identity" \
+    >"$STACK_CHECKER_STATE_FILE" ||
+    unknown "could not write the checker state file"
 }
 
 # Every in-namespace request below uses GNU wget (the Gluetun image installs
@@ -346,16 +368,16 @@ namespace_wget() {
     -t 1 --max-redirect=0 -qO- "$@"
 }
 
-check_qbittorrent() {
+read_qbittorrent_settings() {
   preferences=$(namespace_wget 15 1048576 -T 10 http://127.0.0.1:8080/api/v2/app/preferences) ||
-    unknown "could not query qBittorrent's namespace-local Web API"
+    return 2
 
   # The safety settings come from one table in lib/stack_helpers.py, the same one
   # startup checks qBittorrent.conf against. A change made in the Web UI applies
   # immediately, so the running values are what count; the file only catches it
   # at the next start.
   qbt_report=$(printf '%s' "$preferences" | helper qbt-preferences) ||
-    unknown "could not read qBittorrent's preferences"
+    return 2
 
   qbt_violations=''
   {
@@ -394,6 +416,15 @@ EOF
     [ "$listen_port" -le 65535 ] ||
       fail "qBittorrent listen port is out of range (1-65535)"
     snapshot_port=$listen_port
+  fi
+}
+
+check_qbittorrent() {
+  if ! read_qbittorrent_settings; then
+    # Without the preferences we cannot identify the peer port. Firewall and
+    # DNS containment are independent and still need to be inspected.
+    interface=''
+    snapshot_port=0
   fi
 
   # One atomic namespace exec inspects addresses, TCP and UDP socket tables,
@@ -445,11 +476,14 @@ fi
 $snapshot_result
 EOF
     case "$containment_state" in
-      'fail '*) break ;;
+      'fail '*) fail "${containment_state#fail }" ;;
     esac
-    if [ "$interface" = "lo" ]; then
-      break
-    fi
+    case "$listen_binding" in
+      'elsewhere '*)
+        fail "qBittorrent's listen port $listen_port is bound on ${listen_binding#elsewhere }, not tun0, despite a 'tun0' preference"
+        ;;
+    esac
+    [ "$interface" = "tun0" ] || break
     case "$containment_state:$listen_binding" in
       'not-ready '*:*|*:not-listening|*:no-tunnel-interface|*:'unassigned '*)
         if [ "$binding_attempt" -ge 3 ]; then
@@ -462,13 +496,20 @@ EOF
     sleep "$listen_recheck_seconds"
   done
 
+  if [ -z "$interface" ]; then
+    unknown "could not read qBittorrent's preferences from the namespace-local Web API"
+  fi
+  case "$listen_binding" in
+    'unassigned '*)
+      fail "qBittorrent's listen port $listen_port is bound on ${listen_binding#unassigned }, which does not match tun0's current address"
+      ;;
+    'ambiguous '*)
+      unknown "qBittorrent's listen address (${listen_binding#ambiguous }) appears on both tun0 and another interface; binding ownership could not be verified"
+      ;;
+  esac
+
   case "$containment_state" in
-    ok)
-      pass "Gluetun's firewall enforces default DROP with non-tunnel DNS blocked and local DNS-over-TLS active on 127.0.0.1:53"
-      ;;
-    'fail '*)
-      fail "${containment_state#fail }"
-      ;;
+    ok|probe-ipv4) ;;
     'not-ready '*)
       if [ "$interface" = "lo" ]; then
         not_ready "qBittorrent is parked on lo, the fail-closed binding used while the tunnel (re)connects"
@@ -485,28 +526,30 @@ EOF
   fi
 
   case "$listen_binding" in
-    'bound '*)
-      pass "qBittorrent's listen port $listen_port is bound on tun0 (${listen_binding#bound }) in the namespace"
-      ;;
+    'bound '*) ;;
     no-tunnel-interface)
       not_ready "tun0 does not exist in Gluetun's namespace, so qBittorrent cannot be bound to it"
       ;;
     not-listening)
       not_ready "nothing in Gluetun's namespace listens on qBittorrent's port $listen_port"
       ;;
-    'unassigned '*)
-      fail "qBittorrent's listen port $listen_port is bound on ${listen_binding#unassigned }, which does not match tun0's current address"
-      ;;
-    'ambiguous '*)
-      unknown "qBittorrent's listen address (${listen_binding#ambiguous }) appears on both tun0 and another interface; binding ownership could not be verified"
-      ;;
-    'elsewhere '*)
-      fail "qBittorrent's listen port $listen_port is bound on ${listen_binding#elsewhere }, not tun0, despite a 'tun0' preference"
-      ;;
     *)
       unknown "the namespace's sockets could not be interpreted; qBittorrent's binding was not observed"
       ;;
   esac
+
+  # The pinned Go resolver may use dual-stack wildcard sockets. Probe IPv4
+  # loopback only once the tunnel and peer socket are ready, so a parked or
+  # reconnecting stack stays NOT READY instead of failing an upstream lookup.
+  if [ "$containment_state" = probe-ipv4 ]; then
+    stack_engine_bounded 10 4096 exec "$gluetun_id" timeout -k 2 7 sh -c '
+      busybox nc -z -w 2 127.0.0.1 53 &&
+      busybox nslookup -type=A example.org. 127.0.0.1 >/dev/null
+    ' >/dev/null 2>&1 ||
+      unknown "could not confirm TCP and UDP service on 127.0.0.1:53 for wildcard DNS sockets"
+  fi
+  pass "Gluetun's firewall enforces default DROP with non-tunnel DNS blocked and local DNS-over-TLS active on 127.0.0.1:53"
+  pass "qBittorrent's listen port $listen_port is bound on tun0 (${listen_binding#bound }) in the namespace"
 
   # The tracker list is availability, not safety: the synchronizer validates and
   # bounds what it writes, and an empty list sends nothing anywhere. It is
@@ -676,24 +719,25 @@ check_ipv4_egress() {
     esac
   fi
   if [ "$engine_unknown" -eq 0 ]; then
-    vm_cidfile=$(mktemp "${TMPDIR:-/tmp}/gluetun-vm-cid.XXXXXX")
-    rm -f "$vm_cidfile"
+    vm_cidfile=$(mktemp "${TMPDIR:-/tmp}/gluetun-vm-cid.XXXXXX") ||
+      unknown "could not create the VM probe ID file"
+    rm -f "$vm_cidfile" || unknown "could not prepare the VM probe ID file"
     if ! engine_body=$(stack_engine_bounded 30 64 run --rm --init --cidfile "$vm_cidfile" --pull=never --cap-drop ALL \
       --security-opt no-new-privileges --read-only --user 65534:65534 \
       --entrypoint timeout "$gluetun_image" -k 2 25 wget --no-config --no-proxy \
       -4 -t 1 --max-redirect=0 --no-hsts -T 20 -qO- "$host_ip_check_url" 2>/dev/null); then
       if [ -s "$vm_cidfile" ]; then
         vm_cid=$(cat "$vm_cidfile" 2>/dev/null || :)
-        [ -z "$vm_cid" ] || stack_engine_pinned rm -f "$vm_cid" >/dev/null 2>&1 || :
+        [ -z "$vm_cid" ] || stack_emergency_engine rm -f "$vm_cid" >/dev/null 2>&1 || :
       fi
-      rm -f "$vm_cidfile"
       printf "UNKNOWN: could not complete the IPv4 request from the container VM outside the tunnel; its own public address was not compared\n" >&2
       engine_unknown=1
-    elif rm -f "$vm_cidfile" && ! engine_ip=$(helper canonical-ipv4 -- "$engine_body"); then
+    elif ! engine_ip=$(helper canonical-ipv4 -- "$engine_body"); then
       printf "UNKNOWN: %s did not answer the container VM with an unambiguous IPv4 address; its own public address was not compared\n" \
         "$host_ip_check_url" >&2
       engine_unknown=1
     fi
+    rm -f "$vm_cidfile" || :
   fi
   if [ "$engine_unknown" -eq 0 ]; then
     [ "$engine_ip" != "$vpn_ip" ] ||
@@ -791,37 +835,39 @@ fi
 
 # Run all four phases in private worker process groups so signals abort stalled
 # foreground engine/network calls at once without touching pipeline peers.
-checker_state_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-checker-state.XXXXXX")
+checker_state_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-checker-state.XXXXXX") ||
+  unknown "could not create a temporary checker state file"
 prepare_status=0
 STACK_CHECKER_STATE_FILE="$checker_state_file" python3 "$helpers" checker-worker "$project_dir" prepare &
 active_check_pid=$!
 wait "$active_check_pid" || prepare_status=$?
 active_check_pid=''
 if [ "$prepare_status" -ne 0 ]; then
-  rm -f "$checker_state_file"
-  checker_state_file=''
   exit "$prepare_status"
 fi
 
-{
-  IFS= read -r gluetun_id || gluetun_id=''
-  IFS= read -r qbt_id || qbt_id=''
-  IFS= read -r sync_id || sync_id=''
-  IFS= read -r detected_vpn_mode || detected_vpn_mode=''
-  IFS= read -r webui_unknown || webui_unknown=''
-  IFS= read -r webui_failed || webui_failed=''
-  IFS= read -r configured_countries || configured_countries=''
-  IFS= read -r stack_runtime_engine || stack_runtime_engine=''
-  IFS= read -r stack_runtime_name || stack_runtime_name=''
-  IFS= read -r stack_runtime_endpoint_value || stack_runtime_endpoint_value=''
-  IFS= read -r stack_runtime_json || stack_runtime_json=''
-} <"$checker_state_file"
+read_checker_state() {
+  IFS= read -r gluetun_id || return 2
+  IFS= read -r qbt_id || return 2
+  IFS= read -r sync_id || return 2
+  IFS= read -r detected_vpn_mode || return 2
+  IFS= read -r http_unknown || return 2
+  IFS= read -r http_failed || return 2
+  IFS= read -r configured_countries || return 2
+  IFS= read -r stack_runtime_engine || return 2
+  IFS= read -r stack_runtime_name || return 2
+  IFS= read -r stack_runtime_endpoint_value || return 2
+  IFS= read -r stack_runtime_json || return 2
+  IFS= read -r stack_runtime_identity || return 2
+}
+read_checker_state <"$checker_state_file" || unknown "could not read the checker state file"
 STACK_RUNTIME_TARGET=$stack_runtime_json
 STACK_RUNTIME_PROJECT=$project_dir
-rm -f "$checker_state_file"
+rm -f "$checker_state_file" || unknown "could not remove the checker state file"
 checker_state_file=''
 export gluetun_id qbt_id sync_id detected_vpn_mode configured_countries curl_available \
   stack_runtime_engine stack_runtime_name stack_runtime_endpoint_value stack_runtime_json \
+  stack_runtime_identity \
   STACK_RUNTIME_TARGET STACK_RUNTIME_PROJECT
 
 qbt_status=0
@@ -843,11 +889,11 @@ active_check_pid=$!
 wait "$active_check_pid" || ipv4_status=$?
 active_check_pid=''
 case "$ipv4_status" in 3|4) exit "$ipv4_status" ;; esac
-if [ "$webui_failed" -ne 0 ]; then
+if [ "$http_failed" -ne 0 ]; then
   exit 1
 fi
 case "$qbt_status" in 1|5) exit "$qbt_status" ;; esac
-if [ "$qbt_status" -ne 0 ] || [ "$webui_unknown" -ne 0 ] ||
+if [ "$qbt_status" -ne 0 ] || [ "$http_unknown" -ne 0 ] ||
   [ "$ipv6_status" -ne 0 ] || [ "$ipv4_status" -ne 0 ]; then
   exit 2
 fi

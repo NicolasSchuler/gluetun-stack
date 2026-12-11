@@ -166,7 +166,7 @@ class CheckerTests(CheckerFixture):
         self.assertIn("Compose removal did not complete", run.result.stderr)
 
     def test_a_leak_that_cannot_be_stopped_exits_4(self) -> None:
-        # Both the verified stop and its pinned retry fail: the verdict stands,
+        # Both bounded attempts on the original endpoint fail. The verdict stands,
         # and the caller (startup or the monitor) must fall back to teardown.
         run = self.run_connection_checker(
             "8080/tcp -> 127.0.0.1:8080",
@@ -741,6 +741,10 @@ class CheckerTests(CheckerFixture):
             ("autorun_enabled", True),
             ("autorun_on_torrent_added_enabled", True),
             ("bypass_auth_subnet_whitelist_enabled", True),
+            ("web_ui_reverse_proxy_enabled", True),
+            ("current_network_interface", "tun\n0"),
+            ("listen_port", "6881"),
+            ("listen_port", 6881.0),
             ("anonymous_mode", False),
             ("lsd", True),
             ("encryption", 0),
@@ -1300,10 +1304,147 @@ class CheckerTests(CheckerFixture):
         self.assertEqual(default_cat.returncode, 0, default_cat.stderr)
         self.assertIn("Proton server IS#7 in Iceland", default_cat.stdout)
 
+    def test_dns_listeners_must_serve_ipv4_loopback(self):
+        for tcp, udp, probe, expected in (
+            ("127.0.0.11", "127.0.0.1", "0", 5),
+            ("127.0.0.1", "::1", "0", 5),
+            ("0.0.0.0", "127.0.0.1", "1", 0),
+            ("::", "::", "0", 0),
+            ("::", "::", "1", 2),
+        ):
+            with self.subTest(tcp=tcp, udp=udp, probe=probe):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080",
+                    LISTEN_RECHECK_SECONDS="0",
+                    FAKE_DNS_TCP_ADDRESS=tcp,
+                    FAKE_DNS_UDP_ADDRESS=udp,
+                    FAKE_DNS_PROBE_EXIT=probe,
+                )
+                self.assertEqual(run.result.returncode, expected, run.result.stderr)
+                self.assertEqual(
+                    any("busybox nslookup" in str(c) for c in run.podman_calls),
+                    "::" in (tcp, udp),
+                )
+
+        # A parked, tunnel-absent, or not-listening stack stays NOT READY (5)
+        # without probing upstream DNS through a wildcard listener.
+        for extra in (
+            {
+                "FAKE_PREFERENCES": json.dumps(
+                    {
+                        "current_network_interface": "lo",
+                        "listen_port": 0,
+                        "random_port": True,
+                    }
+                )
+            },
+            {"FAKE_TUN0_ADDRESS": "", "FAKE_BT_LISTEN_ADDRESS": ""},
+            {"FAKE_BT_LISTEN_ADDRESS": ""},
+        ):
+            with self.subTest(extra=extra):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080",
+                    LISTEN_RECHECK_SECONDS="0",
+                    FAKE_DNS_TCP_ADDRESS="::",
+                    FAKE_DNS_UDP_ADDRESS="::",
+                    FAKE_DNS_PROBE_EXIT="1",
+                    **extra,
+                )
+                self.assertEqual(run.result.returncode, 5, run.result.stderr)
+                self.assertFalse(
+                    any("busybox nslookup" in str(c) for c in run.podman_calls)
+                )
+
+    def test_control_server_denies_read_only_probe(self):
+        for controls, status in (
+            ({"FAKE_CONTROL_STATUS": "401"}, 0),
+            ({"FAKE_CONTROL_STATUS": "200"}, 1),
+            ({"FAKE_CONTROL_STATUS": "500"}, 2),
+            ({"FAKE_CONTROL_STATUS": "unreadable"}, 2),
+            ({"FAKE_CONTROL_EXIT": "1"}, 2),
+        ):
+            with self.subTest(controls=controls):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080", project=None, **controls
+                )
+                self.assertEqual(run.result.returncode, status, run.result.stderr)
+                self.assertNotIn("secret-header", run.result.stdout + run.result.stderr)
+                probe = next(
+                    " ".join(call)
+                    for call in run.podman_calls
+                    if "127.0.0.1:8000/v1/vpn/status" in " ".join(call)
+                )
+                self.assertIn("--max-redirect=0", probe)
+                self.assertNotIn("--post", probe)
+                self.assertNotIn("PUT", probe)
+
+    def test_unavailable_preferences_do_not_skip_containment(self):
+        for unavailable in (
+            {"FAKE_PREFERENCES_EXIT": "8"},
+            {"FAKE_PREFERENCES": '{"encryption":null}'},
+        ):
+            for status in (1, 2):
+                with self.subTest(unavailable=unavailable, status=status):
+                    controls = dict(unavailable)
+                    if status == 1:
+                        controls["FAKE_IPTABLES_RULES"] = (
+                            "-P INPUT DROP\n-P OUTPUT ACCEPT\n-P FORWARD DROP"
+                        )
+                    run = self.run_connection_checker(
+                        "8080/tcp -> 127.0.0.1:8080", project=None, **controls
+                    )
+                    self.assertEqual(run.result.returncode, status, run.result.stderr)
+                    self.assertTrue(
+                        any("iptables -S" in str(c) for c in run.podman_calls)
+                    )
+                    if status == 1:
+                        self.assertIn("firewall policy for OUTPUT", run.result.stderr)
+
+    def test_dns_readiness_cannot_hide_a_persistently_stale_binding(self):
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_NO_DNS_PORT_53="1",
+            FAKE_BT_LISTEN_ADDRESS="10.2.0.1",
+            LISTEN_RECHECK_SECONDS="0",
+        )
+        self.assertEqual(run.result.returncode, 1, run.result.stderr)
+        self.assertIn("does not match tun0's current address", run.result.stderr)
+        self.assertEqual(sum("iptables -S" in str(c) for c in run.podman_calls), 3)
+
+    def test_dns_readiness_never_hides_an_unsafe_peer_socket(self):
+        for protocol in ("tcp", "udp"):
+            for transient in (True, False):
+                with self.subTest(protocol=protocol, transient=transient):
+                    controls = {
+                        "FAKE_NO_DNS_PORT_53": "1",
+                        "LISTEN_RECHECK_SECONDS": "0",
+                        "FAKE_BT_LISTEN_ADDRESS": "0.0.0.0",
+                    }
+                    if transient:
+                        controls["FAKE_RECOVER_AFTER_SNAPSHOT"] = str(
+                            self.temporary_directory() / "seen"
+                        )
+                    if protocol == "tcp":
+                        controls["FAKE_BT_UDP_LISTEN_ADDRESS"] = ""
+                    else:
+                        controls["FAKE_BT_NO_TCP"] = "1"
+                    run = self.run_connection_checker(
+                        "8080/tcp -> 127.0.0.1:8080", project=None, **controls
+                    )
+                    self.assertEqual(run.result.returncode, 1, run.result.stderr)
+                    self.assertIn("bound on 0.0.0.0", run.result.stderr)
+                    self.assertEqual(
+                        sum("iptables -S" in str(c) for c in run.podman_calls), 1
+                    )
+
     def test_gluetun_env_and_dot_readiness_checks(self) -> None:
         # Weakened Gluetun DNS/firewall env fails before network probes.
         for bad_gluetun in (
-            {"FIREWALL": "off"},
+            {"FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT": "off"},
+            {"HTTPPROXY": "on"},
+            {"HTTP_CONTROL_SERVER_ADDRESS": ":8000"},
+            {"HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH": ""},
+            {"HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE": '{"auth":"none"}'},
             {"DNS_KEEP_NAMESERVER": "on"},
             {"DNS_UPSTREAM_RESOLVER_TYPE": "plain"},
         ):
@@ -1313,7 +1454,7 @@ class CheckerTests(CheckerFixture):
                     FAKE_GLUETUN_ENV=json.dumps(bad_gluetun),
                 )
                 self.assertEqual(run.result.returncode, 1, run.result.stderr)
-                self.assertIn("weakens firewall or DNS containment", run.result.stderr)
+                self.assertIn("control-server settings are unsafe", run.result.stderr)
 
         # Bootstrap plaintext /etc/resolv.conf or inactive port 53 is NOT READY (5).
         for not_ready_env, expected in (

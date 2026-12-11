@@ -423,13 +423,13 @@ sync_trackers() {
   if ! run_cancellable timeout -k 5 15 wget --no-config --no-proxy --no-hsts \
     --max-redirect=0 -q -T 10 -t 1 -O /dev/null --post-file="$encoded_file" \
     -- "$QBITTORRENT_URL/api/v2/app/setPreferences"; then
-    log "qBittorrent rejected the tracker preference update"
+    log "tracker preference update was not confirmed. Check the list in qBittorrent"
     return 1
   fi
 
   if ! bounded_download "$QBITTORRENT_URL/api/v2/app/preferences" \
     "$preferences_file" "$MAX_PREFERENCES_BYTES"; then
-    log "could not read back qBittorrent tracker preferences"
+    log "could not read back qBittorrent tracker preferences. The list may have changed"
     return 1
   fi
   preferences_bytes=$(wc -c < "$preferences_file" | awk '{print $1}')

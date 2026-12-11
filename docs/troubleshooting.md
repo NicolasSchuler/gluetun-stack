@@ -143,6 +143,12 @@ If your connection is slow to finish the first Proton handshake, raise `start_pe
 
 **More:** [Dry run: what it checks](verification.md#dry-run-what-it-checks)
 
+### Gluetun control authentication fails
+
+If startup rejects `gluetun/control-server-auth.toml`, compare it with the tracked [deny-all policy](../gluetun/control-server-auth.toml). Restore the regular file and its original contents. A missing or empty policy enables Gluetun's public defaults.
+
+If the live check reports a successful unauthenticated control request, stop the stack. Check the policy and the control-server settings in [configuration](configuration.md#settings-fixed-in-composeyaml) before starting again. An unanswered request is inconclusive.
+
 ### qBittorrent's saved settings fail the start
 
 **You see:** `FAIL: required qBittorrent setting is missing: …`, `FAIL: qBittorrent must be bound to lo or tun0 before startup` or `FAIL: unsafe qBittorrent setting must be false: …`.
@@ -444,7 +450,7 @@ If a record exists and differs, the stop fails with `the explicit target differs
 
 **You see:** the Web UI does not load, the live check reports `NOT READY:`, or `./start-stack.sh` / `./stop-stack.sh` fails with `FAIL: container runtime preflight failed` or `FAIL: could not validate the selected container runtime` after your Mac or the container VM restarted.
 
-**What it means:** The container VM may still be stopped. Once the VM is running, Colima and Docker Desktop leave the stack down; rootless Podman can bring the containers back, unwatched until a monitor starts.
+**What it means:** The container VM may still be stopped. Both Docker and Podman leave the stack down after a reboot, even when the VM starts automatically.
 
 **Fix:** Start the container VM (`colima start`, open Docker Desktop, or `podman machine start`), then start and verify the stack:
 ```sh
@@ -458,7 +464,7 @@ If a record exists and differs, the stop fails with `the explicit target differs
 
 **What it means:** The start checks the folder on your Mac, but the containers see only folders the VM shares: your home folder on Colima by default, Docker Desktop's file-sharing list, or the Podman machine's mounts.
 
-**Fix:** Write `DOWNLOADS_PATH` as an absolute path. On Colima, set `dir` to your downloads folder, then check that the VM sees it and the TUN device:
+**Fix:** Set `DOWNLOADS_PATH` to an absolute path for a dedicated folder such as `$HOME/Torrents`. Keep the checkout and its private files outside that folder. Preflight resolves aliases and rejects overlap with protected directories. On Colima, set `dir` to your downloads folder, then check that the VM sees it and the TUN device:
 ```sh
 dir="$HOME/Torrents"
 mkdir -p "$dir"

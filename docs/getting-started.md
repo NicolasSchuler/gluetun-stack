@@ -148,7 +148,7 @@ Stop the stack, then start it again without flags; your first start saved the ru
 
 The stop should end with `PASS: stack stopped, removed, and verified`, and the start with the same two `PASS` lines as before. Keep `.runtime.json` after you stop: the scripts use it to find the stack.
 
-On Colima, the stack stays down after Colima or your Mac restarts until you run `colima start` and `./start-stack.sh`. Rootless Podman can bring it back by itself after a reboot, unwatched until the monitor starts. See [After a reboot or VM restart](maintenance.md#after-a-reboot-or-vm-restart).
+Both Docker and rootless Podman leave the stack down after a Mac or VM restart. Start your VM, then run `./start-stack.sh` to verify the stack and launch the monitor. See [After a reboot or VM restart](maintenance.md#after-a-reboot-or-vm-restart).
 
 ## If something went wrong
 
@@ -165,5 +165,5 @@ If your first start failed before containers were created, your runtime is not s
 
 - Pick your VPN mode and exit countries with `./start-stack.sh --interactive`: [VPN modes and exit countries](vpn-modes.md).
 - Learn what the live check and the monitor look at: [How it stays safe](verification.md).
-- On rootless Podman with `podman-restart.service`: [Start the monitor at login](maintenance.md#monitor-at-login).
+- [Start the monitor at login](maintenance.md#monitor-at-login) if the stack can remain running across logins.
 - Look up every command and option: [Commands](commands.md).

@@ -306,6 +306,23 @@ class MonitorTests(MonitorFixture):
         self.assertIn("ALERT", log)
         self.assertIn("the live check failed", log)
 
+    def test_unwritable_checker_state_does_not_trigger_shutdown(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        (project / "check-connection.sh").write_bytes(
+            (REPO / "check-connection.sh").read_bytes()
+        )
+        result = self.run_monitor(
+            project, fake_bin, root, TMPDIR=str(root / "absent"), MONITOR_MAX_TICKS="1"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = (project / ".monitor/monitor.log").read_text()
+        self.assertIn("UNKNOWN: could not create a temporary checker state file", log)
+        self.assertEqual(self.lines(root / "stop.log"), [])
+        self.assertEqual(self.engine_stops(root), [])
+
     def test_unmade_checks_never_tear_the_stack_down(self) -> None:
         root = self.temporary_directory()
         project = self.build_monitor_project(root)

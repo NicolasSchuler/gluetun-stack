@@ -16,7 +16,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
-from typing import ClassVar, NamedTuple
+from typing import Any, ClassVar, NamedTuple
 
 
 class CheckerRun(NamedTuple):
@@ -88,7 +88,9 @@ def write_executable(path: Path, content: str) -> None:
     path.write_text(textwrap.dedent(content).lstrip())
     path.chmod(0o755)
 
-def read_json_lines(path: Path) -> list[dict[str, object]]:
+
+def read_json_lines(path: Path) -> list[Any]:
+    """Decode fake logs. Engine entries are objects and wget entries are arrays."""
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text().splitlines()]
@@ -167,6 +169,34 @@ def compose_environment(path: Path, name: str) -> dict[str, str]:
         elif inside and indent >= 8 and key:
             environment[key] = f"{environment[key]} {stripped}".strip()
     return environment
+
+
+# Security-relevant image defaults shared by both pinned Linux architectures.
+# Keep these independent of the checker so drift is visible on an image bump.
+GLUETUN_IMAGE_DEFAULTS = {
+    "FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT": "on",
+    "FIREWALL_OUTBOUND_SUBNETS": "",
+    "FIREWALL_INPUT_PORTS": "",
+    "FIREWALL_VPN_INPUT_PORTS": "",
+    "DNS_SERVER": "on",
+    "DNS_KEEP_NAMESERVER": "off",
+    "DNS_ADDRESS": "127.0.0.1",
+    "DNS_UPSTREAM_RESOLVER_TYPE": "DoT",
+    "DNS_UPSTREAM_IPV6": "off",
+    "HTTPPROXY": "",
+    "SHADOWSOCKS": "off",
+    "HTTP_CONTROL_SERVER_ADDRESS": ":8000",
+    "HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH": "/gluetun/auth/config.toml",
+    "HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE": "{}",
+}
+
+
+def gluetun_environment() -> dict[str, str]:
+    overrides = compose_environment(REPO / "compose.yaml", "gluetun")
+    return {
+        key: overrides.get(key, value).strip('"')
+        for key, value in GLUETUN_IMAGE_DEFAULTS.items()
+    }
 
 
 _FAKE_CACHE_DIR: Path | None = None
@@ -308,7 +338,8 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
         state_hex = "07" if udp else "0A"
         sockets = [] if udp else [("0.0.0.0", 8080), ("127.0.0.1", 8000)]
         if not env.get("FAKE_NO_DNS_PORT_53"):
-            sockets.append(("127.0.0.1", 53))
+            key = "FAKE_DNS_UDP_ADDRESS" if udp else "FAKE_DNS_TCP_ADDRESS"
+            sockets.append((env.get(key, "127.0.0.1"), 53))
         eff_addr = (
             env.get("FAKE_BT_UDP_LISTEN_ADDRESS", listen_address)
             if udp
@@ -362,8 +393,11 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
     engine = os.path.basename(invoked_path)
     args = list(raw_args)
     target = None
-    while args and args[0] in ("--context", "--connection", "--host", "-H"):
-        target = args[1]
+    while args and args[0] in (
+        "--context", "--connection", "--host", "-H", "--url", "--identity"
+    ):
+        if args[0] != "--identity":
+            target = args[1]
         args = args[2:]
     if engine == "docker-compose":
         target = env.get("DOCKER_CONTEXT")
@@ -395,8 +429,20 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
             with Path(metadata_log).open("a") as handle:
                 handle.write(json.dumps(record) + "\n")
         failing_marker = env.get("FAKE_METADATA_FAILS_AFTER_ECHO")
-        if failing_marker and Path(failing_marker).exists():
+        vm_marker = env.get("FAKE_METADATA_FAILS_AFTER_VM")
+        if vm_marker and Path(vm_marker).exists():
             return 1
+        if failing_marker and Path(failing_marker).exists():
+            replacement = env.get("FAKE_ENDPOINT_AFTER_ECHO")
+            if not replacement:
+                return 1
+            env = dict(
+                env,
+                FAKE_DOCKER_CONTEXTS=json.dumps({"colima": replacement}),
+                FAKE_CONNECTIONS=json.dumps([{
+                    "Name": "podman-machine-default", "URI": replacement,
+                }]),
+            )
         if env.get("FAKE_METADATA_OVERSIZED"):
             out_print("x" * 300000)
             return 0
@@ -513,6 +559,9 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
         if env.get("FAKE_STOP_FAIL_ID") in args:
             out_print("Error: fake stop failure", file=stderr)
             return 125
+        if env.get("FAKE_STOP_STALL"):
+            import time
+            time.sleep(60)
         monitor_pid = env.get("FAKE_MONITOR_PID")
         if monitor_pid:
             import subprocess
@@ -692,11 +741,10 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                 out_print(dns_val)
         elif "range .Config.Env" in template:
             gluetun_env = {
+                **GLUETUN_ENV,
                 "VPN_PORT_FORWARDING": "off",
                 "PORT_FORWARD_ONLY": "off",
                 "SECURE_CORE_ONLY": "off",
-                "DNS_UPSTREAM_RESOLVER_TYPE": "dot",
-                "DNS_UPSTREAM_IPV6": "off",
             }
             gluetun_env.update(json.loads(env.get("FAKE_GLUETUN_ENV", "{}")))
             for key, value in gluetun_env.items():
@@ -804,6 +852,8 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
         if "--cidfile" in args:
             cid_path = Path(args[args.index("--cidfile") + 1])
             cid_path.write_text("vm-probe-cid\n")
+        if env.get("FAKE_METADATA_FAILS_AFTER_VM"):
+            Path(env["FAKE_METADATA_FAILS_AFTER_VM"]).write_text("VM ran")
         if env.get("FAKE_ENGINE_IPV4_EXIT"):
             return int(env["FAKE_ENGINE_IPV4_EXIT"])
         out_print(env.get("FAKE_ENGINE_IP", env.get("FAKE_HOST_IP", "198.51.100.10")))
@@ -838,6 +888,12 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
             if routes:
                 out_print(routes)
         elif "ip -o addr show" in joined and "/proc/net/tcp" in joined:
+            recovery = env.get("FAKE_RECOVER_AFTER_SNAPSHOT")
+            if recovery:
+                if Path(recovery).exists():
+                    env = dict(env, FAKE_NO_DNS_PORT_53="",
+                               FAKE_BT_LISTEN_ADDRESS=tun0_address)
+                Path(recovery).write_text("seen")
             if env.get("FAKE_SOCKETS_EXIT"):
                 return int(env["FAKE_SOCKETS_EXIT"])
             out_print(r"1: lo    inet 127.0.0.1/8 scope host lo\       "
@@ -907,6 +963,13 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                 out_print(TCP6_HEADER)
                 for row in socket_rows(6, tun0_address, listen_address):
                     out_print(row)
+        elif "busybox nc -z -w 2 127.0.0.1 53" in joined:
+            return int(env.get("FAKE_DNS_PROBE_EXIT", "0"))
+        elif "http://127.0.0.1:8000/v1/vpn/status" in joined:
+            if env.get("FAKE_CONTROL_EXIT"):
+                return int(env["FAKE_CONTROL_EXIT"])
+            out_print("  HTTP/1.1 " + env.get("FAKE_CONTROL_STATUS", "401")
+                      + " Response\r\n  X-Test: secret-header")
         elif "/api/v2/app/setPreferences" in joined:
             if env.get("FAKE_SET_PREFERENCES_EXIT"):
                 return int(env["FAKE_SET_PREFERENCES_EXIT"])
@@ -932,6 +995,7 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                 "web_ui_csrf_protection_enabled": True,
                 "web_ui_clickjacking_protection_enabled": True,
                 "web_ui_host_header_validation_enabled": True,
+                "web_ui_reverse_proxy_enabled": False,
                 "bypass_auth_subnet_whitelist_enabled": False,
                 "bypass_local_auth": True,
                 "autorun_enabled": False,
@@ -1454,7 +1518,7 @@ def _ensure_cached_fake_engine() -> Path:
     if wrapper.exists():
         return wrapper
     impl = cache / "fake_engine_impl.py"
-    impl.write_text(_FAKE_ENGINE_PY.lstrip())
+    impl.write_text(f"GLUETUN_ENV = {gluetun_environment()!r}\n" + _FAKE_ENGINE_PY)
     py_compile.compile(str(impl), doraise=True)
     spec = importlib.util.spec_from_file_location("fake_engine_impl", impl)
     assert spec and spec.loader
@@ -1473,6 +1537,7 @@ def _ensure_cached_fake_engine() -> Path:
         "docker-loopback-version|env-value"
     )
     skip_fast = (
+        "${TEST_PRODUCTION_HELPERS:-}"
         "${FAKE_INFO_PID_FILE:-}${FAKE_INFO_SLEEP:-}"
         "${FAKE_PODMAN_COMPOSE_CHILD:-}"
     )
@@ -1530,6 +1595,7 @@ def _ensure_cached_fake_engine() -> Path:
     )
     meta_vars = (
         "${RUNTIME_METADATA_LOG:-}${FAKE_METADATA_FAILS_AFTER_ECHO:-}"
+        "${FAKE_METADATA_FAILS_AFTER_VM:-}${FAKE_ENDPOINT_AFTER_ECHO:-}"
         "${FAKE_METADATA_OVERSIZED:-}${FAKE_CONNECTIONS:-}"
         "${FAKE_CONTEXT_EXIT:-}${FAKE_DOCKER_CONTEXTS:-}"
         "${FAKE_MACHINE_LIST_EXIT:-}${FAKE_MACHINES:-}"
@@ -1549,8 +1615,9 @@ def _ensure_cached_fake_engine() -> Path:
     fast_engine_line = ""
     if sock_client is not None:
         fast_engine_line = (
-            f'if [ -S {str(sock_path)!r} ] && '
-            f'[ -z "${{FAKE_INFO_PID_FILE:-}}${{FAKE_INFO_SLEEP:-}}" ]; then '
+            f"if [ -S {str(sock_path)!r} ] && "
+            f'[ -z "${{FAKE_INFO_PID_FILE:-}}${{FAKE_INFO_SLEEP:-}}'
+            f'${{FAKE_STOP_STALL:-}}" ]; then '
             f'exec {str(sock_client)!r} {str(sock_path)!r} E 0 "$0" "$@"; fi'
         )
     write_executable(
@@ -1725,6 +1792,9 @@ def build_start_stack_project(root: Path) -> Path:
     key = secrets / "wireguard_private_key"
     key.write_text("test-key\n")
     key.chmod(0o600)
+
+    (project / "gluetun").mkdir()
+    shutil.copy2(REPO / "gluetun/control-server-auth.toml", project / "gluetun")
 
     defaults = project / "qbittorrent/defaults"
     defaults.mkdir(parents=True)
@@ -2164,7 +2234,9 @@ class PreflightFixture(ScriptTestCase):
 class TrackerSyncFixture(ScriptTestCase):
     """Runs sync-trackers.sh once against fake wget and timeout."""
 
-    def run_sync(self, tracker_list: str, **extra_env: str):
+    def run_sync(
+        self, tracker_list: str, **extra_env: str
+    ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
         root = self.temporary_directory()
         fake_bin = root / "bin"
         fake_bin.mkdir()
@@ -2214,7 +2286,11 @@ class TrackerSyncFixture(ScriptTestCase):
                 # Echo the applied preferences back, the way qBittorrent would.
                 posted = Path(post_file).read_text()
                 state.write_text(urllib.parse.parse_qs(posted)["json"][0])
+                if os.environ.get("FAKE_LOST_POST_RESPONSE"):
+                    sys.exit(4)
             elif url.endswith("/api/v2/app/preferences"):
+                if os.environ.get("FAKE_LOST_READBACK"):
+                    sys.exit(4)
                 body = os.environ.get(
                     "FAKE_PREFERENCES_READBACK",
                     state.read_text() if state.exists() else "{}",

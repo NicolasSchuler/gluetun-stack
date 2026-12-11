@@ -69,7 +69,7 @@ usage() {
 # stopped containers in view, so a half-stopped stack is still cleaned up and
 # still verified.
 compose_ids() {
-  stack_compose "$project_dir/.env" ps -aq "$@" 2>/dev/null
+  stack_compose_bounded 15 262144 "$project_dir/.env" ps -aq "$@" 2>/dev/null
 }
 
 # The fallback when Compose cannot render the project at all — a missing or
@@ -79,7 +79,7 @@ labelled_service_containers() {
   service_ids=''
   for key in $project_label_keys; do
     prefix=${key%.project}
-    label_result=$(stack_engine ps -a --filter "label=$prefix.project=$stack_project_name" \
+    label_result=$(stack_engine_bounded 10 262144 ps -a --filter "label=$prefix.project=$stack_project_name" \
       --filter "label=$prefix.service=$1" --format '{{.ID}}' 2>/dev/null) || return 1
     service_ids="$service_ids
 $label_result"
@@ -90,7 +90,7 @@ $label_result"
 labelled_containers() {
   labelled_ids=''
   for key in $project_label_keys; do
-    label_result=$(stack_engine ps -a --filter "label=$key=$1" --format '{{.ID}}' 2>/dev/null) || return 1
+    label_result=$(stack_engine_bounded 10 262144 ps -a --filter "label=$key=$1" --format '{{.ID}}' 2>/dev/null) || return 1
     labelled_ids="$labelled_ids
 $label_result"
   done
@@ -100,7 +100,7 @@ $label_result"
 labelled_networks() {
   labelled_names=''
   for key in $project_label_keys; do
-    label_result=$(stack_engine network ls --filter "label=$key=$1" --format '{{.Name}}' 2>/dev/null) || return 1
+    label_result=$(stack_engine_bounded 10 262144 network ls --filter "label=$key=$1" --format '{{.Name}}' 2>/dev/null) || return 1
     labelled_names="$labelled_names
 $label_result"
   done
@@ -110,7 +110,7 @@ $label_result"
 # Compose down takes the container logs with it, so whatever explains
 # an unexpected exit has to be shown before that happens.
 show_final_logs() {
-  logs=$(stack_engine logs --tail 20 "$2" 2>&1) || logs=''
+  logs=$(stack_engine_bounded 5 16384 logs --tail 20 "$2" 2>&1) || logs=''
   [ -n "$logs" ] || return 0
   printf 'Last log lines from %s:\n' "$1" >&2
   printf '%s\n' "$logs" | sed 's/^/  /' >&2
@@ -120,13 +120,13 @@ stop_service() {
   service=$1
   id=$2
 
-  state=$(stack_engine inspect --format '{{.State.Status}}' "$id" 2>/dev/null) || state=unknown
+  state=$(stack_engine_bounded 10 262144 inspect --format '{{.State.Status}}' "$id" 2>/dev/null) || state=unknown
   case "$state" in
     exited|stopped|created|dead)
       pass "$service was already stopped"
       # Whatever stopped it — a crash, or the monitor's immediate stop before
       # this teardown — Compose down below still takes the logs with it.
-      status=$(stack_engine inspect --format '{{.State.ExitCode}}' "$id" 2>/dev/null) || status=''
+      status=$(stack_engine_bounded 10 262144 inspect --format '{{.State.ExitCode}}' "$id" 2>/dev/null) || status=''
       case "$status" in
         ''|0|143) ;;
         *) show_final_logs "$service" "$id" ;;
@@ -139,7 +139,7 @@ stop_service() {
   if [ -z "$grace" ]; then
     # Compose writes each service's stop_grace_period onto its container, so
     # asking the container keeps that window defined in compose.yaml alone.
-    grace=$(stack_engine inspect --format '{{.Config.StopTimeout}}' "$id" 2>/dev/null) || grace=''
+    grace=$(stack_engine_bounded 10 262144 inspect --format '{{.Config.StopTimeout}}' "$id" 2>/dev/null) || grace=''
     case "$grace" in
       ''|*[!0-9]*|0*) grace=10 ;;
     esac
@@ -153,7 +153,7 @@ stop_service() {
     return 0
   fi
 
-  status=$(stack_engine inspect --format '{{.State.ExitCode}}' "$id" 2>/dev/null) || status=''
+  status=$(stack_engine_bounded 10 262144 inspect --format '{{.State.ExitCode}}' "$id" 2>/dev/null) || status=''
   case "$status" in
     0|143)
       # 143 is the conventional 128+SIGTERM status; the tracker synchronizer
@@ -361,15 +361,22 @@ printf '\nRemoving the stack containers and network...\n'
 set -- down --remove-orphans
 [ -z "$stop_timeout" ] || set -- "$@" --timeout "$stop_timeout"
 force_remove_container() {
-  if ! stack_engine rm --force "$2" >/dev/null 2>&1; then
-    if stack_engine inspect "$2" >/dev/null 2>&1; then
+  if ! stack_engine_bounded 10 65536 rm --force "$2" >/dev/null 2>&1; then
+    if stack_engine_bounded 10 262144 inspect "$2" >/dev/null 2>&1; then
       check_failed "$1"
     fi
   fi
 }
 
-if [ "$compose_usable" -eq 0 ] ||
-  ! stack_compose "$project_dir/.env" "$@"; then
+remove_project() {
+  if [ "$stop_timeout" = 0 ]; then
+    stack_compose_bounded 15 262144 "$project_dir/.env" "$@"
+  else
+    stack_compose "$project_dir/.env" "$@"
+  fi
+}
+
+if [ "$compose_usable" -eq 0 ] || ! remove_project "$@"; then
   warn "Compose removal is unavailable or did not complete; removing the stopped containers directly"
   for pair in $captured; do
     force_remove_container "could not remove the ${pair%%:*} container" "${pair#*:}"
@@ -383,7 +390,7 @@ if [ "$compose_usable" -eq 0 ] ||
   fi
   if orphan_networks=$(labelled_networks "$stack_project_name"); then
     for orphan_network in $orphan_networks; do
-      stack_engine network rm "$orphan_network" >/dev/null 2>&1 || :
+      stack_engine_bounded 10 262144 network rm "$orphan_network" >/dev/null 2>&1 || :
     done
   fi
 fi

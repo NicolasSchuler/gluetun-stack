@@ -52,9 +52,9 @@ After a restart through Compose, run `./check-connection.sh`, then [check that t
 <a id="monitor-at-login"></a>
 ## Start the monitor at login
 
-Use this launch agent only with rootless Podman and `podman-restart.service`, which can restore your stack after a reboot without a monitor.
+This optional agent starts the monitor once at login. Use it if the stack can stay running across logins. After a reboot, start the VM and run `./start-stack.sh` as described above. The agent cannot start containers.
 
-At each login the agent starts the monitor once. The monitor verifies a running stack, stopping it on a failed verdict, or exits if none runs. The agent is not kept alive: `./start-stack.sh` and `./stop-stack.sh` stop the monitor on purpose. Also start the container VM at login, or the monitor alerts after four failed polls, about a minute.
+The monitor verifies a running stack and stops it on a failed verdict. It exits when the project is absent. If the VM is unavailable, the monitor alerts after four failed polls. The agent does not relaunch the monitor after an intentional stop.
 
 ### Install
 
@@ -180,7 +180,7 @@ On another Mac, add `--exclude .runtime.json` to `tar -xpf`, since that record p
 
 The `trackers-sync` service sets qBittorrent's automatic trackers for new torrents. At every start and every 24 hours, it fetches the public `trackers_best.txt` list from ngosang/trackerslist through the tunnel. It drops blank lines and duplicates, and rejects a list that is too big, empty or malformed ([`sync-trackers.sh` settings](configuration.md#sync-trackerssh)).
 
-Existing torrents are not changed. After a failed run, qBittorrent keeps its list and the sync retries in 5 minutes. To confirm, look for `… trackers-sync: synchronized and verified … trackers for newly added torrents` in `./stack-compose.sh logs --tail 20 trackers-sync`. The ngosang/trackerslist project chooses which trackers learn your torrents and VPN exit address; see [Trust boundaries](verification.md#trust-boundaries).
+Existing torrents are unchanged. A failure before the update request leaves the previous list in place. If the request times out or readback fails, qBittorrent may already have applied the new list. The sync retries after 5 minutes. To confirm, look for `… trackers-sync: synchronized and verified … trackers for newly added torrents` in `./stack-compose.sh logs --tail 20 trackers-sync`. The ngosang/trackerslist project chooses which trackers learn your torrents and VPN exit address; see [Trust boundaries](verification.md#trust-boundaries).
 
 > [!WARNING]
 > Private trackers are not supported. The sync adds public trackers to every new torrent, which can break a private tracker's rules. You cannot switch it off: if `trackers-sync` is stopped or removed, every live check reports `NOT READY`. A start then rolls back, and the monitor stops a running stack after its grace window.

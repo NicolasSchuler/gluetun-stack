@@ -95,7 +95,7 @@ stack_read_service_ids() {
     stack_runtime_helper compose-inventory --check-labels 2>/dev/null) ||
     stack_inv_status=$?
   if [ "$stack_inv_status" -eq 3 ]; then
-    stack_labels_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-compose-labels.XXXXXX")
+    stack_labels_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-compose-labels.XXXXXX") || return 2
     set --
     while IFS= read -r stack_cid; do
       [ -z "$stack_cid" ] || set -- "$@" "$stack_cid"

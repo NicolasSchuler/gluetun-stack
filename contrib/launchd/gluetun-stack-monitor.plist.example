@@ -1,20 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Optional: start the stack monitor when you log in, for setups where the
-  selected local runtime restores containers after a reboot. That is rootless
-  Podman with podman-restart.service. Docker never restores the stack (its
-  overlay sets restart: "no"), so on Docker run ./start-stack.sh instead.
-  Without this agent, a restored Podman stack runs unverified and unwatched
-  until the next ./start-stack.sh. Installation:
-  docs/maintenance.md#monitor-at-login.
+  This optional agent starts the monitor once at login for a stack that
+  stayed running across logins. Both runtimes leave containers down after a
+  reboot. Start the VM and run ./start-stack.sh to bring them back.
 
-  Replace __PROJECT_DIR__ with the absolute path of this checkout. The monitor
-  runs once per login (no KeepAlive): start-stack.sh and stop-stack.sh stop it
-  deliberately, and launchd must not restart it behind their backs.
+  Replace __PROJECT_DIR__ with the absolute path of the checkout.
+  See docs/maintenance.md#monitor-at-login for installation instructions.
 
-  On login the monitor first waits for the target saved in .runtime.json. If no stack is running it exits
-  quietly; otherwise it runs a full live check before accepting the stack, and
-  tears it down on a failed verdict exactly as it does after ./start-stack.sh.
+  The monitor waits for the saved runtime and verifies an existing stack.
+  It exits if the project is absent. KeepAlive is disabled so that a
+  deliberate stop by start-stack.sh or stop-stack.sh takes effect.
 -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">

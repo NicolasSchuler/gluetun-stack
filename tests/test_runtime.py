@@ -22,7 +22,7 @@ from support import (
 )
 
 
-class RuntimeTests(ScriptTestCase):
+class RuntimeFixture(ScriptTestCase):
     def prepare(self) -> tuple[Path, Path, dict[str, str]]:
         root = self.temporary_directory()
         project = build_start_stack_project(root)
@@ -88,6 +88,92 @@ class RuntimeTests(ScriptTestCase):
             self.assertEqual(call["raw_argv"][:2], [selector, name], call)
         return calls
 
+
+class ProductionHelperTests(RuntimeFixture):
+    """Run the actual helper subprocesses with only the external tools faked."""
+
+    def prepare(self):
+        root, project, env = super().prepare()
+        engine = os.environ.get("TEST_CONTAINER_ENGINE", "podman")
+        name = "colima" if engine == "docker" else "podman-machine-default"
+        self.save_runtime(project, engine, name)
+        env["TEST_PRODUCTION_HELPERS"] = "1"
+        return root, project, env
+
+    def test_startup_checks_image_defaults_and_service_overrides(self):
+        root, project, env = self.prepare()
+        env["FAKE_GLUETUN_ENV"] = json.dumps(
+            {"VPN_PORT_FORWARDING": "on", "PORT_FORWARD_ONLY": "on"}
+        )
+        result = self.run_script(project, env, "start-stack.sh")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("passed the live connection check", result.stdout)
+        self.assertFalse((root / "down").exists())
+        self.assertIn("Gluetun refused", result.stdout)
+
+    def test_emergency_stays_on_original_endpoint_after_name_change(self):
+        for replacement in ("unix:///tmp/replaced.sock", "tcp://changed.invalid:1234"):
+            with self.subTest(replacement=replacement):
+                root, project, env = self.prepare()
+                record = json.loads((project / ".runtime.json").read_text())
+                env.update(
+                    FAKE_VPN_IP="198.51.100.10",
+                    FAKE_METADATA_FAILS_AFTER_ECHO=str(root / "changed"),
+                    FAKE_ENDPOINT_AFTER_ECHO=replacement,
+                )
+                result = self.run_script(project, env, "check-connection.sh")
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertIn("Compose removal did not complete", result.stderr)
+                calls = read_json_lines(root / "engine.jsonl")
+                emergency = [c for c in calls if c["argv"][0] in ("stop", "ps")]
+                operations = [c["argv"][0] for c in emergency]
+                self.assertEqual(operations, ["stop", "ps", "ps"])
+                for call in emergency:
+                    self.assertEqual(call["target"], record["endpoint"])
+                    if record["engine"] == "podman":
+                        self.assertIn("--identity", call["raw_argv"])
+                self.assertFalse(any("down" in c["argv"] for c in calls))
+
+    def test_failed_vm_probe_cleans_up_only_on_original_endpoint(self):
+        root, project, env = self.prepare()
+        env.update(
+            FAKE_ENGINE_IPV4_EXIT="1",
+            FAKE_METADATA_FAILS_AFTER_VM=str(root / "changed"),
+        )
+        result = self.run_script(project, env, "check-connection.sh")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        calls = read_json_lines(root / "engine.jsonl")
+        record = json.loads((project / ".runtime.json").read_text())
+        cleanup = [c for c in calls if c["argv"] == ["rm", "-f", "vm-probe-cid"]]
+        self.assertEqual([c["target"] for c in cleanup], [record["endpoint"]])
+
+    def test_podman_without_an_identity_never_retries_an_unverified_name(self):
+        root, project, env = self.prepare()
+        self.save_runtime(project, "podman", "podman-machine-default")
+        record = json.loads((project / ".runtime.json").read_text())
+        env.update(
+            FAKE_CONNECTIONS=json.dumps(
+                [{"Name": record["name"], "URI": record["endpoint"]}]
+            ),
+            FAKE_VPN_IP="198.51.100.10",
+            FAKE_METADATA_FAILS_AFTER_ECHO=str(root / "unavailable"),
+        )
+        result = self.run_script(project, env, "check-connection.sh")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        calls = read_json_lines(root / "engine.jsonl")
+        self.assertFalse(any(c["argv"][0] == "stop" for c in calls))
+
+    def test_unresponsive_stop_reports_incomplete_leak_shutdown(self):
+        root, project, env = self.prepare()
+        env.update(FAKE_VPN_IP="198.51.100.10", FAKE_STOP_STALL="1")
+        # Each fake stop sleeps 60s. The enclosing test has a 40s deadline.
+        result = self.run_script(project, env, "check-connection.sh")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertIn("could not stop every container", result.stderr)
+        self.assertFalse((root / "down").exists())
+
+
+class RuntimeTests(RuntimeFixture):
     def test_saved_docker_context_routes_checker_and_direct_engine_calls(self):
         root, project, env = self.prepare()
         self.save_runtime(project)

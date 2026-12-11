@@ -243,6 +243,7 @@ class ComposeTests(ScriptTestCase):
         self.assertEqual(qbt_env["UMASK"], '"077"')
 
         gluetun_env = compose_environment(REPO / "compose.yaml", "gluetun")
+        self.assertEqual(gluetun_env["HTTPPROXY"], '"off"')
         for key in (
             "VPN_PORT_FORWARDING_UP_COMMAND",
             "VPN_PORT_FORWARDING_DOWN_COMMAND",

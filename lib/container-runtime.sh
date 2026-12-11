@@ -48,6 +48,7 @@ stack_runtime_set_fields() {
   stack_compose_provider=''
   stack_compose_no_trunc=0
   stack_podman_machine=''
+  stack_runtime_identity=''
   stack_runtime_fields=$(printf '%s\n' "$1" | stack_runtime_helper runtime-fields) ||
     return 2
   {
@@ -75,6 +76,7 @@ stack_runtime_init() {
   stack_compose_provider=''
   stack_compose_no_trunc=0
   stack_podman_machine=''
+  stack_runtime_identity=''
   stack_init_status=0
   stack_init_out=$(stack_runtime_helper runtime-init -- "$project_dir" "${1:-}" "${2:-}") ||
     stack_init_status=$?
@@ -85,6 +87,7 @@ stack_runtime_init() {
     IFS= read -r stack_runtime_endpoint_value || stack_runtime_endpoint_value=''
     IFS= read -r stack_runtime_json || stack_runtime_json=''
     IFS= read -r stack_runtime_previous || stack_runtime_previous=''
+    IFS= read -r stack_runtime_identity || stack_runtime_identity=''
   } <<EOF
 $stack_init_out
 EOF
@@ -93,28 +96,13 @@ EOF
   export STACK_RUNTIME_TARGET STACK_RUNTIME_PROJECT
 }
 
-stack_engine_command() {
-  stack_command_runner=$1
-  shift
-  case "$stack_runtime_engine" in
-    podman) "$stack_command_runner" podman --connection "$stack_runtime_name" "$@" ;;
-    docker) "$stack_command_runner" docker --context "$stack_runtime_name" "$@" ;;
-    *) stack_runtime_error 'no container runtime is selected'; return 2 ;;
-  esac
-}
-
-stack_engine_pinned() {
-  stack_engine_command stack_clean_env "$@"
-}
-
 stack_engine() {
   stack_runtime_verify_endpoint || return $?
-  stack_engine_pinned "$@"
-}
-
-stack_bounded_command() {
-  stack_clean_env python3 "$project_dir/lib/stack_helpers.py" bounded-output \
-    "$stack_command_seconds" "$stack_command_bytes" "$@"
+  case "$stack_runtime_engine" in
+    podman) stack_clean_env podman --connection "$stack_runtime_name" "$@" ;;
+    docker) stack_clean_env docker --context "$stack_runtime_name" "$@" ;;
+    *) stack_runtime_error 'no container runtime is selected'; return 2 ;;
+  esac
 }
 
 stack_engine_bounded() {
@@ -193,30 +181,34 @@ stack_runtime_require_loopback_publication() {
 stack_stop() {
   stack_stop_timeout=$1
   shift
-  stack_engine stop -t "$stack_stop_timeout" "$@"
+  if [ "$stack_stop_timeout" = 0 ]; then
+    stack_engine_bounded 10 65536 stop -t 0 "$@"
+  else
+    stack_engine stop -t "$stack_stop_timeout" "$@"
+  fi
 }
 
-# For leak and failed verdicts. When endpoint verification failed due to a
-# metadata outage, the retry stays pinned to the saved name; when the target was
-# specifically repointed to another endpoint, refuse name-based routing and retry
-# only via an explicit local unix:// socket endpoint.
-stack_stop_immediately() {
-  stack_stop_status=0
-  stack_stop 0 "$@" || stack_stop_status=$?
-  [ "$stack_stop_status" -ne 0 ] || return 0
-  if [ "$stack_stop_status" -eq 3 ]; then
-    case "$stack_runtime_endpoint_value" in
-      unix://*)
-        stack_clean_env "$stack_runtime_engine" -H "$stack_runtime_endpoint_value" \
-          stop -t 0 "$@"
+# These operations use IDs already obtained from the verified engine. A
+# changed or unreadable name must never redirect a stop, sweep or cleanup.
+stack_emergency_engine() {
+  case "$stack_runtime_engine:$stack_runtime_endpoint_value" in
+    docker:unix://*) set -- docker --host "$stack_runtime_endpoint_value" "$@" ;;
+    podman:unix://*) set -- podman --url "$stack_runtime_endpoint_value" "$@" ;;
+    podman:ssh://*)
+      if [ -z "${stack_runtime_identity:-}" ]; then
+        # A connection without an explicit key requires fresh verification.
+        stack_engine_bounded 5 65536 "$@"
         return $?
-        ;;
-      *)
-        return 2
-        ;;
-    esac
-  fi
-  stack_engine_pinned stop -t 0 "$@"
+      fi
+      set -- podman --url "$stack_runtime_endpoint_value" --identity "$stack_runtime_identity" "$@"
+      ;;
+    *) stack_runtime_error 'no verified local endpoint for emergency operation'; return 2 ;;
+  esac
+  stack_clean_env python3 "$project_dir/lib/stack_helpers.py" bounded-output 5 65536 "$@"
+}
+
+stack_stop_immediately() {
+  stack_emergency_engine stop -t 0 "$@" || stack_emergency_engine stop -t 0 "$@"
 }
 
 stack_compose_ready() {
