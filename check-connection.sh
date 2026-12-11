@@ -586,9 +586,11 @@ check_ipv6_egress() {
 }
 
 check_ipv4_egress() {
-  # The public-IP service for both legs of the leak comparison: exported
-  # IP_CHECK_URL, then .env, then the built-in default. An exported variable wins
-  # for a single run, which is the same precedence Compose gives the shell.
+  # IP_CHECK_URL serves the VPN tunnel leg; HOST_IP_CHECK_URL optionally splits
+  # the untunneled Mac and VM baseline legs onto a separate endpoint (for
+  # example a self-hosted echo server) so no single party sees both real and
+  # VPN exit addresses and personal domains never cross the VPN in DNS/TLS SNI.
+  # Precedence matches Compose: exported shell variable, then .env, then default.
   if [ "${IP_CHECK_URL+x}" = x ]; then
     ip_check_url=$IP_CHECK_URL
   else
@@ -602,6 +604,20 @@ check_ipv4_egress() {
   fi
   [ -n "$ip_check_url" ] || unknown "IP_CHECK_URL is explicitly empty"
   require_https_url IP_CHECK_URL "$ip_check_url"
+
+  if [ "${HOST_IP_CHECK_URL+x}" = x ]; then
+    host_ip_check_url=$HOST_IP_CHECK_URL
+  else
+    host_env_status=0
+    host_ip_check_url=$(helper env-value -- "$env_file" HOST_IP_CHECK_URL) || host_env_status=$?
+    case "$host_env_status" in
+      0) ;;
+      1) host_ip_check_url=$ip_check_url ;;
+      *) unknown "could not read HOST_IP_CHECK_URL configuration" ;;
+    esac
+  fi
+  [ -n "$host_ip_check_url" ] || unknown "HOST_IP_CHECK_URL is explicitly empty"
+  require_https_url HOST_IP_CHECK_URL "$host_ip_check_url"
 
   # The comparison below is only sound while both sides are the same address
   # family, so both legs are pinned to IPv4: `curl -4` on the Mac and `wget -4` in
@@ -618,12 +634,12 @@ check_ipv4_egress() {
     printf 'UNKNOWN: curl is not installed; the host public-IP comparison was not made\n' >&2
     host_unknown=1
   elif ! host_body=$(helper bounded-output 22 64 curl --disable --noproxy '*' -4 -fsS --proto '=https' --proto-redir '=https' \
-    --connect-timeout 10 --max-time 20 -g -- "$ip_check_url"); then
+    --connect-timeout 10 --max-time 20 -g -- "$host_ip_check_url"); then
     printf 'UNKNOWN: could not complete the IPv4 request from the Mac; the host public-IP comparison was not made\n' >&2
     host_unknown=1
   elif ! host_ip=$(helper canonical-ipv4 -- "$host_body"); then
     printf 'UNKNOWN: %s did not answer the Mac with an unambiguous IPv4 address; the host public-IP comparison was not made\n' \
-      "$ip_check_url" >&2
+      "$host_ip_check_url" >&2
     host_unknown=1
   fi
 
@@ -665,7 +681,7 @@ check_ipv4_egress() {
     if ! engine_body=$(stack_engine_bounded 30 64 run --rm --init --cidfile "$vm_cidfile" --pull=never --cap-drop ALL \
       --security-opt no-new-privileges --read-only --user 65534:65534 \
       --entrypoint timeout "$gluetun_image" -k 2 25 wget --no-config --no-proxy \
-      -4 -t 1 --max-redirect=0 --no-hsts -T 20 -qO- "$ip_check_url" 2>/dev/null); then
+      -4 -t 1 --max-redirect=0 --no-hsts -T 20 -qO- "$host_ip_check_url" 2>/dev/null); then
       if [ -s "$vm_cidfile" ]; then
         vm_cid=$(cat "$vm_cidfile" 2>/dev/null || :)
         [ -z "$vm_cid" ] || stack_engine_pinned rm -f "$vm_cid" >/dev/null 2>&1 || :
@@ -675,7 +691,7 @@ check_ipv4_egress() {
       engine_unknown=1
     elif rm -f "$vm_cidfile" && ! engine_ip=$(helper canonical-ipv4 -- "$engine_body"); then
       printf "UNKNOWN: %s did not answer the container VM with an unambiguous IPv4 address; its own public address was not compared\n" \
-        "$ip_check_url" >&2
+        "$host_ip_check_url" >&2
       engine_unknown=1
     fi
   fi

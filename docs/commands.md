@@ -54,7 +54,7 @@ Runs the live check against the running stack and prints the VPN exit address. A
 
 **Options:** `-h`, `--help`: print the usage line and exit `0`.
 
-**Environment:** `IP_CHECK_URL`, `IPV6_CHECK_URL`, `SHOW_IPS`, `GEOIP_DB_PATH`, `PROTON_CATALOG_PATH`, `LISTEN_RECHECK_SECONDS` and `VPN_MODE`. See [check-connection.sh settings](configuration.md#check-connectionsh).
+**Environment:** `IP_CHECK_URL`, `HOST_IP_CHECK_URL`, `IPV6_CHECK_URL`, `SHOW_IPS`, `GEOIP_DB_PATH`, `PROTON_CATALOG_PATH`, `LISTEN_RECHECK_SECONDS` and `VPN_MODE`. See [check-connection.sh settings](configuration.md#check-connectionsh).
 
 **Exit status:** only a leak (`3` or `4`) stops containers.
 
@@ -75,7 +75,7 @@ VPN_MODE=secure-core ./check-connection.sh   # also fail unless Secure Core is r
 IPV6_CHECK_URL= ./check-connection.sh        # skip the IPv6 check
 ```
 
-**Files:** `.env` (needed by Compose `ps`, and read for `IP_CHECK_URL`) · `.runtime.json` (the runtime it checks) · `geoip/dbip-city-lite.mmdb` (the location line) · `state/servers.json` (Gluetun's server list, to name the exit server).
+**Files:** `.env` (needed by Compose `ps`, and read for `IP_CHECK_URL` and `HOST_IP_CHECK_URL`) · `.runtime.json` (the runtime it checks) · `geoip/dbip-city-lite.mmdb` (the location line) · `state/servers.json` (Gluetun's server list, to name the exit server).
 
 **See also:** [What the results mean](verification.md#what-the-results-mean) · [What the live check looks at](verification.md#what-the-live-check-looks-at)
 

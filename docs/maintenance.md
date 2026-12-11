@@ -46,11 +46,7 @@ To force a download, run `GEOIP_DB_MAX_AGE_DAYS=0 ./update-geoip.sh`. Run `./upd
 1. Start the container VM: run `colima start`, open Docker Desktop, or run `podman machine start`.
 2. Run `./start-stack.sh`. Done when it passes and then prints `PASS: stack monitor is watching (pid …, log: .monitor/monitor.log)`.
 
-What you find before step 2 depends on your runtime ([Runtime overlays](architecture.md#runtime-overlays)):
-
-- **Colima or Docker Desktop:** nothing comes back (`restart: "no"`). If only the VM restarted, the old monitor may alert, then remove the stopped containers after its grace window. Do not change that policy: a stack restored that way skips the live check and runs unwatched.
-- **Rootless Podman:** if you enabled the rootless `podman-restart.service` in the machine, the containers come back unverified and unwatched until a monitor starts.
-
+Before step 2, both Colima/Docker Desktop and rootless Podman leave the containers down (`restart: "no"` across `compose.yaml` and both runtime overlays; see [Runtime overlays](architecture.md#runtime-overlays)). If only the VM restarted while the Mac stayed up, the old monitor may alert, then remove the stopped containers after its grace window. Do not change `restart: "no"`: a stack restored automatically by a daemon or VM boot service skips the live check and runs unwatched.
 After a restart through Compose, run `./check-connection.sh`, then [check that the monitor is running](#check-that-the-monitor-is-running); a check does not start one. `./stack-compose.sh restart gluetun` also restarts qBittorrent and the tracker sync. Gluetun reconnects the VPN by itself, so do not add a watchdog that restarts only Gluetun.
 
 <a id="monitor-at-login"></a>

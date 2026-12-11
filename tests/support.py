@@ -83,9 +83,10 @@ def copy_project_files(project: Path, *names: str) -> None:
 
 
 def write_executable(path: Path, content: str) -> None:
+    if path.is_symlink():
+        path.unlink()
     path.write_text(textwrap.dedent(content).lstrip())
     path.chmod(0o755)
-
 
 def read_json_lines(path: Path) -> list[dict[str, object]]:
     if not path.exists():

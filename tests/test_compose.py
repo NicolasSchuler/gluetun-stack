@@ -39,20 +39,19 @@ class ComposeTests(ScriptTestCase):
                 self.assertNotIn("dns", overlay)
                 self.assertNotIn("dns_search", overlay)
 
-    def test_docker_never_restores_the_stack_on_its_own(self):
-        # Docker's daemon restores `unless-stopped` containers when it starts
-        # (`colima start`, Docker Desktop at login), skipping service_healthy
-        # ordering, verification, and the monitor. Podman keeps the shared
-        # policy: restoring after a VM reboot needs podman-restart.service.
+    def test_neither_runtime_restores_the_stack_on_its_own(self):
+        # Neither Docker (`colima start`, Docker Desktop at login) nor Podman
+        # (`podman-restart.service`) may restore containers automatically
+        # without start-stack.sh's verification and the host monitor.
         for name in ("gluetun", "qbittorrent", "trackers-sync"):
             with self.subTest(service=name):
-                common = compose_service(REPO / "compose.yaml", name)
-                self.assertEqual(common["restart"], "unless-stopped")
-                docker = compose_service(REPO / "compose.docker.yaml", name)
-                self.assertEqual(docker["restart"], '"no"')
-                self.assertNotIn(
-                    "restart", compose_service(REPO / "compose.podman.yaml", name)
-                )
+                for compose_file in (
+                    "compose.yaml",
+                    "compose.podman.yaml",
+                    "compose.docker.yaml",
+                ):
+                    svc = compose_service(REPO / compose_file, name)
+                    self.assertEqual(svc["restart"], '"no"', compose_file)
 
     def test_gluetun_has_an_explicit_capability_allowlist(self) -> None:
         gluetun = compose_service(REPO / "compose.yaml", "gluetun")

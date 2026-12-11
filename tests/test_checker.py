@@ -484,6 +484,42 @@ class CheckerTests(CheckerFixture):
         self.assertEqual(defaulted.result.returncode, 0, defaulted.result.stderr)
         self.assertIn("https://api.ipify.org", public_ip_call(defaulted))
 
+        # HOST_IP_CHECK_URL splits Mac + VM legs from the VPN tunnel leg.
+        env_file.write_text("HOST_IP_CHECK_URL=https://host-only.example/ip\n")
+        split = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", project=project
+        )
+        self.assertEqual(split.result.returncode, 0, split.result.stderr)
+        self.assertIn("https://host-only.example/ip", public_ip_call(split))
+        vpn_wgets = [
+            " ".join(c)
+            for c in split.podman_calls
+            if c[:2] == ["exec", "gluetun-id"] and "wget" in c
+        ]
+        vm_wgets = [
+            " ".join(c)
+            for c in split.podman_calls
+            if c[:1] == ["run"] and "wget" in c
+        ]
+        self.assertTrue(
+            any(
+                "https://api.ipify.org" in c and "host-only" not in c
+                for c in vpn_wgets
+            ),
+            vpn_wgets,
+        )
+        self.assertTrue(
+            any("https://host-only.example/ip" in c for c in vm_wgets),
+            vm_wgets,
+        )
+
+        empty_host = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            project=project,
+            HOST_IP_CHECK_URL="",
+        )
+        self.assertEqual(empty_host.result.returncode, 2, empty_host.result.stderr)
+        self.assertIn("HOST_IP_CHECK_URL is explicitly empty", empty_host.result.stderr)
     def test_exit_address_is_identified_against_the_proton_catalog(self) -> None:
         catalog = self.temporary_directory() / "servers.json"
         catalog.write_text(
@@ -739,7 +775,7 @@ class CheckerTests(CheckerFixture):
     # --- transport ------------------------------------------------------------
 
     def test_plain_http_echo_urls_are_never_probed(self) -> None:
-        for variable in ("IP_CHECK_URL", "IPV6_CHECK_URL"):
+        for variable in ("IP_CHECK_URL", "HOST_IP_CHECK_URL", "IPV6_CHECK_URL"):
             with self.subTest(variable=variable):
                 run = self.run_connection_checker(
                     "8080/tcp -> 127.0.0.1:8080",

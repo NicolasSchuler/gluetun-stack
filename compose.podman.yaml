@@ -1,6 +1,7 @@
 # Selected explicitly by stack-compose.sh.
 services:
   gluetun:
+    restart: "no"
     logging:
       driver: k8s-file
       options:
@@ -8,6 +9,7 @@ services:
     security_opt:
       - label=disable
   qbittorrent:
+    restart: "no"
     logging:
       driver: k8s-file
       options:
@@ -15,6 +17,7 @@ services:
     security_opt:
       - label=disable
   trackers-sync:
+    restart: "no"
     logging:
       driver: k8s-file
       options:

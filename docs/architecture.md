@@ -81,13 +81,10 @@ Nothing calls the server; the healthcheck uses Gluetun's health server. To use a
 | Setting | `compose.podman.yaml` | `compose.docker.yaml` |
 | --- | --- | --- |
 | Logging | `k8s-file`, `max-size: 10mb` | `local`, `max-size: 10m`, `max-file: 3` |
-| Restart | inherits `unless-stopped` | `restart: "no"` on all three services |
+| Restart | `restart: "no"` on all three services | `restart: "no"` on all three services |
 | SELinux | `label=disable` on all three services | none |
 
-Docker's daemon restores `unless-stopped` containers whenever it starts, such as on `colima start`, skipping `service_healthy` ordering, startup verification and the monitor. With `"no"`, a Docker stack starts only through `./start-stack.sh`, and an exited container stays down until the monitor tears the rest down. Do not add a restart policy for torrenting at boot: the stack would run unverified and unwatched.
-
-On Podman, `unless-stopped` restarts exited containers, and `podman-restart.service` can restore the stack after a VM reboot, unwatched until a monitor starts; see [After a reboot or VM restart](./maintenance.md#after-a-reboot-or-vm-restart).
-
+Both runtimes set `restart: "no"` on every service so neither Docker's daemon (`colima start`, Docker Desktop at login) nor Podman's `podman-restart.service` can restore containers after a reboot or VM restart without `service_healthy` ordering, `./start-stack.sh` verification, and the host monitor. An exited container stays down until the monitor tears the rest down; see [After a reboot or VM restart](./maintenance.md#after-a-reboot-or-vm-restart). Do not add a restart policy for torrenting at boot: the stack would run unverified and unwatched.
 `label=disable` turns off SELinux separation for the whole container. Without it the Podman VM denied the TUN device and the macOS bind mounts, one more reason Podman must be rootless. After a Podman upgrade, retest without it one service at a time, until connection, write, synchronization and kill-switch tests pass.
 
 ## DNS and privacy

@@ -130,7 +130,7 @@ For details, see [Services and privileges](architecture.md#services-and-privileg
 The stack supports rootless Podman and Linux Docker in Colima or Docker Desktop, with the containers inside the container VM on your Mac. Remote engines and Linux hosts are out of scope. Every command uses the runtime saved in `.runtime.json`, never your global Docker context or Podman connection; see [Runtime selection](configuration.md#runtime-selection).
 
 - **Privilege.** Docker may run as root inside its VM. Rootless Podman maps root inside a container to an unprivileged user. A process that escaped a container would have those rights inside the VM, including access to folders you share with it.
-- **After a VM restart or Mac reboot.** Docker leaves the stack down until you run `./start-stack.sh`. Podman with its restart service enabled can bring it back without a live check or monitor.
+- **After a VM restart or Mac reboot.** Both Docker and Podman set `restart: "no"` and leave the stack down until you run `./start-stack.sh`.
 
 On both, qBittorrent starts as root only to set up its profile folder, then talks to peers as an unprivileged user. For the other differences, including SELinux, see [Runtime overlays](architecture.md#runtime-overlays).
 
@@ -150,7 +150,7 @@ The stack relies on four outside parties it cannot verify:
 
 - **Proton VPN** sees your real address, as the other end of the tunnel, and where your traffic goes. In the live check, its server list feeds only the informational server lookup.
 - **The ngosang tracker list.** At start and every 24 hours, the tracker sync downloads `trackers_best.txt` from [ngosang/trackerslist](https://github.com/ngosang/trackerslist) through the tunnel as the tracker list for new torrents. HTTPS and format checks cannot vouch for it: that project decides which trackers learn your torrents and VPN exit address.
-- **The IP echo service**, ipify unless you set `IP_CHECK_URL`, sees your Mac's, the VM's and the VPN exit's addresses on every live check, so it can pair your real and VPN addresses. To keep that pairing out of third-party logs, [host your own](configuration.md#your-own-ip-echo-service).
+- **The IP echo service**, ipify unless you set `IP_CHECK_URL` or split the untunneled legs with `HOST_IP_CHECK_URL`, sees every leg routed to it. Setting `HOST_IP_CHECK_URL` to your own server keeps your real address off third-party logs while ipify sees only Proton's shared exit address; see [Your own IP echo service](configuration.md#your-own-ip-echo-service).
 - **DB-IP.** When your DB-IP Lite copy is over a month old, `./start-stack.sh` downloads a new one from your Mac, outside the tunnel. Lookups are local, so DB-IP sees the download, not your lookups.
 
 ## Check it yourself

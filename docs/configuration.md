@@ -21,7 +21,7 @@ Create `.env` from `.env.example` in the project folder. Compose reads it; `./st
 
 Your shell environment, including exports in your shell profile, wins over `.env`, which wins over `compose.yaml` defaults.
 
-You set `DOWNLOADS_PATH`, `TZ` and optionally [`IP_CHECK_URL`](#your-own-ip-echo-service); `./start-stack.sh` writes the rest into the [managed block](#the-managed-block).
+You set `DOWNLOADS_PATH`, `TZ` and optionally [`HOST_IP_CHECK_URL` / `IP_CHECK_URL`](#your-own-ip-echo-service); `./start-stack.sh` writes the rest into the [managed block](#the-managed-block).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -40,9 +40,9 @@ The service must return your bare public IPv4 address as plain text over HTTPS. 
 - the service rate-limits repeated requests.
 
 > [!WARNING]
-> The echo service sees your real address and your VPN exit address during every check. A self-hosted endpoint keeps that pairing out of third-party logs. See [Trust boundaries](verification.md#trust-boundaries).
+> A single echo service queried on all three legs sees your real address and your VPN exit address during every check. Set `HOST_IP_CHECK_URL` to your own server while leaving `IP_CHECK_URL` on a public service (`https://api.ipify.org`) so no single party sees both addresses and your personal domain never crosses the VPN in DNS or TLS SNI. See [Trust boundaries](verification.md#trust-boundaries).
 
-To host your own, serve `return 200 $remote_addr;` from nginx with `access_log off;`, on a generic or shared hostname that has only an A record—avoid a personal vanity domain that nobody else queries, since DNS and TLS SNI for the host, VM and tunnel legs occur in the same check window. Then set its URL in `.env`, such as `IP_CHECK_URL=https://ip.example.com/ip`.
+To host your own baseline endpoint, serve `return 200 $remote_addr;` from nginx with `access_log off;` on a hostname with an A record, and set `HOST_IP_CHECK_URL=https://ip.example.com/ip` in `.env` (leaving `IP_CHECK_URL` unset so the VPN tunnel leg uses `https://api.ipify.org`).
 
 ### The managed block
 
@@ -86,7 +86,7 @@ Both runtimes need Docker Compose 2.20 or newer, as the plugin or standalone. Fo
 
 ## Script settings
 
-Set these per run, as in `STARTUP_TIMEOUT_SECONDS=300 ./start-stack.sh`; only `IP_CHECK_URL` may also live in `.env`. Relative paths resolve against the project folder; scratch files go under `TMPDIR` (default `/tmp`).
+Set these per run, as in `STARTUP_TIMEOUT_SECONDS=300 ./start-stack.sh`; `IP_CHECK_URL` and `HOST_IP_CHECK_URL` may also live in `.env`. Relative paths resolve against the project folder; scratch files go under `TMPDIR` (default `/tmp`).
 
 Valid values: a *positive integer* is digits only, at least `1`, no leading zero; a *non-negative integer* may also be `0`. With *`0` or `1`*, `1` turns the option on, `0` or empty leaves it off, and any other value is refused.
 
@@ -110,7 +110,8 @@ Settings you give `./start-stack.sh` also reach its live checks, GeoIP update an
 
 | Variable | Default | Valid values | Effect |
 | --- | --- | --- | --- |
-| `IP_CHECK_URL` | `https://api.ipify.org` | `https://` URL of an IPv4 echo service | The [IP echo service](#your-own-ip-echo-service); also read from `.env`. |
+| `IP_CHECK_URL` | `https://api.ipify.org` | `https://` URL of an IPv4 echo service | Queried through the VPN tunnel ([IP echo service](#your-own-ip-echo-service)); also read from `.env`. |
+| `HOST_IP_CHECK_URL` | `IP_CHECK_URL` | `https://` URL of an IPv4 echo service | Queried on the Mac and container-VM baseline legs outside the tunnel; also read from `.env`. |
 | `IPV6_CHECK_URL` | `https://api6.ipify.org` | `https://` URL of an IPv6-only service, or empty | Local global and NAT64 IPv6 routes are always inspected; if one exists, this URL is probed (an IPv6 answer is a leak, and empty returns `UNKNOWN` exit `2`). |
 | `SHOW_IPS` | `0` | `0` or `1` | Also print your Mac's (`Host public IP:`) and the VM's (`VM public IP:`) public addresses (`1`). |
 | `GEOIP_DB_PATH` | `geoip/dbip-city-lite.mmdb` | file path | Database for the approximate location line. |
@@ -202,7 +203,7 @@ These live in `compose.yaml` or a runtime overlay, and `.env` cannot change them
 | Log limits | Podman `k8s-file`, `10mb`; Docker `local`, `10m`, 3 files | Yes | Bounds container logs on disk. |
 | DNS and firewall containment | `dns: [1.1.1.1]`, `dns_search: ["."]`, `gluetun/post-rules.txt`, DNS over TLS to `cloudflare,google`, caching on, IPv6 upstream off, `BLOCK_MALICIOUS=on` | With care | See [DNS and privacy](architecture.md#dns-and-privacy). |
 | Published port | `127.0.0.1:8080:8080/tcp` | No | The only one; it must match `QBT_WEBUI_PORT`. The live check fails on any other set. |
-| `restart` | `unless-stopped`; `"no"` in the Docker overlay | No | Docker never restores the stack by itself; Podman can, unwatched. See [After a reboot or VM restart](maintenance.md#after-a-reboot-or-vm-restart). |
+| `restart` | `"no"` across `compose.yaml` and both overlays | No | Neither Docker nor Podman restores the stack unverified after a reboot or VM restart. See [After a reboot or VM restart](maintenance.md#after-a-reboot-or-vm-restart). |
 | Gluetun control server | `127.0.0.1:8000`, every route closed by `gluetun/control-server-auth.toml` | No | Its routes can stop the VPN. Do not open it without per-route authentication and TLS. |
 | `VPN_SERVICE_PROVIDER`, `VPN_TYPE`, `VPN_INTERFACE` | `protonvpn`, `wireguard`, `tun0` | No | The key, the modes and the live check assume them. |
 | `QBT_TORRENTING_PORT` | not set | No | The image would re-apply that fixed port after every restart, breaking forwarded-port sync. |
