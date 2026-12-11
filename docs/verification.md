@@ -94,21 +94,21 @@ The `Proton server` line appears only when Gluetun's server list contains the ex
 A **failed check** if one of these does not hold:
 
 - the saved runtime is local rootless Podman, or Linux Docker with Docker Engine 28.0.0 or newer;
-- on Docker, Gluetun's DNS upstream is exactly `1.1.1.1`;
+- Gluetun's container DNS upstream is `1.1.1.1` with `dns_search` `.` on both Podman and Docker, and its firewall and DNS environment settings are intact;
+- Gluetun's `/etc/resolv.conf` points exclusively to `127.0.0.1` without search domains, and live `iptables`/`ip6tables` enforce default `DROP` policies and non-tunnel port-`53` `DROP` rules;
 - Gluetun's settings match a known VPN mode, and `VPN_MODE` if set;
 - all three containers share one network namespace;
 - the only published port is `127.0.0.1:8080`;
 - the Web UI answers your Mac with HTTP 403 without a password (no answer gives Could not check);
-- qBittorrent's [running safety settings](configuration.md#qbittorrent-settings-the-stack-enforces) hold: encryption required, no UPnP, no autorun, anonymous mode;
+- qBittorrent's [running safety settings](configuration.md#qbittorrent-settings-the-stack-enforces) hold: encryption required, no UPnP, no autorun, anonymous mode, empty announce and interface addresses, and proxy disabled;
 - qBittorrent is set to `tun0`, the tunnel interface, with a valid port, unless it is parked on `lo`;
-- qBittorrent's listening socket is bound only to `tun0` addresses.
+- qBittorrent's TCP and UDP listening sockets are bound only to `tun0` addresses.
 
-**Not ready** if a container is down, Gluetun is unhealthy, qBittorrent is parked on `lo`, nothing listens, `tun0` is missing, or, in port-forwarding mode, qBittorrent does not listen on Proton's forwarded port.
+**Not ready** if a container is down, Gluetun is unhealthy, Gluetun's DNS-over-TLS loopback listener is still bootstrapping (`1.1.1.1` in `/etc/resolv.conf` or nothing listening on `127.0.0.1:53`), qBittorrent is parked on `lo`, nothing listens, `tun0` is missing, or, in port-forwarding mode, qBittorrent does not listen on Proton's forwarded port.
 
 A **leak** if a [tripwire](#leak-tripwires) fires.
 
-**Could not check** if the VM or the Web UI does not answer, a qBittorrent setting is missing, the IPv6 probe fails, or an address cannot be measured.
-
+**Could not check** if the VM or the Web UI does not answer, a qBittorrent setting is missing, `IPV6_CHECK_URL` is empty when a global or NAT64 IPv6 route exists, the IPv6 probe fails, or an address cannot be measured.
 Two checks never fail and only warn: a missing automatic tracker list in qBittorrent, and a Proton exit server outside your selected countries, except in Secure Core.
 
 </details>
@@ -136,9 +136,9 @@ On both, qBittorrent starts as root only to set up its profile folder, then talk
 
 ## What it cannot do
 
-- **It is not a DNS leak test or a packet inspector.** It does not test that the tunnel blocks traffic when it drops; that is the kill switch's job.
+- **It checks DNS configuration and firewall rules, not live DNS packets.** It verifies `/etc/resolv.conf`, loopback port `53`, and `iptables`/`ip6tables` `DROP` rules, rather than sending synthetic leak queries while the tunnel drops.
 - **It catches changes late.** The monitor polls for changes every 20 seconds, so a brief change that reverts in between can go unseen.
-- **It watches the listening socket, not each outgoing connection.**
+- **It watches the TCP and UDP listening sockets, not each outgoing connection.**
 - **It cannot prove that your traffic leaves through Proton.** It shows that the exit differs from your Mac's and the VM's addresses.
 - **Private trackers are not supported.** The tracker sync adds public trackers to new torrents, and without it every check reports `NOT READY`. See [Tracker synchronization](maintenance.md#tracker-synchronization).
 - **Reboots end the watch.** The monitor does not come back by itself. See [After a reboot or VM restart](maintenance.md#after-a-reboot-or-vm-restart) and [Start the monitor at login](maintenance.md#monitor-at-login).

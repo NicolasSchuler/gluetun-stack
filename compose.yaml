@@ -22,11 +22,20 @@ services:
       - /dev/net/tun:/dev/net/tun
     ports:
       - 127.0.0.1:8080:8080/tcp
+    # Override inherited host DNS and search domains on both runtimes: Docker's
+    # embedded 127.0.0.11 resolver otherwise forwards from the daemon's network
+    # namespace outside Gluetun's firewall, and inherited search domains would
+    # survive Gluetun's /etc/resolv.conf rewrite and trigger localdns forwarding.
+    dns:
+      - 1.1.1.1
+    dns_search:
+      - .
     volumes:
       - ./state:/gluetun
       # Read-only and outside the writable ./state mount, so nothing in the
       # namespace can rewrite its own access rules.
       - ./gluetun:/gluetun-control:ro
+      - ./gluetun/post-rules.txt:/iptables/post-rules.txt:ro
     secrets:
       - wireguard_private_key
     healthcheck:
@@ -48,7 +57,7 @@ services:
       # qBittorrent's Web API is listening, and this is the call that keeps the
       # two agreeing on the port.
       VPN_PORT_FORWARDING_UP_COMMAND: >-
-        /bin/sh -c 'wget --no-config --no-proxy --max-redirect=0 --timeout=5 --tries=10 --waitretry=3 -O- -nv --retry-connrefused --post-data "json={\"listen_port\":{{PORT}},\"current_network_interface\":\"{{VPN_INTERFACE}}\",\"random_port\":false,\"upnp\":false}" http://127.0.0.1:8080/api/v2/app/setPreferences'
+        /bin/sh -c 'wget --no-config --no-proxy --max-redirect=0 --timeout=5 --tries=10 --waitretry=3 -O- -nv --retry-connrefused --post-data "json={\"listen_port\":{{PORT}},\"current_network_interface\":\"{{VPN_INTERFACE}}\",\"current_interface_address\":\"\",\"random_port\":false,\"upnp\":false}" http://127.0.0.1:8080/api/v2/app/setPreferences'
       # The reverse call must not retry a refused connection. A teardown stops
       # qBittorrent before Gluetun, so at shutdown this command's target is
       # always already gone and every retry is spent on a connection that
@@ -62,7 +71,7 @@ services:
       # qBittorrent is up but its Web API briefly hangs — two attempts of at
       # most two seconds each.
       VPN_PORT_FORWARDING_DOWN_COMMAND: >-
-        /bin/sh -c 'wget --no-config --no-proxy --max-redirect=0 -O- -nv --tries=2 --timeout=2 --post-data "json={\"listen_port\":0,\"current_network_interface\":\"lo\"}" http://127.0.0.1:8080/api/v2/app/setPreferences'
+        /bin/sh -c 'wget --no-config --no-proxy --max-redirect=0 -O- -nv --tries=2 --timeout=2 --post-data "json={\"listen_port\":0,\"current_network_interface\":\"lo\",\"current_interface_address\":\"\"}" http://127.0.0.1:8080/api/v2/app/setPreferences'
       PORT_FORWARD_ONLY: "${PORT_FORWARD_ONLY:-on}"
       SECURE_CORE_ONLY: "${SECURE_CORE_ONLY:-off}"
       SERVER_COUNTRIES: "${SERVER_COUNTRIES:-Switzerland,Chile,Japan,Costa Rica,Mauritius,Argentina,Mongolia,Taiwan,Panama,South Africa,Korea,Brazil,Ghana}"

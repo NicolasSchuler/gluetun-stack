@@ -524,6 +524,12 @@ QBT_SETTINGS: tuple[tuple[str | None, str | None, object], ...] = (
     # qBittorrent container, so neither trigger may be armed.
     (None, "autorun_enabled", False),
     (None, "autorun_on_torrent_added_enabled", False),
+    # Protocol-level and proxy egress leak vectors: self-reported tracker IPs,
+    # wildcard interface addresses that drop outgoing_interfaces across
+    # reconnects, and external proxies that bypass VPN exit verification.
+    (None, "announce_ip", ""),
+    (None, "current_interface_address", ""),
+    (None, "proxy_type", "None"),
 )
 
 
@@ -612,6 +618,30 @@ def qbt_config_problems(config_text: str) -> list[str]:
         if entry is not None and entry[1].strip().lower() != "false":
             problems.append(
                 f"unsafe qBittorrent setting must be false: [{section}] {key}"
+            )
+    for section, key in (
+        ("BitTorrent", "Session\\AnnounceIP"),
+        ("BitTorrent", "Session\\InterfaceAddress"),
+        ("Preferences", "Connection\\InterfaceAddress"),
+    ):
+        entry = normalized.get((section.lower(), key.lower()))
+        if entry is not None and entry[1].strip() != "":
+            problems.append(
+                f"unsafe qBittorrent setting must be empty: [{section}] {key}"
+            )
+    for section, key in (
+        ("Network", "Proxy\\Type"),
+        ("Preferences", "Proxy\\Type"),
+    ):
+        entry = normalized.get((section.lower(), key.lower()))
+        if entry is not None and entry[1].strip().lower() not in (
+            "",
+            "none",
+            "0",
+            "-1",
+        ):
+            problems.append(
+                f"unsafe qBittorrent setting must be None: [{section}] {key}"
             )
     return problems
 
@@ -811,6 +841,10 @@ def evaluate_preferences(preferences: object) -> tuple[list[str], list[str]]:
                 continue
             if possibly_parked and same_value(preferences[key], True):
                 continue
+        if key == "proxy_type" and (
+            same_value(preferences[key], "None") or same_value(preferences[key], 0)
+        ):
+            continue
         if not same_value(preferences[key], expected):
             violations.append(
                 f"qBittorrent preference {key} has an unsafe value, "
@@ -869,7 +903,7 @@ def canonical_ipv6(text: str) -> str | None:
 
 
 def ipv6_global_routes(table: str) -> list[str]:
-    """Routes whose destination overlaps global unicast space.
+    """Routes whose destination overlaps global unicast or NAT64 space.
 
     Every route is examined, not only the default one: a more specific route
     carries traffic off the machine with no default present. A destination this
@@ -878,7 +912,11 @@ def ipv6_global_routes(table: str) -> list[str]:
     """
     import ipaddress
 
-    global_unicast = ipaddress.IPv6Network("2000::/3")
+    off_link_prefixes = (
+        ipaddress.IPv6Network("2000::/3"),
+        ipaddress.IPv6Network("64:ff9b::/96"),
+        ipaddress.IPv6Network("64:ff9b:1::/48"),
+    )
     found = []
     saw_throw = False
     for line in table.splitlines():
@@ -916,7 +954,7 @@ def ipv6_global_routes(table: str) -> list[str]:
             raise ValueError(
                 f"unreadable IPv6 route destination: {destination!r}"
             ) from None
-        if network.overlaps(global_unicast):
+        if any(network.overlaps(prefix) for prefix in off_link_prefixes):
             found.append(line)
     if found:
         return found
@@ -925,24 +963,56 @@ def ipv6_global_routes(table: str) -> list[str]:
     return found
 
 
-def listen_binding(addresses: str, sockets: str, port: int) -> str:
+def _decode_proc_socket_address(
+    hex_local: str,
+) -> Any:
+    import ipaddress
+
+    raw = bytes.fromhex(hex_local)
+    # The kernel writes each 32-bit word in host byte order, so every
+    # four-byte group reads back reversed on little-endian machines.
+    address = ipaddress.ip_address(
+        b"".join(raw[at : at + 4][::-1] for at in range(0, len(raw), 4))
+    )
+    # A dual-stack wildcard bind appears as ::ffff:0.0.0.0, which has to
+    # compare against tun0 as the IPv4 address it really is.
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        return address.ipv4_mapped
+    return address
+
+
+def _has_proc_socket_header(lines: list[str]) -> bool:
+    return any(
+        "local_address" in line and ("rem_address" in line or "remote_address" in line)
+        for line in lines
+    )
+
+
+def listen_binding(
+    addresses: str,
+    sockets: str,
+    port: int,
+    udp_sockets: str | None = None,
+) -> str:
     """Where the namespace listens on PORT, relative to tun0's addresses.
 
     Returns "no-tunnel-interface", "not-listening", "bound <addrs>" when every
     listener sits on a tun0 address, or "elsewhere <addrs>" otherwise. Both
     families of tun0 count: libtorrent binds the interface's link-local IPv6
-    alongside its IPv4.
+    alongside its IPv4, and uTP/DHT bind UDP sockets alongside TCP.
     """
     import ipaddress
 
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("listen port must be between 1 and 65535")
     socket_lines = sockets.splitlines()
-    if not any(
-        "local_address" in line and ("rem_address" in line or "remote_address" in line)
-        for line in socket_lines
-    ):
+    if not _has_proc_socket_header(socket_lines):
         raise ValueError("missing /proc/net/tcp* header")
+    udp_lines: list[str] = []
+    if udp_sockets is not None:
+        udp_lines = udp_sockets.splitlines()
+        if not _has_proc_socket_header(udp_lines):
+            raise ValueError("missing /proc/net/udp* header")
 
     tunnel: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
     other_interfaces: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
@@ -968,17 +1038,19 @@ def listen_binding(addresses: str, sockets: str, port: int) -> str:
         local, _, hex_port = fields[1].rpartition(":")
         if int(hex_port, 16) != port:
             continue
-        raw = bytes.fromhex(local)
-        # The kernel writes each 32-bit word in host byte order, so every
-        # four-byte group reads back reversed on little-endian machines.
-        address = ipaddress.ip_address(
-            b"".join(raw[at : at + 4][::-1] for at in range(0, len(raw), 4))
-        )
-        # A dual-stack wildcard bind appears as ::ffff:0.0.0.0, which has to
-        # compare against tun0 as the IPv4 address it really is.
-        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
-            address = address.ipv4_mapped
-        bound.add(address)
+        bound.add(_decode_proc_socket_address(local))
+
+    for line in udp_lines:
+        fields = line.split()
+        # Unconnected bound UDP sockets (uTP, DHT) report state 07 (TCP_CLOSE)
+        # with remote port 0000 in /proc/net/udp and /proc/net/udp6.
+        if len(fields) < 4 or not fields[0].endswith(":") or fields[3] != "07":
+            continue
+        local, _, hex_port = fields[1].rpartition(":")
+        _, _, rem_port = fields[2].rpartition(":")
+        if int(hex_port, 16) != port or int(rem_port, 16) != 0:
+            continue
+        bound.add(_decode_proc_socket_address(local))
 
     if not bound:
         return "not-listening" if tunnel else "no-tunnel-interface"
@@ -997,6 +1069,203 @@ def listen_binding(addresses: str, sockets: str, port: int) -> str:
         return "elsewhere " + listed
     return "unassigned " + listed
 
+
+def gluetun_env_settings(env_text: str) -> tuple[list[str], list[str]]:
+    """Extract Gluetun VPN mode/country env vars and check containment settings."""
+    env: dict[str, str] = {}
+    for line in env_text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            env[key] = value
+
+    violations: list[str] = []
+    if env.get("FIREWALL", "on") != "on":
+        violations.append("Gluetun FIREWALL must be 'on'")
+    for empty_key in (
+        "FIREWALL_OUTBOUND_SUBNETS",
+        "FIREWALL_INPUT_PORTS",
+        "FIREWALL_VPN_INPUT_PORTS",
+    ):
+        if env.get(empty_key, "").strip():
+            violations.append(f"Gluetun {empty_key} must be empty")
+    if env.get("DNS_KEEP_NAMESERVER", "off") != "off":
+        violations.append("Gluetun DNS_KEEP_NAMESERVER must be 'off'")
+    for server_key in ("DNS_SERVER", "DOT"):
+        if server_key in env and env[server_key] != "on":
+            violations.append(f"Gluetun {server_key} must be 'on'")
+    for addr_key in ("DNS_ADDRESS", "DNS_PLAINTEXT_ADDRESS"):
+        if env.get(addr_key, "127.0.0.1") not in ("", "127.0.0.1"):
+            violations.append(f"Gluetun {addr_key} must be '127.0.0.1'")
+    if env.get("DNS_UPSTREAM_RESOLVER_TYPE", "dot") != "dot":
+        violations.append("Gluetun DNS_UPSTREAM_RESOLVER_TYPE must be 'dot'")
+    for ipv6_key in ("DNS_UPSTREAM_IPV6", "DOT_IPV6"):
+        if env.get(ipv6_key, "off") != "off":
+            violations.append(f"Gluetun {ipv6_key} must be 'off'")
+    for proxy_key in ("HTTPPROXY", "SHADOWSOCKS"):
+        if env.get(proxy_key, "off") != "off":
+            violations.append(f"Gluetun {proxy_key} must be 'off'")
+
+    fields = [
+        printable(env.get("VPN_PORT_FORWARDING", "")),
+        printable(env.get("PORT_FORWARD_ONLY", "")),
+        printable(env.get("SECURE_CORE_ONLY", "")),
+        printable(env.get("SERVER_COUNTRIES", "")),
+    ]
+    return fields, violations
+
+
+def _has_sequence(tokens: list[str], sequence: tuple[str, ...]) -> bool:
+    width = len(sequence)
+    return any(
+        tuple(tokens[idx : idx + width]) == sequence
+        for idx in range(len(tokens) - width + 1)
+    )
+
+
+def _has_nontunnel_dns_drop_rule(
+    lines: list[str], *, proto: str, loopback_cidrs: tuple[str, ...]
+) -> bool:
+    allowed_base = {
+        "-A",
+        "OUTPUT",
+        "!",
+        "-o",
+        "tun0",
+        "-d",
+        "-p",
+        proto,
+        "-m",
+        "--dport",
+        "53",
+        "-j",
+        "DROP",
+        *loopback_cidrs,
+    }
+    for line in lines:
+        tokens = line.split()
+        if tokens[:2] != ["-A", "OUTPUT"]:
+            continue
+        if not set(tokens).issubset(allowed_base):
+            continue
+        if (
+            _has_sequence(tokens, ("!", "-o", "tun0"))
+            and any(_has_sequence(tokens, ("!", "-d", cidr)) for cidr in loopback_cidrs)
+            and _has_sequence(tokens, ("-p", proto))
+            and _has_sequence(tokens, ("--dport", "53"))
+            and _has_sequence(tokens, ("-j", "DROP"))
+        ):
+            return True
+    return False
+
+
+def _firewall_rule_problem(rules_text: str, *, ipv6: bool) -> str | None:
+    family = "IPv6" if ipv6 else "IPv4"
+    lines = [line.strip() for line in rules_text.splitlines() if line.strip()]
+    if not lines:
+        raise ValueError(f"empty {family} firewall rule table")
+    for chain in ("INPUT", "OUTPUT", "FORWARD"):
+        if f"-P {chain} DROP" not in lines:
+            return f"Gluetun's {family} firewall policy for {chain} is not DROP"
+    loopbacks = ("::1/128", "::1") if ipv6 else ("127.0.0.0/8",)
+    for proto in ("udp", "tcp"):
+        if not _has_nontunnel_dns_drop_rule(
+            lines, proto=proto, loopback_cidrs=loopbacks
+        ):
+            return (
+                f"Gluetun's {family} firewall is missing the non-tunnel "
+                f"{proto.upper()} port-53 drop rule"
+            )
+    return None
+
+
+def _port_53_listening_on_loopback(tcp_sockets: str, udp_sockets: str) -> bool:
+    tcp_lines = tcp_sockets.splitlines()
+    udp_lines = udp_sockets.splitlines()
+    if not _has_proc_socket_header(tcp_lines) or not _has_proc_socket_header(udp_lines):
+        raise ValueError("missing /proc/net socket header")
+    tcp_ok = False
+    for line in tcp_lines:
+        fields = line.split()
+        if len(fields) < 4 or not fields[0].endswith(":") or fields[3] != "0A":
+            continue
+        local, _, hex_port = fields[1].rpartition(":")
+        if int(hex_port, 16) != 53:
+            continue
+        addr = _decode_proc_socket_address(local)
+        if addr.is_loopback or addr.is_unspecified:
+            tcp_ok = True
+            break
+    udp_ok = False
+    for line in udp_lines:
+        fields = line.split()
+        if len(fields) < 4 or not fields[0].endswith(":") or fields[3] != "07":
+            continue
+        local, _, hex_port = fields[1].rpartition(":")
+        _, _, rem_port = fields[2].rpartition(":")
+        if int(hex_port, 16) != 53 or int(rem_port, 16) != 0:
+            continue
+        addr = _decode_proc_socket_address(local)
+        if addr.is_loopback or addr.is_unspecified:
+            udp_ok = True
+            break
+    return tcp_ok and udp_ok
+
+
+def namespace_containment(
+    resolv_conf: str,
+    tcp_sockets: str,
+    udp_sockets: str,
+    iptables_rules: str,
+    ip6tables_rules: str | None = None,
+) -> str:
+    """Validate live kill-switch firewall rules and /etc/resolv.conf DoT ownership.
+
+    Returns "ok", "not-ready <reason>", or "fail <reason>". Firewall checks
+    precede DoT readiness so a disabled kill switch fails immediately even
+    while DNS is still bootstrapping.
+    """
+    v4_problem = _firewall_rule_problem(iptables_rules, ipv6=False)
+    if v4_problem is not None:
+        return f"fail {v4_problem}"
+    if ip6tables_rules is not None:
+        v6_problem = _firewall_rule_problem(ip6tables_rules, ipv6=True)
+        if v6_problem is not None:
+            return f"fail {v6_problem}"
+
+    nameservers: list[str] = []
+    for raw_line in resolv_conf.splitlines():
+        line = raw_line.split("#", 1)[0].split(";", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        directive = parts[0].lower()
+        if directive == "options":
+            continue
+        if directive in ("search", "domain"):
+            if any(item != "." for item in parts[1:]):
+                return (
+                    "fail namespace /etc/resolv.conf contains a DNS search "
+                    "domain that can trigger local forwarding"
+                )
+            continue
+        if directive == "nameserver" and len(parts) == 2:
+            nameservers.append(parts[1])
+            continue
+        return "fail namespace /etc/resolv.conf contains an unexpected directive"
+
+    if nameservers == ["127.0.0.1"]:
+        if not _port_53_listening_on_loopback(tcp_sockets, udp_sockets):
+            return (
+                "not-ready Gluetun's local DNS-over-TLS server is not "
+                "listening on 127.0.0.1:53 yet"
+            )
+        return "ok"
+    if nameservers == ["1.1.1.1"]:
+        return (
+            "not-ready Gluetun's DNS-over-TLS server is not active yet "
+            "(/etc/resolv.conf still uses bootstrap plaintext DNS)"
+        )
+    return "fail namespace /etc/resolv.conf does not point exclusively to 127.0.0.1"
 
 def port_in_use(port: int, host: str = "127.0.0.1") -> bool:
     """True when something already accepts connections on host:port."""
@@ -2231,12 +2500,45 @@ def _dispatch(command: str, raw: list[str]) -> int:
         _expect_args(command, raw, 0)
         routes = ipv6_global_routes(sys.stdin.read())
         sys.stdout.writelines(f"{line}\n" for line in routes)
+    elif command == "gluetun-settings":
+        _expect_args(command, raw, 0)
+        fields, violations = gluetun_env_settings(sys.stdin.read())
+        print("\n".join(fields + violations))
     elif command == "listen-binding":
         (port_arg,) = _expect_args(command, raw, 1)
-        addresses, sep, sockets = sys.stdin.read().partition("\n#SOCKETS\n")
+        addresses, sep, rest = sys.stdin.read().partition("\n#SOCKETS\n")
         if sep != "\n#SOCKETS\n":
             raise ValueError("missing #SOCKETS delimiter")
-        print(listen_binding(addresses, sockets, int(port_arg)))
+        tcp_part, udp_sep, udp_part = rest.partition("\n#UDP\n")
+        udp_arg = udp_part if udp_sep == "\n#UDP\n" else None
+        print(listen_binding(addresses, tcp_part, int(port_arg), udp_arg))
+    elif command == "namespace-snapshot":
+        (port_arg,) = _expect_args(command, raw, 1)
+        snapshot = sys.stdin.read()
+        addresses, sep, rest = snapshot.partition("\n#SOCKETS\n")
+        if sep != "\n#SOCKETS\n":
+            raise ValueError("missing #SOCKETS delimiter")
+        tcp_part, sep, rest = rest.partition("\n#UDP\n")
+        if sep != "\n#UDP\n":
+            raise ValueError("missing #UDP delimiter")
+        udp_part, sep, rest = rest.partition("\n#RESOLV\n")
+        if sep != "\n#RESOLV\n":
+            raise ValueError("missing #RESOLV delimiter")
+        resolv_part, sep, rest = rest.partition("\n#IPTABLES\n")
+        if sep != "\n#IPTABLES\n":
+            raise ValueError("missing #IPTABLES delimiter")
+        v4_rules, v6_sep, v6_rules = rest.partition("\n#IP6TABLES\n")
+        v6_arg = v6_rules if v6_sep == "\n#IP6TABLES\n" else None
+        containment = namespace_containment(
+            resolv_part, tcp_part, udp_part, v4_rules, v6_arg
+        )
+        port_num = int(port_arg)
+        binding = (
+            "parked"
+            if port_num == 0
+            else listen_binding(addresses, tcp_part, port_num, udp_part)
+        )
+        print(f"{containment}\n{binding}")
     elif command == "proton-server":
         from pathlib import Path as _Path
 

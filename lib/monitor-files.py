@@ -108,14 +108,20 @@ def rotate_log(descriptor: int) -> None:
         handle.truncate()
 
 
-def _parse_monitor_args(argv: list[str]) -> tuple[str, str, bool]:
+def _parse_monitor_args(argv: list[str]) -> tuple[str, str, bool, bool]:
     require_unlocked = False
+    detach = False
     positional: list[str] = []
     for item in argv:
         if item == "--require-unlocked":
             require_unlocked = True
+        elif item == "--detach":
+            detach = True
         elif item in ("-h", "--help"):
-            print("Usage: monitor-files.py DIRECTORY ACTION [--require-unlocked]")
+            print(
+                "Usage: monitor-files.py DIRECTORY ACTION "
+                "[--require-unlocked] [--detach]"
+            )
             raise SystemExit(0)
         elif item.startswith("-"):
             raise ValueError(f"unknown option: {item}")
@@ -126,12 +132,16 @@ def _parse_monitor_args(argv: list[str]) -> tuple[str, str, bool]:
     directory_arg, action = positional
     if action not in ("prepare", "inspect-lock", "clear-lock", "run", "rotate"):
         raise ValueError(f"unsupported action: {action}")
-    return directory_arg, action, require_unlocked
+    if detach and action != "run":
+        raise ValueError("--detach is only supported with the run action")
+    return directory_arg, action, require_unlocked, detach
 
 
 def main() -> int:
     try:
-        directory_arg, action, require_unlocked = _parse_monitor_args(sys.argv[1:])
+        directory_arg, action, require_unlocked, detach = _parse_monitor_args(
+            sys.argv[1:]
+        )
         os.makedirs(directory_arg, mode=0o700, exist_ok=True)  # noqa: PTH103
         directory = open_directory(directory_arg)
         if directory in (MONITOR_GUARD_FD, LIFECYCLE_GUARD_FD):
@@ -206,6 +216,8 @@ def main() -> int:
                     directory_open = False
                     with suppress(OSError):
                         os.close(LIFECYCLE_GUARD_FD)
+                    if detach and os.getsid(0) != os.getpid():
+                        os.setsid()
                     environment = os.environ.copy()
                     environment.pop("STACK_LIFECYCLE_PID", None)
                     environment["STACK_MONITOR_LOGGED_PID"] = str(os.getpid())

@@ -54,11 +54,15 @@ resolve_compose_settings() {
   compose_settings=$(printf '%s' "$compose_json" | helper compose-settings) ||
     fail "could not read Gluetun settings from the resolved Compose configuration"
 
-  effective_vpn_port_forwarding=$(printf '%s\n' "$compose_settings" | sed -n 1p)
-  effective_port_forward_only=$(printf '%s\n' "$compose_settings" | sed -n 2p)
-  effective_secure_core_only=$(printf '%s\n' "$compose_settings" | sed -n 3p)
-  effective_server_countries=$(printf '%s\n' "$compose_settings" | sed -n 4p)
-  downloads_path=$(printf '%s\n' "$compose_settings" | sed -n 5p)
+  {
+    IFS= read -r effective_vpn_port_forwarding || effective_vpn_port_forwarding=''
+    IFS= read -r effective_port_forward_only || effective_port_forward_only=''
+    IFS= read -r effective_secure_core_only || effective_secure_core_only=''
+    IFS= read -r effective_server_countries || effective_server_countries=''
+    IFS= read -r downloads_path || downloads_path=''
+  } <<EOF
+$compose_settings
+EOF
 
   effective_vpn_mode=$(vpn_mode_from_flags \
     "$effective_vpn_port_forwarding" \
@@ -281,7 +285,7 @@ configure_unforwarded_qbittorrent() {
   # GNU wget defaults to twenty tries; this loop is the retry.
   while ! stack_engine_bounded 17 4096 exec "$gluetun_id" \
     timeout -k 2 12 wget --no-config --no-proxy --no-hsts --max-redirect=0 -t 1 -qO- -T 10 \
-    --post-data "json={\"listen_port\":${torrent_port},\"current_network_interface\":\"tun0\",\"random_port\":false,\"upnp\":false}" \
+    --post-data "json={\"listen_port\":${torrent_port},\"current_network_interface\":\"tun0\",\"current_interface_address\":\"\",\"random_port\":false,\"upnp\":false}" \
     http://127.0.0.1:8080/api/v2/app/setPreferences >/dev/null 2>&1
   do
     if startup_deadline_reached; then
@@ -307,14 +311,23 @@ set -e
     timeout -k 2 5 wget --no-config --no-proxy --no-hsts -t 1 --max-redirect=0 \
     -qO- -T 5 http://127.0.0.1:8080/api/v2/app/preferences 2>/dev/null) || return 1
   qbt_report=$(printf '%s' "$qbt_prefs" | helper qbt-preferences 2>/dev/null) || return 1
-  current_iface=$(printf '%s\n' "$qbt_report" | sed -n 1p)
-  current_port=$(printf '%s\n' "$qbt_report" | sed -n 2p)
-  if [ "$current_iface" = "tun0" ] && [ "$current_port" = "$forwarded_port" ]; then
+  qbt_reconcile_violations=''
+  {
+    IFS= read -r current_iface || current_iface=''
+    IFS= read -r current_port || current_port=''
+    IFS= read -r _unused_add || _unused_add=''
+    IFS= read -r _unused_count || _unused_count=''
+    IFS= read -r qbt_reconcile_violations || qbt_reconcile_violations=''
+  } <<EOF
+$qbt_report
+EOF
+  if [ "$current_iface" = "tun0" ] && [ "$current_port" = "$forwarded_port" ] &&
+    [ -z "$qbt_reconcile_violations" ]; then
     return 0
   fi
   stack_engine_bounded 10 4096 exec "$gluetun_id" \
     timeout -k 2 5 wget --no-config --no-proxy --no-hsts --max-redirect=0 -t 1 -qO- -T 5 \
-    --post-data "json={\"listen_port\":${forwarded_port},\"current_network_interface\":\"tun0\",\"random_port\":false,\"upnp\":false}" \
+    --post-data "json={\"listen_port\":${forwarded_port},\"current_network_interface\":\"tun0\",\"current_interface_address\":\"\",\"random_port\":false,\"upnp\":false}" \
     http://127.0.0.1:8080/api/v2/app/setPreferences >/dev/null 2>&1 || return 1
   pass "reconciled qBittorrent forwarded port ($forwarded_port) on tun0"
 }
@@ -329,7 +342,7 @@ start_stack_monitor() {
     return 0
   fi
   # The helper safely opens the log before exec, including for early failures.
-  VPN_MODE="$vpn_mode" nohup python3 ./lib/monitor-files.py "$monitor_state_dir" run 9>&- </dev/null >/dev/null 2>&1 &
+  VPN_MODE="$vpn_mode" nohup python3 ./lib/monitor-files.py "$monitor_state_dir" run --detach 9>&- </dev/null >/dev/null 2>&1 &
   launched_pid=$!
 
   lifecycle_released=0

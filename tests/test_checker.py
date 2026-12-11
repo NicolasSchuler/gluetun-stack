@@ -1148,7 +1148,7 @@ class CheckerTests(CheckerFixture):
         ]
         for tool_name in symlinks:
             found = shutil.which(tool_name)
-            if found:
+            if found and not (nc_bin / tool_name).exists():
                 (nc_bin / tool_name).symlink_to(found)
         nc_env = {
             "PATH": str(nc_bin),
@@ -1263,6 +1263,126 @@ class CheckerTests(CheckerFixture):
         )
         self.assertEqual(default_cat.returncode, 0, default_cat.stderr)
         self.assertIn("Proton server IS#7 in Iceland", default_cat.stdout)
+
+    def test_gluetun_env_and_dot_readiness_checks(self) -> None:
+        # Weakened Gluetun DNS/firewall env fails before network probes.
+        for bad_gluetun in (
+            {"FIREWALL": "off"},
+            {"DNS_KEEP_NAMESERVER": "on"},
+            {"DNS_UPSTREAM_RESOLVER_TYPE": "plain"},
+        ):
+            with self.subTest(**bad_gluetun):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080",
+                    FAKE_GLUETUN_ENV=json.dumps(bad_gluetun),
+                )
+                self.assertEqual(run.result.returncode, 1, run.result.stderr)
+                self.assertIn("weakens firewall or DNS containment", run.result.stderr)
+
+        # Bootstrap plaintext /etc/resolv.conf or inactive port 53 is NOT READY (5).
+        for not_ready_env, expected in (
+            ({"FAKE_RESOLV_CONF": "nameserver 1.1.1.1\n"}, "bootstrap plaintext DNS"),
+            ({"FAKE_NO_DNS_PORT_53": "1"}, "not listening on 127.0.0.1:53"),
+        ):
+            with self.subTest(**not_ready_env):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080",
+                    LISTEN_RECHECK_SECONDS="0",
+                    **not_ready_env,
+                )
+                self.assert_not_ready(run, expected)
+
+    def test_live_resolv_conf_and_firewall_containment_checks(self) -> None:
+        # Leaked /etc/resolv.conf, search domain, or missing firewall DROP fails (1),
+        # even when qBittorrent is parked on lo; an active IP leak still takes
+        # precedence and triggers emergency shutdown (3).
+        for fail_env, expected in (
+            (
+                {"FAKE_RESOLV_CONF": "nameserver 10.89.0.1\n"},
+                "does not point exclusively to 127.0.0.1",
+            ),
+            (
+                {"FAKE_RESOLV_CONF": "search dns.podman\nnameserver 127.0.0.1\n"},
+                "search domain",
+            ),
+            (
+                {
+                    "FAKE_IPTABLES_RULES": (
+                        "-P INPUT DROP\n-P FORWARD DROP\n-P OUTPUT ACCEPT"
+                    ),
+                    "FAKE_PREFERENCES": json.dumps(
+                        {
+                            "current_network_interface": "lo",
+                            "listen_port": 0,
+                            "random_port": True,
+                        }
+                    ),
+                },
+                "firewall policy for OUTPUT is not DROP",
+            ),
+        ):
+            with self.subTest(expected=expected):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080", **fail_env
+                )
+                self.assertEqual(run.result.returncode, 1, run.result.stderr)
+                self.assertIn(expected, run.result.stderr)
+
+        leak_over_dns = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_RESOLV_CONF="nameserver 10.89.0.1\n",
+            FAKE_HOST_IP="198.51.100.10",
+            FAKE_VPN_IP="198.51.100.10",
+        )
+        self.assert_emergency_shutdown(leak_over_dns)
+
+    def test_udp_sockets_qbt_leak_preferences_and_nat64_checks(self) -> None:
+        # UDP wildcard socket fails (1) despite TCP on tun0; uTP-only on tun0 passes.
+        udp_leak = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_BT_UDP_LISTEN_ADDRESS="0.0.0.0",
+        )
+        self.assertEqual(udp_leak.result.returncode, 1, udp_leak.result.stderr)
+        self.assertIn("bound on 0.0.0.0, not tun0", udp_leak.result.stderr)
+
+        utp_only = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_BT_NO_TCP="1",
+        )
+        self.assertEqual(utp_only.result.returncode, 0, utp_only.result.stderr)
+
+        # Protocol-level qBittorrent leak preferences fail (1).
+        for pref_key, pref_val in (
+            ("announce_ip", "198.51.100.10"),
+            ("proxy_type", "SOCKS5"),
+            ("current_interface_address", "0.0.0.0"),
+        ):
+            run = self.run_connection_checker(
+                "8080/tcp -> 127.0.0.1:8080",
+                FAKE_PREFERENCES=json.dumps({pref_key: pref_val}),
+            )
+            self.assertEqual(run.result.returncode, 1, run.result.stderr)
+            self.assertIn(f"qBittorrent preference {pref_key}", run.result.stderr)
+
+        # Empty IPV6_CHECK_URL still inspects local IPv6 routes; NAT64 triggers probe.
+        empty_v6_with_route = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            IPV6_CHECK_URL="",
+            FAKE_IPV6_ROUTES="64:ff9b::/96 via fe80::1 dev eth0",
+        )
+        self.assertEqual(
+            empty_v6_with_route.result.returncode, 2, empty_v6_with_route.result.stderr
+        )
+        self.assertIn(
+            "IPV6_CHECK_URL is empty despite", empty_v6_with_route.result.stderr
+        )
+
+        nat64_leak = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_IPV6_ROUTES="64:ff9b::/96 via fe80::1 dev eth0",
+            FAKE_VPN_IPV6="2001:db8::99",
+        )
+        self.assert_emergency_shutdown(nat64_leak)
 
 
 if __name__ == "__main__":

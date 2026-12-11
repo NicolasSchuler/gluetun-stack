@@ -1212,6 +1212,78 @@ class TeardownTests(MonitorFixture):
         self.assertEqual(m6_res.returncode, 1)
         self.assertIn("incomplete stack", m6_res.stderr)
 
+    def test_detached_monitor_owns_new_session_and_reconcile_clears_iface_address(
+        self,
+    ) -> None:
+        import signal
+
+        root = self.temporary_directory()
+        daemon_monitor = (
+            "#!/bin/sh\n"
+            ". ./lib/monitor-lock.sh\n"
+            'mkdir -p "$monitor_lock_dir"\n'
+            'monitor_lock_record "$$"\n'
+            ': >"$monitor_ready_file"\n'
+            "sleep 60 &\n"
+            "sleeper=$!\n"
+            'trap \'kill "$sleeper" 2>/dev/null || :; '\
+            'wait "$sleeper" 2>/dev/null || :; '\
+            'rm -rf "$monitor_lock_dir"\' EXIT\n'
+            "trap 'exit 143' TERM\n"
+            'wait "$sleeper"\n'
+        )
+        project, env, _ = self.build_spawn_project(root, daemon_monitor)
+        pref_log = root / "reconcile_prefs.jsonl"
+        env.update(
+            FAKE_FORWARDED_PORT="6881",
+            FAKE_PREFERENCES=json.dumps(
+                {
+                    "current_network_interface": "tun0",
+                    "current_interface_address": "0.0.0.0",
+                    "listen_port": 6881,
+                }
+            ),
+            FAKE_SET_PREFERENCES_LOG=str(pref_log),
+        )
+        self.addCleanup(
+            subprocess.run,
+            ["/bin/sh", "-c", ". ./lib/monitor-lock.sh; monitor_stop"],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            timeout=20,
+        )
+        launcher = subprocess.Popen(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        out, err = launcher.communicate(timeout=30)
+        self.assertEqual(launcher.returncode, 0, out + err)
+        self.assertIn("stack monitor is watching", out)
+        self.assertIn(
+            '"current_interface_address":""', " ".join(read_json_lines(pref_log)[0])
+        )
+
+        monitor_pid = int((project / ".monitor/lock/pid").read_text().strip())
+        self.assertNotEqual(monitor_pid, launcher.pid)
+        # Signalling the launching shell's entire process group must not kill the
+        # detached monitor, which now leads its own session.
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(launcher.pid, signal.SIGTERM)
+        time.sleep(0.2)
+        state = subprocess.run(
+            ["ps", "-p", str(monitor_pid), "-o", "state="],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        self.assertTrue(state and not state.startswith("Z"), state)
+
 
 if __name__ == "__main__":
     unittest.main()

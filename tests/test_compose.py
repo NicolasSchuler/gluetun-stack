@@ -21,17 +21,23 @@ from support import (
 
 
 class ComposeTests(ScriptTestCase):
-    def test_docker_dns_does_not_inherit_daemon_upstreams(self):
-        docker = compose_service(REPO / "compose.docker.yaml", "gluetun")
-        self.assertEqual(docker["dns"], ["1.1.1.1"])
+    def test_gluetun_dns_and_search_domains_do_not_inherit_host_resolvers(self):
+        gluetun = compose_service(REPO / "compose.yaml", "gluetun")
+        self.assertEqual(gluetun["dns"], ["1.1.1.1"])
+        self.assertEqual(gluetun["dns_search"], ["."])
         for engine in ("docker", "podman"):
+            gluetun_overlay = compose_service(
+                REPO / f"compose.{engine}.yaml", "gluetun"
+            )
+            self.assertNotIn("dns", gluetun_overlay)
+            self.assertNotIn("dns_search", gluetun_overlay)
             for service in ("qbittorrent", "trackers-sync"):
+                common = compose_service(REPO / "compose.yaml", service)
                 overlay = compose_service(REPO / f"compose.{engine}.yaml", service)
+                self.assertNotIn("dns", common)
+                self.assertNotIn("dns_search", common)
                 self.assertNotIn("dns", overlay)
-        self.assertNotIn("dns", compose_service(REPO / "compose.yaml", "gluetun"))
-        self.assertNotIn(
-            "dns", compose_service(REPO / "compose.podman.yaml", "gluetun")
-        )
+                self.assertNotIn("dns_search", overlay)
 
     def test_docker_never_restores_the_stack_on_its_own(self):
         # Docker's daemon restores `unless-stopped` containers when it starts
@@ -245,7 +251,41 @@ class ComposeTests(ScriptTestCase):
             self.assertIn("--no-config", gluetun_env[key])
             self.assertIn("--no-proxy", gluetun_env[key])
             self.assertIn("--max-redirect=0", gluetun_env[key])
+            self.assertIn(
+                '\\"current_interface_address\\":\\"\\"', gluetun_env[key]
+            )
         self.assertIn("--timeout=5", gluetun_env["VPN_PORT_FORWARDING_UP_COMMAND"])
+        self.assertIn(
+            "./gluetun/post-rules.txt:/iptables/post-rules.txt:ro",
+            gluetun["volumes"],
+        )
+        post_rules = (REPO / "gluetun/post-rules.txt").read_text().splitlines()
+        v4_rules = ["-P INPUT DROP", "-P FORWARD DROP", "-P OUTPUT DROP"]
+        v6_rules = ["-P INPUT DROP", "-P FORWARD DROP", "-P OUTPUT DROP"]
+        for line in post_rules:
+            stripped = line.strip()
+            if stripped.startswith("iptables -I "):
+                v4_rules.append("-A " + stripped.removeprefix("iptables -I "))
+            elif stripped.startswith("ip6tables -I "):
+                v6_rules.append("-A " + stripped.removeprefix("ip6tables -I "))
+        tcp_53 = (
+            "  sl  local_address rem_address   st\n"
+            "   0: 0100007F:0035 00000000:0000 0A 0"
+        )
+        udp_53 = (
+            "  sl  local_address rem_address   st\n"
+            "   0: 0100007F:0035 00000000:0000 07 0"
+        )
+        self.assertEqual(
+            HELPERS.namespace_containment(
+                "nameserver 127.0.0.1\n",
+                tcp_53,
+                udp_53,
+                "\n".join(v4_rules),
+                "\n".join(v6_rules),
+            ),
+            "ok",
+        )
 
         compose_text = (REPO / "compose.yaml").read_text()
         self.assertIn("@sha256:", gluetun["image"])

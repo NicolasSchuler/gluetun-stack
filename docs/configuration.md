@@ -42,7 +42,7 @@ The service must return your bare public IPv4 address as plain text over HTTPS. 
 > [!WARNING]
 > The echo service sees your real address and your VPN exit address during every check. A self-hosted endpoint keeps that pairing out of third-party logs. See [Trust boundaries](verification.md#trust-boundaries).
 
-To host your own, serve `return 200 $remote_addr;` from nginx with `access_log off;`, on a hostname that has only an A record. Then set its URL in `.env`, such as `IP_CHECK_URL=https://ip.example.com/ip`.
+To host your own, serve `return 200 $remote_addr;` from nginx with `access_log off;`, on a generic or shared hostname that has only an A record—avoid a personal vanity domain that nobody else queries, since DNS and TLS SNI for the host, VM and tunnel legs occur in the same check window. Then set its URL in `.env`, such as `IP_CHECK_URL=https://ip.example.com/ip`.
 
 ### The managed block
 
@@ -111,7 +111,7 @@ Settings you give `./start-stack.sh` also reach its live checks, GeoIP update an
 | Variable | Default | Valid values | Effect |
 | --- | --- | --- | --- |
 | `IP_CHECK_URL` | `https://api.ipify.org` | `https://` URL of an IPv4 echo service | The [IP echo service](#your-own-ip-echo-service); also read from `.env`. |
-| `IPV6_CHECK_URL` | `https://api6.ipify.org` | `https://` URL of an IPv6-only service, or empty | Asked only if the tunnel's network has a global IPv6 route; an IPv6 answer is a leak. Empty skips the check. |
+| `IPV6_CHECK_URL` | `https://api6.ipify.org` | `https://` URL of an IPv6-only service, or empty | Local global and NAT64 IPv6 routes are always inspected; if one exists, this URL is probed (an IPv6 answer is a leak, and empty returns `UNKNOWN` exit `2`). |
 | `SHOW_IPS` | `0` | `0` or `1` | Also print your Mac's (`Host public IP:`) and the VM's (`VM public IP:`) public addresses (`1`). |
 | `GEOIP_DB_PATH` | `geoip/dbip-city-lite.mmdb` | file path | Database for the approximate location line. |
 | `PROTON_CATALOG_PATH` | `state/servers.json` | file path | Gluetun's server list, to name the exit server; if missing, that line is skipped. |
@@ -182,6 +182,8 @@ Each start checks the file, and `qBittorrent_new.conf` if it exists; each live c
 - Bypass authentication for clients on localhost (`WebUI\LocalHostAuth=false`): on, so Gluetun's port-forward hook and the tracker sync can use the Web API without a password; checked at start only.
 - Bypass authentication for whitelisted subnets: off, so that access reaches no further.
 - Network interface: `lo` or `tun0` in the file; `tun0` when running, where `lo` means not ready.
+- Explicit interface address and tracker announce IP (`Session\InterfaceAddress`, `Session\AnnounceIP`): empty, so qBittorrent derives the source address from `tun0` and never embeds a static IP in tracker announces.
+- BitTorrent proxy (`Network\Proxy\Type`): `None` (disabled), so peer or tracker traffic cannot bypass interface binding through an external proxy.
 - Random listening port: off; checked live only, except while parked.
 - UPnP for the Web UI port, and Run external program on torrent added or finished: off; always checked live, and checked at start if present in `qBittorrent.conf`.
 
@@ -198,7 +200,7 @@ These live in `compose.yaml` or a runtime overlay, and `.env` cannot change them
 | Gluetun healthcheck | `start_period: 60s`, `interval: 5s`, `timeout: 5s`, `retries: 3` | `start_period` only | For a slow first Proton handshake; see [dependency failed to start](troubleshooting.md#dependency-unhealthy). |
 | `stop_grace_period` | `30m` qBittorrent, `35s` trackers-sync | Yes | How long `./stop-stack.sh` waits for a clean exit. |
 | Log limits | Podman `k8s-file`, `10mb`; Docker `local`, `10m`, 3 files | Yes | Bounds container logs on disk. |
-| DNS inside the tunnel | DNS over TLS to `cloudflare,google`, caching on, IPv6 upstream off, `BLOCK_MALICIOUS=on` | With care | See [DNS and privacy](architecture.md#dns-and-privacy). |
+| DNS and firewall containment | `dns: [1.1.1.1]`, `dns_search: ["."]`, `gluetun/post-rules.txt`, DNS over TLS to `cloudflare,google`, caching on, IPv6 upstream off, `BLOCK_MALICIOUS=on` | With care | See [DNS and privacy](architecture.md#dns-and-privacy). |
 | Published port | `127.0.0.1:8080:8080/tcp` | No | The only one; it must match `QBT_WEBUI_PORT`. The live check fails on any other set. |
 | `restart` | `unless-stopped`; `"no"` in the Docker overlay | No | Docker never restores the stack by itself; Podman can, unwatched. See [After a reboot or VM restart](maintenance.md#after-a-reboot-or-vm-restart). |
 | Gluetun control server | `127.0.0.1:8000`, every route closed by `gluetun/control-server-auth.toml` | No | Its routes can stop the VPN. Do not open it without per-route authentication and TLS. |
@@ -206,7 +208,7 @@ These live in `compose.yaml` or a runtime overlay, and `.env` cannot change them
 | `QBT_TORRENTING_PORT` | not set | No | The image would re-apply that fixed port after every restart, breaking forwarded-port sync. |
 | Images | pinned by digest | Only by the bump procedure | See [Bump a pinned image](../CONTRIBUTING.md#bump-a-pinned-image). |
 
-The rest, such as capabilities, hardening, Docker's `dns: [1.1.1.1]` and `UPDATER_PERIOD: "0"`, is explained in [Architecture](architecture.md).
+The rest, such as capabilities, hardening, `dns: [1.1.1.1]` with `gluetun/post-rules.txt`, and `UPDATER_PERIOD: "0"`, is explained in [Architecture](architecture.md).
 
 ## See also
 

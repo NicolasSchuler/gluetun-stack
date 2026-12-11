@@ -10,12 +10,6 @@
 services:
   gluetun:
     restart: "no"
-    # Override inherited host DNS: Docker otherwise forwards queries to its
-    # embedded 127.0.0.11 resolver from the daemon's network namespace, outside
-    # Gluetun's firewall. An explicit upstream is reached from this namespace
-    # instead, through the tunnel. Gluetun still manages ordinary DNS itself.
-    dns:
-      - 1.1.1.1
     logging:
       driver: local
       options:

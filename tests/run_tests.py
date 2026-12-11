@@ -23,14 +23,35 @@ from pathlib import Path
 TESTS_DIR = Path(__file__).resolve().parent
 
 
-def _iter_test_ids(suite: unittest.TestSuite) -> list[str]:
-    ids: list[str] = []
+def _iter_tests(suite: unittest.TestSuite) -> list[tuple[str, int]]:
+    import inspect
+
+    items: list[tuple[str, int]] = []
     for item in suite:
         if isinstance(item, unittest.TestSuite):
-            ids.extend(_iter_test_ids(item))
+            items.extend(_iter_tests(item))
         else:
-            ids.append(item.id())
-    return ids
+            weight = 1
+            method_name = getattr(item, "_testMethodName", "")
+            method = getattr(item, method_name, None) if method_name else None
+            if method is not None:
+                try:
+                    lines, _ = inspect.getsourcelines(method)
+                    source = "".join(lines)
+                    # Weight multi-invocation and loop-heavy tests higher so
+                    # Longest-Processing-Time-First scheduling starts them at t=0.
+                    weight = len(lines) + 25 * (
+                        source.count("run_connection_checker(")
+                        + source.count("run_monitor(")
+                        + source.count("run_script(")
+                        + source.count("run_preflight(")
+                        + source.count("subprocess.run(")
+                        + source.count("for ")
+                    )
+                except (OSError, TypeError):
+                    weight = 1
+            items.append((item.id(), weight))
+    return items
 
 
 def _run_one(test_id: str) -> tuple[str, bool, str, float]:
@@ -84,21 +105,25 @@ def main(argv: list[str] | None = None) -> int:
     else:
         suite = loader.discover(str(TESTS_DIR))
 
-    test_ids = _iter_test_ids(suite)
-    if not test_ids:
+    weighted_tests = _iter_tests(suite)
+    if not weighted_tests:
         print("No tests found.", file=sys.stderr)
         return 1
 
-    # Start the heavier script-driving modules first so long multi-case tests
-    # do not form a straggler tail at the end of the worker pool.
+    # Longest-Processing-Time-First scheduling within the heavy script-driving
+    # modules prevents multi-case tests near the end of the alphabet from
+    # forming a single-core straggler tail after the worker pool drains.
     priority = {
         "test_checker": 0,
-        "test_lifecycle": 1,
-        "test_runtime": 2,
-        "test_monitor": 3,
+        "test_lifecycle": 0,
+        "test_runtime": 0,
+        "test_monitor": 0,
+        "test_trackers": 1,
     }
-    test_ids.sort(key=lambda tid: priority.get(tid.split(".", 1)[0], 4))
-
+    weighted_tests.sort(
+        key=lambda entry: (priority.get(entry[0].split(".", 1)[0], 2), -entry[1])
+    )
+    test_ids = [tid for tid, _ in weighted_tests]
     worker_count = jobs if jobs is not None else min(os.cpu_count() or 1, len(test_ids))
     if worker_count < 1:
         print("run_tests.py: --jobs must be at least 1", file=sys.stderr)

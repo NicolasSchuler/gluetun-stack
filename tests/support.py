@@ -35,7 +35,7 @@ if str(LIB) not in sys.path:
     sys.path.insert(0, str(LIB))
 
 # Re-exported for the test modules, which assert against its rule tables.
-import stack_helpers as HELPERS  # noqa: E402, F401
+import stack_helpers as HELPERS  # noqa: E402
 
 
 def load_script(module_name: str, filename: str):
@@ -197,46 +197,14 @@ def _symlink_cached(
 
 
 _FAKE_ENGINE_PY = r"""
+import io
 import json
 import os
 import sys
+import threading
 
+_ENGINE_LOCK = threading.Lock()
 
-class Path:
-    def __init__(self, value):
-        self._path = str(value)
-
-    @property
-    def name(self):
-        return os.path.basename(self._path)
-
-    @property
-    def parent(self):
-        return Path(os.path.dirname(self._path))
-
-    def __truediv__(self, other):
-        return Path(os.path.join(self._path, str(other)))
-
-    def __str__(self):
-        return self._path
-
-    def exists(self):
-        return os.path.exists(self._path)
-
-    def read_text(self):
-        with open(self._path) as handle:
-            return handle.read()
-
-    def write_text(self, content):
-        with open(self._path, "w") as handle:
-            handle.write(content)
-
-    def open(self, mode="r"):
-        return open(self._path, mode)
-
-# libtorrent binds the interface's link-local IPv6 alongside its IPv4,
-# so the healthy fixture carries both — a checker that collected only
-# `inet` addresses would report this one as bound off the tunnel.
 TUN0_LINK_LOCAL = "fe80::2056:a4ff:fe03:1d"
 
 TCP_HEADER = ("  sl  local_address rem_address   st tx_queue rx_queue"
@@ -245,697 +213,1238 @@ TCP6_HEADER = ("  sl  local_address                         "
                "remote_address                        st tx_queue"
                " rx_queue tr tm->when retrnsmt   uid  timeout inode")
 
-# Resolved once per observation, so FAKE_BT_LISTEN_AFTER counts
-# observations rather than tables: a listener that only appears on a
-# later read is libtorrent re-binding a moment after tun0 came back.
-def listen_address_for(tun0_address):
-    listen_address = os.environ.get("FAKE_BT_LISTEN_ADDRESS", tun0_address)
-    appears_after = os.environ.get("FAKE_BT_LISTEN_AFTER")
-    if appears_after:
-        counter = Path(os.environ["FAKE_BT_COUNTER"])
-        seen = len(counter.read_text().splitlines()) if counter.exists() else 0
-        with counter.open("a") as handle:
-            handle.write("x\n")
-        if seen < int(appears_after):
-            return os.environ.get("FAKE_BT_LISTEN_FIRST", "")
-    return listen_address
+DEFAULT_IPTABLES_RULES = (
+    "-P INPUT DROP\n"
+    "-P FORWARD DROP\n"
+    "-P OUTPUT DROP\n"
+    "-A OUTPUT ! -d 127.0.0.0/8 ! -o tun0 -p tcp -m tcp --dport 53 -j DROP\n"
+    "-A OUTPUT ! -d 127.0.0.0/8 ! -o tun0 -p udp -m udp --dport 53 -j DROP\n"
+    "-A OUTPUT -o lo -j ACCEPT\n"
+    "-A OUTPUT -o tun0 -j ACCEPT"
+)
 
-# /proc/net/tcp rows, built the way the kernel writes them: each 32-bit
-# word of the address in host byte order, so every four-byte group is
-# reversed. The checker decodes these, so generating them here keeps the
-# fixtures readable without weakening what is being exercised.
-def listen_rows(family, tun0_address, listen_address):
+DEFAULT_IP6TABLES_RULES = (
+    "-P INPUT DROP\n"
+    "-P FORWARD DROP\n"
+    "-P OUTPUT DROP\n"
+    "-A OUTPUT ! -d ::1/128 ! -o tun0 -p tcp -m tcp --dport 53 -j DROP\n"
+    "-A OUTPUT ! -d ::1/128 ! -o tun0 -p udp -m udp --dport 53 -j DROP\n"
+    "-A OUTPUT -o lo -j ACCEPT"
+)
+
+
+def _make_path_cls(cwd):
+    class Path:
+        def __init__(self, value):
+            raw = str(value)
+            if raw and not os.path.isabs(raw):
+                raw = os.path.join(cwd, raw)
+            self._path = raw
+
+        @property
+        def name(self):
+            return os.path.basename(self._path)
+
+        @property
+        def parent(self):
+            return Path(os.path.dirname(self._path))
+
+        def __truediv__(self, other):
+            return Path(os.path.join(self._path, str(other)))
+
+        def __str__(self):
+            return self._path
+
+        def exists(self):
+            return os.path.exists(self._path)
+
+        def read_text(self):
+            with open(self._path) as handle:
+                return handle.read()
+
+        def write_text(self, content):
+            with open(self._path, "w") as handle:
+                handle.write(content)
+
+        def open(self, mode="r"):
+            return open(self._path, mode)
+
+    return Path
+
+
+def run_fake_engine(argv, env, stdout, stderr, cwd=None):
+    try:
+        with _ENGINE_LOCK:
+            return _run_fake_engine_locked(
+                argv, env, stdout, stderr, cwd or os.getcwd()
+            )
+    except SystemExit as exc:
+        code = exc.code
+        return 0 if code is None else (int(code) if isinstance(code, int) else 1)
+
+
+def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
     import ipaddress
 
-    sockets = [("0.0.0.0", 8080), ("127.0.0.1", 8000)]
-    if listen_address:
-        port = int(os.environ.get("FAKE_BT_LISTEN_PORT", "6881"))
-        sockets.append((listen_address, port))
-        if tun0_address and listen_address == tun0_address:
-            sockets.append((TUN0_LINK_LOCAL, port))
-    rows = []
-    for index, (address, port) in enumerate(sockets):
-        packed = ipaddress.ip_address(address).packed
-        if (len(packed) == 4) != (family == 4):
-            continue
-        local = "".join(
-            packed[at:at + 4][::-1].hex().upper()
-            for at in range(0, len(packed), 4)
-        )
-        rows.append(
-            "%4d: %s:%04X %s:0000 0A 00000000:00000000 00:00000000"
-            " 00000000     0        0 %d 1 0000000000000000 100 0 0 10 0"
-            % (index, local, port, "0" * len(local), 600000 + index)
-        )
-    return rows
+    Path = _make_path_cls(cwd)
 
-def inspect_state(container):
-    # Stable defaults, overridable per container from
-    # FAKE_INSPECT_STATE_FILE. With FAKE_INSPECT_STATE_AFTER_FILE and
-    # FAKE_INSPECT_MUTATE_AFTER set, each state-resolving inspect
-    # increments a counter and the "after" file takes over once the
-    # count reaches the threshold — a deterministic mid-run change such
-    # as a container restarting between two monitor ticks.
-    state = {
-        "running": True,
-        "health": "healthy",
-        "restart_count": 0,
-        "started_at": "2026-01-01T00:00:00Z",
-    }
-    source = os.environ.get("FAKE_INSPECT_STATE_FILE")
-    after = os.environ.get("FAKE_INSPECT_STATE_AFTER_FILE")
-    threshold = os.environ.get("FAKE_INSPECT_MUTATE_AFTER")
-    if after and threshold:
-        counter = Path(os.environ["FAKE_INSPECT_COUNTER"])
-        seen = len(counter.read_text().splitlines()) if counter.exists() else 0
-        if seen + 1 >= int(threshold):
-            source = after
-        with counter.open("a") as handle:
-            handle.write("x\n")
-    if source:
-        state.update(json.loads(Path(source).read_text()).get(container, {}))
-    state.update(tick_state.get(container, {}))
-    return state
+    def out_print(*values, file=None):
+        print(*values, file=stdout if file is None else file)
 
-invoked_path = sys.argv[1]
-raw_args = sys.argv[2:]
-engine = Path(invoked_path).name
-args = list(raw_args)
-target = None
-while args and args[0] in ("--context", "--connection", "--host", "-H"):
-    target = args[1]
-    args = args[2:]
-if engine == "docker-compose":
-    target = os.environ.get("DOCKER_CONTEXT")
-    args.insert(0, "compose")
-elif engine == "podman" and target is None:
-    target = os.environ.get("CONTAINER_CONNECTION") or os.environ.get(
-        "FAKE_GLOBAL_CONNECTION", "podman-machine-default"
+    def listen_address_for(tun0_address):
+        listen_address = env.get("FAKE_BT_LISTEN_ADDRESS", tun0_address)
+        appears_after = env.get("FAKE_BT_LISTEN_AFTER")
+        if appears_after:
+            counter = Path(env["FAKE_BT_COUNTER"])
+            seen = len(counter.read_text().splitlines()) if counter.exists() else 0
+            with counter.open("a") as handle:
+                handle.write("x\n")
+            if seen < int(appears_after):
+                return env.get("FAKE_BT_LISTEN_FIRST", "")
+        return listen_address
+
+    def socket_rows(family, tun0_address, listen_address, *, udp=False):
+        state_hex = "07" if udp else "0A"
+        sockets = [] if udp else [("0.0.0.0", 8080), ("127.0.0.1", 8000)]
+        if not env.get("FAKE_NO_DNS_PORT_53"):
+            sockets.append(("127.0.0.1", 53))
+        eff_addr = (
+            env.get("FAKE_BT_UDP_LISTEN_ADDRESS", listen_address)
+            if udp
+            else ("" if env.get("FAKE_BT_NO_TCP") else listen_address)
+        )
+        if eff_addr:
+            port = int(env.get("FAKE_BT_LISTEN_PORT", "6881"))
+            sockets.append((eff_addr, port))
+            if tun0_address and eff_addr == tun0_address:
+                sockets.append((TUN0_LINK_LOCAL, port))
+        rows = []
+        for index, (address, port) in enumerate(sockets):
+            packed = ipaddress.ip_address(address).packed
+            if (len(packed) == 4) != (family == 4):
+                continue
+            local = "".join(
+                packed[at:at + 4][::-1].hex().upper()
+                for at in range(0, len(packed), 4)
+            )
+            rows.append(
+                "%4d: %s:%04X %s:0000 %s 00000000:00000000 00:00000000"
+                " 00000000     0        0 %d 1 0000000000000000 100 0 0 10 0"
+                % (index, local, port, "0" * len(local), state_hex, 600000 + index)
+            )
+        return rows
+
+    def inspect_state(container):
+        state = {
+            "running": True,
+            "health": "healthy",
+            "restart_count": 0,
+            "started_at": "2026-01-01T00:00:00Z",
+        }
+        source = env.get("FAKE_INSPECT_STATE_FILE")
+        after = env.get("FAKE_INSPECT_STATE_AFTER_FILE")
+        threshold = env.get("FAKE_INSPECT_MUTATE_AFTER")
+        if after and threshold:
+            counter = Path(env["FAKE_INSPECT_COUNTER"])
+            seen = len(counter.read_text().splitlines()) if counter.exists() else 0
+            if seen + 1 >= int(threshold):
+                source = after
+            with counter.open("a") as handle:
+                handle.write("x\n")
+        if source:
+            state.update(json.loads(Path(source).read_text()).get(container, {}))
+        state.update(tick_state.get(container, {}))
+        return state
+
+    invoked_path = argv[1]
+    raw_args = argv[2:]
+    engine = os.path.basename(invoked_path)
+    args = list(raw_args)
+    target = None
+    while args and args[0] in ("--context", "--connection", "--host", "-H"):
+        target = args[1]
+        args = args[2:]
+    if engine == "docker-compose":
+        target = env.get("DOCKER_CONTEXT")
+        args.insert(0, "compose")
+    elif engine == "podman" and target is None:
+        target = env.get("CONTAINER_CONNECTION") or env.get(
+            "FAKE_GLOBAL_CONNECTION", "podman-machine-default"
+        )
+    routing_names = (
+        "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY",
+        "DOCKER_CERT_PATH", "DOCKER_CONFIG", "CONTAINER_HOST",
+        "CONTAINER_CONNECTION", "CONTAINER_SSHKEY", "PODMAN_CONNECTIONS_CONF",
+        "PODMAN_COMPOSE_PROVIDER",
     )
-routing_names = (
-    "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY",
-    "DOCKER_CERT_PATH", "DOCKER_CONFIG", "CONTAINER_HOST",
-    "CONTAINER_CONNECTION", "CONTAINER_SSHKEY", "PODMAN_CONNECTIONS_CONF",
-    "PODMAN_COMPOSE_PROVIDER",
-)
-record = {
-    "argv": args, "raw_argv": raw_args, "engine": engine,
-    "target": target,
-    "routing_env": {name: os.environ.get(name) for name in routing_names},
-}
-# Runtime discovery and provider negotiation are setup, not stack
-# operations. Keep their records separate for existing assertions.
-metadata = (
-    args[:3] == ["system", "connection", "list"]
-    or args[:2] == ["context", "inspect"]
-    or args[:2] == ["compose", "version"]
-    or args[:2] in (["machine", "list"], ["machine", "inspect"])
-)
-if metadata:
-    metadata_log = os.environ.get("RUNTIME_METADATA_LOG")
-    if metadata_log:
-        with open(metadata_log, "a") as handle:
-            handle.write(json.dumps(record) + "\n")
-    # Lets a test break endpoint re-verification at the moment of a
-    # verdict: the marker appears once the namespace's IPv4 echo, the
-    # last probe before the leak comparison, has been answered.
-    failing_marker = os.environ.get("FAKE_METADATA_FAILS_AFTER_ECHO")
-    if failing_marker and Path(failing_marker).exists():
-        raise SystemExit(1)
-    if os.environ.get("FAKE_METADATA_OVERSIZED"):
-        print("x" * 300000)
-        raise SystemExit(0)
-    if args[:3] == ["system", "connection", "list"]:
-        connections = json.loads(os.environ.get("FAKE_CONNECTIONS", "null"))
-        if connections is None:
-            connections = [{
-                "Name": "podman-machine-default", "Default": True,
-                "URI": "ssh://user@127.0.0.1:5555/run/user/501/podman/podman.sock",
-                "Identity": "/tmp/fake-podman-identity",
-            }]
-        print(json.dumps(connections))
-    elif args[:2] == ["context", "inspect"]:
-        if os.environ.get("FAKE_CONTEXT_EXIT"):
-            raise SystemExit(int(os.environ["FAKE_CONTEXT_EXIT"]))
-        name = args[3] if len(args) > 3 and args[2] == "--" else args[2]
-        contexts = json.loads(os.environ.get("FAKE_DOCKER_CONTEXTS", "null"))
-        if contexts is None:
-            contexts = {
-                name: "unix:///tmp/" + name + ".sock"
-                for name in ("colima", "desktop-linux")
-            }
-        if name not in contexts:
-            raise SystemExit(1)
-        print(json.dumps([{
-            "Name": name,
-            "Endpoints": {"docker": {"Host": contexts[name],
-                                        "SkipTLSVerify": False}},
-        }]))
-    elif args[:2] == ["machine", "list"]:
-        if os.environ.get("FAKE_MACHINE_LIST_EXIT"):
-            raise SystemExit(int(os.environ["FAKE_MACHINE_LIST_EXIT"]))
-        print(os.environ.get("FAKE_MACHINES", json.dumps([
-            {"Name": "podman-machine-default", "Port": 5555},
-        ])))
-    elif args[:2] == ["machine", "inspect"]:
-        if os.environ.get("FAKE_MACHINE_INSPECT_EXIT"):
-            raise SystemExit(int(os.environ["FAKE_MACHINE_INSPECT_EXIT"]))
-        print(os.environ.get("FAKE_MACHINE_ROOTFUL", "false"))
-    elif args[:2] == ["compose", "version"]:
-        if engine == "docker" and os.environ.get(
-            "FAKE_COMPOSE_PLUGIN_MISSING"
-        ):
-            raise SystemExit(1)
-        version_key = ("FAKE_STANDALONE_VERSION" if engine == "docker-compose"
-                       else "FAKE_COMPOSE_VERSION")
-        version = os.environ.get(version_key, "2.30.0")
-        output = "Docker Compose version v" + version
-        if engine == "podman":
-            output = os.environ.get(
-                "FAKE_PODMAN_COMPOSE_VERSION_OUTPUT", output
-            )
-        print(version if "--short" in args else output)
-    raise SystemExit(0)
-# A deterministic health/removal sequence, advanced once per monitor
-# tick rather than by incidental inspect calls inside that tick.
-tick_state = {}
-sequence_path = os.environ.get("FAKE_MONITOR_SEQUENCE")
-if sequence_path:
-    sequence = json.loads(Path(sequence_path).read_text())
-    counter = Path(os.environ["FAKE_MONITOR_TICK_FILE"])
-    tick = int(counter.read_text()) if counter.exists() else 0
-    if args[0] == "compose" and "ps" in args and args[-1] == "trackers-sync":
-        tick += 1
-        counter.write_text(str(tick))
-    tick_state = sequence[min(max(0, tick - 1), len(sequence) - 1)]
-controls = (
-    "COMPOSE_FILE",
-    "COMPOSE_PROJECT_NAME",
-    "COMPOSE_PROFILES",
-    "COMPOSE_ENV_FILES",
-    "COMPOSE_DISABLE_ENV_FILE",
-    "COMPOSE_PATH_SEPARATOR",
-    "COMPOSE_IGNORE_ORPHANS",
-    "COMPOSE_REMOVE_ORPHANS",
-    "COMPOSE_STATUS_STDOUT",
-)
-podman_log_path = Path(os.environ["PODMAN_LOG"])
-with podman_log_path.open("a") as handle:
-    record["compose_env"] = {
-        name: os.environ.get(name) for name in controls
+    record = {
+        "argv": args, "raw_argv": raw_args, "engine": engine,
+        "target": target,
+        "routing_env": {name: env.get(name) for name in routing_names},
     }
-    handle.write(json.dumps(record) + "\n")
+    metadata = (
+        args[:3] == ["system", "connection", "list"]
+        or args[:2] == ["context", "inspect"]
+        or args[:2] == ["compose", "version"]
+        or args[:2] in (["machine", "list"], ["machine", "inspect"])
+    )
+    if metadata:
+        metadata_log = env.get("RUNTIME_METADATA_LOG")
+        if metadata_log:
+            with Path(metadata_log).open("a") as handle:
+                handle.write(json.dumps(record) + "\n")
+        failing_marker = env.get("FAKE_METADATA_FAILS_AFTER_ECHO")
+        if failing_marker and Path(failing_marker).exists():
+            return 1
+        if env.get("FAKE_METADATA_OVERSIZED"):
+            out_print("x" * 300000)
+            return 0
+        if args[:3] == ["system", "connection", "list"]:
+            connections = json.loads(env.get("FAKE_CONNECTIONS", "null"))
+            if connections is None:
+                connections = [{
+                    "Name": "podman-machine-default", "Default": True,
+                    "URI": "ssh://user@127.0.0.1:5555/run/user/501/podman/podman.sock",
+                    "Identity": "/tmp/fake-podman-identity",
+                }]
+            out_print(json.dumps(connections))
+        elif args[:2] == ["context", "inspect"]:
+            if env.get("FAKE_CONTEXT_EXIT"):
+                return int(env["FAKE_CONTEXT_EXIT"])
+            name = args[3] if len(args) > 3 and args[2] == "--" else args[2]
+            contexts = json.loads(env.get("FAKE_DOCKER_CONTEXTS", "null"))
+            if contexts is None:
+                contexts = {
+                    cname: "unix:///tmp/" + cname + ".sock"
+                    for cname in ("colima", "desktop-linux")
+                }
+            if name not in contexts:
+                return 1
+            out_print(json.dumps([{
+                "Name": name,
+                "Endpoints": {"docker": {"Host": contexts[name],
+                                         "SkipTLSVerify": False}},
+            }]))
+        elif args[:2] == ["machine", "list"]:
+            if env.get("FAKE_MACHINE_LIST_EXIT"):
+                return int(env["FAKE_MACHINE_LIST_EXIT"])
+            out_print(env.get("FAKE_MACHINES", json.dumps([
+                {"Name": "podman-machine-default", "Port": 5555},
+            ])))
+        elif args[:2] == ["machine", "inspect"]:
+            if env.get("FAKE_MACHINE_INSPECT_EXIT"):
+                return int(env["FAKE_MACHINE_INSPECT_EXIT"])
+            out_print(env.get("FAKE_MACHINE_ROOTFUL", "false"))
+        elif args[:2] == ["compose", "version"]:
+            if engine == "docker" and env.get("FAKE_COMPOSE_PLUGIN_MISSING"):
+                return 1
+            version_key = ("FAKE_STANDALONE_VERSION" if engine == "docker-compose"
+                           else "FAKE_COMPOSE_VERSION")
+            version = env.get(version_key, "2.30.0")
+            output = "Docker Compose version v" + version
+            if engine == "podman":
+                output = env.get("FAKE_PODMAN_COMPOSE_VERSION_OUTPUT", output)
+            out_print(version if "--short" in args else output)
+        return 0
 
-removed_containers_path = podman_log_path.parent / ".removed-containers"
-removed_containers = set(
-    removed_containers_path.read_text().splitlines()
-    if removed_containers_path.exists()
-    else []
-)
-removed_networks_path = podman_log_path.parent / ".removed-networks"
-removed_networks = set(
-    removed_networks_path.read_text().splitlines()
-    if removed_networks_path.exists()
-    else []
-)
+    tick_state = {}
+    sequence_path = env.get("FAKE_MONITOR_SEQUENCE")
+    if sequence_path:
+        sequence = json.loads(Path(sequence_path).read_text())
+        counter = Path(env["FAKE_MONITOR_TICK_FILE"])
+        tick = int(counter.read_text()) if counter.exists() else 0
+        if args[0] == "compose" and "ps" in args and args[-1] == "trackers-sync":
+            tick += 1
+            counter.write_text(str(tick))
+        tick_state = sequence[min(max(0, tick - 1), len(sequence) - 1)]
+    controls = (
+        "COMPOSE_FILE",
+        "COMPOSE_PROJECT_NAME",
+        "COMPOSE_PROFILES",
+        "COMPOSE_ENV_FILES",
+        "COMPOSE_DISABLE_ENV_FILE",
+        "COMPOSE_PATH_SEPARATOR",
+        "COMPOSE_IGNORE_ORPHANS",
+        "COMPOSE_REMOVE_ORPHANS",
+        "COMPOSE_STATUS_STDOUT",
+    )
+    podman_log_path = Path(env["PODMAN_LOG"])
+    with podman_log_path.open("a") as handle:
+        record["compose_env"] = {name: env.get(name) for name in controls}
+        handle.write(json.dumps(record) + "\n")
 
-command = args[0]
-unavailable = os.environ.get("FAKE_RUNTIME_UNREACHABLE", "")
-if unavailable in (engine, engine + ":" + str(target)):
-    raise SystemExit(125)
-if command == "info":
-    if os.environ.get("FAKE_INFO_PID_FILE"):
-        Path(os.environ["FAKE_INFO_PID_FILE"]).write_text(str(os.getpid()))
-    if os.environ.get("FAKE_INFO_SLEEP"):
-        import time as _time
+    removed_containers_path = podman_log_path.parent / ".removed-containers"
+    removed_containers = set(
+        removed_containers_path.read_text().splitlines()
+        if removed_containers_path.exists()
+        else []
+    )
+    removed_networks_path = podman_log_path.parent / ".removed-networks"
+    removed_networks = set(
+        removed_networks_path.read_text().splitlines()
+        if removed_networks_path.exists()
+        else []
+    )
 
-        _time.sleep(float(os.environ["FAKE_INFO_SLEEP"]))
-    if os.environ.get("FAKE_INFO_EXIT"):
-        raise SystemExit(int(os.environ["FAKE_INFO_EXIT"]))
-    print(os.environ.get("FAKE_INFO_OS", "linux") if engine == "docker"
-          else os.environ.get("FAKE_INFO_ROOTLESS", "true"))
-elif command == "version" and engine == "docker":
-    if os.environ.get("FAKE_SERVER_VERSION_EXIT"):
-        raise SystemExit(1)
-    print(os.environ.get("FAKE_SERVER_VERSION", "28.0.0"))
-elif command == "stop":
-    # Only the short form is valid on every CLI the stack supports:
-    # Docker before 28.0 rejects --timeout, later releases hide --time,
-    # and Podman has no --timeout at all.
-    if "--time" in args or "--timeout" in args:
-        print("Error: unknown flag for a supported CLI", file=sys.stderr)
-        raise SystemExit(125)
-    if os.environ.get("FAKE_STOP_FAIL_ID") in args:
-        print("Error: fake stop failure", file=sys.stderr)
-        raise SystemExit(125)
-    # When a stand-in monitor pid is supplied, record whether it was
-    # still alive at the moment of the stop call — that ordering is
-    # what stop-stack.sh's monitor handling has to guarantee. The
-    # process state is what decides: this platform has no /proc, and a
-    # killed child of the test process lingers as a reapable zombie
-    # that still answers `kill -0`.
-    monitor_pid = os.environ.get("FAKE_MONITOR_PID")
-    if monitor_pid:
-        import subprocess
+    command = args[0]
+    unavailable = env.get("FAKE_RUNTIME_UNREACHABLE", "")
+    if unavailable in (engine, engine + ":" + str(target)):
+        return 125
+    if command == "info":
+        if env.get("FAKE_INFO_PID_FILE"):
+            Path(env["FAKE_INFO_PID_FILE"]).write_text(str(os.getpid()))
+        if env.get("FAKE_INFO_SLEEP"):
+            import time as _time
 
-        state = subprocess.run(
-            ["ps", "-p", monitor_pid, "-o", "state="],
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        alive = bool(state) and not state.startswith("Z")
-        with open(os.environ["PODMAN_LOG"], "a") as handle:
-            handle.write(
-                json.dumps({"stop_saw_monitor_alive": alive}) + "\n"
+            _time.sleep(float(env["FAKE_INFO_SLEEP"]))
+        if env.get("FAKE_INFO_EXIT"):
+            return int(env["FAKE_INFO_EXIT"])
+        out_print(env.get("FAKE_INFO_OS", "linux") if engine == "docker"
+                  else env.get("FAKE_INFO_ROOTLESS", "true"))
+    elif command == "version" and engine == "docker":
+        if env.get("FAKE_SERVER_VERSION_EXIT"):
+            return 1
+        out_print(env.get("FAKE_SERVER_VERSION", "28.0.0"))
+    elif command == "stop":
+        if "--time" in args or "--timeout" in args:
+            out_print("Error: unknown flag for a supported CLI", file=stderr)
+            return 125
+        if env.get("FAKE_STOP_FAIL_ID") in args:
+            out_print("Error: fake stop failure", file=stderr)
+            return 125
+        monitor_pid = env.get("FAKE_MONITOR_PID")
+        if monitor_pid:
+            import subprocess
+
+            state = subprocess.run(
+                ["ps", "-p", monitor_pid, "-o", "state="],
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            alive = bool(state) and not state.startswith("Z")
+            with podman_log_path.open("a") as handle:
+                handle.write(
+                    json.dumps({"stop_saw_monitor_alive": alive}) + "\n"
+                )
+    elif command == "compose":
+        if engine == "podman" and env.get("FAKE_PODMAN_COMPOSE_CHILD"):
+            import subprocess
+
+            _ENGINE_LOCK.release()
+            try:
+                subprocess.run(
+                    [invoked_path, "info", "--format",
+                     "{{.Host.Security.Rootless}}"],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    env=env,
+                    cwd=cwd,
+                )
+            finally:
+                _ENGINE_LOCK.acquire()
+        if "config" in args and "--format" in args:
+            config = json.loads(env.get("FAKE_COMPOSE_CONFIG", "{}"))
+            if "services" in config:
+                environment = config["services"]["gluetun"]["environment"]
+                for key in ("VPN_PORT_FORWARDING", "PORT_FORWARD_ONLY",
+                            "SECURE_CORE_ONLY", "SERVER_COUNTRIES"):
+                    if env.get(key):
+                        environment[key] = env[key]
+                project = Path(args[args.index("--file") + 1]).parent
+                config["services"]["qbittorrent"] = {"volumes": [{
+                    "type": "bind", "target": "/downloads",
+                    "source": env.get("FAKE_DOWNLOADS_PATH",
+                                      str(project / "downloads")),
+                }]}
+            out_print(json.dumps(config))
+        elif "down" in args:
+            raw_partial = env.get("FAKE_COMPOSE_DOWN_REMOVE_IDS", "")
+            partial = [cid for cid in raw_partial.split() if cid]
+            if partial:
+                removed_containers.update(partial)
+                removed_containers_path.write_text(
+                    "\n".join(sorted(removed_containers)) + "\n"
+                )
+            marker = env.get("FAKE_COMPOSE_DOWN_MARKER")
+            if marker:
+                Path(marker).write_text("down")
+            if env.get("FAKE_COMPOSE_DOWN_EXIT"):
+                return int(env["FAKE_COMPOSE_DOWN_EXIT"])
+        elif "stop" in args:
+            if env.get("FAKE_COMPOSE_STOP_EXIT"):
+                return int(env["FAKE_COMPOSE_STOP_EXIT"])
+            rewrite_target = env.get("FAKE_STOP_REWRITE_QBT_CONF")
+            if rewrite_target:
+                target_path = Path(rewrite_target)
+                text = target_path.read_text()
+                target_path.write_text(
+                    text.replace(
+                        "WebUI\\CSRFProtection=true",
+                        "WebUI\\CSRFProtection=false",
+                    )
+                )
+        elif "ps" in args and any(arg in args for arg in ("-q", "-aq", "-a")):
+            if env.get("FAKE_COMPOSE_PS_EXIT"):
+                return int(env["FAKE_COMPOSE_PS_EXIT"])
+            ps_count_file = env.get("FAKE_COMPOSE_PS_COUNT_FILE")
+            ps_calls = 0
+            if ps_count_file:
+                count_path = Path(ps_count_file)
+                ps_calls = int(count_path.read_text()) if count_path.exists() else 0
+                ps_calls += 1
+                count_path.write_text(str(ps_calls))
+            oversized_after = int(env.get("FAKE_COMPOSE_PS_OVERSIZED_AFTER", "0"))
+            if env.get("FAKE_COMPOSE_PS_OVERSIZED") and (
+                oversized_after == 0 or ps_calls > oversized_after
+            ):
+                out_print("x" * 300000)
+                return 0
+            if (
+                env.get("FAKE_COMPOSE_PS_REJECT_SERVICE")
+                and env["FAKE_COMPOSE_PS_REJECT_SERVICE"] in args
+            ):
+                return 1
+            if env.get("FAKE_COMPOSE_PS_ROWS") and "--format" in args:
+                raw_rows = env["FAKE_COMPOSE_PS_ROWS"]
+                if engine == "docker":
+                    for item in json.loads(raw_rows):
+                        out_print(json.dumps(item))
+                else:
+                    out_print(raw_rows)
+                return 0
+            if env.get("FAKE_COMPOSE_PS_REJECT_NO_TRUNC") and "--no-trunc" in args:
+                return 1
+            marker = env.get("FAKE_COMPOSE_DOWN_MARKER")
+            missing = env.get("FAKE_PS_MISSING") or (
+                marker and Path(marker).exists()
             )
-elif command == "compose":
-    if engine == "podman" and os.environ.get("FAKE_PODMAN_COMPOSE_CHILD"):
-        import subprocess
-
-        # podman-compose invokes bare `podman` subprocesses; the outer
-        # CLI's --connection is not inherited as an argument. Record a
-        # real fake child resolving environment against a conflicting
-        # global default to exercise this provider boundary.
-        subprocess.run(
-            [invoked_path, "info", "--format",
-             "{{.Host.Security.Rootless}}"],
-            check=True, stdout=subprocess.DEVNULL,
+            services = {
+                "gluetun": "gluetun-id",
+                "qbittorrent": "qbt-id",
+                "trackers-sync": "sync-id",
+            }
+            status_filter = (
+                args[args.index("--status") + 1]
+                if "--status" in args and args.index("--status") + 1 < len(args)
+                else ""
+            )
+            visible = {
+                service: identifier for service, identifier in services.items()
+                if not missing and service not in tick_state.get("missing", [])
+                and identifier not in removed_containers
+                and (
+                    status_filter != "running"
+                    and ("-a" in args or "-aq" in args or engine != "docker")
+                    or inspect_state(identifier)["running"]
+                )
+            }
+            if "--format" in args:
+                rows = [{"Service": service, "ID": identifier}
+                        for service, identifier in visible.items()
+                        if service in args]
+                if engine == "docker":
+                    for row in rows:
+                        out_print(json.dumps(row))
+                else:
+                    out_print(json.dumps(rows))
+            elif args[-1] in services:
+                out_print(visible.get(args[-1], ""))
+            elif not missing:
+                out_print(env.get("FAKE_COMPOSE_PROJECT_CONTAINERS", ""))
+    elif command == "inspect":
+        if env.get("FAKE_INSPECT_EXIT"):
+            return int(env["FAKE_INSPECT_EXIT"])
+        if args[-1] in removed_containers:
+            out_print(f"Error: no such container: {args[-1]}", file=stderr)
+            return 1
+        if "--format" not in args:
+            out_print("{}")
+            return 0
+        template = args[args.index("--format") + 1]
+        if "com.docker.compose.oneoff" in template:
+            labels = json.loads(env.get("FAKE_CONTAINER_LABELS", "{}"))
+            targets = (
+                args[args.index("--") + 1:]
+                if "--" in args
+                else args[args.index("--format") + 2:]
+            )
+            for cid in targets:
+                out_print(f"{cid}={labels.get(cid, '')}")
+        elif template == "{{.Image}}":
+            out_print(env.get("FAKE_GLUETUN_IMAGE", "sha256:fake-gluetun"))
+        elif "range .HostConfig.Dns" in template:
+            if env.get("FAKE_DNS_INSPECT_EXIT"):
+                return int(env["FAKE_DNS_INSPECT_EXIT"])
+            dns_val = env.get(
+                "FAKE_CONTAINER_DNS", env.get("FAKE_DOCKER_DNS", "1.1.1.1")
+            )
+            if "#SEARCH#" in template:
+                search_val = env.get("FAKE_DNS_SEARCH", ".")
+                parts = []
+                if dns_val:
+                    parts.append(dns_val)
+                parts.append("#SEARCH#")
+                if search_val:
+                    parts.append(search_val)
+                out_print("\n".join(parts))
+            else:
+                out_print(dns_val)
+        elif "range .Config.Env" in template:
+            gluetun_env = {
+                "VPN_PORT_FORWARDING": "off",
+                "PORT_FORWARD_ONLY": "off",
+                "SECURE_CORE_ONLY": "off",
+                "DNS_UPSTREAM_RESOLVER_TYPE": "dot",
+                "DNS_UPSTREAM_IPV6": "off",
+            }
+            gluetun_env.update(json.loads(env.get("FAKE_GLUETUN_ENV", "{}")))
+            for key, value in gluetun_env.items():
+                out_print(f"{key}={value}")
+        elif "RestartCount" in template:
+            if ".State.RestartCount" in template:
+                out_print(
+                    "Error: template: inspect:1:19: executing \"inspect\" at"
+                    " <.State.RestartCount>: can't evaluate field RestartCount"
+                    " in type *define.InspectContainerState",
+                    file=stderr,
+                )
+                return 125
+            state = inspect_state(args[-1])
+            fields = [
+                str(state["restart_count"]),
+                state["started_at"],
+                str(state["running"]).lower(),
+            ]
+            if ".State.Health.Status" in template:
+                fields.append(state["health"])
+            out_print("|".join(fields))
+        elif ".State.Health.Status" in template:
+            out_print(inspect_state(args[-1])["health"])
+        elif ".Config.StopTimeout" in template:
+            out_print(env.get("FAKE_STOP_TIMEOUT", "10"))
+        elif ".State.Status" in template:
+            out_print(env.get("FAKE_CONTAINER_STATUS", "running"))
+        elif ".State.ExitCode" in template:
+            out_print(env.get("FAKE_CONTAINER_EXIT_CODE", "0"))
+        elif ".State.Running" in template:
+            out_print(str(inspect_state(args[-1])["running"]).lower())
+    elif command == "rm":
+        if env.get("FAKE_RM_FAIL_ID") in args:
+            return 125
+        ids = [arg for arg in args[1:] if not arg.startswith("-")]
+        if env.get("FAKE_RM_FAIL_ON_MISSING") and any(
+            cid in removed_containers for cid in ids
+        ):
+            return 1
+        removed_containers.update(ids)
+        removed_containers_path.write_text(
+            "\n".join(sorted(removed_containers)) + "\n"
         )
-    if "config" in args and "--format" in args:
-        config = json.loads(os.environ.get("FAKE_COMPOSE_CONFIG", "{}"))
-        if "services" in config:
-            # Compose gives a non-empty shell variable precedence over
-            # .env, which is what makes SERVER_COUNTRIES=… a one-run
-            # override; `${VAR:-default}` treats an empty one as unset.
-            environment = config["services"]["gluetun"]["environment"]
-            for key in ("VPN_PORT_FORWARDING", "PORT_FORWARD_ONLY",
-                        "SECURE_CORE_ONLY", "SERVER_COUNTRIES"):
-                if os.environ.get(key):
-                    environment[key] = os.environ[key]
-            project = Path(args[args.index("--file") + 1]).parent
-            config["services"]["qbittorrent"] = {"volumes": [{
-                "type": "bind", "target": "/downloads",
-                "source": os.environ.get("FAKE_DOWNLOADS_PATH",
-                                         str(project / "downloads")),
-            }]}
-        print(json.dumps(config))
-    elif "down" in args:
-        # Teardown removes the project's containers, so every later
-        # listing must come back empty for the teardown verification.
-        raw_partial = os.environ.get("FAKE_COMPOSE_DOWN_REMOVE_IDS", "")
-        partial = [cid for cid in raw_partial.split() if cid]
-        if partial:
-            removed_containers.update(partial)
-            removed_containers_path.write_text(
-                "\n".join(sorted(removed_containers)) + "\n"
-            )
-        marker = os.environ.get("FAKE_COMPOSE_DOWN_MARKER")
-        if marker:
-            Path(marker).write_text("down")
-        if os.environ.get("FAKE_COMPOSE_DOWN_EXIT"):
-            raise SystemExit(int(os.environ["FAKE_COMPOSE_DOWN_EXIT"]))
-    elif "stop" in args:
-        if os.environ.get("FAKE_COMPOSE_STOP_EXIT"):
-            raise SystemExit(int(os.environ["FAKE_COMPOSE_STOP_EXIT"]))
-        rewrite_target = os.environ.get("FAKE_STOP_REWRITE_QBT_CONF")
-        if rewrite_target:
-            target_path = Path(rewrite_target)
-            text = target_path.read_text()
-            target_path.write_text(
-                text.replace(
-                    "WebUI\\CSRFProtection=true",
-                    "WebUI\\CSRFProtection=false",
+    elif command == "network" and len(args) > 1 and args[1] == "rm":
+        names = [arg for arg in args[2:] if not arg.startswith("-")]
+        removed_networks.update(names)
+        removed_networks_path.write_text(
+            "\n".join(sorted(removed_networks)) + "\n"
+        )
+    elif command in ("ps", "network"):
+        failure = env.get("FAKE_LABEL_FAILURE", "")
+        if failure and any(failure in argument for argument in args):
+            return 125
+        if not any(argument.endswith("compose.project=gluetun-stack")
+                   for argument in args):
+            return 0
+        labelled = env.get("FAKE_LABELLED_SERVICES", "").split()
+        marker = env.get("FAKE_COMPOSE_DOWN_MARKER")
+        if marker and Path(marker).exists():
+            labelled = []
+        if command == "ps" and not any(
+            "compose.service=" in argument for argument in args
+        ):
+            running_orphans = [
+                cid
+                for cid in env.get("FAKE_RUNNING_ORPHANS", "").splitlines()
+                if cid and cid not in removed_containers
+            ]
+            containers = [
+                cid
+                for cid in env.get("FAKE_PROJECT_CONTAINERS", "").splitlines()
+                if cid and cid not in removed_containers
+            ]
+            stopped = env.get("FAKE_PROJECT_CONTAINERS_STOPPED")
+            if stopped and "-a" not in args:
+                containers = []
+            if any("status=running" in arg for arg in args):
+                containers = running_orphans or containers
+            if not (marker and Path(marker).exists()) and containers:
+                out_print("\n".join(containers))
+        if command == "network" and len(args) > 1 and args[1] == "ls":
+            networks = [
+                net
+                for net in env.get("FAKE_PROJECT_NETWORKS", "").split()
+                if net and net not in removed_networks
+            ]
+            if not (marker and Path(marker).exists()) and networks:
+                out_print("\n".join(networks))
+        for argument in args:
+            if argument.startswith((
+                "label=com.docker.compose.service=",
+                "label=io.podman.compose.service=",
+            )):
+                service = argument.rsplit("=", 1)[1]
+                cid = {"gluetun": "gluetun-id", "qbittorrent": "qbt-id",
+                       "trackers-sync": "sync-id"}.get(service)
+                if service in labelled and cid not in removed_containers:
+                    out_print(cid)
+    elif command == "port":
+        out_print(env["FAKE_PORTS"])
+    elif command == "logs":
+        out_print(env.get("FAKE_CONTAINER_LOGS", ""))
+    elif command == "run":
+        if "--cidfile" in args:
+            cid_path = Path(args[args.index("--cidfile") + 1])
+            cid_path.write_text("vm-probe-cid\n")
+        if env.get("FAKE_ENGINE_IPV4_EXIT"):
+            return int(env["FAKE_ENGINE_IPV4_EXIT"])
+        out_print(env.get("FAKE_ENGINE_IP", env.get("FAKE_HOST_IP", "198.51.100.10")))
+    elif command == "exec":
+        joined = " ".join(args)
+        tun0_address = env.get("FAKE_TUN0_ADDRESS", "10.2.0.2")
+        if args[-2:] == ["readlink", "/proc/self/ns/net"]:
+            container = args[1]
+            if env.get("FAKE_NAMESPACE_FAILURE") == container:
+                return 1
+            namespaces = json.loads(env.get("FAKE_NAMESPACES", "{}"))
+            out_print(namespaces.get(container, "net:[4026531234]"))
+        elif "/sys/class/net/tun0/ifindex" in joined:
+            if env.get("FAKE_TUNNEL_SIGNATURE_EXIT"):
+                return int(env["FAKE_TUNNEL_SIGNATURE_EXIT"])
+            out_print(
+                tick_state.get(
+                    "tunnel_signature",
+                    env.get("FAKE_TUNNEL_SIGNATURE", "3|203.0.113.20|6881|"),
                 )
             )
-    elif "ps" in args and any(arg in args for arg in ("-q", "-aq", "-a")):
-        # A listing that could not be made is not an empty listing.
-        if os.environ.get("FAKE_COMPOSE_PS_EXIT"):
-            raise SystemExit(int(os.environ["FAKE_COMPOSE_PS_EXIT"]))
-        ps_count_file = os.environ.get("FAKE_COMPOSE_PS_COUNT_FILE")
-        ps_calls = 0
-        if ps_count_file:
-            count_path = Path(ps_count_file)
-            ps_calls = int(count_path.read_text()) if count_path.exists() else 0
-            ps_calls += 1
-            count_path.write_text(str(ps_calls))
-        oversized_after = int(
-            os.environ.get("FAKE_COMPOSE_PS_OVERSIZED_AFTER", "0")
+        elif "ip -6 route show" in joined:
+            routes = env.get(
+                "FAKE_IPV6_ROUTES",
+                "fe80::/64 dev eth0 proto kernel metric 256 pref medium",
+            )
+            if joined.endswith("default"):
+                routes = "\n".join(
+                    line for line in routes.splitlines()
+                    if line.startswith("default")
+                )
+            if routes:
+                out_print(routes)
+        elif "ip -o addr show" in joined and "/proc/net/tcp" in joined:
+            if env.get("FAKE_SOCKETS_EXIT"):
+                return int(env["FAKE_SOCKETS_EXIT"])
+            out_print(r"1: lo    inet 127.0.0.1/8 scope host lo\       "
+                      r"valid_lft forever preferred_lft forever")
+            out_print(r"2: eth0    inet 10.88.0.30/16 brd 10.88.255.255 scope "
+                      r"global eth0\       valid_lft forever preferred_lft forever")
+            if tun0_address:
+                out_print(r"3: tun0    inet %s/32 scope global tun0\       "
+                          r"valid_lft forever preferred_lft forever" % tun0_address)
+                out_print(r"3: tun0    inet6 %s/64 scope link proto kernel_ll \  "
+                          r"     valid_lft forever preferred_lft forever"
+                          % TUN0_LINK_LOCAL)
+            out_print("\n#SOCKETS")
+            listen_address = listen_address_for(tun0_address)
+            out_print(TCP_HEADER)
+            for row in socket_rows(4, tun0_address, listen_address):
+                out_print(row)
+            if not env.get("FAKE_NO_TCP6"):
+                out_print(TCP6_HEADER)
+                for row in socket_rows(6, tun0_address, listen_address):
+                    out_print(row)
+            if "/proc/net/udp" in joined:
+                out_print("\n#UDP")
+                out_print(TCP_HEADER)
+                for row in socket_rows(4, tun0_address, listen_address, udp=True):
+                    out_print(row)
+                if not env.get("FAKE_NO_TCP6") and not env.get("FAKE_NO_UDP6"):
+                    out_print(TCP6_HEADER)
+                    for row in socket_rows(6, tun0_address, listen_address, udp=True):
+                        out_print(row)
+            if "/etc/resolv.conf" in joined:
+                out_print("\n#RESOLV")
+                out_print(
+                    env.get("FAKE_RESOLV_CONF", "nameserver 127.0.0.1").rstrip("\n")
+                )
+            if "iptables -S" in joined:
+                out_print("\n#IPTABLES")
+                out_print(
+                    env.get("FAKE_IPTABLES_RULES", DEFAULT_IPTABLES_RULES).rstrip("\n")
+                )
+                if not env.get("FAKE_NO_IPV6_FIREWALL"):
+                    out_print("\n#IP6TABLES")
+                    out_print(
+                        env.get(
+                            "FAKE_IP6TABLES_RULES", DEFAULT_IP6TABLES_RULES
+                        ).rstrip("\n")
+                    )
+        elif "ip -o addr show" in joined:
+            out_print(r"1: lo    inet 127.0.0.1/8 scope host lo\       "
+                      r"valid_lft forever preferred_lft forever")
+            out_print(r"2: eth0    inet 10.88.0.30/16 brd 10.88.255.255 scope "
+                      r"global eth0\       valid_lft forever preferred_lft forever")
+            if tun0_address:
+                out_print(r"3: tun0    inet %s/32 scope global tun0\       "
+                          r"valid_lft forever preferred_lft forever" % tun0_address)
+                out_print(r"3: tun0    inet6 %s/64 scope link proto kernel_ll \  "
+                          r"     valid_lft forever preferred_lft forever"
+                          % TUN0_LINK_LOCAL)
+        elif "/proc/net/tcp" in joined:
+            if env.get("FAKE_SOCKETS_EXIT"):
+                return int(env["FAKE_SOCKETS_EXIT"])
+            listen_address = listen_address_for(tun0_address)
+            out_print(TCP_HEADER)
+            for row in socket_rows(4, tun0_address, listen_address):
+                out_print(row)
+            if not env.get("FAKE_NO_TCP6"):
+                out_print(TCP6_HEADER)
+                for row in socket_rows(6, tun0_address, listen_address):
+                    out_print(row)
+        elif "/api/v2/app/setPreferences" in joined:
+            if env.get("FAKE_SET_PREFERENCES_EXIT"):
+                return int(env["FAKE_SET_PREFERENCES_EXIT"])
+            pref_log = env.get("FAKE_SET_PREFERENCES_LOG")
+            if pref_log:
+                with Path(pref_log).open("a") as handle:
+                    handle.write(json.dumps(args) + "\n")
+        elif "/api/v2/app/preferences" in joined:
+            if env.get("FAKE_PREFERENCES_EXIT"):
+                return int(env["FAKE_PREFERENCES_EXIT"])
+            preferences = {
+                "current_network_interface": "tun0",
+                "current_interface_address": "",
+                "listen_port": 6881,
+                "random_port": False,
+                "upnp": False,
+                "web_ui_upnp": False,
+                "encryption": 1,
+                "anonymous_mode": True,
+                "announce_ip": "",
+                "proxy_type": "None",
+                "lsd": False,
+                "web_ui_csrf_protection_enabled": True,
+                "web_ui_clickjacking_protection_enabled": True,
+                "web_ui_host_header_validation_enabled": True,
+                "bypass_auth_subnet_whitelist_enabled": False,
+                "bypass_local_auth": True,
+                "autorun_enabled": False,
+                "autorun_on_torrent_added_enabled": False,
+                "add_trackers_enabled": True,
+                "add_trackers": "udp://tracker-one.example\nudp://tracker-two.example",
+            }
+            overrides = json.loads(env.get("FAKE_PREFERENCES", "{}"))
+            preferences.update(overrides)
+            preferences = {k: v for k, v in preferences.items() if v is not None}
+            out_print(json.dumps(preferences))
+        elif "/tmp/gluetun/forwarded_port" in joined:
+            if env.get("FAKE_FORWARDED_PORT_EXIT"):
+                return int(env["FAKE_FORWARDED_PORT_EXIT"])
+            if not env.get("FAKE_FORWARDED_PORT_MISSING"):
+                out_print(env.get("FAKE_FORWARDED_PORT", "6881"))
+        elif args[-1:] == [env.get("IPV6_CHECK_URL", "https://api6.ipify.org")]:
+            if env.get("FAKE_VPN_IPV6_WGET_EXIT"):
+                return int(env["FAKE_VPN_IPV6_WGET_EXIT"])
+            if env.get("FAKE_VPN_IPV6"):
+                out_print(env["FAKE_VPN_IPV6"])
+        elif args[-1:] and args[-1].startswith("http"):
+            failing_marker = env.get("FAKE_METADATA_FAILS_AFTER_ECHO")
+            if failing_marker:
+                Path(failing_marker).write_text("echo answered\n")
+            out_print(env.get("FAKE_VPN_IP", "203.0.113.20"))
+            return int(env.get("FAKE_VPN_IPV4_EXIT", "0"))
+        else:
+            out_print(f"Error: unexpected fake exec: {joined}", file=stderr)
+            return 125
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(
+        run_fake_engine(sys.argv, dict(os.environ), sys.stdout, sys.stderr)
+    )
+"""
+
+
+def _start_fake_engine_server(cache: Path, impl_module) -> tuple[Path, Path]:
+    import io
+    import socketserver
+    import threading
+    from contextlib import suppress
+
+    helper_lock = threading.Lock()
+    short_raw = tempfile.mkdtemp(prefix="gt-", dir="/tmp")
+    short_dir = Path(short_raw)
+    short_dir.chmod(0o700)
+    atexit.register(shutil.rmtree, str(short_dir), True)
+    sock_path = short_dir / "e.sock"
+
+    def _fast_verify_endpoint(
+        engine: str,
+        name: str,
+        expected: str,
+        clean_env: dict[str, str],
+        err_buf: io.StringIO,
+        cwd: str,
+    ) -> int:
+        if engine not in ("podman", "docker"):
+            print("Runtime: runtime must be podman or docker", file=err_buf)
+            return 2
+        if HELPERS.RUNTIME_NAME.fullmatch(name) is None:
+            print("Runtime: invalid runtime target name", file=err_buf)
+            return 2
+        meta_cmd = (
+            ["podman", "system", "connection", "list", "--format", "json"]
+            if engine == "podman"
+            else ["docker", "context", "inspect", "--", name]
         )
-        if os.environ.get("FAKE_COMPOSE_PS_OVERSIZED") and (
-            oversized_after == 0 or ps_calls > oversized_after
-        ):
-            print("x" * 300000)
-            raise SystemExit(0)
-        if (
-            os.environ.get("FAKE_COMPOSE_PS_REJECT_SERVICE")
-            and os.environ["FAKE_COMPOSE_PS_REJECT_SERVICE"] in args
-        ):
-            raise SystemExit(1)
-        if os.environ.get("FAKE_COMPOSE_PS_ROWS") and "--format" in args:
-            raw_rows = os.environ["FAKE_COMPOSE_PS_ROWS"]
-            if engine == "docker":
-                for item in json.loads(raw_rows):
-                    print(json.dumps(item))
+        m_out, m_err = io.StringIO(), io.StringIO()
+        m_status = impl_module.run_fake_engine(
+            ["fake-engine.py", *meta_cmd], clean_env, m_out, m_err, cwd
+        )
+        m_raw = m_out.getvalue().encode("utf-8", errors="surrogateescape")
+        if len(m_raw) > 262144:
+            print(
+                "stack-helpers: bounded-output: command output exceeds 262144 bytes",
+                file=err_buf,
+            )
+            print(f"Runtime: could not resolve {engine} target {name}", file=err_buf)
+            return 2
+        if m_status != 0:
+            print(f"Runtime: could not resolve {engine} target {name}", file=err_buf)
+            return 2
+        try:
+            records = json.loads(m_raw.decode("utf-8"))
+            current = HELPERS.runtime_endpoint(engine, name, records)
+        except (UnicodeDecodeError, ValueError, TypeError) as exc:
+            detail = (
+                "invalid runtime metadata"
+                if isinstance(exc, (UnicodeDecodeError, json.JSONDecodeError))
+                else str(exc)
+            )
+            print(f"stack-helpers: runtime-endpoint: {detail}", file=err_buf)
+            print(f"Runtime: could not resolve {engine} target {name}", file=err_buf)
+            return 2
+        if current is None:
+            print(f"Runtime: could not resolve {engine} target {name}", file=err_buf)
+            return 2
+        if current != expected:
+            print(
+                "Runtime: the selected context/connection now points to another "
+                "endpoint; restore the saved target",
+                file=err_buf,
+            )
+            return 3
+        return 0
+
+    def _fast_verified_call(
+        helper_args: list[str],
+        env_dict: dict[str, str],
+        out_buf: io.StringIO,
+        err_buf: io.StringIO,
+        cwd: str,
+    ) -> int:
+        command = helper_args[0]
+        raw = helper_args[1:]
+        clean = HELPERS._strip_separator(raw)
+        clean_env = dict(env_dict)
+        for var_name in HELPERS.ROUTING_ENV_VARS:
+            clean_env.pop(var_name, None)
+        if command == "verified-engine":
+            byte_limit = int(clean[1])
+            engine, name, endpoint = clean[2], clean[3], clean[4]
+            cmd_args = HELPERS._strip_separator(clean[5:])
+            v_status = _fast_verify_endpoint(
+                engine, name, endpoint, clean_env, err_buf, cwd
+            )
+            if v_status != 0:
+                return v_status
+            if engine == "podman":
+                cmd = ["podman", "--connection", name, *cmd_args]
+            elif engine == "docker":
+                cmd = ["docker", "--context", name, *cmd_args]
             else:
-                print(raw_rows)
-            raise SystemExit(0)
-        if (
-            os.environ.get("FAKE_COMPOSE_PS_REJECT_NO_TRUNC")
-            and "--no-trunc" in args
-        ):
-            raise SystemExit(1)
-        marker = os.environ.get("FAKE_COMPOSE_DOWN_MARKER")
-        missing = os.environ.get("FAKE_PS_MISSING") or (
-            marker and Path(marker).exists()
+                print("Runtime: no container runtime is selected", file=err_buf)
+                return 2
+            call_env = clean_env
+        else:
+            byte_limit = int(clean[1])
+            provider, engine, name, endpoint, machine, pdir, efile = clean[2:9]
+            cmd_args = HELPERS._strip_separator(clean[9:])
+            if (
+                _fast_verify_endpoint(engine, name, endpoint, clean_env, err_buf, cwd)
+                != 0
+            ):
+                return 2
+            base_args = [
+                "--project-name",
+                "gluetun-stack",
+                "--file",
+                f"{pdir}/compose.yaml",
+                "--file",
+                f"{pdir}/compose.{engine}.yaml",
+                "--env-file",
+                efile,
+                *cmd_args,
+            ]
+            if provider == "podman":
+                if machine:
+                    mi_out, mi_err = io.StringIO(), io.StringIO()
+                    mi_status = impl_module.run_fake_engine(
+                        [
+                            "fake-engine.py",
+                            "podman",
+                            "machine",
+                            "inspect",
+                            "--format",
+                            "{{.Rootful}}",
+                            "--",
+                            machine,
+                        ],
+                        clean_env,
+                        mi_out,
+                        mi_err,
+                        cwd,
+                    )
+                    mi_raw = mi_out.getvalue().encode("utf-8", errors="surrogateescape")
+                    if len(mi_raw) > 262144:
+                        print(
+                            "stack-helpers: bounded-output: command output exceeds "
+                            "262144 bytes",
+                            file=err_buf,
+                        )
+                        return 2
+                    if mi_status != 0:
+                        return 2
+                    if mi_out.getvalue().strip() != "false":
+                        print(
+                            "Runtime: Podman Compose requires the selected machine to "
+                            "forward its rootless socket; verify the machine Rootful "
+                            "setting before using Compose",
+                            file=err_buf,
+                        )
+                        return 2
+                cmd = ["podman", "--connection", name, "compose", *base_args]
+            elif provider == "plugin":
+                cmd = ["docker", "--context", name, "compose", *base_args]
+            elif provider == "standalone":
+                cmd = ["docker-compose", *base_args]
+            else:
+                print("Runtime: unsupported Compose provider", file=err_buf)
+                return 2
+            call_env = dict(clean_env)
+            for scrub in HELPERS.COMPOSE_SCRUB_VARS:
+                call_env.pop(scrub, None)
+            call_env["COMPOSE_PROJECT_NAME"] = "gluetun-stack"
+            call_env["COMPOSE_IGNORE_ORPHANS"] = "false"
+            call_env["COMPOSE_REMOVE_ORPHANS"] = "false"
+            if engine == "docker":
+                call_env["DOCKER_CONTEXT"] = name
+                call_env["DOCKER_HOST"] = endpoint
+                call_env["DOCKER_TLS_VERIFY"] = ""
+                call_env["DOCKER_CERT_PATH"] = ""
+            else:
+                call_env["CONTAINER_CONNECTION"] = name
+                call_env["DOCKER_CONTEXT"] = ""
+                call_env["DOCKER_TLS_VERIFY"] = ""
+                call_env["DOCKER_CERT_PATH"] = ""
+
+        c_out, c_err = io.StringIO(), io.StringIO()
+        c_status = impl_module.run_fake_engine(
+            ["fake-engine.py", *cmd], call_env, c_out, c_err, cwd
         )
-        services = {
-            "gluetun": "gluetun-id",
-            "qbittorrent": "qbt-id",
-            "trackers-sync": "sync-id",
-        }
-        status_filter = (
-            args[args.index("--status") + 1]
-            if "--status" in args and args.index("--status") + 1 < len(args)
+        if c_err.getvalue():
+            err_buf.write(c_err.getvalue())
+        c_bytes = c_out.getvalue().encode("utf-8", errors="surrogateescape")
+        if len(c_bytes) > byte_limit:
+            print(
+                f"stack-helpers: {command}: command output exceeds {byte_limit} bytes",
+                file=err_buf,
+            )
+            return 1
+        if c_status == 0 and b"\x00" in c_bytes:
+            print(
+                f"stack-helpers: {command}: command output contains a NUL byte",
+                file=err_buf,
+            )
+            return 1
+        if c_status == 0:
+            out_buf.write(c_out.getvalue())
+        return c_status
+
+    def _recv_exact(sock, size: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < size:
+            chunk = sock.recv(size - len(buf))
+            if not chunk:
+                raise EOFError("truncated socket frame")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _recv_u32(sock) -> int:
+        return struct.unpack("<I", _recv_exact(sock, 4))[0]
+
+    def _recv_str(sock) -> str:
+        length = _recv_u32(sock)
+        return (
+            _recv_exact(sock, length).decode("utf-8", errors="surrogateescape")
+            if length
             else ""
         )
-        visible = {
-            service: identifier for service, identifier in services.items()
-            if not missing and service not in tick_state.get("missing", [])
-            and identifier not in removed_containers
-            and (
-                status_filter != "running"
-                and ("-a" in args or "-aq" in args or engine != "docker")
-                or inspect_state(identifier)["running"]
+
+    class Handler(socketserver.BaseRequestHandler):
+        def _send_framed(
+            self, status: int, out_buf: io.StringIO, err_buf: io.StringIO
+        ) -> None:
+            out_b = out_buf.getvalue().encode("utf-8", errors="surrogateescape")
+            err_b = err_buf.getvalue().encode("utf-8", errors="surrogateescape")
+            header = struct.pack("<III", status & 0xFF, len(out_b), len(err_b))
+            with suppress(BrokenPipeError, ConnectionResetError, OSError):
+                self.request.sendall(header + out_b + err_b)
+
+        def handle(self) -> None:
+            try:
+                mode = _recv_exact(self.request, 1)
+                cwd = _recv_str(self.request)
+                argc = _recv_u32(self.request)
+                args_list = [_recv_str(self.request) for _ in range(argc)]
+                envc = _recv_u32(self.request)
+                env_dict: dict[str, str] = {}
+                for _ in range(envc):
+                    entry = _recv_str(self.request)
+                    key, sep, val = entry.partition("=")
+                    if sep:
+                        env_dict[key] = val
+                stdin_len = _recv_u32(self.request)
+                stdin_text = (
+                    _recv_exact(self.request, stdin_len).decode(
+                        "utf-8", errors="surrogateescape"
+                    )
+                    if stdin_len
+                    else ""
+                )
+            except (EOFError, OSError):
+                return
+
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            if mode == b"V":
+                try:
+                    status = _fast_verified_call(
+                        args_list, env_dict, out_buf, err_buf, cwd
+                    )
+                except (ValueError, IndexError) as exc:
+                    print(f"stack-helpers: {args_list[0]}: {exc}", file=err_buf)
+                    status = 1
+                self._send_framed(status, out_buf, err_buf)
+                return
+
+            if mode == b"H":
+                if args_list[:1] == ["env-value"]:
+                    clean_ev = HELPERS._strip_separator(args_list[1:])
+                    if len(clean_ev) == 2 and not Path(clean_ev[0]).is_absolute():
+                        args_list = [
+                            "env-value",
+                            "--",
+                            str(Path(cwd) / clean_ev[0]),
+                            clean_ev[1],
+                        ]
+                in_buf = io.StringIO(stdin_text)
+                with helper_lock:
+                    old_in, old_out, old_err = sys.stdin, sys.stdout, sys.stderr
+                    sys.stdin, sys.stdout, sys.stderr = in_buf, out_buf, err_buf
+                    try:
+                        try:
+                            status = HELPERS.main(args_list)
+                        except SystemExit as exc:
+                            code = exc.code
+                            status = (
+                                0
+                                if code is None
+                                else (int(code) if isinstance(code, int) else 1)
+                            )
+                    finally:
+                        sys.stdin, sys.stdout, sys.stderr = old_in, old_out, old_err
+                self._send_framed(status, out_buf, err_buf)
+                return
+
+            status = impl_module.run_fake_engine(
+                ["fake-engine.py", *args_list], env_dict, out_buf, err_buf, cwd
             )
+            self._send_framed(status, out_buf, err_buf)
+
+    class Server(socketserver.ThreadingUnixStreamServer):
+        daemon_threads = True
+        request_queue_size = 128
+
+    server = Server(str(sock_path), Handler)
+    atexit.register(server.server_close)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return sock_path, short_dir
+
+
+_SOCK_CLIENT_C = r"""
+#include <errno.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+extern char **environ;
+
+static int write_all(int fd, const void *buf, size_t len) {
+    const char *p = (const char *)buf;
+    while (len > 0) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
         }
-        if "--format" in args:
-            rows = [{"Service": service, "ID": identifier}
-                    for service, identifier in visible.items()
-                    if service in args]
-            if engine == "docker":
-                for row in rows:
-                    print(json.dumps(row))
-            else:
-                print(json.dumps(rows))
-        elif args[-1] in services:
-            print(visible.get(args[-1], ""))
-        elif not missing:
-            print(os.environ.get("FAKE_COMPOSE_PROJECT_CONTAINERS", ""))
-elif command == "inspect":
-    # An engine that cannot be inspected says nothing about the
-    # containers; it is not the same answer as "not running".
-    if os.environ.get("FAKE_INSPECT_EXIT"):
-        raise SystemExit(int(os.environ["FAKE_INSPECT_EXIT"]))
-    if args[-1] in removed_containers:
-        print(f"Error: no such container: {args[-1]}", file=sys.stderr)
-        raise SystemExit(1)
-    if "--format" not in args:
-        print("{}")
-        raise SystemExit(0)
-    template = args[args.index("--format") + 1]
-    if "com.docker.compose.oneoff" in template:
-        labels = json.loads(os.environ.get("FAKE_CONTAINER_LABELS", "{}"))
-        targets = (
-            args[args.index("--") + 1:]
-            if "--" in args
-            else args[args.index("--format") + 2:]
-        )
-        for cid in targets:
-            print(f"{cid}={labels.get(cid, '')}")
-    elif template == "{{.Image}}":
-        print(os.environ.get("FAKE_GLUETUN_IMAGE", "sha256:fake-gluetun"))
-    elif "range .HostConfig.Dns" in template:
-        if os.environ.get("FAKE_DNS_INSPECT_EXIT"):
-            raise SystemExit(int(os.environ["FAKE_DNS_INSPECT_EXIT"]))
-        print(os.environ.get("FAKE_DOCKER_DNS", "1.1.1.1"))
-    elif "range .Config.Env" in template:
-        # Port-forwarding-off by default; FAKE_GLUETUN_ENV (a JSON
-        # object) overrides or adds variables, e.g. another mode.
-        gluetun_env = {
-            "VPN_PORT_FORWARDING": "off",
-            "PORT_FORWARD_ONLY": "off",
-            "SECURE_CORE_ONLY": "off",
+        p += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static int write_u32(int fd, uint32_t val) {
+    return write_all(fd, &val, 4);
+}
+
+static int write_str(int fd, const char *s) {
+    uint32_t n = (uint32_t)strlen(s);
+    return write_u32(fd, n) < 0 || (n > 0 && write_all(fd, s, n) < 0) ? -1 : 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 4) return 125;
+    const char *sock_path = argv[1];
+    char mode = argv[2][0];
+    int read_stdin = argv[3][0] == '1';
+    int send_env = mode != 'H';
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return 125;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return 125;
+    }
+
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof(cwd))) cwd[0] = '\0';
+    if (write_all(fd, &mode, 1) < 0 || write_str(fd, cwd) < 0) return 125;
+
+    uint32_t payload_argc = (uint32_t)(argc - 4);
+    if (write_u32(fd, payload_argc) < 0) return 125;
+    for (int i = 4; i < argc; i++) {
+        if (write_str(fd, argv[i]) < 0) return 125;
+    }
+
+    uint32_t envc = 0;
+    if (send_env) {
+        for (char **e = environ; *e; e++) envc++;
+    }
+    if (write_u32(fd, envc) < 0) return 125;
+    if (send_env) {
+        for (char **e = environ; *e; e++) {
+            if (write_str(fd, *e) < 0) return 125;
         }
-        gluetun_env.update(json.loads(os.environ.get("FAKE_GLUETUN_ENV", "{}")))
-        for key, value in gluetun_env.items():
-            print(f"{key}={value}")
-    elif "RestartCount" in template:
-        # The monitor's signature template; must precede the
-        # .State.Running branch because it contains that substring.
-        # Podman keeps the restart counter at the top level of the
-        # inspect document, and a real engine rejects a template that
-        # looks for it under .State. Mirror that rejection so the suite
-        # cannot pass on a signature the live monitor cannot compute.
-        if ".State.RestartCount" in template:
-            print(
-                "Error: template: inspect:1:19: executing \"inspect\" at"
-                " <.State.RestartCount>: can't evaluate field RestartCount"
-                " in type *define.InspectContainerState",
-                file=sys.stderr,
-            )
-            raise SystemExit(125)
-        state = inspect_state(args[-1])
-        fields = [
-            str(state["restart_count"]),
-            state["started_at"],
-            str(state["running"]).lower(),
-        ]
-        if ".State.Health.Status" in template:
-            fields.append(state["health"])
-        print("|".join(fields))
-    elif ".State.Health.Status" in template:
-        print(inspect_state(args[-1])["health"])
-    elif ".Config.StopTimeout" in template:
-        print(os.environ.get("FAKE_STOP_TIMEOUT", "10"))
-    elif ".State.Status" in template:
-        print(os.environ.get("FAKE_CONTAINER_STATUS", "running"))
-    elif ".State.ExitCode" in template:
-        print(os.environ.get("FAKE_CONTAINER_EXIT_CODE", "0"))
-    elif ".State.Running" in template:
-        print(str(inspect_state(args[-1])["running"]).lower())
-elif command == "rm":
-    if os.environ.get("FAKE_RM_FAIL_ID") in args:
-        raise SystemExit(125)
-    ids = [arg for arg in args[1:] if not arg.startswith("-")]
-    if os.environ.get("FAKE_RM_FAIL_ON_MISSING") and any(
-        cid in removed_containers for cid in ids
-    ):
-        raise SystemExit(1)
-    removed_containers.update(ids)
-    removed_containers_path.write_text(
-        "\n".join(sorted(removed_containers)) + "\n"
-    )
-elif command == "network" and len(args) > 1 and args[1] == "rm":
-    names = [arg for arg in args[2:] if not arg.startswith("-")]
-    removed_networks.update(names)
-    removed_networks_path.write_text(
-        "\n".join(sorted(removed_networks)) + "\n"
-    )
-elif command in ("ps", "network"):
-    failure = os.environ.get("FAKE_LABEL_FAILURE", "")
-    if failure and any(failure in argument for argument in args):
-        raise SystemExit(125)
-    if not any(argument.endswith("compose.project=gluetun-stack")
-               for argument in args):
-        raise SystemExit(0)
-    # Discovery by service label, used when Compose cannot render the
-    # project: FAKE_LABELLED_SERVICES lists the services that exist.
-    labelled = os.environ.get("FAKE_LABELLED_SERVICES", "").split()
-    marker = os.environ.get("FAKE_COMPOSE_DOWN_MARKER")
-    if marker and Path(marker).exists():
-        labelled = []
-    if command == "ps" and not any(
-        "compose.service=" in argument for argument in args
-    ):
-        running_orphans = [
-            cid
-            for cid in os.environ.get("FAKE_RUNNING_ORPHANS", "").splitlines()
-            if cid and cid not in removed_containers
-        ]
-        containers = [
-            cid
-            for cid in os.environ.get(
-                "FAKE_PROJECT_CONTAINERS", ""
-            ).splitlines()
-            if cid and cid not in removed_containers
-        ]
-        stopped = os.environ.get("FAKE_PROJECT_CONTAINERS_STOPPED")
-        if stopped and "-a" not in args:
-            containers = []
-        if any("status=running" in arg for arg in args):
-            containers = running_orphans or containers
-        if not (marker and Path(marker).exists()) and containers:
-            print("\n".join(containers))
-    if command == "network" and len(args) > 1 and args[1] == "ls":
-        networks = [
-            net
-            for net in os.environ.get("FAKE_PROJECT_NETWORKS", "").split()
-            if net and net not in removed_networks
-        ]
-        if not (marker and Path(marker).exists()) and networks:
-            print("\n".join(networks))
-    for argument in args:
-        if argument.startswith((
-            "label=com.docker.compose.service=",
-            "label=io.podman.compose.service=",
-        )):
-            service = argument.rsplit("=", 1)[1]
-            cid = {"gluetun": "gluetun-id", "qbittorrent": "qbt-id",
-                   "trackers-sync": "sync-id"}.get(service)
-            if service in labelled and cid not in removed_containers:
-                print(cid)
-elif command == "port":
-    print(os.environ["FAKE_PORTS"])
-elif command == "logs":
-    print(os.environ.get("FAKE_CONTAINER_LOGS", ""))
-elif command == "run":
-    if "--cidfile" in args:
-        cid_path = Path(args[args.index("--cidfile") + 1])
-        cid_path.write_text("vm-probe-cid\n")
-    # The checker's throwaway container outside the tunnel. Unless a
-    # test says otherwise, the VM leaves through the Mac's own routing
-    # and so shares the Mac's public address.
-    if os.environ.get("FAKE_ENGINE_IPV4_EXIT"):
-        raise SystemExit(int(os.environ["FAKE_ENGINE_IPV4_EXIT"]))
-    print(os.environ.get(
-        "FAKE_ENGINE_IP", os.environ.get("FAKE_HOST_IP", "198.51.100.10")
-    ))
-elif command == "exec":
-    joined = " ".join(args)
-    tun0_address = os.environ.get("FAKE_TUN0_ADDRESS", "10.2.0.2")
-    if args[-2:] == ["readlink", "/proc/self/ns/net"]:
-        container = args[1]
-        if os.environ.get("FAKE_NAMESPACE_FAILURE") == container:
-            raise SystemExit(1)
-        namespaces = json.loads(os.environ.get("FAKE_NAMESPACES", "{}"))
-        print(namespaces.get(container, "net:[4026531234]"))
-    elif "ip -6 route show" in joined:
-        # A plain Podman container really does carry a link-local route,
-        # so an empty table would be the unrealistic default.
-        routes = os.environ.get(
-            "FAKE_IPV6_ROUTES",
-            "fe80::/64 dev eth0 proto kernel metric 256 pref medium",
-        )
-        if joined.endswith("default"):
-            # `show default` really does hide every more specific route,
-            # which is the narrowness the checker must not depend on.
-            routes = "\n".join(
-                line for line in routes.splitlines()
-                if line.startswith("default")
-            )
-        if routes:
-            print(routes)
-    elif "ip -o addr show" in joined and "/proc/net/tcp" in joined:
-        if os.environ.get("FAKE_SOCKETS_EXIT"):
-            raise SystemExit(int(os.environ["FAKE_SOCKETS_EXIT"]))
-        print(r"1: lo    inet 127.0.0.1/8 scope host lo\       "
-              r"valid_lft forever preferred_lft forever")
-        print(r"2: eth0    inet 10.88.0.30/16 brd 10.88.255.255 scope "
-              r"global eth0\       valid_lft forever preferred_lft forever")
-        if tun0_address:
-            print(r"3: tun0    inet %s/32 scope global tun0\       "
-                  r"valid_lft forever preferred_lft forever" % tun0_address)
-            print(r"3: tun0    inet6 %s/64 scope link proto kernel_ll \  "
-                  r"     valid_lft forever preferred_lft forever"
-                  % TUN0_LINK_LOCAL)
-        print("\n#SOCKETS")
-        listen_address = listen_address_for(tun0_address)
-        print(TCP_HEADER)
-        for row in listen_rows(4, tun0_address, listen_address):
-            print(row)
-        if not os.environ.get("FAKE_NO_TCP6"):
-            print(TCP6_HEADER)
-            for row in listen_rows(6, tun0_address, listen_address):
-                print(row)
-    elif "ip -o addr show" in joined:
-        print(r"1: lo    inet 127.0.0.1/8 scope host lo\       "
-              r"valid_lft forever preferred_lft forever")
-        print(r"2: eth0    inet 10.88.0.30/16 brd 10.88.255.255 scope "
-              r"global eth0\       valid_lft forever preferred_lft forever")
-        if tun0_address:
-            print(r"3: tun0    inet %s/32 scope global tun0\       "
-                  r"valid_lft forever preferred_lft forever" % tun0_address)
-            print(r"3: tun0    inet6 %s/64 scope link proto kernel_ll \  "
-                  r"     valid_lft forever preferred_lft forever"
-                  % TUN0_LINK_LOCAL)
-    elif "/proc/net/tcp" in joined:
-        # One exec reads both tables, with the existence test for tcp6
-        # running inside the namespace — so a read that did not happen
-        # is a failure here rather than an empty table.
-        if os.environ.get("FAKE_SOCKETS_EXIT"):
-            raise SystemExit(int(os.environ["FAKE_SOCKETS_EXIT"]))
-        listen_address = listen_address_for(tun0_address)
-        print(TCP_HEADER)
-        for row in listen_rows(4, tun0_address, listen_address):
-            print(row)
-        # Absent on a kernel with IPv6 compiled out, which the shell in
-        # the namespace answers for without failing the read.
-        if not os.environ.get("FAKE_NO_TCP6"):
-            print(TCP6_HEADER)
-            for row in listen_rows(6, tun0_address, listen_address):
-                print(row)
-    elif "/api/v2/app/setPreferences" in joined:
-        if os.environ.get("FAKE_SET_PREFERENCES_EXIT"):
-            raise SystemExit(int(os.environ["FAKE_SET_PREFERENCES_EXIT"]))
-        pref_log = os.environ.get("FAKE_SET_PREFERENCES_LOG")
-        if pref_log:
-            with open(pref_log, "a") as handle:
-                handle.write(json.dumps(args) + "\n")
-    elif "/api/v2/app/preferences" in joined:
-        if os.environ.get("FAKE_PREFERENCES_EXIT"):
-            raise SystemExit(int(os.environ["FAKE_PREFERENCES_EXIT"]))
-        # A healthy qBittorrent: every safety setting the checker
-        # holds the running stack to, plus the binding and trackers.
-        # FAKE_PREFERENCES (a JSON object) overrides individual keys;
-        # a null value removes the key.
-        preferences = {
-            "current_network_interface": "tun0",
-            "listen_port": 6881,
-            "random_port": False,
-            "upnp": False,
-            "web_ui_upnp": False,
-            "encryption": 1,
-            "anonymous_mode": True,
-            "lsd": False,
-            "web_ui_csrf_protection_enabled": True,
-            "web_ui_clickjacking_protection_enabled": True,
-            "web_ui_host_header_validation_enabled": True,
-            "bypass_auth_subnet_whitelist_enabled": False,
-            "bypass_local_auth": True,
-            "autorun_enabled": False,
-            "autorun_on_torrent_added_enabled": False,
-            "add_trackers_enabled": True,
-            "add_trackers": "udp://tracker-one.example\nudp://tracker-two.example",
+    }
+
+    if (read_stdin) {
+        size_t cap = 16384, len = 0;
+        char *inbuf = (char *)malloc(cap);
+        if (!inbuf) return 125;
+        for (;;) {
+            if (len == cap) {
+                cap *= 2;
+                char *nb = (char *)realloc(inbuf, cap);
+                if (!nb) { free(inbuf); return 125; }
+                inbuf = nb;
+            }
+            ssize_t n = read(0, inbuf + len, cap - len);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                free(inbuf);
+                return 125;
+            }
+            if (n == 0) break;
+            len += (size_t)n;
         }
-        overrides = json.loads(os.environ.get("FAKE_PREFERENCES", "{}"))
-        preferences.update(overrides)
-        preferences = {k: v for k, v in preferences.items() if v is not None}
-        print(json.dumps(preferences))
-    elif "/tmp/gluetun/forwarded_port" in joined:
-        if os.environ.get("FAKE_FORWARDED_PORT_EXIT"):
-            raise SystemExit(int(os.environ["FAKE_FORWARDED_PORT_EXIT"]))
-        if not os.environ.get("FAKE_FORWARDED_PORT_MISSING"):
-            print(os.environ.get("FAKE_FORWARDED_PORT", "6881"))
-    elif args[-1:] == [os.environ.get(
-        "IPV6_CHECK_URL", "https://api6.ipify.org"
-    )]:
-        if os.environ.get("FAKE_VPN_IPV6_WGET_EXIT"):
-            raise SystemExit(int(os.environ["FAKE_VPN_IPV6_WGET_EXIT"]))
-        if os.environ.get("FAKE_VPN_IPV6"):
-            print(os.environ["FAKE_VPN_IPV6"])
-    elif args[-1:] and args[-1].startswith("http"):
-        # The echo service is whatever IP_CHECK_URL resolved to, which
-        # the checker now reads from .env as well as the environment, so
-        # the fake answers any HTTP fetch that is not the IPv6 probe.
-        failing_marker = os.environ.get("FAKE_METADATA_FAILS_AFTER_ECHO")
-        if failing_marker:
-            Path(failing_marker).write_text("echo answered\n")
-        print(os.environ.get("FAKE_VPN_IP", "203.0.113.20"))
-        raise SystemExit(int(os.environ.get("FAKE_VPN_IPV4_EXIT", "0")))
-    else:
-        print(f"Error: unexpected fake exec: {joined}", file=sys.stderr)
-        raise SystemExit(125)
+        if (write_u32(fd, (uint32_t)len) < 0 ||
+            (len > 0 && write_all(fd, inbuf, len) < 0)) {
+            free(inbuf);
+            return 125;
+        }
+        free(inbuf);
+    } else {
+        if (write_u32(fd, 0) < 0) return 125;
+    }
+    shutdown(fd, SHUT_WR);
+
+    uint32_t hdr[3];
+    size_t got = 0;
+    while (got < sizeof(hdr)) {
+        ssize_t n = read(fd, (char *)hdr + got, sizeof(hdr) - got);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            close(fd);
+            return 125;
+        }
+        got += (size_t)n;
+    }
+    int status = (int)hdr[0];
+    uint32_t out_len = hdr[1], err_len = hdr[2];
+    char buf[16384];
+    while (out_len > 0) {
+        size_t chunk = out_len < sizeof(buf) ? out_len : sizeof(buf);
+        ssize_t n = read(fd, buf, chunk);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        write_all(1, buf, (size_t)n);
+        out_len -= (uint32_t)n;
+    }
+    while (err_len > 0) {
+        size_t chunk = err_len < sizeof(buf) ? err_len : sizeof(buf);
+        ssize_t n = read(fd, buf, chunk);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        write_all(2, buf, (size_t)n);
+        err_len -= (uint32_t)n;
+    }
+    close(fd);
+    return status;
+}
 """
+
+
+def _build_sock_client(cache: Path) -> Path | None:
+    cc = shutil.which("cc")
+    if not cc:
+        return None
+    c_file = cache / "sockclient.c"
+    bin_file = cache / "sockclient"
+    c_file.write_text(_SOCK_CLIENT_C.lstrip())
+    res = subprocess.run(
+        [cc, "-O2", str(c_file), "-o", str(bin_file)],
+        capture_output=True,
+        check=False,
+    )
+    return bin_file if res.returncode == 0 and bin_file.exists() else None
 
 
 def _ensure_cached_fake_engine() -> Path:
@@ -946,9 +1455,77 @@ def _ensure_cached_fake_engine() -> Path:
     impl = cache / "fake_engine_impl.py"
     impl.write_text(_FAKE_ENGINE_PY.lstrip())
     py_compile.compile(str(impl), doraise=True)
+    spec = importlib.util.spec_from_file_location("fake_engine_impl", impl)
+    assert spec and spec.loader
+    impl_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(impl_module)
+    sock_path, _short_dir = _start_fake_engine_server(cache, impl_module)
+    sock_client = _build_sock_client(cache)
+    py_wrapper = cache / "fake-python3.sh"
+    piped_cmds = (
+        "gluetun-settings|qbt-preferences|namespace-snapshot|listen-binding|"
+        "ipv6-global-routes|compose-needs-labels|compose-settings|"
+        "compose-countries|runtime-fields"
+    )
+    arg_only_cmds = (
+        "canonical-ipv4|canonical-ipv6|validate-countries|runtime-record|"
+        "docker-loopback-version|env-value"
+    )
+    skip_fast = (
+        "${FAKE_INFO_PID_FILE:-}${FAKE_INFO_SLEEP:-}"
+        "${FAKE_PODMAN_COMPOSE_CHILD:-}"
+    )
+    fast_py_block = ""
+    if sock_client is not None:
+        fast_py_block = f"""
+            if [ -S {str(sock_path)!r} ] && [ -z "{skip_fast}" ]; then
+              case "${{2:-}}" in
+                verified-engine|verified-compose)
+                  shift
+                  exec {str(sock_client)!r} {str(sock_path)!r} V 0 "$@"
+                  ;;
+                compose-inventory)
+                  case " $* " in
+                    *" --labels-file"*) ;;
+                    *)
+                      shift
+                      exec {str(sock_client)!r} {str(sock_path)!r} H 1 "$@"
+                      ;;
+                  esac
+                  ;;
+                {piped_cmds})
+                  shift
+                  exec {str(sock_client)!r} {str(sock_path)!r} H 1 "$@"
+                  ;;
+                {arg_only_cmds})
+                  shift
+                  exec {str(sock_client)!r} {str(sock_path)!r} H 0 "$@"
+                  ;;
+              esac
+            fi
+        """
+    write_executable(
+        py_wrapper,
+        f"""
+        #!/bin/sh
+        case "${{1:-}}" in
+          */lib/stack_helpers.py)
+            {fast_py_block}
+            exec {sys.executable} -S "$@"
+            ;;
+          */lib/monitor-files.py|*/lib/geoip-lookup.py|*/lib/select-countries.py)
+            exec {sys.executable} -S "$@"
+            ;;
+        esac
+        exec {sys.executable} "$@"
+        """,
+    )
     launcher = cache / "fake-engine.py"
     launcher.write_text(
-        f"import sys\nsys.path.insert(0, {str(cache)!r})\nimport fake_engine_impl\n"
+        f"import os, sys\nsys.path.insert(0, {str(cache)!r})\n"
+        "import fake_engine_impl\n"
+        "raise SystemExit(fake_engine_impl.run_fake_engine("
+        "sys.argv, dict(os.environ), sys.stdout, sys.stderr))\n"
     )
     meta_vars = (
         "${RUNTIME_METADATA_LOG:-}${FAKE_METADATA_FAILS_AFTER_ECHO:-}"
@@ -968,6 +1545,13 @@ def _ensure_cached_fake_engine() -> Path:
         '[{"Name":"%s","Endpoints":{"docker":'
         '{"Host":"unix:///tmp/%s.sock","SkipTLSVerify":false}}}]'
     )
+    fast_engine_line = ""
+    if sock_client is not None:
+        fast_engine_line = (
+            f'if [ -S {str(sock_path)!r} ] && '
+            f'[ -z "${{FAKE_INFO_PID_FILE:-}}${{FAKE_INFO_SLEEP:-}}" ]; then '
+            f'exec {str(sock_client)!r} {str(sock_path)!r} E 0 "$0" "$@"; fi'
+        )
     write_executable(
         wrapper,
         f"""
@@ -1021,6 +1605,7 @@ def _ensure_cached_fake_engine() -> Path:
               ;;
           esac
         fi
+        {fast_engine_line}
         exec {sys.executable} -S {str(launcher)!r} "$0" "$@"
         """,
     )
@@ -1116,7 +1701,10 @@ def install_fake_podman(fake_bin: Path) -> None:
         target = fake_bin / name
         target.unlink(missing_ok=True)
         target.symlink_to(wrapper)
-
+    py_wrapper = _fake_cache_dir() / "fake-python3.sh"
+    py_target = fake_bin / "python3"
+    if not py_target.exists():
+        py_target.symlink_to(py_wrapper)
 
 def build_start_stack_project(root: Path) -> Path:
     """A self-contained copy of the startup scripts and the files they require."""
@@ -1442,8 +2030,11 @@ class MonitorFixture(ScriptTestCase):
 
             counter = Path(os.environ["ROUTE_COUNTER"])
             seen = len(counter.read_text().splitlines()) if counter.exists() else 0
-            with counter.open("a") as handle:
-                handle.write("x\n")
+            if "128.0.0.1" not in sys.argv[1:]:
+                with counter.open("a") as handle:
+                    handle.write("x\n")
+            else:
+                seen = max(0, seen - 1)
             if seen < int(os.environ.get("ROUTE_CHANGES_AFTER", "1")):
                 print("   interface: en0")
                 print("       gateway: 192.168.0.1")

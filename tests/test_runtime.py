@@ -124,14 +124,33 @@ class RuntimeTests(ScriptTestCase):
         calls = self.assert_routed(root)
         self.assertFalse(any(c["argv"][0] in ("stop", "exec") for c in calls))
 
-    def test_podman_checker_does_not_apply_docker_dns_policy(self):
-        root, project, env = self.prepare()
-        self.save_runtime(project, engine="podman", name="podman-machine-default")
-        env.update(FAKE_DOCKER_DNS="", FAKE_DNS_INSPECT_EXIT="125")
-        result = self.run_script(project, env, "check-connection.sh")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        calls = self.assert_routed(root, engine="podman", name="podman-machine-default")
-        self.assertFalse(any(".HostConfig.Dns" in " ".join(c["argv"]) for c in calls))
+    def test_podman_checker_enforces_explicit_dns_and_search_policy(self):
+        for controls in (
+            {"FAKE_DOCKER_DNS": ""},
+            {"FAKE_DOCKER_DNS": "10.89.0.1"},
+            {"FAKE_DNS_SEARCH": ""},
+            {"FAKE_DNS_SEARCH": "dns.podman"},
+        ):
+            with self.subTest(**controls):
+                root, project, env = self.prepare()
+                self.save_runtime(
+                    project, engine="podman", name="podman-machine-default"
+                )
+                env.update(controls)
+                result = self.run_script(project, env, "check-connection.sh")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("Podman DNS must use only", result.stderr)
+                calls = self.assert_routed(
+                    root, engine="podman", name="podman-machine-default"
+                )
+                self.assertFalse(any(c["argv"][0] == "exec" for c in calls))
+
+        _root2, project2, env2 = self.prepare()
+        self.save_runtime(project2, engine="podman", name="podman-machine-default")
+        env2["FAKE_DNS_INSPECT_EXIT"] = "125"
+        unreadable = self.run_script(project2, env2, "check-connection.sh")
+        self.assertEqual(unreadable.returncode, 2, unreadable.stderr)
+        self.assertIn("could not inspect Podman's DNS", unreadable.stderr)
 
     def test_saved_docker_context_routes_teardown(self):
         root, project, env = self.prepare()

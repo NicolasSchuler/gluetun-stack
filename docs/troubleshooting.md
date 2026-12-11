@@ -200,7 +200,7 @@ podman machine start
 - `qBittorrent preference … has an unsafe value, expected …`: change it back under **Tools → Options**.
 - `qBittorrent's listen port … is bound on …, not tun0, …` or `… which does not match tun0's current address`: qBittorrent started without `tun0`. Run `./stack-compose.sh restart qbittorrent`.
 - `qBittorrent interface is '…', expected 'tun0'`: set the network interface back to `tun0` in the Web UI's advanced options.
-- `Docker DNS must use only the explicit 1.1.1.1 upstream; …`: recreate Gluetun with the Docker overlay: `./stop-stack.sh`, then `./start-stack.sh`.
+- `Gluetun DNS must use only the explicit 1.1.1.1 upstream; …`, `Gluetun DNS search domains must be disabled (['.']); …`, `Gluetun /etc/resolv.conf …`, `Gluetun iptables/ip6tables …`: recreate the stack from the current Compose files: `./stop-stack.sh`, then `./start-stack.sh`.
 - `unexpected published-port set:`, `container … does not share Gluetun's network namespace`: undo your `compose.yaml` changes, then stop and start the stack.
 - `an unauthenticated host request to the Web UI returned HTTP …, expected 403`: programs on your Mac may control qBittorrent without a password. Run `./stop-stack.sh` and keep it stopped until you know why.
 - `Gluetun is running in … mode, expected …`: you set another `VPN_MODE`. Check without it, or switch with `./start-stack.sh --interactive`.

@@ -83,7 +83,6 @@ Nothing calls the server; the healthcheck uses Gluetun's health server. To use a
 | Logging | `k8s-file`, `max-size: 10mb` | `local`, `max-size: 10m`, `max-file: 3` |
 | Restart | inherits `unless-stopped` | `restart: "no"` on all three services |
 | SELinux | `label=disable` on all three services | none |
-| DNS | Gluetun's own | `dns: [1.1.1.1]` on Gluetun; see [DNS and privacy](#dns-and-privacy) |
 
 Docker's daemon restores `unless-stopped` containers whenever it starts, such as on `colima start`, skipping `service_healthy` ordering, startup verification and the monitor. With `"no"`, a Docker stack starts only through `./start-stack.sh`, and an exited container stays down until the monitor tears the rest down. Do not add a restart policy for torrenting at boot: the stack would run unverified and unwatched.
 
@@ -95,9 +94,11 @@ On Podman, `unless-stopped` restarts exited containers, and `podman-restart.serv
 
 Gluetun resolves names with DNS over TLS through the tunnel to Cloudflare and Google, with caching and malicious-domain blocking on and upstream IPv6 off; during bootstrap, before its TLS resolver is ready, it uses plaintext DNS, still through the tunnel.
 
-On Docker, Gluetun gets `dns: [1.1.1.1]`. Otherwise Docker's embedded `127.0.0.11` resolver forwards inherited host DNS from the daemon's namespace, outside Gluetun's firewall. With it, forwarding runs from the VPN namespace, so direct `127.0.0.11` queries use the tunnel and fail when egress is blocked. Do not use `127.0.0.1`: Gluetun's local-name forwarding can loop back through Docker's resolver. See Docker's [upstream classification](https://github.com/moby/moby/blob/docker-v29.5.2/daemon/libnetwork/internal/resolvconf/resolvconf.go) and [resolver forwarding](https://github.com/moby/moby/blob/docker-v29.5.2/daemon/libnetwork/resolver.go).
+`compose.yaml` sets `dns: [1.1.1.1]` and `dns_search: ["."]` on Gluetun for both Podman and Docker, and mounts `gluetun/post-rules.txt` at `/iptables/post-rules.txt:ro`.
 
-- The live check fails on a missing, extra or changed Docker upstream; a `dns` change needs recreated containers.
+- On Docker, explicit `dns: [1.1.1.1]` keeps Docker's embedded `127.0.0.11` resolver inside the VPN namespace instead of forwarding inherited host DNS from the daemon's namespace outside Gluetun's firewall; see Docker's [upstream classification](https://github.com/moby/moby/blob/docker-v29.5.2/daemon/libnetwork/internal/resolvconf/resolvconf.go) and [resolver forwarding](https://github.com/moby/moby/blob/docker-v29.5.2/daemon/libnetwork/resolver.go). Do not use `127.0.0.1`, which can loop back through Docker's resolver.
+- On Podman, Compose creates a custom Netavark bridge whose gateway runs `aardvark-dns` (for example `10.89.0.1:53`) on the container's `eth0` subnet, which Gluetun's firewall permits for local-link traffic. Explicit `dns: [1.1.1.1]` and `dns_search: ["."]` keep Netavark's gateway and host search domains out of `/etc/resolv.conf`, while `gluetun/post-rules.txt` inserts `iptables` and `ip6tables` `OUTPUT` `DROP` rules for non-`tun0`, non-loopback UDP and TCP port `53` ahead of Gluetun's local-subnet `ACCEPT` rules.
+- The live check verifies the container's `Dns` (`["1.1.1.1"]`) and `DnsSearch` (`["."]`) config, Gluetun's DNS and firewall environment switches, `/etc/resolv.conf` pointing exclusively to `127.0.0.1` with no search domains, an active loopback listener on port `53` (`NOT READY` while Gluetun is still on bootstrap `1.1.1.1`), and live `iptables`/`ip6tables` `DROP` policies and port-`53` rules.
 - No LAN resolver is set: `DNS_UPSTREAM_PLAIN_ADDRESSES` or a LAN subnet in `FIREWALL_OUTBOUND_SUBNETS` can leak DNS or overlap Proton's WireGuard and NAT-PMP route, breaking port forwarding.
 - Ad and surveillance blocklists stay off, as they break trackers and web seeds. Cloudflare plus Quad9 can replace Google.
 - `UPDATER_PERIOD: "0"`: Proton's server-data updater needs full account credentials and waits a full interval before its first run, so the stack stores none.
@@ -175,8 +176,8 @@ The checker's leak path and the monitor's teardown both call `stack_stop_immedia
   │     exit 3 or 4 → abort · exit 5 in port-forwarding → reconcile, retry
   ══ commit ═════════════════════════════════════════════════════════
   ├─ PASS: stack started and passed the live connection check
-  └─ unless MONITOR_DISABLE=1: nohup python3 ./lib/monitor-files.py … run
-     ├─ opens the log safely, then execs monitor-stack.sh
+  └─ unless MONITOR_DISABLE=1: nohup python3 ./lib/monitor-files.py … run --detach
+     ├─ detaches into its own session (setsid), opens the log safely, then execs monitor-stack.sh
      └─ fresh live check + stable signature → readiness marker → PASS
 ```
 
@@ -196,7 +197,7 @@ The checker's leak path and the monitor's teardown both call `stack_stop_immedia
 
 - **Order.** IPv6 runs first, so a namespace with an IPv6 path out is judged on that path. The Mac comparison, `curl -4` on the Mac against `wget -4` through the tunnel, precedes the VM probe, so an unmeasurable VM never hides a leak the Mac proves. Without the Mac's address the VM comparison still runs; without a leak the result is `2`.
 - **VM probe.** It catches a VM bridged onto your LAN, as in Colima's bridged mode, whose leak would pass the Mac comparison. A throwaway container on the engine's default network reuses the running Gluetun image by ID for its GNU `wget`, with `--rm --init --pull=never --cap-drop ALL`, `no-new-privileges`, a read-only root, user `65534:65534`, and no mounts or Compose labels (manual probe command in [The check could not finish](./troubleshooting.md#exit-2-unknown)). A non-canonical IPv4 answer, an engine that cannot start a container, or an echo service that rate-limits the three requests per check gives `2`, never a verdict.
-- **IPv6.** The checker reads every route in every table, since a more specific route needs no default. Routes overlapping global unicast `2000::/3` count, not link-local or ULA ones. An unreadable route is `2`, since dropping it would look like a pass. With a counted route, `wget -6` asks `IPV6_CHECK_URL`: an IPv6 address back is a leak, and a failed probe or other body is `2`.
+- **IPv6.** The checker always reads every route in every table, since a more specific route needs no default. Routes overlapping global unicast `2000::/3` or well-known/local-use NAT64 prefixes (`64:ff9b::/96`, `64:ff9b:1::/48`) count, not link-local or ULA ones. An unreadable route, or a counted route when `IPV6_CHECK_URL` is empty, is `2`, since dropping it would look like a pass. With a counted route, `wget -6` asks `IPV6_CHECK_URL`: an IPv6 address back is a leak, and a failed probe or other body is `2`.
 - **The stop.** `stack_stop_immediately` stops all three containers with a zero timeout, skipping qBittorrent's 30-minute grace period and keeping Podman's `unless-stopped` from reviving them. Before removal, the checker prints up to 20 lines of Gluetun's log (bounded to 5 seconds and 16 KiB) when the endpoint verifies. Then `compose down --timeout 0 --remove-orphans` runs; if removal fails, the project labels confirm nothing runs. Exit `3` means every container stopped, `4` that this is unconfirmed; see [A leak stopped the stack](./troubleshooting.md#exit-3-4-leak).
 
 ## Checker design notes
@@ -207,7 +208,7 @@ The checker's leak path and the monitor's teardown both call `stack_stop_immedia
 - **HTTP clients.** Requests skip proxies and user configuration (`curl --disable`, `wget --no-config --no-proxy`), make one attempt, follow no redirects and require HTTPS, so nobody on the path can answer legs differently. In-container requests run under `timeout`, within a host deadline that caps output. An echo answer must be one address within 64 bytes, optionally whitespace-padded; HTML or an IPv6 address is `2`.
 - **IPv4 pinning.** Every leg uses IPv4; otherwise a dual-stack Mac would report an IPv6 address that never equals the exit, and the comparison would always pass.
 - **The parked exemption.** While parked, with interface exactly `lo` and listen port exactly the integer `0`, `random_port` is exempt, since qBittorrent derives it from `port == 0`. Other unsafe preferences still fail, as does `random_port=true` on `tun0`. If the interface or port is missing and the other allows parking, `random_port=true` is no failure; the missing field gives `2` unless another setting fails. Both checks share `QBT_SETTINGS`; see [qBittorrent settings the stack enforces](./configuration.md#qbittorrent-settings-the-stack-enforces).
-- **Sockets, not the preference.** `current_network_interface` is what qBittorrent was told, not what libtorrent bound: on the pinned image, deleting `tun0` and restarting qBittorrent leaves it at `tun0` with no socket. So the checker reads `ip -o addr show`, `/proc/net/tcp` and `/proc/net/tcp6` in one `exec`, since Gluetun has no `ss`. At least one listener must be on the port, all on `tun0` addresses, in both families; outgoing sockets cannot be pinned this cheaply.
+- **Sockets and namespace containment.** `current_network_interface` is what qBittorrent was told, not what libtorrent bound: on the pinned image, deleting `tun0` and restarting qBittorrent leaves it at `tun0` with no socket. So the checker reads `ip -o addr show`, `/proc/net/tcp`, `/proc/net/tcp6`, `/proc/net/udp`, `/proc/net/udp6`, `/etc/resolv.conf`, `iptables -S` and `ip6tables -S` in one `exec`, since Gluetun has no `ss`. At least one TCP or UDP listener must be on the BitTorrent port, and every TCP and UDP socket on that port must bind to a `tun0` address in both families; the same snapshot verifies live DoT and firewall containment.
 - **Binding results.** A binding fault is not a leak, since the firewall still blocks egress on `eth0`. A listener elsewhere is `1`, never retried. A missing listener, missing `tun0` or stale `tun0` address is observed up to three times in total (initial check plus two retries), `LISTEN_RECHECK_SECONDS` apart, then gives `5`, `5` and `1`. An address on `tun0` and elsewhere, or an unreadable table, is `2`. A [parked](./README.md#glossary) binding is `5`.
 - **Forwarded port.** In port-forwarding mode the listen port must equal Gluetun's `/tmp/gluetun/forwarded_port`. A missing or unapplied port only affects inbound reachability, so it is `5`.
 - **Catalog lookup.** A miss never fails, since the catalog lists the addresses Gluetun connects to (which need not match the exit address) and may also lack newer servers. In Secure Core the match is the entry hop, so an out-of-country match is a `NOTE`, not a `WARN`. Catalog and GeoIP text is printed without control characters.
@@ -234,7 +235,7 @@ Gluetun's port-forward down command runs after qBittorrent is gone, so it omits 
 
 ## File map
 
-The host scripts target macOS; the monitor, for example, uses `route -n get default`. The third column lists constants changeable only in code.
+The host scripts target macOS; the monitor, for example, probes split-default FIB routes with `route -n get`. The third column lists constants changeable only in code.
 
 ### Scripts
 
@@ -260,6 +261,7 @@ The host scripts target macOS; the monitor, for example, uses `route -n get defa
 - `compose.yaml`: shared services; see [Settings fixed in `compose.yaml`](./configuration.md#settings-fixed-in-composeyaml).
 - `compose.podman.yaml`, `compose.docker.yaml`: the [runtime overlays](#runtime-overlays).
 - `gluetun/control-server-auth.toml`: closes every control-server route.
+- `gluetun/post-rules.txt`: inserts `iptables`/`ip6tables` `OUTPUT` `DROP` rules blocking non-tunnel, non-loopback UDP and TCP port `53`.
 - `qbittorrent/defaults/qBittorrent.conf`: sanitized seed config for the first start.
 - `contrib/launchd/`: optional launch agent; see [Start the monitor at login](./maintenance.md#monitor-at-login).
 - `tests/`: offline regression suite; see [How the tests are organized](../CONTRIBUTING.md#how-the-tests-are-organized).

@@ -137,15 +137,6 @@ emergency_shutdown() {
   exit 3
 }
 
-container_env_value() {
-  printf '%s\n' "$container_environment" | awk -F= -v key="$1" '
-    $1 == key {
-      sub(/^[^=]*=/, "")
-      value = $0
-    }
-    END { print value }
-  '
-}
 
 # Exact membership in the comma-separated SERVER_COUNTRIES value, tolerating the
 # spaces a hand-edited .env may carry around each label.
@@ -223,30 +214,50 @@ check_prepare() {
   [ -n "$qbt_id" ] || not_ready "qBittorrent has no container in this Compose project"
   [ -n "$sync_id" ] || not_ready "tracker synchronizer has no container in this Compose project"
 
-  # Docker's embedded resolver can forward inherited host DNS outside this
-  # namespace. The Docker overlay sets an explicit upstream so even direct
-  # queries to 127.0.0.11 stay subject to Gluetun's routing and firewall.
-  if [ "$stack_runtime_engine" = docker ]; then
-    docker_dns=$(stack_engine_bounded 10 65536 inspect --format '{{range .HostConfig.Dns}}{{println .}}{{end}}' "$gluetun_id" 2>/dev/null) ||
-      unknown "could not inspect Docker's DNS upstream configuration"
-    [ "$docker_dns" = '1.1.1.1' ] ||
-      fail "Docker DNS must use only the explicit 1.1.1.1 upstream; recreate the stack with compose.docker.yaml"
-    pass "Docker DNS forwarding stays inside Gluetun's network namespace"
-  fi
+  # Docker's embedded 127.0.0.11 resolver forwards inherited host DNS from the
+  # daemon's network namespace outside Gluetun's firewall, and inherited search
+  # domains on either runtime survive Gluetun's /etc/resolv.conf rewrite and can
+  # trigger localdns forwarding. Both runtimes must pin explicit 1.1.1.1 DNS and
+  # the '.' search-domain suppression sentinel from compose.yaml.
+  runtime_label=Podman
+  [ "$stack_runtime_engine" != docker ] || runtime_label=Docker
+  container_dns=$(stack_engine_bounded 10 65536 inspect --format '{{range .HostConfig.Dns}}{{println .}}{{end}}#SEARCH#{{println}}{{range .HostConfig.DnsSearch}}{{println .}}{{end}}' "$gluetun_id" 2>/dev/null) ||
+    unknown "could not inspect ${runtime_label}'s DNS upstream configuration"
+  expected_container_dns='1.1.1.1
+#SEARCH#
+.'
+  [ "$container_dns" = "$expected_container_dns" ] ||
+    fail "$runtime_label DNS must use only the explicit 1.1.1.1 upstream and '.' search domain; recreate the stack with ./start-stack.sh"
+  pass "$runtime_label DNS forwarding stays inside Gluetun's network namespace"
 
   container_environment=$(stack_engine_bounded 10 65536 inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$gluetun_id" 2>/dev/null) ||
     unknown "could not inspect Gluetun's environment"
-  vpn_port_forwarding=$(container_env_value VPN_PORT_FORWARDING)
-  port_forward_only=$(container_env_value PORT_FORWARD_ONLY)
-  secure_core_only=$(container_env_value SECURE_CORE_ONLY)
-  configured_countries=$(container_env_value SERVER_COUNTRIES)
+  gluetun_report=$(printf '%s\n' "$container_environment" | helper gluetun-settings) ||
+    unknown "could not interpret Gluetun's environment"
+  gluetun_violations=''
+  {
+    IFS= read -r vpn_port_forwarding || vpn_port_forwarding=''
+    IFS= read -r port_forward_only || port_forward_only=''
+    IFS= read -r secure_core_only || secure_core_only=''
+    IFS= read -r configured_countries || configured_countries=''
+    while IFS= read -r violation_line; do
+      [ -z "$violation_line" ] ||
+        gluetun_violations=${gluetun_violations:+$gluetun_violations
+}$violation_line
+    done
+  } <<EOF
+$gluetun_report
+EOF
+  if [ -n "$gluetun_violations" ]; then
+    printf '%s\n' "$gluetun_violations" | sed 's/^/FAIL: /' >&2
+    fail "Gluetun's running environment weakens firewall or DNS containment"
+  fi
   detected_vpn_mode=$(vpn_mode_from_flags "$vpn_port_forwarding" "$port_forward_only" "$secure_core_only") ||
     fail "Gluetun has an unsupported VPN mode configuration: port-forwarding=$vpn_port_forwarding, port-forward-only=$port_forward_only, secure-core-only=$secure_core_only"
   if [ -n "${VPN_MODE:-}" ] && [ "$VPN_MODE" != "$detected_vpn_mode" ]; then
     fail "Gluetun is running in $detected_vpn_mode mode, expected $VPN_MODE"
   fi
-  pass "Gluetun is configured for $detected_vpn_mode mode"
-
+  pass "Gluetun is configured for $detected_vpn_mode mode with firewall and DNS-over-TLS containment"
   # A container that exists but is not running, or a Gluetun that is not healthy
   # yet, is a restart in progress. The namespace has no path out without a
   # running, connected Gluetun, so neither is a verdict.
@@ -346,79 +357,101 @@ check_qbittorrent() {
   qbt_report=$(printf '%s' "$preferences" | helper qbt-preferences) ||
     unknown "could not read qBittorrent's preferences"
 
-  interface=$(printf '%s\n' "$qbt_report" | sed -n 1p)
-  listen_port=$(printf '%s\n' "$qbt_report" | sed -n 2p)
-  add_trackers_enabled=$(printf '%s\n' "$qbt_report" | sed -n 3p)
-  tracker_count=$(printf '%s\n' "$qbt_report" | sed -n 4p)
-  qbt_violations=$(printf '%s\n' "$qbt_report" | sed -n '5,$p')
+  qbt_violations=''
+  {
+    IFS= read -r interface || interface=''
+    IFS= read -r listen_port || listen_port=''
+    IFS= read -r add_trackers_enabled || add_trackers_enabled=''
+    IFS= read -r tracker_count || tracker_count=''
+    while IFS= read -r violation_line; do
+      [ -z "$violation_line" ] ||
+        qbt_violations=${qbt_violations:+$qbt_violations
+}$violation_line
+    done
+  } <<EOF
+$qbt_report
+EOF
 
   if [ -n "$qbt_violations" ]; then
     printf '%s\n' "$qbt_violations" | sed 's/^/FAIL: /' >&2
     fail "qBittorrent's running configuration violates the stack's safety settings"
   fi
-  pass "qBittorrent's running safety settings match (encryption required, no UPnP, no autorun, anonymous mode)"
+  pass "qBittorrent's running safety settings match (encryption required, no UPnP, no proxy, no announce IP, no autorun, anonymous mode)"
 
   # `lo` is where the port-forward down command parks qBittorrent while Gluetun
   # reconnects, and where startup leaves it until the binding is applied: it
   # cannot carry peer traffic anywhere, so it is not ready rather than wrong. The
   # helper accepts the random_port=true that the parked port 0 implies.
   case "$interface" in
-    tun0) ;;
-    lo) not_ready "qBittorrent is parked on lo, the fail-closed binding used while the tunnel (re)connects" ;;
+    tun0|lo) ;;
     *) fail "qBittorrent interface is '$interface', expected 'tun0'" ;;
   esac
-  case "$listen_port" in
-    ''|*[!0-9]*|0*) fail "qBittorrent listen port is not a positive integer" ;;
-  esac
-  [ "$listen_port" -le 65535 ] ||
-    fail "qBittorrent listen port is out of range (1-65535)"
+  snapshot_port=0
+  if [ "$interface" = "tun0" ]; then
+    case "$listen_port" in
+      ''|*[!0-9]*|0*) fail "qBittorrent listen port is not a positive integer" ;;
+    esac
+    [ "$listen_port" -le 65535 ] ||
+      fail "qBittorrent listen port is out of range (1-65535)"
+    snapshot_port=$listen_port
+  fi
 
-  # `current_network_interface` is what qBittorrent was *told* to bind, not what
-  # libtorrent actually bound, and the two come apart exactly when it matters:
-  # when the named interface is missing as the session starts — tun0 recreated by
-  # a reconnect, or a restart racing Gluetun. Deleting tun0 and restarting
-  # qBittorrent on the pinned image leaves the preference reading "tun0" and
-  # listen_port 6881 with no listening socket at all; libtorrent builds that fall
-  # back to binding every interface produce the same intact preference over an
-  # 0.0.0.0 socket. Observing the socket catches both; reading the preference
-  # catches neither.
-  #
-  # The listen socket is a proxy for the whole binding: it is what peers connect
-  # *to*, and outgoing sockets cannot be pinned anywhere near as cheaply. Gluetun
-  # ships `ip` but no `ss`, so the socket tables are read straight out of /proc,
-  # which is per-network-namespace and needs no tooling beyond `cat`.
-  # Addresses and both socket tables in one exec to minimize the window across
-  # tun0 reconnects, with the existence test for tcp6 running inside the
-  # namespace so a failed IPv4 read is never masked by an empty table.
-  observe_listen_binding() {
+  # One atomic namespace exec inspects addresses, TCP and UDP socket tables,
+  # /etc/resolv.conf, and live iptables/ip6tables rules together. Checking UDP
+  # alongside TCP covers uTP and DHT listeners; checking /etc/resolv.conf and
+  # port-53 sockets confirms Gluetun's local DNS-over-TLS server has replaced
+  # bootstrap plaintext DNS; checking iptables/ip6tables confirms default DROP
+  # policies and the non-tunnel port-53 drop rules are active.
+  observe_namespace_snapshot() {
     namespace_snapshot=$(stack_engine_bounded 10 1048576 exec "$gluetun_id" sh -c '
 set -e
 ip -o addr show
 printf "\n#SOCKETS\n"
 cat /proc/net/tcp
 [ ! -e /proc/net/tcp6 ] || cat /proc/net/tcp6
+printf "\n#UDP\n"
+cat /proc/net/udp
+[ ! -e /proc/net/udp6 ] || cat /proc/net/udp6
+printf "\n#RESOLV\n"
+cat /etc/resolv.conf
+printf "\n#IPTABLES\n"
+iptables -S
+if [ -e /proc/net/if_inet6 ]; then
+  printf "\n#IP6TABLES\n"
+  ip6tables -S
+fi
 ' 2>/dev/null) ||
-      unknown "could not inspect the namespace's addresses or socket tables; qBittorrent's binding was not observed"
+      unknown "could not inspect the namespace's addresses, socket tables, DNS, or firewall; containment was not observed"
 
     printf '%s\n' "$namespace_snapshot" |
-      helper listen-binding "$listen_port" ||
-      unknown "could not interpret the namespace's sockets; qBittorrent's binding was not observed"
+      helper namespace-snapshot "$snapshot_port" ||
+      unknown "could not interpret the namespace's sockets, DNS, or firewall; containment was not observed"
   }
 
-  # tun0 is recreated on every Gluetun reconnect and libtorrent re-binds a moment
-  # later, so an absent listener or stale unassigned tun0 address can be a stack
-  # that is one second from healthy. Re-observe before failing or reporting
-  # not ready. `elsewhere` is never retried — a socket on another active
-  # interface or wildcard carries traffic off the tunnel.
+  # tun0 is recreated on every Gluetun reconnect, libtorrent re-binds a moment
+  # later, and Gluetun's DoT server starts right after the tunnel healthcheck.
+  # Re-observe transient not-ready states before reporting not ready or failing;
+  # an observed firewall, DNS, or non-tunnel socket violation (`fail ` / `elsewhere`)
+  # is never retried.
   binding_attempt=1
   while :; do
-    # `unknown` inside the substitution exits that subshell rather than this
-    # script, so the status is propagated here; the message is already on stderr.
     binding_status=0
-    listen_binding=$(observe_listen_binding) || binding_status=$?
+    snapshot_result=$(observe_namespace_snapshot) || binding_status=$?
     [ "$binding_status" -eq 0 ] || exit "$binding_status"
-    case "$listen_binding" in
-      not-listening|no-tunnel-interface|'unassigned '*)
+    {
+      IFS= read -r containment_state || containment_state=''
+      IFS= read -r listen_binding || listen_binding=''
+    } <<EOF
+$snapshot_result
+EOF
+    case "$containment_state" in
+      'fail '*) break ;;
+    esac
+    if [ "$interface" = "lo" ]; then
+      break
+    fi
+    case "$containment_state:$listen_binding" in
+      'not-ready '*:*|*:not-listening|*:no-tunnel-interface|*:'unassigned '*)
         if [ "$binding_attempt" -ge 3 ]; then
           break
         fi
@@ -428,6 +461,28 @@ cat /proc/net/tcp
     binding_attempt=$((binding_attempt + 1))
     sleep "$listen_recheck_seconds"
   done
+
+  case "$containment_state" in
+    ok)
+      pass "Gluetun's firewall enforces default DROP with non-tunnel DNS blocked and local DNS-over-TLS active on 127.0.0.1:53"
+      ;;
+    'fail '*)
+      fail "${containment_state#fail }"
+      ;;
+    'not-ready '*)
+      if [ "$interface" = "lo" ]; then
+        not_ready "qBittorrent is parked on lo, the fail-closed binding used while the tunnel (re)connects"
+      fi
+      not_ready "${containment_state#not-ready }"
+      ;;
+    *)
+      unknown "the namespace's DNS or firewall containment could not be interpreted"
+      ;;
+  esac
+
+  if [ "$interface" = "lo" ]; then
+    not_ready "qBittorrent is parked on lo, the fail-closed binding used while the tunnel (re)connects"
+  fi
 
   case "$listen_binding" in
     'bound '*)
@@ -498,33 +553,35 @@ check_ipv6_egress() {
   # Ahead of the IPv4 comparison below on purpose, so a namespace with an IPv6
   # path out is judged on that path first; the IPv4 leg is pinned with `-4` and
   # would otherwise say nothing about it.
-  if [ -n "$ipv6_check_url" ]; then
-    ipv6_routes=$(stack_engine_bounded 10 65536 exec "$gluetun_id" ip -6 route show table all 2>/dev/null) ||
-      unknown "could not inspect the namespace's IPv6 routes; IPv6 egress was not checked"
-    # Every route is examined, not just the default one: a more specific route
-    # covering global unicast space carries traffic off the machine with no
-    # default entry present. Link-local and ULA routes are not a path out; a
-    # plain Podman container already carries fe80::/64 on eth0.
-    ipv6_global_routes=$(printf '%s\n' "$ipv6_routes" | helper ipv6-global-routes) ||
-      unknown "could not interpret the namespace's IPv6 routes; IPv6 egress was not checked"
-    if [ -z "$ipv6_global_routes" ]; then
-      pass "the namespace has no IPv6 route to the global internet"
-    else
-      printf 'NOTE: the namespace has IPv6 routes covering global unicast space:\n%s\n' \
-        "$ipv6_global_routes" >&2
-      if ! ipv6_body=$(namespace_wget 20 64 -6 -T 15 "$ipv6_check_url" 2>/dev/null); then
-        unknown "could not reach $ipv6_check_url despite an IPv6 route to the global internet; IPv6 egress was not checked"
-      fi
-      if ipv6_exit=$(helper canonical-ipv6 -- "$ipv6_body"); then
-        emergency_shutdown "the namespace reached the IPv6 internet outside the tunnel ($ipv6_exit)"
-      else
-        # A body containing ':' is not necessarily an IPv6 address: HTML and
-        # error text must remain an unmade check, never a leak verdict.
-        unknown "$ipv6_check_url returned an unexpected body; IPv6 egress was not checked"
-      fi
+  ipv6_routes=$(stack_engine_bounded 10 65536 exec "$gluetun_id" ip -6 route show table all 2>/dev/null) ||
+    unknown "could not inspect the namespace's IPv6 routes; IPv6 egress was not checked"
+  # Every route is examined, not just the default one: a more specific route
+  # covering global unicast or NAT64 space carries traffic off the machine with
+  # no default entry present. Link-local and ULA routes are not a path out; a
+  # plain Podman container already carries fe80::/64 on eth0.
+  ipv6_global_routes=$(printf '%s\n' "$ipv6_routes" | helper ipv6-global-routes) ||
+    unknown "could not interpret the namespace's IPv6 routes; IPv6 egress was not checked"
+  if [ -z "$ipv6_global_routes" ]; then
+    pass "the namespace has no IPv6 route to the global internet"
+    if [ -z "$ipv6_check_url" ]; then
+      printf 'SKIP: IPv6 egress check disabled by an empty IPV6_CHECK_URL\n'
     fi
   else
-    printf 'SKIP: IPv6 egress check disabled by an empty IPV6_CHECK_URL\n'
+    printf 'NOTE: the namespace has IPv6 routes covering global unicast or NAT64 space:\n%s\n' \
+      "$ipv6_global_routes" >&2
+    if [ -z "$ipv6_check_url" ]; then
+      unknown "IPV6_CHECK_URL is empty despite an IPv6 route to the global internet; IPv6 egress was not checked"
+    fi
+    if ! ipv6_body=$(namespace_wget 20 64 -6 -T 15 "$ipv6_check_url" 2>/dev/null); then
+      unknown "could not reach $ipv6_check_url despite an IPv6 route to the global internet; IPv6 egress was not checked"
+    fi
+    if ipv6_exit=$(helper canonical-ipv6 -- "$ipv6_body"); then
+      emergency_shutdown "the namespace reached the IPv6 internet outside the tunnel ($ipv6_exit)"
+    else
+      # A body containing ':' is not necessarily an IPv6 address: HTML and
+      # error text must remain an unmade check, never a leak verdict.
+      unknown "$ipv6_check_url returned an unexpected body; IPv6 egress was not checked"
+    fi
   fi
 }
 
@@ -730,17 +787,19 @@ if [ "$prepare_status" -ne 0 ]; then
   exit "$prepare_status"
 fi
 
-gluetun_id=$(sed -n '1p' "$checker_state_file")
-qbt_id=$(sed -n '2p' "$checker_state_file")
-sync_id=$(sed -n '3p' "$checker_state_file")
-detected_vpn_mode=$(sed -n '4p' "$checker_state_file")
-webui_unknown=$(sed -n '5p' "$checker_state_file")
-webui_failed=$(sed -n '6p' "$checker_state_file")
-configured_countries=$(sed -n '7p' "$checker_state_file")
-stack_runtime_engine=$(sed -n '8p' "$checker_state_file")
-stack_runtime_name=$(sed -n '9p' "$checker_state_file")
-stack_runtime_endpoint_value=$(sed -n '10p' "$checker_state_file")
-stack_runtime_json=$(sed -n '11p' "$checker_state_file")
+{
+  IFS= read -r gluetun_id || gluetun_id=''
+  IFS= read -r qbt_id || qbt_id=''
+  IFS= read -r sync_id || sync_id=''
+  IFS= read -r detected_vpn_mode || detected_vpn_mode=''
+  IFS= read -r webui_unknown || webui_unknown=''
+  IFS= read -r webui_failed || webui_failed=''
+  IFS= read -r configured_countries || configured_countries=''
+  IFS= read -r stack_runtime_engine || stack_runtime_engine=''
+  IFS= read -r stack_runtime_name || stack_runtime_name=''
+  IFS= read -r stack_runtime_endpoint_value || stack_runtime_endpoint_value=''
+  IFS= read -r stack_runtime_json || stack_runtime_json=''
+} <"$checker_state_file"
 STACK_RUNTIME_TARGET=$stack_runtime_json
 STACK_RUNTIME_PROJECT=$project_dir
 rm -f "$checker_state_file"

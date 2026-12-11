@@ -50,9 +50,13 @@ stack_runtime_set_fields() {
   stack_podman_machine=''
   stack_runtime_fields=$(printf '%s\n' "$1" | stack_runtime_helper runtime-fields) ||
     return 2
-  stack_runtime_engine=$(printf '%s\n' "$stack_runtime_fields" | sed -n '1p')
-  stack_runtime_name=$(printf '%s\n' "$stack_runtime_fields" | sed -n '2p')
-  stack_runtime_endpoint_value=$(printf '%s\n' "$stack_runtime_fields" | sed -n '3p')
+  {
+    IFS= read -r stack_runtime_engine || stack_runtime_engine=''
+    IFS= read -r stack_runtime_name || stack_runtime_name=''
+    IFS= read -r stack_runtime_endpoint_value || stack_runtime_endpoint_value=''
+  } <<EOF
+$stack_runtime_fields
+EOF
   stack_runtime_json=$1
 }
 
@@ -75,11 +79,15 @@ stack_runtime_init() {
   stack_init_out=$(stack_runtime_helper runtime-init -- "$project_dir" "${1:-}" "${2:-}") ||
     stack_init_status=$?
   [ "$stack_init_status" -eq 0 ] || return "$stack_init_status"
-  stack_runtime_engine=$(printf '%s\n' "$stack_init_out" | sed -n '1p')
-  stack_runtime_name=$(printf '%s\n' "$stack_init_out" | sed -n '2p')
-  stack_runtime_endpoint_value=$(printf '%s\n' "$stack_init_out" | sed -n '3p')
-  stack_runtime_json=$(printf '%s\n' "$stack_init_out" | sed -n '4p')
-  stack_runtime_previous=$(printf '%s\n' "$stack_init_out" | sed -n '5p')
+  {
+    IFS= read -r stack_runtime_engine || stack_runtime_engine=''
+    IFS= read -r stack_runtime_name || stack_runtime_name=''
+    IFS= read -r stack_runtime_endpoint_value || stack_runtime_endpoint_value=''
+    IFS= read -r stack_runtime_json || stack_runtime_json=''
+    IFS= read -r stack_runtime_previous || stack_runtime_previous=''
+  } <<EOF
+$stack_init_out
+EOF
   STACK_RUNTIME_TARGET=$stack_runtime_json
   STACK_RUNTIME_PROJECT=$project_dir
   export STACK_RUNTIME_TARGET STACK_RUNTIME_PROJECT
@@ -218,9 +226,13 @@ stack_compose_ready() {
     "$stack_runtime_engine" "$stack_runtime_name" "$stack_runtime_endpoint_value") ||
     stack_ready_status=$?
   [ "$stack_ready_status" -eq 0 ] || return "$stack_ready_status"
-  stack_compose_provider=$(printf '%s\n' "$stack_ready_out" | sed -n '1p')
-  stack_compose_no_trunc=$(printf '%s\n' "$stack_ready_out" | sed -n '2p')
-  stack_podman_machine=$(printf '%s\n' "$stack_ready_out" | sed -n '3p')
+  {
+    IFS= read -r stack_compose_provider || stack_compose_provider=''
+    IFS= read -r stack_compose_no_trunc || stack_compose_no_trunc=''
+    IFS= read -r stack_podman_machine || stack_podman_machine=''
+  } <<EOF
+$stack_ready_out
+EOF
 }
 
 stack_podman_compose_target() {

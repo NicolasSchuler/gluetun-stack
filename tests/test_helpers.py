@@ -849,5 +849,162 @@ class SmallHelperTests(ScriptTestCase):
         self.assertIn("3.9", stderr.getvalue())
 
 
+    def test_leak_mitigation_rules_cover_qbt_nat64_udp_gluetun_env_and_firewall(
+        self,
+    ) -> None:
+        seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
+        for old_line, bad_line in (
+            (
+                "[BitTorrent]",
+                "[BitTorrent]\nSession\\AnnounceIP=198.51.100.99",
+            ),
+            (
+                "[BitTorrent]",
+                "[BitTorrent]\nSession\\InterfaceAddress=0.0.0.0",
+            ),
+            (
+                "PortForwardingEnabled=false",
+                "PortForwardingEnabled=false\nProxy\\Type=SOCKS5",
+            ),
+            (
+                "[Preferences]",
+                "[Preferences]\nProxy\\Type=2",
+            ),
+        ):
+            problems = HELPERS.qbt_config_problems(seed.replace(old_line, bad_line, 1))
+            self.assertTrue(problems, bad_line)
+            self.assertNotIn("198.51.100.99", "\n".join(problems))
+        self.assertEqual(
+            HELPERS.qbt_config_problems(
+                seed.replace(
+                    "PortForwardingEnabled=false",
+                    "PortForwardingEnabled=false\nProxy\\Type=None",
+                    1,
+                )
+            ),
+            [],
+        )
+
+        base_prefs = {
+            key: expected for _, key, expected in HELPERS.QBT_SETTINGS if key
+        }
+        base_prefs.update(current_network_interface="tun0", listen_port=6881)
+        self.assertEqual(
+            HELPERS.evaluate_preferences({**base_prefs, "proxy_type": 0})[1], []
+        )
+        for bad_key, bad_val in (
+            ("announce_ip", "198.51.100.10"),
+            ("current_interface_address", "0.0.0.0"),
+            ("proxy_type", "SOCKS5"),
+            ("proxy_type", 2),
+            ("proxy_type", True),
+        ):
+            _, violations = HELPERS.evaluate_preferences(
+                {**base_prefs, bad_key: bad_val}
+            )
+            self.assertTrue(
+                any(bad_key in v for v in violations), (bad_key, violations)
+            )
+
+        # NAT64 specific routes count as off-link IPv6 paths even without default.
+        nat64_table = (
+            "fe80::/64 dev eth0\n"
+            "64:ff9b::/96 via fe80::1 dev eth0\n"
+            "64:ff9b:1::/48 via fe80::1 dev eth0\n"
+        )
+        self.assertEqual(len(HELPERS.ipv6_global_routes(nat64_table)), 2)
+
+        # UDP listener on wildcard fails even when TCP is bound on tun0; connected
+        # UDP sockets (rem_port != 0 or st != 07) do not count as listeners.
+        addrs = (
+            "1: lo    inet 127.0.0.1/8 scope host lo\n"
+            "3: tun0    inet 10.2.0.2/32 scope global tun0"
+        )
+        hdr = "  sl  local_address rem_address   st"
+        tcp_tun0 = f"{hdr}\n   0: 0200020A:1AE1 00000000:0000 0A 0"
+        udp_wild = f"{hdr}\n   0: 00000000:1AE1 00000000:0000 07 0"
+        udp_tun0 = (
+            f"{hdr}\n"
+            "   0: 0200020A:1AE1 00000000:0000 07 0\n"
+            "   1: 00000000:1AE1 01010101:0050 01 0"
+        )
+        self.assertEqual(
+            HELPERS.listen_binding(addrs, tcp_tun0, 6881, udp_wild),
+            "elsewhere 0.0.0.0",
+        )
+        self.assertEqual(
+            HELPERS.listen_binding(addrs, hdr, 6881, udp_tun0),
+            "bound 10.2.0.2",
+        )
+        with self.assertRaises(ValueError):
+            HELPERS.listen_binding(addrs, tcp_tun0, 6881, "no-header")
+
+        # Gluetun env containment checks.
+        for bad_env in (
+            "FIREWALL=off",
+            "FIREWALL_OUTBOUND_SUBNETS=10.89.0.0/24",
+            "DNS_KEEP_NAMESERVER=on",
+            "DNS_SERVER=off",
+            "DNS_ADDRESS=1.1.1.1",
+            "DNS_UPSTREAM_RESOLVER_TYPE=plain",
+            "DNS_UPSTREAM_IPV6=on",
+            "HTTPPROXY=on",
+            "SHADOWSOCKS=on",
+        ):
+            _, env_violations = HELPERS.gluetun_env_settings(bad_env)
+            self.assertTrue(env_violations, bad_env)
+
+        # Live namespace DNS and firewall containment rules.
+        tcp_53 = f"{hdr}\n   0: 0100007F:0035 00000000:0000 0A 0"
+        udp_53 = f"{hdr}\n   0: 0100007F:0035 00000000:0000 07 0"
+        v4_fw = (
+            "-P INPUT DROP\n-P FORWARD DROP\n-P OUTPUT DROP\n"
+            "-A OUTPUT ! -d 127.0.0.0/8 ! -o tun0 -p udp -m udp --dport 53 -j DROP\n"
+            "-A OUTPUT ! -d 127.0.0.0/8 ! -o tun0 -p tcp -m tcp --dport 53 -j DROP"
+        )
+        v6_fw = (
+            "-P INPUT DROP\n-P FORWARD DROP\n-P OUTPUT DROP\n"
+            "-A OUTPUT ! -d ::1/128 ! -o tun0 -p udp --dport 53 -j DROP\n"
+            "-A OUTPUT ! -d ::1/128 ! -o tun0 -p tcp --dport 53 -j DROP"
+        )
+        self.assertEqual(
+            HELPERS.namespace_containment(
+                "nameserver 127.0.0.1\n", tcp_53, udp_53, v4_fw, v6_fw
+            ),
+            "ok",
+        )
+        self.assertTrue(
+            HELPERS.namespace_containment(
+                "nameserver 1.1.1.1\n", tcp_53, udp_53, v4_fw, v6_fw
+            ).startswith("not-ready ")
+        )
+        self.assertTrue(
+            HELPERS.namespace_containment(
+                "nameserver 127.0.0.1\n", hdr, udp_53, v4_fw, v6_fw
+            ).startswith("not-ready ")
+        )
+        for bad_resolv in (
+            "nameserver 10.89.0.1\n",
+            "nameserver 127.0.0.11\n",
+            "search dns.podman\nnameserver 127.0.0.1\n",
+            "nameserver 127.0.0.1\nnameserver 1.1.1.1\n",
+        ):
+            self.assertTrue(
+                HELPERS.namespace_containment(
+                    bad_resolv, tcp_53, udp_53, v4_fw, v6_fw
+                ).startswith("fail "),
+                bad_resolv,
+            )
+        for bad_v4 in (
+            v4_fw.replace("-P OUTPUT DROP", "-P OUTPUT ACCEPT"),
+            v4_fw.replace("--dport 53 -j DROP", "-s 1.2.3.4 --dport 53 -j DROP"),
+        ):
+            self.assertTrue(
+                HELPERS.namespace_containment(
+                    "nameserver 127.0.0.1\n", tcp_53, udp_53, bad_v4, v6_fw
+                ).startswith("fail "),
+                bad_v4,
+            )
+
 if __name__ == "__main__":
     unittest.main()

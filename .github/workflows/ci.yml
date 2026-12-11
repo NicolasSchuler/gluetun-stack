@@ -61,10 +61,10 @@ jobs:
       - name: Regression suite
         if: matrix.engine == 'podman'
         # The scripts call `python3` from PATH, which setup-python provides.
-        run: python3 -m unittest discover -s tests -v
+        run: python3 tests/run_tests.py -v
       - name: Docker safety regressions
         if: matrix.engine == 'docker'
         env:
           PYTHONPATH: tests
           TEST_CONTAINER_ENGINE: docker
-        run: python3 -m unittest test_checker test_lifecycle test_monitor test_compose -v
+        run: python3 tests/run_tests.py -v test_checker test_lifecycle test_monitor test_compose

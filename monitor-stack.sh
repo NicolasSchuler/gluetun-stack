@@ -203,32 +203,46 @@ if [ -z "$route_path" ]; then
   log "WARN: route command is unavailable; host route changes will not be detected"
 fi
 
-# The Mac's default route as a pair of local facts — no packets leave to learn
-# it. This is what catches a network change, including the Mac itself joining
-# a VPN (a new utun default route), which the equality corollary exists for.
+platform_is_bsd=0
+case "$(uname -s)" in
+  Darwin|*BSD) platform_is_bsd=1 ;;
+esac
+
+qbt_config_signature() {
+  qbt_main=qbittorrent/config/qBittorrent/config/qBittorrent.conf
+  qbt_new=qbittorrent/config/qBittorrent/config/qBittorrent_new.conf
+  if [ "$platform_is_bsd" -eq 1 ]; then
+    stat -f '%N:%HT:%i:%m:%z' "$qbt_main" "$qbt_new" 2>/dev/null | tr '\n' ';' || :
+  else
+    stat -c '%n:%F:%i:%Y:%s' "$qbt_main" "$qbt_new" 2>/dev/null | tr '\n' ';' || :
+  fi
+}
+
+# The Mac's internet routing as local FIB lookups — no packets leave to learn
+# them. Concrete public destinations in both halves of IPv4 and in global IPv6
+# resolve longest-prefix match, catching macOS VPN clients that install
+# 0.0.0.0/1 + 128.0.0.0/1 and 2000::/3 split routes while leaving `-net 0.0.0.0`
+# (`route -n get default`) untouched on the physical interface.
 host_network_signature() {
   if [ -z "$route_path" ]; then
     printf 'no-route-command'
     return 0
   fi
-  # `route -n get default` indents its fields, so the spaces are stripped
-  # before anchoring; grep last also makes the pipeline report "no match", so
-  # the no-default-route fallback actually fires when the route is gone.
-  v4_route=$("$route_path" -n get default 2>/dev/null | tr -d ' ' |
+  v4_low=$("$route_path" -n get 1.1.1.1 2>/dev/null | tr -d ' ' |
     grep -E '^(interface|gateway):' || printf 'no-default-route')
-  v6_route=$("$route_path" -n get -inet6 default 2>/dev/null | tr -d ' ' |
+  v4_high=$("$route_path" -n get 128.0.0.1 2>/dev/null | tr -d ' ' |
+    grep -E '^(interface|gateway):' || printf 'no-default-route-high')
+  v6_route=$("$route_path" -n get -inet6 2001:4860:4860::8888 2>/dev/null | tr -d ' ' |
     grep -E '^(interface|gateway):' || printf 'no-default-route6')
-  printf 'v4:%s|v6:%s' "$v4_route" "$v6_route"
+  printf 'v4:%s,%s|v6:%s' "$v4_low" "$v4_high" "$v6_route"
 }
 
 stack_signature() {
   # RestartCount and StartedAt move on every restart; Running and health catch
-  # a wedge; the port set catches a recreation with drifted configuration. The
-  # restart counter is a top-level inspect field, not a .State one: asking for
-  # .State.RestartCount makes every inspect fail, and a signature made of three
-  # constant "inspect-failed" strings can no longer see a restart at all. The
-  # tracker synchronizer and qBittorrent have no healthcheck, so only Gluetun's
-  # signature carries one — inspecting .State.Health on a nil Health errors.
+  # a wedge; the port set catches a recreation with drifted configuration; the
+  # tunnel snapshot catches in-process Gluetun WireGuard reconnects and port
+  # rotations that leave container timestamps intact; the host-side qBittorrent
+  # config metadata catches Web UI preference changes flushed to disk.
   stack_gluetun=$(stack_engine_bounded 10 65536 inspect --format \
     '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}|{{.State.Health.Status}}' \
     "$gluetun_id" 2>/dev/null) || stack_gluetun='inspect-failed'
@@ -239,9 +253,13 @@ stack_signature() {
     '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}' \
     "$sync_id" 2>/dev/null) || stack_trackers='inspect-failed'
   stack_ports=$(stack_engine_bounded 10 65536 port "$gluetun_id" 2>/dev/null || :)
-  printf 'gluetun=%s\nqbittorrent=%s\ntrackers=%s\nports=%s\nhost=%s\n' \
+  stack_tunnel=$(stack_engine_bounded 10 4096 exec "$gluetun_id" sh -c \
+    'for f in /sys/class/net/tun0/ifindex /tmp/gluetun/ip /tmp/gluetun/forwarded_port; do [ ! -e "$f" ] || cat "$f"; printf "|"; done' \
+    2>/dev/null) || stack_tunnel='tunnel-unreadable'
+  printf 'gluetun=%s\nqbittorrent=%s\ntrackers=%s\nports=%s\ntunnel=%s\nqbtconf=%s\nhost=%s\n' \
     "$stack_gluetun" "$stack_qbittorrent" "$stack_trackers" \
-    "$stack_ports" "$(host_network_signature)"
+    "$stack_ports" "$stack_tunnel" "$(qbt_config_signature)" \
+    "$(host_network_signature)"
 }
 
 random_jitter() {

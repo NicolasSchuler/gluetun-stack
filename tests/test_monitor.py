@@ -1216,6 +1216,91 @@ class MonitorTests(MonitorFixture):
         self.assertIn("FAIL: unknown argument: --bogus", bad_res.stderr)
         self.assertFalse((project / ".monitor").exists())
 
+    def test_split_vpn_routes_tunnel_reconnects_and_qbt_conf_edits_trigger_checks(
+        self,
+    ) -> None:
+        # 1. A macOS VPN installing 128.0.0.0/1 (leaving 1.1.1.1 / default on en0)
+        # triggers re-verification.
+        r_root = self.temporary_directory()
+        r_proj = self.build_monitor_project(r_root)
+        install_fake_podman(r_root / "bin")
+        seq = self.monitor_sequence(r_root, [{}, {}, {}])
+        write_executable(
+            r_root / "bin/route",
+            """
+            #!/usr/bin/env python3
+            import os, sys
+            from pathlib import Path
+            tick_file = Path(os.environ["FAKE_MONITOR_TICK_FILE"])
+            tick = int(tick_file.read_text()) if tick_file.exists() else 1
+            if sys.argv[-1] == "128.0.0.1" and tick >= 2:
+                print("interface: utun4\\ngateway: 10.8.0.1")
+            else:
+                print("interface: en0\\ngateway: 192.168.1.1")
+            """,
+        )
+        r_res = self.run_monitor(
+            r_proj,
+            r_root / "bin",
+            r_root,
+            **seq,
+            MONITOR_BACKSTOP_SECONDS="0",
+            MONITOR_MAX_TICKS="3",
+        )
+        self.assertEqual(r_res.returncode, 0, r_res.stderr)
+        self.assertEqual(len(self.lines(r_root / "check.log")), 2)
+
+        # 2. An in-process Gluetun WireGuard reconnect (tun0 ifindex / exit IP / port
+        # rotation without container restart or health drop) triggers re-verification.
+        t_root = self.temporary_directory()
+        t_proj = self.build_monitor_project(t_root)
+        install_fake_podman(t_root / "bin")
+        t_seq = self.monitor_sequence(
+            t_root,
+            [
+                {"tunnel_signature": "3|203.0.113.20|6881|"},
+                {"tunnel_signature": "4|203.0.113.99|51413|"},
+                {"tunnel_signature": "4|203.0.113.99|51413|"},
+            ],
+        )
+        t_res = self.run_monitor(
+            t_proj,
+            t_root / "bin",
+            t_root,
+            **t_seq,
+            MONITOR_BACKSTOP_SECONDS="0",
+            MONITOR_MAX_TICKS="3",
+        )
+        self.assertEqual(t_res.returncode, 0, t_res.stderr)
+        self.assertEqual(len(self.lines(t_root / "check.log")), 2)
+
+        # 3. Host-side qBittorrent.conf flush from Web UI changes triggers a check.
+        c_root = self.temporary_directory()
+        c_proj = self.build_monitor_project(c_root)
+        install_fake_podman(c_root / "bin")
+        qbt_conf = c_proj / "qbittorrent/config/qBittorrent/config/qBittorrent.conf"
+        qbt_conf.parent.mkdir(parents=True)
+        qbt_conf.write_text("[BitTorrent]\nSession\\Interface=tun0\n")
+        write_executable(
+            c_proj / "check-connection.sh",
+            f"#!/bin/sh\nprintf 'check\\n' >>\"$CHECK_LOG\"\n"
+            'if [ "$(wc -l < "$CHECK_LOG")" -eq 1 ]; then\n'
+            f"  sleep 0.05\n"
+            f"  printf '# edited\\n' >> {str(qbt_conf)!r}\n"
+            "fi\nexit 0\n",
+        )
+        # Note: editing during check 1 causes verified_signature != current_signature,
+        # which immediately queues a re-check on tick 2, then settles on tick 3.
+        c_res = self.run_monitor(
+            c_proj,
+            c_root / "bin",
+            c_root,
+            MONITOR_BACKSTOP_SECONDS="0",
+            MONITOR_MAX_TICKS="3",
+        )
+        self.assertEqual(c_res.returncode, 0, c_res.stderr)
+        self.assertEqual(len(self.lines(c_root / "check.log")), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
