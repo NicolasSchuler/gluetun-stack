@@ -27,11 +27,11 @@ Use POSIX `sh`, `set -eu`, two-space shell indentation, and quoted expansions. P
 
 ## Testing Guidelines
 
-Use `unittest` with `test_*` methods and focused regression fixtures; put tests in the subject file (`test_checker.py`, `test_monitor.py`, `test_lifecycle.py`, …) and shared fakes in `tests/support.py`. Container operations and external requests are faked; tests create their own configuration and catalogs. Process lifecycle tests need local `ps` and child signalling; the HTTP timeout regression uses an ephemeral loopback listener. No numeric coverage threshold is configured. Add a regression for security fixes, run the four validation commands above, and report unavailable live checks separately.
+Use `unittest` with `test_*` methods and focused regression fixtures; put tests in the subject file (`test_checker.py`, `test_monitor.py`, `test_lifecycle.py`, …) and shared fakes in `tests/support.py`. For faster local runs across CPU cores, `python3 tests/run_tests.py` runs the same `unittest` modules in parallel. Container operations and external requests are faked; tests create their own configuration and catalogs. Process lifecycle tests need local `ps` and child signalling; the HTTP timeout regression uses an ephemeral loopback listener. No numeric coverage threshold is configured. Add a regression for security fixes, run the four validation commands above, and report unavailable live checks separately.
 
 ## Commit & Pull Request Guidelines
 
-History commonly uses `feat:`, `chore:`, and `docs:` prefixes. Write concise, descriptive subjects. Pull requests should explain behavior changes, relevant issues, validation results, and operational impact. Update affected documentation alongside flags, configuration, or verification changes.
+History commonly uses `feat:`, `chore:`, and `docs:` prefixes. Write concise, descriptive subjects. Pull requests should explain behavior changes, relevant issues, validation results, and operational impact. Update affected documentation alongside flags, configuration, or verification changes. Detailed dated live-test results belong only in `docs/live-test-results.md` (with only the summary month mirrored in `README.md`).
 
 ## Security & Configuration
 

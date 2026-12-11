@@ -1,324 +1,208 @@
 # Commands
 
-Every entry point in the repository. All paths are relative to the project root;
-the scripts resolve their own directory, but Compose operations expect `.env` to
-be present.
+Reference for the six scripts you run: their options, the settings they read, and what each exit status means.
 
-| Command | Use it when |
-| --- | --- |
-| [`./start-stack.sh`](#start-stacksh) | Bring the stack up and prove it works. |
-| [`./check-connection.sh`](#check-connectionsh) | Verify a stack that is already running. |
-| [`./monitor-stack.sh`](#monitor-stacksh) | Watch for changes after startup; normally launched automatically. |
-| [`./stop-stack.sh`](#stop-stacksh) | Tear the stack down and prove it is gone. |
-| [`./update-geoip.sh`](#update-geoipsh) | Refresh the local GeoIP database. |
-| [`./stack-compose.sh`](#stack-composesh) | Any other Compose operation — logs, ps, pull, exec. |
-| [`python3 -m unittest discover -s tests`](#tests) | Run the security regression suite. |
-| [`ruff check .` / `shellcheck`](#linting) | Lint the Python helpers and the shell scripts. |
+Read this if you need a flag, an exit code or an example. Looking for defaults and valid values? See [Configuration](configuration.md). Terms are in the [glossary](README.md#glossary).
 
-Internal helpers and sourced files are listed under [Not commands](#not-commands).
+## Conventions
+
+- Run the scripts from anywhere; relative paths in settings resolve against the project folder, where the examples assume you are.
+- `CHECK_ONLY`, `SHOW_IPS` and `MONITOR_DISABLE` accept only `0`, `1`, or empty; other values such as `CHECK_ONLY=true` are refused.
+- Exit status `129`, `130` or `143` means a SIGHUP, SIGINT (Ctrl-C) or SIGTERM ended the command. `stop-stack.sh` does not catch signals: if you interrupt it, run it again.
+- Settings you give `./start-stack.sh` also apply to its live checks and to the monitor it launches, for the monitor's whole lifetime. For example, `IPV6_CHECK_URL= ./start-stack.sh` turns off the IPv6 check until the next start.
 
 ## `start-stack.sh`
 
-```
-Usage: start-stack.sh [--interactive] [--runtime docker --context NAME | --runtime podman [--connection NAME]]
-```
+Checks your setup, starts the stack with any new VPN mode or country list, and runs the live check. A start only counts once the live check passes; otherwise everything is rolled back.
 
-Validates the host and configuration, starts Compose, waits for Gluetun to
-become healthy, then runs `check-connection.sh` until it passes. Startup is
-[transactional](./architecture.md#transactional-startup): anything short of a
-passing check tears the project back down.
+**Synopsis:** `Usage: start-stack.sh [--interactive] [--runtime docker --context NAME | --runtime podman [--connection NAME]]`
 
-Before creating anything it also refuses country lists that offer no server in
-the selected mode (once Gluetun's catalog exists) and, on a fresh start, a
-`127.0.0.1:8080` that another program already holds.
+**Options**
 
-| Flag | Meaning |
-| --- | --- |
-| `--runtime podman` / `--runtime docker` | Select the local engine; omitted uses the saved target, otherwise legacy Podman. |
-| `--connection NAME` | Select a rootless Podman machine connection; defaults to `podman-machine-default` when `--runtime podman` is given. |
-| `--context NAME` | Select a local Linux Docker context, such as `colima` or `desktop-linux`; required with `--runtime docker`. |
-| `--interactive` | Pick the VPN mode and exit countries from a terminal menu. May be given only once. Requires a TTY, and requires one plain run first so Gluetun has written `state/servers/protonvpn.json`. |
-| `-h`, `--help` | Print usage and exit `0`. |
+- `--interactive`: pick the mode and countries from a menu. Needs a terminal and Gluetun's server list from an earlier start.
+- `--runtime docker --context NAME`: use and save the local Docker context NAME, such as `colima` or `desktop-linux`.
+- `--runtime podman [--connection NAME]`: use and save a rootless Podman machine connection; NAME defaults to `podman-machine-default`.
+- `-h`, `--help`: print the usage line and exit `0`.
 
-Environment knobs: `VPN_MODE`, `SERVER_COUNTRIES`, `QBT_UNFORWARDED_PORT`,
-`STARTUP_TIMEOUT_SECONDS`, `CHECK_ONLY`, `MONITOR_DISABLE`, and the other
-`MONITOR_*` settings — see
-[Configuration](./configuration.md#start-stacksh).
+**Environment:** `VPN_MODE`, `SERVER_COUNTRIES`, `QBT_UNFORWARDED_PORT`, `STARTUP_TIMEOUT_SECONDS`, `CHECK_ONLY` and `MONITOR_DISABLE`, plus the `check-connection.sh`, `update-geoip.sh` and `MONITOR_*` settings, which it passes on. See [start-stack.sh settings](configuration.md#start-stacksh).
 
-| Exit | Meaning |
-| --- | --- |
-| `0` | Stack passed startup verification; monitor handoff may still have warned. Also `--help`, and `CHECK_ONLY=1`. |
-| `1` | Validation failed. If the startup transaction had opened, rollback was attempted; inspect any teardown errors. |
-| `129` / `130` / `143` | Interrupted (`SIGHUP`/`SIGINT`/`SIGTERM`). |
-| other | An engine or Compose command failed and its status propagated — `125` from Podman, for instance. Rollback is attempted if the startup transaction had opened. |
+**Exit status**
 
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| `0` | Started and passed the live check. Also `--help` and a dry run. | None. After a monitor `WARN:`, see [the monitor is not running](troubleshooting.md#monitor-not-running). |
+| `1` | Refused or rolled back: a failed preflight or live check, a timeout, another lifecycle operation running, an unsafe runtime switch, or port 8080 in use. Also when the monitor exits right after the start and the stack is gone or incomplete. | Find the last `FAIL:` line in [Look up a message](troubleshooting.md#look-up-a-message). |
+| `129`, `130`, `143` | Interrupted. A start that was creating containers is rolled back first. | Run `./start-stack.sh` again. |
+| other | An engine or Compose command failed; its status is passed through, after any rollback. | Read the error above it; see [The stack won't start](troubleshooting.md#the-stack-wont-start). |
+
+**Examples**
 ```sh
-./start-stack.sh
-./start-stack.sh --interactive                        # change mode and countries
-VPN_MODE=secure-core ./start-stack.sh                 # recorded in .env
-SERVER_COUNTRIES='Switzerland,Chile' ./start-stack.sh # this run only, not recorded
-CHECK_ONLY=1 ./start-stack.sh                         # validate only; create nothing
-CHECK_ONLY=1 ./start-stack.sh --runtime docker --context colima
-./start-stack.sh --runtime docker --context desktop-linux
+./start-stack.sh                                       # start on the saved runtime
+CHECK_ONLY=1 ./start-stack.sh                          # dry run: no containers, may edit .env
+SERVER_COUNTRIES='Switzerland,Chile' ./start-stack.sh  # these countries for this run only
 ```
 
-Runtime selection is saved separately from `.env` in ignored `.runtime.json`
-just before real creation and retained after stop. `CHECK_ONLY` validates the
-candidate without saving it. To switch, the prior target must be reachable,
-with no project containers (running or stopped) and no monitor/checker. See
-[Changing runtimes](./getting-started.md#changing-runtimes).
+**Files:** `.env` ([managed block](configuration.md#the-managed-block) may be rewritten) · `.runtime.json` (saved before containers are created, not by a dry run) · `secrets/wireguard_private_key` (mode `600`, folder mode `700`) · `qbittorrent/config/qBittorrent/config/qBittorrent.conf` (installed from the seed, checked every start) · `state/servers.json` (Gluetun's server list, read for country checks and `--interactive`) · `.monitor/` (lifecycle lock, monitor log).
+
+**See also:** [VPN modes and exit countries](vpn-modes.md) · [A verified start or a rollback](verification.md#a-verified-start-or-a-rollback)
 
 ## `check-connection.sh`
 
-```
-./check-connection.sh
-```
+Runs the live check against the running stack and prints the VPN exit address. A leak verdict stops the stack.
 
-Takes **no arguments** and has no `--help`; everything is environment-driven.
-Runs the documented live checks and informational lookups, and reports the VPN exit
-address. The leak comparison has two baselines: the Mac's public address and the
-container VM's own public address, fetched outside the tunnel by a throwaway
-container on the selected engine's default network. An exit address equal to
-either stops the stack. See [Verification](./verification.md#3-live-check) for
-the full assertion list.
+**Synopsis:** `Usage: check-connection.sh`. Unknown arguments are refused with exit `2` (`UNKNOWN:`).
 
-Environment knobs: `IP_CHECK_URL`, `IPV6_CHECK_URL`, `SHOW_IPS`,
-`GEOIP_DB_PATH`, `PROTON_CATALOG_PATH`, `LISTEN_RECHECK_SECONDS`, `VPN_MODE` —
-see [Configuration](./configuration.md#check-connectionsh). `IP_CHECK_URL` is
-also read from `.env` when the environment is silent about it. Both URLs must
-be `https://`.
+**Options:** `-h`, `--help`: print the usage line and exit `0`.
 
-| Exit | Meaning | Stack touched? |
+**Environment:** `IP_CHECK_URL`, `IPV6_CHECK_URL`, `SHOW_IPS`, `GEOIP_DB_PATH`, `PROTON_CATALOG_PATH`, `LISTEN_RECHECK_SECONDS` and `VPN_MODE`. See [check-connection.sh settings](configuration.md#check-connectionsh).
+
+**Exit status:** only a leak (`3` or `4`) stops containers.
+
+| Code | Meaning | What to do |
 | --- | --- | --- |
-| `0` | Every check passed. | no |
-| `1` | **Failed check** — an observed state violates an assertion. | no |
-| `2` | **Unmade check** — it could not be run, so there is no verdict. | no |
-| `3` | Leak detected (exit address equals the Mac's or the container VM's public address, or IPv6 reached outside the tunnel); every service stopped. | yes |
-| `4` | Leak detected; at least one container could not be stopped. | yes |
-| `5` | **Not ready** — fail-closed or mid-transition (qBittorrent parked on `lo`, forwarded port not yet applied, `tun0` missing, a container restarting). No verdict. | no |
+| `0` | Passed. | None. |
+| `1` | Failed check (`FAIL:`): an observed state is unsafe or wrong. | [A check failed](troubleshooting.md#exit-1-fail) |
+| `2` | Could not check (`UNKNOWN:`): a check could not run; no verdict. | [The check could not run](troubleshooting.md#exit-2-unknown) |
+| `3` | Leak (`LEAK:`): the exit address matched your Mac's or the VM's, or IPv6 got out. Every container is already stopped. | [A leak was detected](troubleshooting.md#exit-3-4-leak) |
+| `4` | Leak, but the emergency stop was incomplete. | Run `./stop-stack.sh --timeout 0` now, then see [a leak was detected](troubleshooting.md#exit-3-4-leak). |
+| `5` | Not ready (`NOT READY:`): fail-closed or mid-transition, such as qBittorrent parked during a reconnect. | [The stack is not ready](troubleshooting.md#exit-5-not-ready) |
+| `129`, `130`, `143` | Interrupted. No verdict. | Run it again. |
 
-The `1` / `2` / `5` split is the least obvious thing in this repo — read
-[Exit codes](./verification.md#exit-codes) before acting on any of them.
-
+**Examples**
 ```sh
-./check-connection.sh
-SHOW_IPS=1 ./check-connection.sh                 # also print the Mac's and the container VM's public IPs
-VPN_MODE=secure-core ./check-connection.sh       # assert the running mode
-IPV6_CHECK_URL= ./check-connection.sh            # skip the IPv6 egress assertion
+SHOW_IPS=1 ./check-connection.sh             # also print the Mac's and VM's public IPs
+VPN_MODE=secure-core ./check-connection.sh   # also fail unless Secure Core is running
+IPV6_CHECK_URL= ./check-connection.sh        # skip the IPv6 check
 ```
+
+**Files:** `.env` (needed by Compose `ps`, and read for `IP_CHECK_URL`) · `.runtime.json` (the runtime it checks) · `geoip/dbip-city-lite.mmdb` (the location line) · `state/servers.json` (Gluetun's server list, to name the exit server).
+
+**See also:** [What the results mean](verification.md#what-the-results-mean) · [What the live check looks at](verification.md#what-the-live-check-looks-at)
 
 ## `monitor-stack.sh`
 
+Watches a verified stack from your Mac and re-runs the live check when something changes. `./start-stack.sh` starts it in the background and `./stop-stack.sh` stops it; run it yourself only to bring back a missing monitor.
+
+**Synopsis:** `Usage: monitor-stack.sh`. Unknown arguments are refused with exit `1` (`FAIL:`). Without `nohup` it holds your terminal and stops when you close it; use the `nohup` example.
+
+**Options:** `-h`, `--help`: print the usage line and exit `0`.
+
+**Environment:** the `MONITOR_*` settings, plus the `check-connection.sh` settings, which it passes to every live check. A monitor you start by hand sees only your shell's environment. See [monitor-stack.sh settings](configuration.md#monitor-stacksh).
+
+**Exit status**
+
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| `0` | The project's containers are gone, or another monitor is already running. | None. |
+| `1` | It stopped the stack after a failed check, a leak, or a not-ready or degraded state past the grace window. Also an invalid setting or unsafe private state. | Read the end of `.monitor/monitor.log`, then see [Monitor alerts](troubleshooting.md#monitor-alerts). |
+| `129`, `130`, `143` | Stopped by a signal; `./start-stack.sh` and `./stop-stack.sh` send SIGTERM. | None, unless unexpected: see [the monitor is not running](troubleshooting.md#monitor-not-running). |
+
+**Examples**
+```sh
+nohup ./monitor-stack.sh </dev/null >/dev/null 2>&1 &   # start it by hand
+tail -n 20 .monitor/monitor.log                          # read its latest log lines
+tail -f .monitor/monitor.log                             # follow the log
 ```
-Not normally invoked by hand — start-stack.sh spawns it after the live check
-passes, and stop-stack.sh stops it before the first container goes down.
-```
 
-The event-driven watch over a verified stack. It first runs a fresh live check
-and accepts a signature only if it stayed stable throughout the check; it is silent and
-packet-free after that handoff until a locally observable change (container
-restart, health transition, published-port change, or Mac default route) or a
-jittered daily backstop. Exit `1` or `4` tears the stack down; exit `5` is
-re-checked and only torn down once it outlasts
-`MONITOR_UNHEALTHY_GRACE_SECONDS`; exit `2` and unexpected checker errors remain
-unmade checks, never teardowns.
+**Files:** `.monitor/monitor.log` (kept across runs, trimmed automatically) · `.monitor/lock/` (exists while a monitor runs; `pid` holds its process ID). `.monitor/` stays on your Mac and is never mounted into a container; see [Locks and serialization](architecture.md#locks-and-serialization).
 
-Every teardown (exit `1`, exit `4`, and a not-ready or degraded stack outliving
-its grace window) first stops the project's containers immediately, with a zero
-stop timeout and outside the lifecycle lock, so an operator's `restart`, `pull`,
-`up`, or interactive `exec` that holds the lock cannot delay it. It then runs
-`./stop-stack.sh --timeout 0` for the ordered, verified removal, and retries
-later if `stop-stack.sh` cannot run.
-See [Verification](./verification.md#5-continuous-watch) for the response matrix.
-
-| Exit | Meaning |
-| --- | --- |
-| `0` | All three project containers are gone (empty listings, not failed ones), another monitor already holds the lock, or `MONITOR_MAX_TICKS` was reached. |
-| `1` | A verdict, a prolonged not-ready state, or prolonged degradation tore the stack down, or monitor setup/configuration failed. Read the log to distinguish them. |
-| `130` / `143` | Interrupted by `SIGHUP`/`SIGINT`, or stopped by `SIGTERM`, respectively. |
-
-A state it cannot read — Compose or engine inspect failing — is neither of
-those: it is retried on the next tick and alerted about after
-`MONITOR_MAX_CONSECUTIVE_UNKNOWN`, but it never tears the stack down and never
-exits.
-
-Log: `.monitor/monitor.log` (re-bounded every tick, kept across runs —
-including across the teardown it records the reason for). Knobs:
-[Configuration](./configuration.md#monitor-stacksh).
-
-Recovery stays pending through rate limiting or an inconclusive check. One
-missing service is degradation, not complete teardown, and a failed teardown
-keeps the monitor retrying. `.monitor/` is private and never mounted into the
-VPN containers; the log is opened by `monitor-files.py` without following links.
+**See also:** [Check that the monitor is running](maintenance.md#check-that-the-monitor-is-running) · [Start the monitor at login](maintenance.md#monitor-at-login)
 
 ## `stop-stack.sh`
 
-```
-Usage: stop-stack.sh [--timeout SECONDS] [--runtime docker --context NAME | --runtime podman [--connection NAME]]
-  --timeout SECONDS  graceful window per service, overriding the
-                     stop_grace_period in compose.yaml
-  --runtime ...      only when .runtime.json is missing: the target the
-                     stack was started on; must match a saved record
-```
+Stops the monitor, then the three services in reverse order, removes them, and verifies that nothing is left and port 8080 is free. Safe to run on a stopped stack.
 
-Stops the [stack monitor](#monitor-stacksh) first, then the services in reverse
-dependency order (`trackers-sync` → `qbittorrent` → `gluetun`), removes the
-project, and verifies the containers and the published port are gone. A leftover
-project network is only warned about — an empty network carries no traffic — so
-it does not affect the exit status. Safe to run against an already stopped stack.
-Before removal, it prints the last log lines of any service that exited
-uncleanly, including one already stopped beforehand (for example by the
-monitor's immediate stop), because Compose removal deletes those logs.
+**Synopsis:** `Usage: stop-stack.sh [--timeout SECONDS] [--runtime docker --context NAME | --runtime podman [--connection NAME]]`
 
-An unavailable label sweep or inconclusive port probe fails verification instead
-of reporting the stack as verified. Each HTTP attempt has a five-second total
-timeout. Stopping does not require a writable monitor log.
+**Options**
 
-A service that cannot be stopped is recorded and the remaining services are
-still stopped, so one stuck container cannot leave the rest running. If Compose
-cannot render the project at all — a missing or broken `.env` — the containers
-are found by their Compose project and service labels instead and removed with
-the selected engine's force-remove command.
+- `--timeout SECONDS`, `--timeout=SECONDS`: give each service at most SECONDS, a whole number, to exit, instead of its `stop_grace_period` (30 minutes for qBittorrent). `0` kills running services at once; qBittorrent may lose session state.
+- `--runtime docker --context NAME`, `--runtime podman [--connection NAME]`: only when `.runtime.json` is missing, the runtime the stack was started on. Never saved; if a record exists, it must match.
+- `-h`, `--help`: print the usage text and exit `0`.
 
-It removes the monitor's lock and keeps its log. Set `STACK_MONITOR_PID` to the
-pid of a monitor that is *calling* this script and it will leave that process
-alone; the monitor's own teardown path does exactly that.
+**Environment:** None.
 
-| Flag | Meaning |
-| --- | --- |
-| `--timeout N`, `--timeout=N` | Replace every service's `stop_grace_period` for this run. Whole seconds. `0` kills running services immediately and reports them unclean; already-stopped services are not killed. |
-| `--runtime docker --context NAME` / `--runtime podman [--connection NAME]` | Only to replace a lost `.runtime.json`: stop the stack on this explicitly named local target. `--context` is required with `docker`; `--connection` defaults to `podman-machine-default`. Each may be given once. |
-| `-h`, `--help` | Print usage and exit `0`. |
+**Exit status**
 
-An explicit target is never saved. With no saved record, `stop-stack.sh` warns
-`no saved runtime record; stopping the explicitly selected … target` and
-continues. If a record exists, the explicit target must match it; otherwise the
-script fails with `the explicit target differs from the saved .runtime.json;
-omit --runtime to stop the saved target`. Normally omit these flags. See
-[Changing runtimes](./getting-started.md#changing-runtimes).
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| `0` | Stopped, removed and verified; every service exited cleanly. Also `--help`. | None. |
+| `1` | Refused, or the teardown is incomplete: something still exists or answers on port 8080. | [stop-stack.sh exits 1](troubleshooting.md#stop-exit-1) |
+| `2` | Stopped and removed, but a service did not exit cleanly. Usual after `--timeout 0`. | [stop-stack.sh exits 2](troubleshooting.md#stop-exit-2) |
 
-| Exit | Meaning |
-| --- | --- |
-| `0` | Stopped, removed, and verified; every service exited cleanly. |
-| `1` | Teardown is incomplete — something still exists or still listens. |
-| `2` | Stopped and removed, but a service did not exit cleanly. |
-
-Status `2` still means the stack is down. It separates *how* a service stopped
-from *whether* it stopped. `start-stack.sh`'s rollback accepts both `0` and `2`
-as success, but for a human running the script directly it is a non-zero exit
-worth reading the logs over.
-
+**Examples**
 ```sh
-./stop-stack.sh
-./stop-stack.sh --timeout 30
-./stop-stack.sh --timeout 0     # gone now; may cost qBittorrent session state
-./stop-stack.sh --runtime docker --context colima   # only if .runtime.json was lost
+./stop-stack.sh --timeout 30                        # at most 30 seconds per service
+./stop-stack.sh --timeout 0                         # stop now
+./stop-stack.sh --runtime docker --context colima   # only if .runtime.json is lost
 ```
+
+**Files:** `.runtime.json` (read, never changed, kept after the stop) · `.env` (if Compose cannot render the project with it, containers are found by label) · `.monitor/` (lock removed, log kept).
+
+**See also:** [Switch runtimes](maintenance.md#switch-runtimes) · [`.runtime.json` is missing](troubleshooting.md#saved-runtime-missing)
 
 ## `update-geoip.sh`
 
+Keeps the local DB-IP City Lite database current. `./start-stack.sh` runs it on every start, where a failure is only a warning.
+
+**Synopsis:** `Usage: update-geoip.sh`. Unknown arguments are refused with exit `1` (`FAIL:`).
+
+**Options:** `-h`, `--help`: print the usage line and exit `0`.
+
+**Environment:** `GEOIP_DB_PATH`, `GEOIP_DB_MAX_AGE_DAYS`, `GEOIP_ARCHIVE_MAX_BYTES` and `GEOIP_DATABASE_MAX_BYTES`. See [update-geoip.sh settings](configuration.md#update-geoipsh).
+
+**Exit status**
+
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| `0` | Current or freshly installed, or the download failed but a usable older copy remains (`WARN:`). | None. |
+| `1` | No valid database could be downloaded and none is usable locally, or a setting is invalid. | Read the `FAIL:` line in [Look up a message](troubleshooting.md#look-up-a-message). The stack still runs, without the location line. |
+| `129`, `130`, `143` | Interrupted; the partial download is removed. | Run it again. |
+
+**Examples**
+```sh
+./update-geoip.sh                            # download only if the copy is over 35 days old
+GEOIP_DB_MAX_AGE_DAYS=0 ./update-geoip.sh    # force a fresh download
 ```
-./update-geoip.sh
-```
 
-No arguments. Keeps `geoip/dbip-city-lite.mmdb` current: if the local database
-validates and is within the age threshold it does nothing, otherwise it
-downloads the current month's DB-IP City Lite release, falling back to the
-previous month. Called automatically by `start-stack.sh`, where a failure is
-only a warning.
+**Files:** `geoip/dbip-city-lite.mmdb`, or the path in `GEOIP_DB_PATH`.
 
-Environment knobs: `GEOIP_DB_PATH`, `GEOIP_DB_MAX_AGE_DAYS`,
-`GEOIP_ARCHIVE_MAX_BYTES`, `GEOIP_DATABASE_MAX_BYTES` — see
-[Configuration](./configuration.md#update-geoipsh).
-
-| Exit | Meaning |
-| --- | --- |
-| `0` | Database is current, was installed, or the refresh failed but a usable stale copy remains (`WARN`). |
-| `1` | No valid database could be downloaded and none is usable locally. |
-| `129` / `130` / `143` | Interrupted (`SIGHUP`/`SIGINT`/`SIGTERM`). |
+**See also:** [Refresh the GeoIP database](maintenance.md#refresh-the-geoip-database)
 
 ## `stack-compose.sh`
 
-```
-./stack-compose.sh SUBCOMMAND [ARGS...]
-```
+Runs a Docker Compose command, such as `logs` or `ps`, against this project on the saved runtime, with the project name and Compose files fixed.
 
-The Compose boundary. It pins `COMPOSE_PROJECT_NAME=gluetun-stack`, `--project-name gluetun-stack`, the absolute
-`compose.yaml` plus `compose.podman.yaml` or `compose.docker.yaml`, the
-explicit `--env-file`, `COMPOSE_IGNORE_ORPHANS=false`, and `COMPOSE_REMOVE_ORPHANS=false`, and clears `COMPOSE_FILE`,
-`COMPOSE_PROFILES`, `COMPOSE_ENV_FILES`,
-`COMPOSE_DISABLE_ENV_FILE`, `COMPOSE_PATH_SEPARATOR`, and
-`COMPOSE_STATUS_STDOUT` from the environment
-first, so no inherited or dotenv setting can redirect a lifecycle command at
-another project or skip orphan checks. Every lifecycle script sources it; run it directly for
-everything else.
+**Synopsis:** `Usage: stack-compose.sh SUBCOMMAND [ARGS...]`. Put the subcommand first; leading Compose flags are refused.
 
-Requires `.env` to exist (exits `1` otherwise). All other exit statuses are
-the selected engine/Compose provider's, passed through unchanged. Every engine
-operation is pinned to the saved context/connection and endpoint. The wrapper
-prefers Docker's Compose plugin and accepts modern standalone Compose 2.20+
-as fallback. Podman uses the modern standalone executable as its provider.
-Docker commands that can start or resume services require Engine 28.0.0+.
-Operator mutations (including `exec`) share the
-permanent lifecycle lock with startup and stop. Reads such as `logs`, `ps`,
-`stats`, `volumes`, and `config` do not acquire that lock. Supply the subcommand
-first; leading global Compose flags are rejected because project and file
-selection are fixed.
+- Read-only subcommands skip the lifecycle lock and run even during a start or stop: `config`, `ps`, `logs`, `images`, `ls`, `version`, `help`, `top`, `port`, `events`, `stats`, `volumes`.
+- Other subcommands, such as `pull` or `exec`, take the lifecycle lock and are refused while another lifecycle operation runs. On Docker, all but `down`, `stop`, `rm`, `kill`, `pause` and `pull` need Docker Engine 28 or newer.
+- To stop the stack, use `./stop-stack.sh`, not `down`: it stops the services in order and verifies the result.
 
+**Options:** `-h`, `--help`: print the usage and a note, then exit `0`. Everything else goes to Compose unchanged.
+
+**Environment:** None of its own. It ignores `DOCKER_HOST`, `DOCKER_CONTEXT` and the `CONTAINER_*` variables, and clears six `COMPOSE_*` variables. See [Runtime selection](configuration.md#runtime-selection).
+
+**Exit status**
+
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| `0` | Compose succeeded, or `--help`. | None. |
+| `1` | Refused: no subcommand, a leading flag, another lifecycle operation running, an unreachable or unsafe runtime, an old Docker Engine, no supported Compose, or no `.env`. Compose can also return `1`. | Read the `FAIL:`, `Runtime:` or `stack-helpers:` line in [Look up a message](troubleshooting.md#look-up-a-message). |
+| `2` | The saved context or connection now points to another endpoint, or the Podman machine's `Rootful` setting changed. | Restore the saved context or connection and retry; see [Podman socket forwarding](troubleshooting.md#podman-socket-forwarding). |
+| other | Compose's own exit status, passed through. | Read Compose's message above it. |
+
+**Examples**
 ```sh
-./stack-compose.sh ps
-./stack-compose.sh logs --tail 100 gluetun
-./stack-compose.sh logs --tail 100 qbittorrent
-./stack-compose.sh logs --tail 100 trackers-sync
-./stack-compose.sh config --quiet                              # validate the rendered file
-./stack-compose.sh pull                                        # fetch the currently pinned images
-./stack-compose.sh restart gluetun
-./stack-compose.sh exec gluetun cat /tmp/gluetun/forwarded_port
-./stack-compose.sh down --remove-orphans
+./stack-compose.sh logs -f gluetun      # follow Gluetun's log, such as during a start
+./stack-compose.sh logs qbittorrent     # find the temporary Web UI password
+./stack-compose.sh pull                 # fetch the pinned images
 ```
 
-Prefer `./stop-stack.sh` over `down` for ordinary teardown — it stops services
-in the right order and verifies the result.
+**Files:** `.env` (required, passed with `--env-file`) · `compose.yaml` plus `compose.docker.yaml` or `compose.podman.yaml`, chosen by the saved runtime · `.runtime.json` (the saved runtime).
 
-## Tests
+**See also:** [Why `stack-compose.sh` exists](architecture.md#why-stack-composesh-exists)
 
-```sh
-python3 -m unittest discover -s tests
-PYTHONPATH=tests TEST_CONTAINER_ENGINE=docker python3 -m unittest test_checker test_lifecycle test_monitor test_compose -v
-```
+## See also
 
-Run from the project root. The suite fakes container engines, `curl`, `wget`, `timeout`,
-`date`, and `route` on `PATH`, so it needs no container VM, external network,
-or tunnel. All configuration and catalog fixtures are disposable. Process tests
-require local process inspection; a few tests use ephemeral loopback ports. CI
-runs it on macOS for every push and pull request.
-
-`python3 -m unittest discover -s tests -t .` does **not** work: `tests/` has no
-`__init__.py`, so unittest rejects it as a top-level start directory.
-
-See [Verification](./verification.md#2-offline-test-suite) for what each test
-pins.
-
-## Linting
-
-```sh
-ruff check .                                        # config in ruff.toml
-shellcheck -s sh ./*.sh lib/*.sh qbittorrent/sync-trackers.sh
-```
-
-Pass the whole script set to `shellcheck` in one invocation, so the sourced
-helpers in `lib/` resolve.
-
-## Not commands
-
-| File | What it actually is |
-| --- | --- |
-| `lib/container-runtime.sh` | Pinned engine operations, saved target selection, and lifecycle locking. |
-| `lib/stack_helpers.py` | Every parser and rule table the shell scripts share, as subcommands: compose settings, the managed `.env` block, the dotenv reader, country grammar and catalog checks, the qBittorrent settings table, route/socket parsers, GeoIP download support. |
-| `lib/vpn-mode.sh` | A sourced table mapping mode names to the three Gluetun switches. Sourced by `start-stack.sh` and `check-connection.sh`. |
-| `lib/monitor-lock.sh` | The sourced stack-monitor lock: where it lives, how a monitor claims it, and whether a recorded pid is still that monitor. Used by `monitor-stack.sh`, `start-stack.sh`, and `stop-stack.sh`. |
-| `lib/monitor-files.py` | Internal helper for the OS process lock, private state checks, safe log opening, and rotation. Invoked by the lifecycle scripts. |
-| `lib/select-countries.py` | The curses country picker, spawned by `start-stack.sh --interactive`. |
-| `lib/geoip-lookup.py` | A stdlib MMDB reader called by `check-connection.sh` and `update-geoip.sh`. |
-| `qbittorrent/sync-trackers.sh` | The `trackers-sync` container entrypoint, bind-mounted read-only. It loops forever; do not run it on the host. |
-| `contrib/launchd/` | An optional launch agent that starts the monitor at login; see [Maintenance](./maintenance.md#monitor-at-login). |
+[Configuration](configuration.md) · [Troubleshooting](troubleshooting.md): fixes by exit code and message · [How it stays safe](verification.md)

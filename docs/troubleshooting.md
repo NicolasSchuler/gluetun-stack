@@ -1,516 +1,470 @@
 # Troubleshooting
 
-Symptom → cause → command.
+Find the fix from an exit code or a message: what you see, what it means and what to run.
 
-## Startup
+Read this if a command failed, the monitor alerted you, or the stack stopped by itself. Background is in [How it stays safe](verification.md), and terms in the [glossary](README.md#glossary).
 
-**The saved runtime is unavailable or its endpoint changed**
+## First, collect the facts
 
-Inspect the exact target, without changing your global default:
-
-```sh
-podman --connection podman-machine-default info --format '{{.Host.Security.Rootless}}'
-docker context inspect colima
-docker --context colima info
-# For Desktop, substitute desktop-linux for colima.
-```
-
-Restore/start the intended VM and the saved name/endpoint explicitly. Podman
-must be rootless. Docker is allowed to be rootful inside its local VM. A changed
-or missing target is an unmade check, never proof that the stack stopped. Do not
-blindly delete `.runtime.json` or switch global defaults: the previous engine
-may still contain a running stack.
-
-If `.runtime.json` itself is gone, commands fall back to the legacy Podman
-target, which may be the wrong engine. To stop the stack, name the target it was
-started on:
+Run these from the repository folder. The first is a live check, so a leak verdict stops the stack.
 
 ```sh
-./stop-stack.sh --runtime docker --context colima
-./stop-stack.sh --runtime podman --connection podman-machine-default
+./check-connection.sh
+echo "exit $?"
+./stack-compose.sh ps -a
+./stack-compose.sh logs --tail 100 gluetun
+tail -n 50 .monitor/monitor.log
 ```
 
-`stop-stack.sh` warns `no saved runtime record; stopping the explicitly selected
-… target` and does not save the target. If a record exists, the explicit target
-must match it, otherwise the stop fails with `the explicit target differs from
-the saved .runtime.json; omit --runtime to stop the saved target`; omit
-`--runtime` then.
+A failed start removes the containers and their logs, so read its output instead:
 
-**The stack is not running after Colima or Docker Desktop restarted**
-Expected on Docker. The Docker overlay sets `restart: "no"`, so the daemon never
-restores the stack when it starts; a restore would skip health ordering,
-startup verification, and the monitor. Run `./start-stack.sh`. On Podman,
-`restart: unless-stopped` applies; see [Restart and reboot
-behavior](./maintenance.md#restart-and-reboot-behavior).
+- The `FAIL:` line just before `Startup did not complete verification; stopping the stack...` gives the reason.
+- `Last log lines from …:` shows a crashed or killed service's last 20 log lines.
+- qBittorrent's own log survives in `qbittorrent/config/qBittorrent/data/logs/`.
 
-**Switch refused because the previous target is unreadable or still occupied**
+To watch the next start, run `./stack-compose.sh logs -f gluetun` in a second terminal as soon as `compose up` starts creating containers (do not wait for `Allowing up to 180 seconds...`, which prints only after Gluetun turns healthy; if Gluetun fails before that, rollback removes the containers and their logs).
 
-Restore the previous target, run `./stop-stack.sh`, and verify teardown. Stopped
-project containers and active monitor/checker processes also block a switch.
-Follow [Changing runtimes](./getting-started.md#changing-runtimes); no image or
-data migration/deletion is performed.
+> [!WARNING]
+> Output and logs, including `.monitor/monitor.log`, contain your public addresses. Before you share them, replace the `VPN exit IP`, Proton server name, any `Host public IP` or `VM public IP`, and any `LEAK:` address. Delete the `WebUI\Password_PBKDF2` line (your password hash) from a shared qBittorrent config. Never share `secrets/` or `.env`.
 
-**Podman Compose refuses the machine API forwarding setting**
+## Look up an exit code
 
-A rootless SSH connection alone is insufficient: Podman's forwarded API socket
-follows the machine's separate `Rootful` setting. Inspect the local machine
-matching the saved endpoint's SSH port (often `podman-machine-default`):
+Run `echo "exit $?"` right after a command to see its exit code. `0` means success. Every command's codes are in [Commands](commands.md).
 
+| Command | Exit | Meaning and where to go |
+|---|---|---|
+| `start-stack.sh` | `1` | [Refused or failed](#the-stack-wont-start); rolled back if containers were created |
+| | other | [A Compose or engine command failed](#the-stack-wont-start); rolled back if containers were created |
+| `check-connection.sh` | `1` | [Failed check](#exit-1-fail); nothing stopped |
+| | `2` | [Could not check](#exit-2-unknown); nothing stopped |
+| | `3` | [Leak](#exit-3-4-leak); every container stopped |
+| | `4` | [Leak](#exit-3-4-leak), but the stop was incomplete: run `./stop-stack.sh --timeout 0` now |
+| | `5` | [Not ready](#exit-5-not-ready); nothing stopped |
+| `stop-stack.sh` | `1` | [Teardown incomplete](#stop-exit-1) |
+| | `2` | [Removed, but a service did not exit cleanly](#stop-exit-2) |
+
+`129`, `130` and `143` mean a hangup, Ctrl-C or `TERM` interrupted the command; a start rolls back first. Run it again.
+
+## Look up a message
+
+Search this page for the line's fixed text, or use this table.
+
+| Line starts with | Go to |
+|---|---|
+| `FAIL: … within …s` | [The start runs out of time](#start-timed-out) |
+| `Runtime:`, `stack-helpers:`, `select-countries:`, `dependency failed to start`, or another `FAIL:` from `./start-stack.sh` | [The stack won't start](#the-stack-wont-start) |
+| `Runtime: no saved runtime` | [Saved runtime gone](#saved-runtime-missing) |
+| `FAIL: download directory`, `FAIL: DOWNLOADS_PATH` | [VM folders](#the-vm-cannot-reach-your-folders-or-the-tun-device) |
+| `LEAK:`, or a `FAIL:` about a leak or `--timeout 0 now` | [Leak](#exit-3-4-leak) |
+| `FAIL:` or `WARN:` about the stack monitor | [Monitor not running](#monitor-not-running) |
+| Other `FAIL:` from `./check-connection.sh` | [Check fails](#exit-1-fail) |
+| `UNKNOWN:` | [Could not finish](#exit-2-unknown) |
+| `NOT READY:` | [Not ready](#exit-5-not-ready) |
+| `FAIL:` or `WARN:` from `./stop-stack.sh`, or `FAIL: automatic rollback was incomplete` | [Stopping the stack](#stopping-the-stack) |
+| `WARN: GeoIP database is unavailable`, `Approx. location:  unavailable` | [Refresh the GeoIP database](maintenance.md#refresh-the-geoip-database) |
+| `WARN: no … server in …`, `WARN: the exit server is in …`, `WARN: qBittorrent has no automatic tracker list yet`, `NOTE:`, `SKIP:` | [Not faults](#lines-that-are-not-faults) |
+| `ALERT:` in the monitor log, or a `stack monitor:` notification | [Monitor alert](#monitor-alerts) |
+
+## The stack won't start
+
+<a id="vpn-app-on-mac"></a>
+### A VPN app is running on your Mac
+
+**You see:** `dependency failed to start: container … is unhealthy`, or `LEAK: the VPN exit address equals the Mac's public address (…)`.
+
+**What it means:** A VPN app on your Mac, including Proton's, can block Gluetun's tunnel or trigger a leak stop.
+
+**Fix:** Quit the VPN app, then start again.
 ```sh
-podman machine inspect podman-machine-default --format '{{.Rootful}}'
+./start-stack.sh
 ```
+**More:** [Leak tripwires](verification.md#leak-tripwires)
 
-This must print `false`. Restore rootless API forwarding using Podman's machine
-configuration procedure before Compose operations. Missing, ambiguous, or
-unreadable machine metadata also fails closed. `./stop-stack.sh` can still use
-direct project-label teardown on the pinned rootless connection when Compose
-is refused because forwarding is rootful. Do not change global defaults or
-delete `.runtime.json` to bypass this guard.
+<a id="dependency-unhealthy"></a>
+### Gluetun never becomes healthy
 
-**Compose provider rejected**
+**You see:** `dependency failed to start: container … is unhealthy`, and the start rolls back.
 
-Install/use the `docker compose` plugin or modern standalone `docker-compose`
-2.20+. For Podman, set `PODMAN_COMPOSE_PROVIDER` to the modern standalone
-`docker-compose` executable if the machine selects Python `podman-compose`.
-Startup and monitoring need Docker Compose's JSON output.
+**What it means:** Gluetun did not reach Proton within its health grace period.
 
-**Docker Engine version rejected**
-
-Upgrade the Docker server inside the VM to 28.0.0 or later. Earlier servers
-can expose localhost-published ports to other systems on the same network.
-`./stop-stack.sh` can still stop the stack on the older server.
-
-**`Docker DNS must use only the explicit 1.1.1.1 upstream`**
-
-The running Gluetun container lacks the Docker DNS containment setting or was
-created with different upstreams. Recreate it with `./start-stack.sh`, which
-includes `compose.docker.yaml`. A restart alone does not apply Compose DNS
-changes. Do not remove this check or use inherited host DNS: Docker can forward
-those queries outside the VPN namespace. See [DNS privacy](./maintenance.md#dns-privacy).
-
-**`secrets/wireguard_private_key is missing or empty`, or a mode complaint**
-The file must contain only the WireGuard `PrivateKey` value, `secrets/` must be
-mode `700`, and the key file mode `600`. See
-[Getting started](./getting-started.md#3-add-the-proton-wireguard-key).
-
-**`dependency failed to start: container … is unhealthy`**
-Gluetun did not connect within its health grace period, so Compose gave up on
-the services waiting for it.
-
+**Fix:** Before you touch DNS or health timeouts, rule out a [VPN app on your Mac](#vpn-app-on-mac), a wrong key and lost internet. The key file should be `44` bytes, or `45` with a trailing newline:
 ```sh
-./stack-compose.sh logs gluetun
+wc -c < secrets/wireguard_private_key
 ```
+If your connection is slow to finish the first Proton handshake, raise `start_period` in Gluetun's `healthcheck` in `compose.yaml`; raising `STARTUP_TIMEOUT_SECONDS` alone cannot help because Compose aborts `up` before the timeout loop starts.
 
-Repeated `startup check` DNS timeouts can be a consequence of a non-working
-tunnel. Check key validity and host connectivity before changing DNS or health
-timeouts; the [upstream healthcheck guide](https://github.com/qdm12/gluetun-wiki/blob/main/faq/healthcheck.md)
-lists the possible causes. The first 2026-10-11 Colima attempt reached this
-state. The user then identified their host VPN as blocking other VPNs; a retry
-after they disconnected it established healthy full-stack operation without
-changing the Proton key, DNS override or timeouts. See the
-[live results and remaining findings](./verification.md#colima-live-results-2026-10-11).
+**More:** [Gluetun's healthcheck guide](https://github.com/qdm12/gluetun-wiki/blob/main/faq/healthcheck.md) · [Settings fixed in `compose.yaml`](configuration.md#settings-fixed-in-composeyaml)
 
-If the first Proton handshake is legitimately slow on this network, raise
-`start_period` in the Gluetun `healthcheck` block in `compose.yaml` — **not**
-`STARTUP_TIMEOUT_SECONDS`. Compose aborts the whole `up` on an unhealthy
-dependency before the script's own budget is ever consulted.
+<a id="start-timed-out"></a>
+### The start runs out of time
 
-**Startup sits on `Running the live connection check...` while a container
-restarts**
-Not a hang. The check re-runs every five seconds until
-`STARTUP_TIMEOUT_SECONDS`, and a container in a restart loop can never satisfy
-it, so the wait runs to the deadline and rolls the stack back. Name the loop
-while it is still up:
+**You see:** `FAIL: the stack did not become ready within …s`, or another summary ending in `within …s`:
 
+- `FAIL: stack did not pass the live connection check within …s`
+- `FAIL: the live connection check could not be completed within …s`
+- `FAIL: Gluetun did not report healthy within …s (last status: …)`
+- `FAIL: qBittorrent did not accept its non-forwarded VPN binding within …s`
+
+**What it means:** The start retried until `STARTUP_TIMEOUT_SECONDS` ran out, then rolled back. In the default port-forwarding mode, `did not become ready` usually means NAT-PMP is off in your WireGuard configuration.
+
+**Fix:** Look up the last `FAIL:`, `UNKNOWN:` or `NOT READY:` line above the summary. For `NOT READY: Gluetun has not been assigned a forwarded port yet` or `NOT READY: qBittorrent is parked on lo, the fail-closed binding used while the tunnel (re)connects` (common on a first start when NAT-PMP is off, since the seed config starts parked on `lo` with port `0` until a forwarded port arrives), [replace your key](maintenance.md#replace-the-wireguard-key) with one from a NAT-PMP configuration. For a restarting container, run these during the next start:
 ```sh
 ./stack-compose.sh ps
 ./stack-compose.sh logs qbittorrent
 ```
+`doas: setresgid: Operation not permitted` means qBittorrent lost a capability: keep `CHOWN`, `SETUID`, `SETGID` and `KILL` in `compose.yaml`.
 
-`doas: setresgid: Operation not permitted` means qBittorrent lost a capability
-its image needs to drop privileges. It must keep `CHOWN`, `SETUID`, `SETGID`,
-and `KILL` through `cap_drop: ALL` — see
-[`compose.yaml` constants](./configuration.md#3-composeyaml-constants).
+**More:** [Settings fixed in `compose.yaml`](configuration.md#settings-fixed-in-composeyaml)
 
-**`FAIL: none of the selected countries offers a secure-core server`** (or
-another mode)
-The recorded country list has no server in the mode you selected — typically
-after switching to Secure Core with `VPN_MODE=` instead of the menu. Pick
-countries the mode offers:
+### The start refuses before creating anything
 
+**You see:** one of the lines below; no containers start.
+
+**What it means:** The start checks files, settings and runtime first; a running stack keeps running.
+
+**Fix:** Do what your line needs, then start again, repeating your `--runtime` flags on a first start.
 ```sh
-./start-stack.sh --interactive     # the picker only lists compatible countries
+./start-stack.sh
 ```
 
-**`FAIL: 127.0.0.1:8080 is already in use by another program`**
-Something other than this stack answers on the Web UI port, so a fresh start
-would publish qBittorrent behind it and teardown could never verify the port
-was released. Find and stop it:
+- `FAIL: .env is missing; …`: run `(umask 077 && cp .env.example .env)` and set `DOWNLOADS_PATH`.
+- `FAIL: … must have mode 600`, `FAIL: secrets must have mode 700`: run `chmod 700 secrets`, then `chmod 600 .env secrets/wireguard_private_key`.
+- `FAIL: secrets/wireguard_private_key is missing or empty`: [add your key](getting-started.md#add-your-proton-wireguard-key).
+- `FAIL: 127.0.0.1:8080 is already in use …`: the port is fixed, so quit the program `lsof -nP -iTCP:8080 -sTCP:LISTEN` shows.
+- `FAIL: none of the selected countries offers a … server; …`: common in Secure Core. Run `VPN_MODE=secure-core ./start-stack.sh --interactive` (or name your chosen mode); `D` picks the defaults for that mode.
+- `FAIL: --interactive requires an interactive terminal`: from a script, use `VPN_MODE=secure-core ./start-stack.sh` and set `SERVER_COUNTRIES` in `.env`.
+- `select-countries: … does not exist yet. …`: run `./start-stack.sh` once without `--interactive`.
+- `Runtime: install Docker Compose 2.20 or newer …`, `Runtime: Podman requires a Docker Compose provider …`: update Docker Compose. For Podman, set `PODMAN_COMPOSE_PROVIDER` ([Runtime selection](configuration.md#runtime-selection)).
+- `stack-helpers: Docker Engine 28.0.0 or newer is required …`: update the engine in your VM; older ones can expose `127.0.0.1` ports to your network. `./stop-stack.sh` still works.
+- `FAIL: selected Podman connection is rootful`: use a rootless connection.
+- `FAIL: container runtime preflight failed` (on start) or `FAIL: could not validate the selected container runtime` (on stop): the saved container VM is usually stopped, for example after a reboot. Start it (`colima start`, open Docker Desktop, or `podman machine start`) and retry.
+- `Runtime: could not resolve … target …` or `Runtime: the selected context/connection now points to another endpoint; …`: restore the saved context or connection to its original socket (or start the VM if the context is unavailable while stopped). Do not delete `.runtime.json`: the old engine may still run the stack.
+- `stack-helpers: lifecycle-exec: another stack lifecycle operation is running`: wait for the other start, stop or Compose command, which `pgrep -fl 'start-stack|stop-stack|stack-compose'` finds.
 
+**More:** [Dry run: what it checks](verification.md#dry-run-what-it-checks)
+
+### qBittorrent's saved settings fail the start
+
+**You see:** `FAIL: required qBittorrent setting is missing: …`, `FAIL: qBittorrent must be bound to lo or tun0 before startup` or `FAIL: unsafe qBittorrent setting must be false: …`.
+
+**What it means:** A safety setting in qBittorrent's saved configuration changed, usually in the Web UI.
+
+**Fix:** Stop the stack, back up the live file and diff it against the shipped seed. Reset each line a `FAIL:` names; other differences, such as the password hash, are fine.
 ```sh
-lsof -nP -iTCP:8080 -sTCP:LISTEN
+./stop-stack.sh
+diff qbittorrent/defaults/qBittorrent.conf qbittorrent/config/qBittorrent/config/qBittorrent.conf
+```
+**More:** [Enforced qBittorrent settings](configuration.md#qbittorrent-settings-the-stack-enforces)
+
+<a id="podman-socket-forwarding"></a>
+### Podman Compose refuses the machine
+
+**You see:** `Runtime: Podman Compose requires the selected machine to forward its rootless socket; …`
+
+**What it means:** Compose uses the machine's forwarded API socket, which follows the machine's `Rootful` setting, not your connection.
+
+**Fix:** The line below must print `false`. If not, make the machine rootless with Podman's own settings (`podman machine set --help`). Meanwhile `./stop-stack.sh` still works; do not delete `.runtime.json` or change your default connection.
+```sh
+podman machine inspect podman-machine-default --format '{{.Rootful}}'
+```
+**More:** [Choose a runtime](getting-started.md#choose-a-runtime)
+
+<a id="previous-runtime"></a>
+### The start refuses to switch runtimes
+
+**You see:** `Runtime: could not validate the previous runtime; …` or a similar `Runtime:` line, or `FAIL: could not open private monitor state: a monitor still owns the process lock`; then `FAIL: runtime switch was not safe; …`.
+
+**What it means:** A switch needs the old runtime free of this stack's containers, monitor and checker. Without a saved runtime, an existing `podman-machine-default` connection counts as the old runtime, even on your first Docker start.
+
+**Fix:** Start the old runtime, run `./stop-stack.sh` if anything remains, then retry. The block covers Podman before Colima; otherwise start the old Colima or Docker Desktop.
+```sh
+podman machine start
+./start-stack.sh --runtime docker --context colima
+```
+**More:** [Switch runtimes](maintenance.md#switch-runtimes)
+
+## The connection check fails
+
+<a id="exit-1-fail"></a>
+### The check fails
+
+**You see:** a `FAIL:` line from `./check-connection.sh`, and exit status `1`.
+
+**What it means:** By hand, a failed check stops nothing; under the monitor, it stops the stack.
+
+**Fix:** Fix the cause below, then check again. Never turn off a check or change qBittorrent's binding to silence a `FAIL:` line.
+```sh
+./check-connection.sh
 ```
 
-**`FAIL: required qBittorrent setting is missing: …`**
-or **`FAIL: qBittorrent must be bound to lo or tun0 before startup`**
-A required setting was changed in the Web UI. Compare the live configuration
-against the seed:
+- `qBittorrent preference … has an unsafe value, expected …`: change it back under **Tools → Options**.
+- `qBittorrent's listen port … is bound on …, not tun0, …` or `… which does not match tun0's current address`: qBittorrent started without `tun0`. Run `./stack-compose.sh restart qbittorrent`.
+- `qBittorrent interface is '…', expected 'tun0'`: set the network interface back to `tun0` in the Web UI's advanced options.
+- `Docker DNS must use only the explicit 1.1.1.1 upstream; …`: recreate Gluetun with the Docker overlay: `./stop-stack.sh`, then `./start-stack.sh`.
+- `unexpected published-port set:`, `container … does not share Gluetun's network namespace`: undo your `compose.yaml` changes, then stop and start the stack.
+- `an unauthenticated host request to the Web UI returned HTTP …, expected 403`: programs on your Mac may control qBittorrent without a password. Run `./stop-stack.sh` and keep it stopped until you know why.
+- `Gluetun is running in … mode, expected …`: you set another `VPN_MODE`. Check without it, or switch with `./start-stack.sh --interactive`.
+- `the selected container runtime violates …`, `the Docker server cannot guarantee loopback-only publication`: see [Start refuses](#the-start-refuses-before-creating-anything).
 
+**More:** [What the results mean](verification.md#what-the-results-mean)
+
+<a id="exit-2-unknown"></a>
+### The check could not finish
+
+**You see:** an `UNKNOWN:` line, and exit status `2`.
+
+**What it means:** A step could not run, so nothing was judged or stopped; usually the IP echo service, runtime or container VM did not answer.
+
+**Fix:** Retry. If the Mac's lookup keeps failing, try another IP echo service that returns the bare address over HTTPS: `IP_CHECK_URL=https://ifconfig.me/ip ./check-connection.sh`.
 ```sh
-diff qbittorrent/defaults/qBittorrent.conf \
-     qbittorrent/config/qBittorrent/config/qBittorrent.conf
+./check-connection.sh
 ```
-
-The two files legitimately diverge — the live one gains a password hash, the
-session port, and the tracker list — so look only at the [enforced
-settings](./configuration.md#6-qbittorrent-configuration). Do not share the diff
-or live file without redacting the Web UI password hash, and do not overwrite
-live state without a backup.
-
-**`FAIL: qBittorrent preference random_port is true, expected false` during reconnect**
-Fixed in code; the fix has not been re-verified live. The 2026-10-11 live test
-showed that the port-forward down hook parks qBittorrent on `lo` with port `0`
-and that qBittorrent's API reports `random_port` as `port == 0`, so the parked
-state read as `random_port=true`. The checker then exited `1`, and a monitor
-sampling that state tore the stack down instead of granting reconnect grace.
-The checker now exempts `random_port` only when the interface is exactly `lo`
-and the listen port is exactly `0`; that state reports `NOT READY` (exit `5`).
-If this message still appears, the interface is not `lo` or the port is not `0`,
-so qBittorrent really is in random-port mode: treat it as a real violation of
-the [enforced settings](./configuration.md#6-qbittorrent-configuration). Do not
-disable preference checks or change the binding to work around it. See the
-[finding and evidence limits](./verification.md#parked-reconnect-state-exited-1-fixed-in-code-live-re-check-pending).
-
-**`FAIL: automatic rollback was incomplete`**
-Startup failed *and* the rollback failed. Containers may still exist.
-
-```sh
-./stop-stack.sh --timeout 0
-```
-
-**Country menu reports a missing catalog**
-Gluetun writes `state/servers/protonvpn.json` itself, so `--interactive` needs
-one ordinary run first.
-
-```sh
-./start-stack.sh          # plain, once
-./start-stack.sh --interactive
-```
-
-**`--interactive requires an interactive terminal`**
-It was run without a TTY — from a script, a pipe, or a non-interactive session.
-Use `VPN_MODE=…` instead, which is recorded the same way the menu would record
-it. Countries have no unattended equivalent — a `SERVER_COUNTRIES=` override
-applies to that run only, so set it in `.env` directly if it needs to stick.
-
-## Verification
-
-**`check-connection.sh` exited `2`**
-Nothing is necessarily wrong with the stack. Exit `2` is an *unmade* check, not
-a failed one: the Mac could not reach `IP_CHECK_URL`, it is not an `https://`
-URL, the lookup answered with something that is not an IPv4 address, the Web UI
-probe returned no status, the
-IPv6 route/probe check was inconclusive, engine info/list/inspect failed, or
-the namespace tables or qBittorrent preferences could not be read, or the
-container VM's own public address could not be measured (see the next entry).
-Later checks may not have run; there is no complete verdict. Retry, or point the
-lookup elsewhere:
-
-```sh
-IP_CHECK_URL=https://ifconfig.me/ip ./check-connection.sh
-```
-
-The service must return the bare address as plain text over HTTPS and IPv4.
-Some return HTML to clients they do not recognize, so both answers are checked
-for being IPv4 literals; an HTML body is reported as an unmade check rather than
-compared.
-
-**`UNKNOWN: could not complete the IPv4 request from the container VM outside the tunnel`**
-(or `could not identify Gluetun's image`, or `… did not answer the container VM
-with an unambiguous IPv4 address`)
-The leak check also asks the echo service for the container VM's own public
-address, from a throwaway container on the selected engine's default network,
-outside the tunnel, and could not get an answer. The Mac comparison had already
-passed, so this is an unmade check, not evidence of a leak, and it never stops
-the stack. Likely causes: the engine cannot run a container right now (a VM that
-is low on resources or just restarted), the VM has no IPv4 HTTPS path to
-`IP_CHECK_URL`, or the echo service rate-limits the three requests each check
-makes. Retry first. To reproduce the request by hand (Docker shown; for Podman
-use `podman --connection NAME`):
-
+If `UNKNOWN: … from the container VM outside the tunnel; …` persists, the VM may be short on resources, lack an IPv4 HTTPS route to `IP_CHECK_URL`, or be rate-limited by the echo service. To reproduce the VM probe by hand (Docker shown; for Podman use `podman --connection NAME`):
 ```sh
 image=$(docker --context colima inspect --format '{{.Image}}' "$(./stack-compose.sh ps -q gluetun)")
-docker --context colima run --rm --pull=never --cap-drop ALL \
+docker --context colima run --rm --init --pull=never --cap-drop ALL \
   --security-opt no-new-privileges --read-only --user 65534:65534 \
   --entrypoint timeout "$image" -k 2 25 wget --no-config --no-proxy \
   -4 -t 1 --max-redirect=0 --no-hsts -T 20 -qO- https://api.ipify.org
 ```
 
-`start-stack.sh` retries exit `2` until its deadline and then rolls back, so a
-persistent failure here keeps startup from committing. Under the monitor it is
-the usual unmade-check path: retried, and an alert after
-`MONITOR_MAX_CONSECUTIVE_UNKNOWN` in a row.
+**More:** [What the results mean](verification.md#what-the-results-mean)
 
-**`check-connection.sh` exited `5` — `NOT READY:`**
-The stack is fail-closed or between two states, and nothing is leaving where it
-should not: qBittorrent is parked on `lo` (the port-forward down command does
-this while Gluetun reconnects), Gluetun has not been assigned a forwarded port
-or qBittorrent has not applied it yet, `tun0` is missing, nothing listens on
-the torrent port yet, or a container is restarting. Wait a minute and run the
-check again. The monitor does the same, and only tears the stack down if the
-state outlasts `MONITOR_UNHEALTHY_GRACE_SECONDS`. If it persists:
+<a id="exit-3-4-leak"></a>
+### A leak stopped the stack
 
+**You see:** a `LEAK:` line, then `STOPPED: qBittorrent, the tracker synchronizer, and Gluetun` (exit `3`, followed by the last 20 lines of Gluetun's log when readable before removal) or `FAIL: … run ./stop-stack.sh --timeout 0 now` (exit `4`).
+
+**What it means:** The live check saw an address that must never appear and stopped the stack. After exit `4`, a container may still run.
+
+**Fix:** After exit `4`, finish the stop now; after exit `3`, run `./stop-stack.sh` to confirm. Find the cause below before you start again.
 ```sh
-./stack-compose.sh logs --tail 100 gluetun     # reconnect loop? port forwarding errors?
-./stack-compose.sh restart qbittorrent         # rebinds against a healthy tunnel
-./check-connection.sh
+./stop-stack.sh --timeout 0
 ```
 
-**`FAIL: qBittorrent preference … is …, expected …`**
-A safety setting was changed in the Web UI, which applies immediately — for
-example "Run external program" or a subnet authentication whitelist. Change it
-back under **Tools → Options**; the [enforced
-settings](./configuration.md#6-qbittorrent-configuration) list what each must
-be.
+- `the VPN exit address equals the Mac's public address (…)`: usually a VPN app on your Mac exiting at the same address; [quit it](#vpn-app-on-mac). If none was running, treat it as a real leak and keep the stack stopped.
+- `the VPN exit address equals the container VM's own public address (…)`: traffic bypassed the tunnel, unless a VPN carries the VM and exits at Gluetun's server. Treat it as a real leak: keep the stack stopped and run `git diff -- compose.yaml compose.docker.yaml compose.podman.yaml`.
+- `the namespace reached the IPv6 internet outside the tunnel (…)`: the tunnel carries no IPv6, so this traffic bypassed it; the `NOTE:` line above lists the routes. Keep the stack stopped and look for local changes enabling IPv6.
 
-**`FAIL: qBittorrent's listen port … is bound on …, not tun0`**
-or **`NOT READY: tun0 does not exist in Gluetun's namespace`**
-or **`NOT READY: nothing in Gluetun's namespace listens on qBittorrent's port …`**
-The preference says `tun0`, but the socket observed in the namespace disagrees.
-libtorrent binds every interface when the configured one is missing as the
-session starts, so this usually means qBittorrent came up while `tun0` was gone
-— a Gluetun reconnect, or a restart race. It is not a leak: the firewall still
-blocks `eth0` egress. The last two are re-observed three times before they are
-reported, so a socket that simply had not been re-bound yet does not get here.
-Restarting qBittorrent against a healthy tunnel rebinds it:
+**More:** [Leak shutdown](architecture.md#leak-shutdown)
 
+<a id="exit-5-not-ready"></a>
+### The stack is not ready
+
+**You see:** a `NOT READY:` line, and exit status `5`.
+
+**What it means:** The stack is fail-closed or mid-change, for example Gluetun reconnecting. A stopped or missing service gives `NOT READY: … has no container in this Compose project`.
+
+**Fix:** If a message says `… has no container in this Compose project`, waiting or restarting qBittorrent will not bring it back: run `./start-stack.sh` (the stack requires all three services, including `trackers-sync`). Otherwise, wait a minute and check again; if it persists:
 ```sh
-./stack-compose.sh exec gluetun ip -o addr show tun0   # tun0 exists and has an address?
+./stack-compose.sh logs --tail 100 gluetun
 ./stack-compose.sh restart qbittorrent
 ./check-connection.sh
 ```
+The monitor stops the stack if this outlasts its grace window.
 
-**`check-connection.sh` exited `3` or `4` — `LEAK:`**
-One of the [leak triggers](./architecture.md#leak-shutdown) fired and the
-stack was stopped. On exit `4` something could not be stopped:
+**More:** [What the results mean](verification.md#what-the-results-mean)
 
+### Lines that are not faults
+
+**You see:** a `NOTE:` or `SKIP:` line, or a `WARN:` about a country without servers, `the exit server is in …` or `no automatic tracker list yet`.
+
+**What it means:** Information only; the start or check still passes.
+
+**Fix:** No action needed for `NOTE:` and `SKIP:`. If a `WARN:` line persists, check the tracker sync and your countries:
 ```sh
-./stop-stack.sh --timeout 0
-```
-
-If the message says `the VPN exit address equals the Mac's public address`,
-first confirm the Mac is not itself on the same VPN — that produces a
-legitimate match and a deliberate fail-closed shutdown. Disconnect the host VPN
-and start again.
-
-If it says `the VPN exit address equals the container VM's own public address`,
-the namespace's traffic is leaving through the VM's own connection instead of
-the tunnel. Treat it as a real leak. The only benign explanation is a host VPN
-that carries the VM's traffic and happens to use the same exit server as
-Gluetun, and the Mac comparison would normally report that case first. A VM
-attached directly to the LAN, such as Colima's bridged network address mode,
-can differ from the Mac's address, which is why this second comparison exists.
-
-If it names *IPv6 outside the tunnel*, the namespace reached the IPv6 internet,
-which Proton's WireGuard tunnel does not carry. Check whether anything in
-`compose.yaml` enabled IPv6 for Gluetun, and inspect the connection log:
-
-```sh
-./stack-compose.sh logs --tail 100 gluetun
-```
-
-For a manual probe on a running diagnostic stack:
-
-```sh
-./stack-compose.sh exec gluetun wget --no-config --no-proxy --no-hsts \
-  -6 -t 1 --max-redirect=0 -qO- -T 15 https://api6.ipify.org  # expect failure
-```
-
-**`WARN: the stack monitor did not start`** or **`… did not complete initial verification`**
-The stack passed startup's live check, but it is either unwatched or the monitor
-could not establish a stable handoff state. `start-stack.sh` requires both a
-live monitor lock and its readiness marker — written only after a fresh stable
-check — before it reports continuous verification. It prints the last monitor
-log lines when that does not happen. Fix the reported `MONITOR_*` or network
-problem and start the monitor by hand, or run `./start-stack.sh` again:
-
-```sh
-tail -20 .monitor/monitor.log
-nohup ./monitor-stack.sh </dev/null >/dev/null 2>&1 &
-```
-
-The monitor opens its own log safely. A private-state error means a directory
-or file is linked, has the wrong owner, or cannot be accessed. Inspect that
-path before repairing it; do not copy a legacy `state/monitor` lock into
-`.monitor/` or work around the check with an external log redirection.
-
-**`ALERT: the live check has been unmade … the stack is running unverified`**
-The stack monitor ran the live check and it could not complete — repeatedly.
-Nothing is wrong with the stack by that fact alone (that is the `exited 2`
-case above), but the last *verified* state is stale.
-Find out what has been failing, and run the check by hand once the Mac's
-network path is back:
-
-```sh
-tail -50 .monitor/monitor.log
-./check-connection.sh
-```
-
-**`ALERT: the containers' state has been unreadable … the stack is running unwatched`**
-Compose or engine inspect kept failing, so the monitor could not observe the
-containers at all — a stopped or restarting runtime VM, or a Mac that woke
-up before it. The stack itself is untouched: an engine that cannot be read says
-nothing about where traffic is going, so this is never a teardown. Bring the
-selected VM back and the monitor picks up on its
-next tick; the alert repeats only after the counter resets.
-
-**The monitor stopped the stack: `ALERT: … stayed degraded`**
-A container was down, or Gluetun unhealthy, for longer than
-`MONITOR_UNHEALTHY_GRACE_SECONDS` (default 180 s). The stack came down through
-`stop-stack.sh`, not a leak verdict — look in `.monitor/monitor.log` and
-Gluetun's logs for what kept the tunnel from recovering, then
-`./start-stack.sh` again. On Docker a container that exits is not restarted
-(the overlay sets `restart: "no"`), so an exit ends this way once the grace
-window passes.
-
-The monitor stops the containers immediately before calling `stop-stack.sh`. If
-the log shows `verified teardown failed` (for example because an operator's
-Compose command held the lifecycle lock), the containers are already stopped and
-the monitor retries; run `./stop-stack.sh` once the other command has finished.
-
-**`ALERT: LEAK: …` in `.monitor/monitor.log`**
-The monitor's periodic or event-driven check hit the same trigger as the
-manual `exited 3 or 4 — LEAK:` case above: the checker tore the stack
-down itself and the monitor only reported it. Treat it exactly like a manual
-leak verdict.
-
-**`NOTE: … does not list the exit address`**
-Not a fault. The Proton catalog records the addresses Gluetun connects *to*,
-which need not be the address it exits from, and a server added since Gluetun
-last wrote the catalog is missing from it. The check still passes. Refresh the
-catalog by starting the stack again, or point `PROTON_CATALOG_PATH` elsewhere.
-
-**`WARN: the exit server is in … which is not in SERVER_COUNTRIES`**
-The catalog identified the server, and its country is outside your selection.
-In Secure Core this is reported as a `NOTE` instead and is expected — the
-matched server is the entry hop, not the exit. Outside Secure Core, check what
-`.env` actually records:
-
-```sh
+./stack-compose.sh logs trackers-sync
 ./stack-compose.sh config | grep SERVER_COUNTRIES
 ```
+In Gluetun's log, `ERROR [port forwarding] … [0/0] -> "-" [1]` at startup means success, and one `ERROR [port forwarding] failed: Connection refused.` at shutdown is expected.
 
-**`FAIL: unexpected published-port set`**
-Something published a port beyond `8080/tcp -> 127.0.0.1:8080`. Check
-`compose.yaml` for added `ports:` entries and confirm no other container joined
-the namespace.
+**More:** [Tracker synchronization](maintenance.md#tracker-synchronization)
 
-**Tests fail on a fresh clone**
-Tests create their own dotenv and catalog fixtures; no initial VPN startup is
-needed. Check the Python version, local process permissions, and permission to
-bind an ephemeral loopback port for the HTTP timeout regression.
+## A monitor alert, or the stack stopped by itself
 
-**Monitor tests report `Operation not permitted: ps`**
-The test environment blocks local process inspection. The monitor uses `ps`
-to validate process identity, and its lifecycle tests exercise real child
-processes. Re-run the affected tests outside that restriction; no Podman VM
-or network is needed for test execution.
+<a id="monitor-alerts"></a>
+### The monitor sent an alert
 
-**`ImportError: Start directory is not importable: '…/tests'`**
-`-t .` was passed. `tests/` has no `__init__.py`:
+**You see:** a macOS notification starting `stack monitor:`, or `… monitor: ALERT: …` in `.monitor/monitor.log`.
 
+**What it means:** The monitor reports what it saw and did, to your `MONITOR_ALERT_COMMAND` if you set one.
+
+**Fix:** Read the log around the alert, then find it below:
 ```sh
-python3 -m unittest discover -s tests     # not -t .
+tail -n 50 .monitor/monitor.log
 ```
 
-## Networking and transfers
+| Alert | What to do |
+|---|---|
+| `the live check failed; …`, `the stack stayed degraded for over …s`, `the stack stayed not ready for over …s` | The stack is removed. Find the cause in the log, then start again. |
+| `LEAK: …` | The stack was stopped. See [Leak](#exit-3-4-leak). |
+| `… verified teardown failed (exit …); …` | Removal failed, often over another command's lock; the monitor retries. Once that command ends, run `./stop-stack.sh --timeout 0`. |
+| `the live check has been unmade … times in a row; …` | Nothing stopped. Restore the network path, then run `./check-connection.sh`. |
+| `the containers' state has been unreadable … times in a row; …` | Nothing stopped; the VM may be down. Once it is back, the monitor resumes at its next poll. |
 
-**Port forwarding unavailable**
-Confirm port-forwarding mode is selected and that the Proton-generated
-configuration had NAT-PMP enabled.
+**More:** [Continuous watch](verification.md#continuous-watch)
 
+<a id="monitor-not-running"></a>
+### The monitor is not running
+
+**You see:** `WARN: the stack monitor …` or `FAIL: the stack monitor exited …` at the end of a start, or no monitor when you check.
+
+**What it means:** Nothing watches the stack. Causes: an alert teardown, `MONITOR_DISABLE=1`, a Mac restart, or a hand-started monitor without `nohup` whose terminal closed.
+
+**Fix:** Read the end of the log, then start again; that re-verifies the stack, restarts qBittorrent and launches a new monitor.
 ```sh
-./stack-compose.sh logs --tail 100 gluetun
+tail -n 20 .monitor/monitor.log
+./start-stack.sh
+```
+To bring back only the monitor, see the [`monitor-stack.sh` reference](commands.md#monitor-stacksh).
+
+`WARN: the stack monitor did not start; its private state is unsafe or unavailable` means something in `.monitor/` is a link, belongs to another user or cannot be opened. Inspect it before you repair it; never delete `lifecycle.guard` or `monitor.guard` to get around an error.
+
+**More:** [Check that the monitor is running](maintenance.md#check-that-the-monitor-is-running)
+
+## qBittorrent and downloads
+
+<a id="web-ui-wont-load"></a>
+### The Web UI at 127.0.0.1:8080 does not load
+
+**You see:** your browser cannot connect to `http://127.0.0.1:8080`.
+
+**What it means:** The Web UI exists only on your Mac's loopback address, and only while Gluetun's container runs.
+
+**Fix:** Check that all three containers run and pass the live check. Use exactly `http://127.0.0.1:8080`: there is no HTTPS, and other devices cannot reach it.
+```sh
+./stack-compose.sh ps
 ./check-connection.sh
 ```
+**More:** [Open qBittorrent](getting-started.md#open-qbittorrent)
 
-**Downloads stall with no incoming peers; the forwarded port reads `0`**
-Gluetun's port-forward up command never fired, or the tunnel reconnected and the
-down command set the port to `0` without a subsequent up.
+<a id="lost-password"></a>
+### You lost the qBittorrent password
 
+**You see:** the Web UI rejects your password, or you no longer have the temporary one.
+
+**What it means:** Until you set your own password, qBittorrent logs a temporary one at each start; deleting the stored hash brings that back.
+
+**Fix:** If you never set a password, read the temporary one:
+```sh
+./stack-compose.sh logs qbittorrent
+```
+To reset a password you set, delete its hash while the stack is stopped:
+```sh
+./stop-stack.sh
+sed -i '' '/^WebUI\\Password_PBKDF2=/d' qbittorrent/config/qBittorrent/config/qBittorrent.conf
+./start-stack.sh
+./stack-compose.sh logs qbittorrent
+```
+Then sign in as `admin` and set your own password.
+
+**More:** [Open qBittorrent](getting-started.md#open-qbittorrent)
+
+<a id="forwarded-port"></a>
+### Downloads are slow or stall
+
+**You see:** few peers and no incoming connections, or `NOT READY: Gluetun has not been assigned a forwarded port yet` or `NOT READY: qBittorrent is parked on lo, …` again and again (including on a first start when NAT-PMP is off).
+
+**What it means:** Incoming peers need Proton's forwarded port: `port-forwarding` mode with NAT-PMP on.
+
+**Fix:** Read the forwarded port:
 ```sh
 ./stack-compose.sh exec gluetun cat /tmp/gluetun/forwarded_port
+```
+If it is empty or `0`, restart Gluetun and check again:
+```sh
 ./stack-compose.sh restart gluetun
 ./check-connection.sh
 ```
+If Gluetun never gets one, replace your key with one from a NAT-PMP configuration. For a slow, distant exit, pick fewer, nearer countries with `./start-stack.sh --interactive`.
 
-**No server found in Secure Core mode**
-The configured country list contains no currently available Secure Core exit —
-Proton offers them in seven of the thirteen shipped countries. Startup catches
-this before creating containers once Gluetun has written its catalog. Broaden the
-list with `./start-stack.sh --interactive` (`D` restores the full template, and
-the picker only shows countries the mode actually offers), or inspect Gluetun's
-server list.
+**More:** [Replace the WireGuard key](maintenance.md#replace-the-wireguard-key)
 
-**Distant or slow exit**
-Narrow the country list with `./start-stack.sh --interactive` and retest before
-changing MTU or other tunnel internals. `D` puts the full template back if the
-narrower set turns out worse. See [VPN modes → Country
-selection](./vpn-modes.md#country-selection).
+## Stopping the stack
 
-## Teardown
+`WARN: Compose could not render this project …` is harmless: the stop finds the containers by label. Fix `compose.yaml` or `.env` before the next start.
 
-**`./stop-stack.sh` exited `2`**
-The stack *is* down and removed — a service just did not exit cleanly, usually
-because it ignored `SIGTERM` for its whole grace window and was killed (status
-`137`). A killed qBittorrent may not have written its session state.
+### The stop takes a long time
 
-Because `stop-stack.sh` has already removed the containers and their Compose logs,
-check the final log lines `stop-stack.sh` printed to stderr before removal, or
-inspect qBittorrent's persistent log directory under
-`qbittorrent/config/qBittorrent/data/logs/`.
+**You see:** `Stopping qbittorrent (up to …s for a graceful exit)...`, then nothing for minutes.
 
-This is also the expected outcome of `--timeout 0` on running containers.
+**What it means:** qBittorrent gets up to 30 minutes to save its state but usually exits in seconds. If every stop waits here, check its `KILL` capability in `compose.yaml`.
 
-**`WARN: gluetun exited with status 1` and `Shutdown timed out` in its log**
-Gluetun's port-forwarding *down* command could not reach qBittorrent's Web API.
-That is expected during teardown — qBittorrent is stopped first, deliberately —
-so the command is configured to fail immediately on it: wget treats a refused
-connection as a fatal error it never retries, so the two `--tries=2` buys only
-cover a mid-session hang, not the dead teardown target. If it is retrying
-instead, the attempts outlast Gluetun's fixed 5-second shutdown budget and the
-process is torn down mid-shutdown. Check that `VPN_PORT_FORWARDING_DOWN_COMMAND`
-in `compose.yaml` carries no `--retry-connrefused`; the single
-`ERROR [port forwarding] failed: Connection refused.` line that remains is the
-expected one.
-
-Unrelated but adjacent in the same log: `ERROR [port forwarding] … URL:http://…
-[0/0] -> "-" [1]` at *startup* is `wget -nv` reporting **success** on stderr,
-which Gluetun tags as `ERROR`. The port was applied.
-
-**`WARN: Compose could not render this project … finding its containers by label instead`**
-`.env` is missing or broken, or `compose.yaml` does not render. Teardown still
-works: the containers are found by their Compose labels and removed directly.
-Fix `.env` before the next start.
-
-**`./stop-stack.sh` exited `1`**
-Teardown is incomplete: a container could not be stopped or still exists, or
-something still answers on `127.0.0.1:8080`.
-
+**Fix:** Wait if you can, or press Ctrl-C and stop at once; qBittorrent may lose progress since its last save.
 ```sh
-./stack-compose.sh ps -a
 ./stop-stack.sh --timeout 0
 ```
+**More:** [`stop-stack.sh` reference](commands.md#stop-stacksh)
 
-## Host and filesystem
+<a id="stop-exit-2"></a>
+### The stop finished with exit 2
 
-**TUN or bind-mount denial**
-Inspect `/dev/net/tun` inside the selected VM. For Podman, check for SELinux
-denials and retain its overlay's `label=disable` until a narrower configuration
-is proven. Docker does not use that workaround — see
-[Architecture → Security model](./architecture.md#security-model).
+**You see:** `WARN: the stack is stopped and removed, but not every service exited cleanly`, after `WARN: … ignored SIGTERM for …s and had to be killed` or `WARN: … exited with status …`.
 
-**Write errors**
-Verify `DOWNLOADS_PATH`, `qbittorrent/config`, and their contents remain
-shared with write access through the selected VM. For Colima, external
-downloads paths need an explicit writable mount; for Desktop, check File sharing.
+**What it means:** The stack is gone, but a service exited uncleanly, as expected after `--timeout 0`. A killed qBittorrent may lose progress since its last save.
+
+**Fix:** Read the `Last log lines from …:` block above, or qBittorrent's own log.
+```sh
+tail -n 50 qbittorrent/config/qBittorrent/data/logs/qbittorrent.log
+```
+**More:** [Teardown](architecture.md#teardown)
+
+<a id="stop-exit-1"></a>
+### The stop finished with exit 1
+
+**You see:** `FAIL: the stack is not fully torn down`, after a line such as `FAIL: could not stop …`, `FAIL: containers from this project still exist; …` or `FAIL: something still answers on 127.0.0.1:8080`. A start whose rollback failed prints `FAIL: automatic rollback was incomplete; …`.
+
+**What it means:** A container could not be stopped or still exists, or something answers on the Web UI port.
+
+**Fix:** Stop without a grace period and list what is left. After `FAIL: neither Compose nor the project labels could be read; …`, start the container VM first. If only the port is taken, `lsof -nP -iTCP:8080 -sTCP:LISTEN` finds the program.
+```sh
+./stop-stack.sh --timeout 0
+./stack-compose.sh ps -a
+```
+**More:** [`stop-stack.sh` reference](commands.md#stop-stacksh)
+
+<a id="saved-runtime-missing"></a>
+### The saved runtime record is gone
+
+**You see:** `Runtime: no saved runtime; …`, or commands act on Podman although you use Docker.
+
+**What it means:** Without `.runtime.json`, commands fall back to the Podman connection `podman-machine-default`, which may be the wrong engine.
+
+**Fix:** Stop on the runtime the stack was started on: the block is for Colima, and Podman takes `--runtime podman --connection podman-machine-default`. The stop warns `no saved runtime record; …` and saves nothing; your next start with `--runtime` saves a new record.
+```sh
+./stop-stack.sh --runtime docker --context colima
+```
+If a record exists and differs, the stop fails with `the explicit target differs from the saved .runtime.json; omit --runtime to stop the saved target`.
+
+**More:** [Switch runtimes](maintenance.md#switch-runtimes)
+
+## Mac, VM and reboots
+
+### The stack is gone after a reboot or VM restart
+
+**You see:** the Web UI does not load, the live check reports `NOT READY:`, or `./start-stack.sh` / `./stop-stack.sh` fails with `FAIL: container runtime preflight failed` or `FAIL: could not validate the selected container runtime` after your Mac or the container VM restarted.
+
+**What it means:** The container VM may still be stopped. Once the VM is running, Colima and Docker Desktop leave the stack down; rootless Podman can bring the containers back, unwatched until a monitor starts.
+
+**Fix:** Start the container VM (`colima start`, open Docker Desktop, or `podman machine start`), then start and verify the stack:
+```sh
+./start-stack.sh
+```
+**More:** [After a reboot or VM restart](maintenance.md#after-a-reboot-or-vm-restart)
+
+### The VM cannot reach your folders or the TUN device
+
+**You see:** `FAIL: download directory …` or `FAIL: DOWNLOADS_PATH must be an absolute path`, write errors in qBittorrent, or Gluetun cannot open `/dev/net/tun`.
+
+**What it means:** The start checks the folder on your Mac, but the containers see only folders the VM shares: your home folder on Colima by default, Docker Desktop's file-sharing list, or the Podman machine's mounts.
+
+**Fix:** Write `DOWNLOADS_PATH` as an absolute path. On Colima, set `dir` to your downloads folder, then check that the VM sees it and the TUN device:
+```sh
+dir="$HOME/Torrents"
+mkdir -p "$dir"
+colima ssh -- ls -ld "$dir"
+colima ssh -- ls -l /dev/net/tun
+```
+On rootless Podman, run `podman machine ssh podman-machine-default ls -ld "$dir"` and `podman machine ssh podman-machine-default ls -l /dev/net/tun`, and keep `label=disable` in `compose.podman.yaml` so SELinux does not deny `/dev/net/tun` or macOS bind mounts. A folder outside your home folder needs a writable VM mount first. The checkout folder, which holds `qbittorrent/config`, must be shared and writable too.
+
+**More:** [Change the downloads folder](maintenance.md#change-the-downloads-folder)

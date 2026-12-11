@@ -1,45 +1,56 @@
 # Configuration
 
-Every knob, grouped by where it lives. Each row cites the file that reads it, so
-a default can be checked rather than trusted.
+Most setups only need `.env`: set `DOWNLOADS_PATH` and, if you like, `TZ`. This page lists every other setting and its default.
 
-The layers, outermost first:
+Read this if you want to change how the stack behaves. Looking for flags and exit codes? See [Commands](commands.md). Terms are in the [glossary](README.md#glossary).
 
-1. [`.env`](#1-env) — the only file you normally edit.
-2. [Script knobs](#2-script-knobs-passed-on-the-command-line) — passed on the command line, not read from `.env`.
-3. [`compose.yaml` constants](#3-composeyaml-constants) — edit in place.
-4. [Upstream pass-through](#4-upstream-pass-through) — set deliberately; changing them has security consequences.
-5. [Not knobs](#5-not-knobs-but-tunable-if-you-edit-code) — hardcoded, but findable.
-6. [qBittorrent config](#6-qbittorrent-configuration) — the seed and the enforced settings.
+## What to change where
 
-Runtime selection is independent of these layers. Startup's `--runtime` and
-`--connection`/`--context` flags validate a local target. A real start records
-its engine, name, and endpoint in ignored `.runtime.json` just before creation;
-check-only does not save it, and stop retains it. All later commands pin that
-target without changing global defaults. Do not put runtime selection in `.env`
-or delete the record to bypass a switch. See
-[Changing runtimes](./getting-started.md#changing-runtimes). Runtime-specific
-logging, the restart policy, and Podman's SELinux workaround live in explicitly
-selected overlays. On Podman, `PODMAN_COMPOSE_PROVIDER` selects the external
-Compose binary (set to modern `docker-compose` 2.20+).
+| I want to… | Set |
+| --- | --- |
+| [Change the downloads folder](maintenance.md#change-the-downloads-folder) or timezone | `DOWNLOADS_PATH` or `TZ` in `.env` |
+| [Switch the VPN mode](vpn-modes.md#switch-modes) or [exit countries](vpn-modes.md#change-exit-countries) | `./start-stack.sh --interactive`, `VPN_MODE`, `SERVER_COUNTRIES`, or the [managed block](#the-managed-block) |
+| [Use your own IP echo service](#your-own-ip-echo-service) | `IP_CHECK_URL` in `.env` |
+| [Give a slow start more time](troubleshooting.md#start-timed-out) | `start_period` in `compose.yaml`, or `STARTUP_TIMEOUT_SECONDS` |
+| Change monitor alerts or timing | [`MONITOR_*`](#monitor-stacksh) |
+| [Use another public tracker list](#sync-trackerssh) | `TRACKERS_URL` in `compose.yaml` |
 
-## 1. `.env`
+## The `.env` file
 
-Mode `600`, git-ignored, created from `.env.example`. Compose interpolates it
-into `compose.yaml`; `stack-compose.sh` passes it explicitly with `--env-file`.
+Create `.env` from `.env.example` in the project folder. Compose reads it; `./start-stack.sh` refuses it if it is a symbolic link or not mode `600`.
 
-| Variable | Default | Controls |
+Your shell environment, including exports in your shell profile, wins over `.env`, which wins over `compose.yaml` defaults.
+
+You set `DOWNLOADS_PATH`, `TZ` and optionally [`IP_CHECK_URL`](#your-own-ip-echo-service); `./start-stack.sh` writes the rest into the [managed block](#the-managed-block).
+
+| Key | Default | Meaning |
 | --- | --- | --- |
-| `DOWNLOADS_PATH` | none — **required** | Host directory bind-mounted at `/downloads`. Hard error in `compose.yaml` if unset; startup validates the resolved Compose bind source as absolute, existing, and writable, including interpolation and exported overrides. |
-| `TZ` | `Europe/Berlin` | Timezone for both `gluetun` and `qbittorrent`. Any IANA zone name. |
+| `DOWNLOADS_PATH` | none; required | Absolute path of your downloads folder, mounted at `/downloads`. It must exist, be writable and be shared with the container VM. |
+| `TZ` | `Europe/Berlin` | IANA timezone for Gluetun and qBittorrent, such as `America/New_York`. |
+| `VPN_MODE` | none | A readable label for the mode; editing it alone changes nothing. |
+| `VPN_PORT_FORWARDING`, `PORT_FORWARD_ONLY`, `SECURE_CORE_ONLY` | `on`, `on`, `off` | The Gluetun switches the mode is read back from. Change them through `VPN_MODE`. |
+| `SERVER_COUNTRIES` | 13 countries; see [Default countries](vpn-modes.md#default-countries) | Comma-separated Proton exit countries. Hand edits are kept and checked on the next start. |
+
+### Your own IP echo service
+
+The service must return your bare public IPv4 address as plain text over HTTPS. The live check returns `UNKNOWN` (exit 2) if:
+
+- the value is empty or not HTTPS;
+- the `.env` value has a `$`, or a backslash inside double quotes, because the scripts read it literally; single-quoted values are taken as written;
+- the service rate-limits repeated requests.
+
+> [!WARNING]
+> The echo service sees your real address and your VPN exit address during every check. A self-hosted endpoint keeps that pairing out of third-party logs. See [Trust boundaries](verification.md#trust-boundaries).
+
+To host your own, serve `return 200 $remote_addr;` from nginx with `access_log off;`, on a hostname that has only an A record. Then set its URL in `.env`, such as `IP_CHECK_URL=https://ip.example.com/ip`.
 
 ### The managed block
 
-When a run selects something other than what is already in effect,
-`start-stack.sh` rewrites `.env` atomically at mode `600`, appending a managed
-block:
+When a run selects a new mode or countries, `./start-stack.sh` rewrites `.env` in one step at mode `600`. It drops earlier lines for these keys, keeps the rest, and appends this block, which later starts and `./stack-compose.sh` commands use:
 
 ```dotenv
+# Written by start-stack.sh. VPN_MODE and SERVER_COUNTRIES are the
+# selection; the three Gluetun switches are derived from VPN_MODE.
 VPN_MODE=secure-core
 VPN_PORT_FORWARDING=off
 PORT_FORWARD_ONLY=off
@@ -47,245 +58,156 @@ SECURE_CORE_ONLY=on
 SERVER_COUNTRIES=Switzerland,Chile
 ```
 
-The three Gluetun switches are what Compose actually substitutes; recording them
-makes a later render through `start-stack.sh` or `stack-compose.sh` reproduce
-the same mode instead of falling back to the `compose.yaml` defaults.
+- A run that selects nothing new leaves `.env` untouched, so your hand edits stay.
+- Without `--interactive`, a `SERVER_COUNTRIES` from your shell applies to that run only and is never written, even when the run changes the mode. With `--interactive`, the picker starts with it selected and records what you confirm.
+- Country names are validated before writing. Once Gluetun has saved its server list, a start fails if no selected country offers a server in the selected mode.
 
-`VPN_MODE` in this block is a **readable label only**. `start-stack.sh` derives
-the mode by reading the three switches back, not by reading `VPN_MODE`, so
-editing that line alone changes nothing. To change modes, run the script with
-`VPN_MODE=…` in the environment or use `--interactive`, and let it rewrite the
-whole block.
+## Runtime selection
 
-A run that selects nothing new leaves `.env` alone, so values set there by hand
-are honoured rather than overwritten. A `SERVER_COUNTRIES` passed on the command
-line is never written into the block — not even when the same run changes the
-mode, which records the countries `.env` already held.
+Choose the container runtime once, with `./start-stack.sh --runtime docker --context NAME` or `--runtime podman [--connection NAME]`; it is saved in `.runtime.json`, separate from `.env`.
 
-## 2. Script knobs, passed on the command line
+- A real start saves it just before creating containers; a dry run validates it without saving.
+- With no saved file, the scripts use the Podman connection `podman-machine-default`.
+- Later commands use it, and refuse to run if that context or connection now points to another socket.
+- `./stop-stack.sh` keeps the file. Do not delete it to force a switch: that can hide a stack still running on the old runtime. To switch, see [Switch runtimes](maintenance.md#switch-runtimes).
 
-Except for `IP_CHECK_URL` and the resolved VPN selection described below,
-script knobs come from the environment, **not** from `.env`. Pass
-them inline:
+The file is one line of JSON with mode `600`, and must be owned by you. Its fields:
 
-```sh
-VPN_MODE=secure-core ./start-stack.sh
-QBT_UNFORWARDED_PORT=6881 STARTUP_TIMEOUT_SECONDS=300 ./start-stack.sh
-GEOIP_DB_MAX_AGE_DAYS=35 ./update-geoip.sh
-```
+- `engine`: `docker` or `podman`. It also picks the overlay, `compose.docker.yaml` or `compose.podman.yaml`.
+- `name`: the Docker context or Podman connection, such as `colima`. Letters, digits, `.`, `_` and `-`, up to 128 characters, starting with a letter or digit.
+- `endpoint`: the local socket the name pointed to when saved, such as `unix://…/docker.sock`, or a local `ssh://` address for a Podman machine connection.
+
+The scripts ignore your global runtime selection and never change it:
+
+- Engine commands run without `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_TLS_VERIFY`, `DOCKER_CERT_PATH`, `CONTAINER_HOST`, `CONTAINER_CONNECTION` and `CONTAINER_SSHKEY`.
+- `./stack-compose.sh` clears `COMPOSE_FILE`, `COMPOSE_PROFILES`, `COMPOSE_ENV_FILES`, `COMPOSE_DISABLE_ENV_FILE`, `COMPOSE_PATH_SEPARATOR` and `COMPOSE_STATUS_STDOUT`, and sets `COMPOSE_PROJECT_NAME=gluetun-stack`, `COMPOSE_IGNORE_ORPHANS=false` and `COMPOSE_REMOVE_ORPHANS=false`.
+
+Both runtimes need Docker Compose 2.20 or newer, as the plugin or standalone. For `PODMAN_COMPOSE_PROVIDER`, see [Choose a runtime](getting-started.md#choose-a-runtime).
+
+## Script settings
+
+Set these per run, as in `STARTUP_TIMEOUT_SECONDS=300 ./start-stack.sh`; only `IP_CHECK_URL` may also live in `.env`. Relative paths resolve against the project folder; scratch files go under `TMPDIR` (default `/tmp`).
+
+Valid values: a *positive integer* is digits only, at least `1`, no leading zero; a *non-negative integer* may also be `0`. With *`0` or `1`*, `1` turns the option on, `0` or empty leaves it off, and any other value is refused.
 
 ### `start-stack.sh`
 
-| Variable | Default | Controls |
-| --- | --- | --- |
-| `VPN_MODE` | keep whatever is in effect | `port-forwarding`, `secure-core`, or `port-forwarding-off`. The interactive menu also accepts `1`/`2`/`3`. See [VPN modes](./vpn-modes.md). |
-| `SERVER_COUNTRIES` | resolved from `.env`, else the `compose.yaml` default | Comma-separated exit countries, as a **one-run override** — it is not recorded. Durable changes come from `--interactive` or from editing `.env`. Each label is re-validated against the grammar in `lib/stack_helpers.py` before it can be written anywhere, and the list is checked against Gluetun's catalog for the selected mode once that catalog exists. |
-| `QBT_UNFORWARDED_PORT` | `6881` | qBittorrent's listen port when port forwarding is off. Must be 1–65535. |
-| `STARTUP_TIMEOUT_SECONDS` | `180` | One shared budget covering the health wait, the qBittorrent binding, and the connection-check retries. Positive integer. |
-| `CHECK_ONLY` | `0` | `1` runs the static preflight and exits `0` before creating any container. See [Verification](./verification.md#1-static-preflight-no-containers). |
-| `TMPDIR` | `/tmp` | Scratch location for the country picker and the check output. |
+| Variable | Default | Valid values | Effect |
+| --- | --- | --- | --- |
+| `VPN_MODE` | the mode in effect | `port-forwarding`, `secure-core`, `port-forwarding-off`, or menu number `1` to `3` | Switch to this mode and record it in the [managed block](#the-managed-block). |
+| `SERVER_COUNTRIES` | from `.env`, else the `compose.yaml` default | comma-separated Gluetun country names: letters, digits, spaces and `.()'&-` | Exit countries for this run only (not recorded unless confirmed in `--interactive`). |
+| `QBT_UNFORWARDED_PORT` | `6881` | `1` to `65535` | qBittorrent's listen port in modes without port forwarding. |
+| `STARTUP_TIMEOUT_SECONDS` | `180` | positive integer | Seconds after `compose up` for Gluetun to turn healthy, qBittorrent to bind and the live check to pass. |
+| `CHECK_ONLY` | `0` | `0` or `1` | Dry run (`1`): the static checks, then exit `0` before any container starts. |
+| `MONITOR_DISABLE` | `0` | `0` or `1` | Do not launch the monitor after a successful start (`1`). |
+
+> [!IMPORTANT]
+> Only `0` and `1` are valid for `CHECK_ONLY`; values such as `CHECK_ONLY=true` are refused. A dry run can still change local files; see [Dry run: what it checks](verification.md#dry-run-what-it-checks).
+
+Settings you give `./start-stack.sh` also reach its live checks, GeoIP update and monitor; see [Conventions](commands.md#conventions).
 
 ### `check-connection.sh`
 
-`IP_CHECK_URL` is the one script setting also read from `.env`. That reader
-takes literal values only: single-line assignments, an optional `export`,
-inline comments, single or double quotes, last definition wins. It does **not**
-interpolate — a `$` (or a backslash inside double quotes) in `IP_CHECK_URL`
-reports an unmade check instead of probing a URL it guessed at; single-quoted
-values are taken literally. Other keys may use interpolation freely, because
-Compose resolves service settings itself, including the `/downloads` bind
-source that startup validates.
-
-| Variable | Default | Controls |
-| --- | --- | --- |
-| `IP_CHECK_URL` | `https://api.ipify.org` | IPv4 echo service for the Mac, container VM, and Gluetun namespace. It must answer over HTTPS with a bare IPv4 address. An exported value takes precedence over `.env`. The default applies when the setting is absent. An empty, non-HTTPS, or malformed value makes the IPv4 comparison unmade. |
-| `IPV6_CHECK_URL` | `https://api6.ipify.org` | An **IPv6-only** service over **`https://`** — it has no `A` record, so it can only be reached over IPv6, which is what makes an answer meaningful. Set it **empty** to skip the IPv6 egress assertion entirely. |
-| `SHOW_IPS` | `0` | `1` also prints the Mac's public IP (`Host public IP:`) and the container VM's own public IP (`VM public IP:`) in the report. The VM address is not printed otherwise. |
-| `GEOIP_DB_PATH` | `geoip/dbip-city-lite.mmdb` | MMDB used for the approximate-location line. |
-| `PROTON_CATALOG_PATH` | `state/servers/protonvpn.json` | Gluetun's Proton catalog, used to identify the exit address and name the server. Missing or unreadable is fine — the identification is skipped and nothing fails. |
-| `LISTEN_RECHECK_SECONDS` | `2` | Wait between re-observations of an *absent* listen socket. `tun0` is recreated on every reconnect and libtorrent re-binds a moment later, so that state is observed three times before it is reported as not ready (exit `5`). A socket on the wrong interface is never retried. |
-| `VPN_MODE` | unset | If set, asserts the running stack is in that mode and fails otherwise. `start-stack.sh` sets it when it calls the checker. |
-
-The IPv6 probe uses `wget -6` and requires an IPv6 literal in the response.
-
-`IP_CHECK_URL` has the mirror-image requirement. All lookups are pinned to
-IPv4 — `curl -4` on the Mac, Gluetun's GNU `wget -4` in the namespace and in the
-throwaway container that measures the container VM's own address — and every
-answer is still validated as an IPv4 literal, so a service that answers with
-anything else reports exit `2` instead of feeding the [leak
-backstop](./verification.md#3-live-check) an equality that could never match.
-The VM-side lookup runs a container on the selected engine, so the engine must
-be able to start one from the already-present Gluetun image; an echo service
-that rate-limits repeated requests can also make it fail.
-
-### `update-geoip.sh`
-
-| Variable | Default | Controls |
-| --- | --- | --- |
-| `GEOIP_DB_PATH` | `geoip/dbip-city-lite.mmdb` | Install path, resolved relative to the project. |
-| `GEOIP_DB_MAX_AGE_DAYS` | `35` | Refresh threshold. A non-negative integer; `0` forces a refresh every run. |
-| `GEOIP_ARCHIVE_MAX_BYTES` | `100663296` (96 MiB) | `curl --max-filesize` for the compressed download. |
-| `GEOIP_DATABASE_MAX_BYTES` | `201326592` (192 MiB) | Streaming decompression cap; the extraction aborts past it. |
-| `TMPDIR` | `/tmp` | Download scratch directory. |
-
-The current release is roughly 59 MiB compressed and 124 MiB expanded, so both
-limits have headroom. Lower them only if you have measured the real sizes.
-
-### `sync-trackers.sh`
-
-These are read by the `trackers-sync` container entrypoint. The seven numeric ones
-are validated as positive integers at startup; `TRACKERS_SYNC_RUN_ONCE` must be
-`0` or `1`; `TRACKERS_URL` must be an `https://` URL and `QBITTORRENT_URL` must
-use `http://` or `https://`.
-
-| Variable | Default | Controls |
-| --- | --- | --- |
-| `TRACKERS_URL` | `https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt` | Source list. Floating `master` is intentional; must be `https://`. |
-| `QBITTORRENT_URL` | `http://127.0.0.1:8080` | Web API base; a trailing `/` is stripped. Must use `http://` or `https://`. |
-| `SYNC_INTERVAL_SECONDS` | `86400` | Wait after a successful sync. |
-| `RETRY_INTERVAL_SECONDS` | `300` | Wait after a failed sync. |
-| `QBITTORRENT_READY_RETRY_SECONDS` | `5` | Spacing between readiness polls at startup. |
-| `QBITTORRENT_READY_MAX_ATTEMPTS` | `60` | Readiness polls before giving up. |
-| `MAX_TRACKERS` | `200` | Reject a list with more entries than this. |
-| `MAX_DOWNLOAD_BYTES` | `65536` | Reject a download larger than this. |
-| `MAX_PREFERENCES_BYTES` | `524288` | Reject a `/api/v2/app/preferences` readback response larger than this. |
-| `TRACKERS_SYNC_RUN_ONCE` | `0` | `1` performs a single pass and exits. Must be `0` or `1`. |
-
-**These four are also declared literally in `compose.yaml`** — `TRACKERS_URL`,
-`QBITTORRENT_URL`, `SYNC_INTERVAL_SECONDS`, `RETRY_INTERVAL_SECONDS` — with no
-`${…}` indirection. Changing them means editing `compose.yaml`, not `.env`. The
-other six fall through to the script defaults above and can only be set by
-adding them to the service's `environment:` block.
+| Variable | Default | Valid values | Effect |
+| --- | --- | --- | --- |
+| `IP_CHECK_URL` | `https://api.ipify.org` | `https://` URL of an IPv4 echo service | The [IP echo service](#your-own-ip-echo-service); also read from `.env`. |
+| `IPV6_CHECK_URL` | `https://api6.ipify.org` | `https://` URL of an IPv6-only service, or empty | Asked only if the tunnel's network has a global IPv6 route; an IPv6 answer is a leak. Empty skips the check. |
+| `SHOW_IPS` | `0` | `0` or `1` | Also print your Mac's (`Host public IP:`) and the VM's (`VM public IP:`) public addresses (`1`). |
+| `GEOIP_DB_PATH` | `geoip/dbip-city-lite.mmdb` | file path | Database for the approximate location line. |
+| `PROTON_CATALOG_PATH` | `state/servers.json` | file path | Gluetun's server list, to name the exit server; if missing, that line is skipped. |
+| `LISTEN_RECHECK_SECONDS` | `2` | non-negative integer | Pause between up to three looks at qBittorrent's listen socket when it or `tun0` is missing, or `tun0`'s address just changed. |
+| `VPN_MODE` | unset | `port-forwarding`, `secure-core`, `port-forwarding-off` | If set, the check fails unless the stack runs in this mode. `./start-stack.sh` sets it for its checks and monitor. |
 
 ### `monitor-stack.sh`
 
-Spawned automatically by `start-stack.sh` (unless `MONITOR_DISABLE=1`); all
-knobs are environment-only. See
-[Verification](./verification.md#5-continuous-watch) for the response matrix.
+A monitor you start by hand or [at login](maintenance.md#monitor-at-login) sees only its own environment; its live checks use the `check-connection.sh` settings too. An invalid value stops it at once, and `./start-stack.sh` warns that the stack is not monitored.
 
-The lock and log live in host-only `.monitor/` (directory `700`, files `600`),
-outside Gluetun's `state/` mount. The helper rejects linked or foreign-owned
-state instead of following it. Log rotation checks both a 2,000-line and 1 MiB
-threshold and retains at most the newest 1,000 lines/512 KiB in the same file.
+| Variable | Default | Valid values | Effect |
+| --- | --- | --- | --- |
+| `MONITOR_TICK_SECONDS` | `20` | positive integer | How often it polls container and network state on your Mac; polls send no traffic. |
+| `MONITOR_MIN_CHECK_INTERVAL_SECONDS` | `60` | non-negative integer | Minimum gap between two live checks. |
+| `MONITOR_BACKSTOP_SECONDS` | `86400` | non-negative integer | Base delay of the backstop check, daily by default; `0` turns it off. |
+| `MONITOR_BACKSTOP_JITTER_SECONDS` | `1800` | non-negative integer | Random extra delay, up to this many seconds, on the backstop check. |
+| `MONITOR_UNHEALTHY_GRACE_SECONDS` | `180` | positive integer | How long a degraded or not-ready stack may recover before the monitor stops it. |
+| `MONITOR_MAX_CONSECUTIVE_UNKNOWN` | `4` | positive integer | Could-not-check results, or unreadable container states, in a row before you get an alert. Never a teardown. |
+| `MONITOR_ALERT_COMMAND` | unset: a macOS notification | shell command | Runs for each alert instead of the notification; see below. |
 
-| Variable | Default | Controls |
-| --- | --- | --- |
-| `MONITOR_TICK_SECONDS` | `20` | Delay between local signature observations. Observations send no external probes; a triggered live check does. |
-| `MONITOR_BACKSTOP_SECONDS` | `86400` | Base delay before a backstop check, plus jitter and tick/rate-limit delays; not a strict maximum. `0` disables the scheduled backstop. |
-| `MONITOR_BACKSTOP_JITTER_SECONDS` | `1800` | Random extra delay on the backstop, so steady-state lookups carry no metronomic fingerprint. |
-| `MONITOR_UNHEALTHY_GRACE_SECONDS` | `180` | How long a degraded stack (a container down, or Gluetun unhealthy) or a not-ready one (checker exit `5`) may recover before the monitor tears it down. The checker never runs while degraded. |
-| `MONITOR_MIN_CHECK_INTERVAL_SECONDS` | `60` | Rate limit across triggers, so a flapping event source cannot hammer the echo endpoint. |
-| `MONITOR_MAX_CONSECUTIVE_UNKNOWN` | `4` | How many unmade checks (exit `2`) or unreadable container states in a row before the operator is alerted that the stack runs unverified/unwatched. Never a teardown. |
-| `MONITOR_ALERT_COMMAND` | *(macOS notification)* | `sh -c` command run with the message as `$1`. Alerts have a five-second deadline. |
-| `MONITOR_MAX_TICKS` | *(unbounded)* | Test/benchmark knob: exit `0` after N ticks. |
-| `MONITOR_DISABLE` | `0` | `1` makes `start-stack.sh` skip spawning the monitor entirely. |
+The monitor runs `MONITOR_ALERT_COMMAND` through `sh -c` with the alert message appended as its final argument: `MONITOR_ALERT_COMMAND=/usr/local/bin/notify-me` runs `/usr/local/bin/notify-me '…'`.
 
-## 3. `compose.yaml` constants
+- In a compound command such as `a; b`, only the last command gets the message. A command that already uses `"$1"` gets it twice.
+- It must finish within 5 seconds and print at most 4 KiB, or it is stopped and the log shows `WARN: MONITOR_ALERT_COMMAND failed or exceeded its limits`.
 
-Edit in place; there is no indirection for these.
+### `update-geoip.sh`
 
-| Setting | Value | Notes |
-| --- | --- | --- |
-| Gluetun image | `qmcgaw/gluetun:v3.41.3` + digest | YAML-anchored and reused by `trackers-sync`. |
-| qBittorrent image | `qbittorrentofficial/qbittorrent-nox:5.2.3-1` + digest | |
-| Published port | `127.0.0.1:8080:8080/tcp` | The only host-published port. `check-connection.sh` fails if the set differs at all. |
-| Gluetun healthcheck | `interval: 5s`, `timeout: 5s`, `start_period: 60s`, `retries: 3` | Raise `start_period`, not `STARTUP_TIMEOUT_SECONDS`, when the first Proton handshake is slow — Compose aborts the whole `up` once a dependency reports unhealthy. |
-| Log bound | Podman: `k8s-file`, `max-size: 10mb`; Docker: `local`, `max-size: 10m`, `max-file: 3` | Per service, set by the runtime overlay. |
-| `restart` | `unless-stopped` in `compose.yaml` (Podman); `"no"` in `compose.docker.yaml` | Docker's daemon restores `unless-stopped` containers whenever it starts, skipping health ordering, startup verification, and the monitor. With `"no"` a Docker stack only comes up through `./start-stack.sh`. See [Restart and reboot behavior](./maintenance.md#restart-and-reboot-behavior). |
-| Docker Gluetun `dns` | `[1.1.1.1]` | Prevents Docker's embedded resolver from forwarding through the daemon outside the VPN namespace. The checker requires this exact upstream; see [DNS privacy](./maintenance.md#dns-privacy). |
-| `stop_grace_period` | `30m` (qbittorrent), `35s` (trackers-sync) | Read back from the container by `stop-stack.sh`, so the window stays defined here only. |
-| `qbittorrent` capabilities | `cap_drop: ALL` plus `CHOWN`, `SETUID`, `SETGID`, `KILL` | Exactly what the image's entrypoint needs to chown `/config`, re-exec as `qbtUser`, and let tini forward SIGTERM across that UID boundary. Dropping `SETUID`/`SETGID` crash-loops the container and `KILL` breaks the graceful stop; see [architecture](./architecture.md#services). |
-| `gluetun` capabilities | `cap_drop: ALL` plus `NET_ADMIN`, `NET_BIND_SERVICE`, `CHOWN`, `DAC_OVERRIDE` | Tunnel/firewall, DNS binding, and creation/rewrite of PUID/PGID-owned status files. Raw ICMP is unavailable; the pinned health checker supports a DNS fallback. |
-| `trackers-sync` user | `65534:65534` | Unprivileged, no capabilities. |
-| `trackers-sync` tmpfs | `/tmp:size=1m,mode=1777` | Its only writable path. |
-| Project name | `gluetun-stack` | Also pinned in `stack-compose.sh`; the two must agree. |
-| Control-server auth | `./gluetun` mounted read-only at `/gluetun-control` | Holds `control-server-auth.toml`, which closes every route; see below. |
-| Default `SERVER_COUNTRIES` | thirteen countries | From the [country ranking](./proton-country-privacy-ranking.md); `D` in the picker restores it. |
+| Variable | Default | Valid values | Effect |
+| --- | --- | --- | --- |
+| `GEOIP_DB_PATH` | `geoip/dbip-city-lite.mmdb` | path to a regular file, not a link | Where the database is installed. |
+| `GEOIP_DB_MAX_AGE_DAYS` | `35` | non-negative integer | Download a new copy when the file's modification time is older than this many days; `0` always downloads. |
+| `GEOIP_ARCHIVE_MAX_BYTES` | `100663296` (96 MiB) | positive integer | Largest compressed download accepted. |
+| `GEOIP_DATABASE_MAX_BYTES` | `201326592` (192 MiB) | positive integer | Largest decompressed database accepted. |
 
-## 4. Upstream pass-through
+Current DB-IP City Lite releases are roughly 59 MiB compressed and 121–124 MiB decompressed; lower either size limit only after measuring the real size.
 
-Set deliberately. Each is a security or correctness decision, not a preference.
+### `sync-trackers.sh`
 
-| Setting | Value | Why |
-| --- | --- | --- |
-| `VPN_SERVICE_PROVIDER` / `VPN_TYPE` | `protonvpn` / `wireguard` | What the secret and the mode table assume. |
-| `VPN_INTERFACE` | `tun0` | `check-connection.sh` asserts qBittorrent is bound to it. |
-| `VPN_PORT_FORWARDING_UP_COMMAND` | posts `listen_port` + `tun0` to qBittorrent | Gluetun's official port-sync integration. Also disables random-port and UPnP. Retries on a refused connection, because Gluetun can hold a port before qBittorrent's Web API is listening. |
-| `VPN_PORT_FORWARDING_DOWN_COMMAND` | posts port `0` + `lo` | Fails closed on disconnect and during reconnects. No `--retry-connrefused`, unlike the up command: at teardown qBittorrent is already stopped, wget never retries a refused connection on its own, and the two `--tries=2 --timeout=2` attempts cover a mid-session hang while staying inside Gluetun's fixed 5s shutdown budget — see [Teardown](./troubleshooting.md#teardown). |
-| `HTTP_CONTROL_SERVER_ADDRESS` | `127.0.0.1:8000` | Namespace loopback only. Do not move it off loopback without per-route authentication and TLS. |
-| `HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH` | `/gluetun-control/control-server-auth.toml` | One role covering no route, so every route answers `401`. Nothing in the stack uses the control server. An *empty* file would not do: with no role configured, v3.41.3 falls back to a public role that leaves `GET /v1/publicip/ip` and `PUT /v1/vpn/status` (stop the VPN) open. To use a route, add an `apikey` role for exactly that route. |
-| `DNS_UPSTREAM_RESOLVER_TYPE` / `DNS_UPSTREAM_RESOLVERS` | `dot` / `cloudflare,google` | DNS over TLS through the tunnel. See [Maintenance → DNS privacy](./maintenance.md#dns-privacy). |
-| `DNS_CACHING` / `DNS_UPSTREAM_IPV6` | `on` / `off` | |
-| `BLOCK_MALICIOUS` | `on` | Ad and surveillance blocklists stay off — they break trackers and web seeds. |
-| `UPDATER_PERIOD` | `0` | Server-data updates disabled; the v3.41.3 Proton updater would need full account credentials. |
-| `QBT_LEGAL_NOTICE` | `confirm` | Required for unattended start. |
-| `QBT_WEBUI_PORT` | `8080` | Must match the published port and `QBITTORRENT_URL`. |
-| `UMASK` | `077` | qBittorrent process umask. |
-| `QBT_TORRENTING_PORT` | **deliberately unset** | Setting it makes the official image reapply a static command-line port after every qBittorrent restart, defeating the forwarded-port sync. |
+These are read inside the `trackers-sync` container, not from your shell or `.env`. Edit the first four in its `environment:` block in `compose.yaml`, and add others there. An invalid value makes the service exit, and the live check reports `NOT READY` while it is down.
 
-## 5. Not knobs, but tunable if you edit code
+| Variable | Default | Valid values | Effect |
+| --- | --- | --- | --- |
+| `TRACKERS_URL` | `https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt` | `https://` URL without spaces | Public tracker list added to new torrents. |
+| `QBITTORRENT_URL` | `http://127.0.0.1:8080` | `http://` or `https://` URL without spaces | qBittorrent's Web API. A trailing `/` is dropped. |
+| `SYNC_INTERVAL_SECONDS` | `86400` | positive integer | Wait after a successful sync. |
+| `RETRY_INTERVAL_SECONDS` | `300` | positive integer | Wait after a failed sync. |
+| `QBITTORRENT_READY_RETRY_SECONDS` | `5` | positive integer | Pause between Web API readiness polls before each sync. |
+| `QBITTORRENT_READY_MAX_ATTEMPTS` | `60` | positive integer | Readiness polls before a sync attempt gives up. |
+| `MAX_TRACKERS` | `200` | positive integer | Reject a list with more entries than this. |
+| `MAX_DOWNLOAD_BYTES` | `65536` | positive integer | Reject a larger list download. |
+| `MAX_PREFERENCES_BYTES` | `524288` | positive integer | Reject a larger preferences readback from qBittorrent. |
+| `TRACKERS_SYNC_RUN_ONCE` | `0` | `0` or `1` | `1` does one pass and exits. Keep `0`: the live check needs this container running. |
 
-Hardcoded values that are tuning-shaped. Listed so they can be found, not so
-they can be changed casually.
+Private trackers are not supported, because this service adds public trackers to new torrents; see [Tracker synchronization](maintenance.md#tracker-synchronization).
 
-| Where | What |
-| --- | --- |
-| `lib/stack_helpers.py` | The country-label grammar and the qBittorrent settings table (`QBT_SETTINGS`), each used by more than one script and defined only here. |
-| `start-stack.sh` | Poll intervals inside the startup budget, the `wget` timeout for the qBittorrent binding POST, the 45-second monitor handoff. |
-| `check-connection.sh` | `expected_ports` — the exact published-port set; curl and wget timeouts. |
-| `stop-stack.sh` | The stop order `trackers-sync qbittorrent gluetun`; the Web UI probe target `127.0.0.1:8080`; the fallback grace of 10s when `StopTimeout` is unreadable; the 5-attempt port-release retry. |
-| `update-geoip.sh` | The DB-IP URL template; `--retry`/`--connect-timeout`/`--max-time`; the current-then-previous-month release candidates. |
-| `sync-trackers.sh` | The tracker URL grammar and 2048-character limit; download and API timeouts. |
-| `lib/vpn-mode.sh` | The mode table itself — the single source of truth for mode ↔ switches. |
+## qBittorrent settings the stack enforces
 
-## 6. qBittorrent configuration
+If `qbittorrent/config/qBittorrent/config/qBittorrent.conf` is missing, `./start-stack.sh` installs the tracked seed `qbittorrent/defaults/qBittorrent.conf` there. It never overwrites an existing file, and re-applies mode `600` on every run. The seed has DHT and peer exchange (PeX) on for public torrents, and no password hash, cookies, torrent state or personal paths.
 
-`qbittorrent/defaults/qBittorrent.conf` is the tracked, sanitized seed. On a
-fresh installation `start-stack.sh` installs it at mode `600` as:
+Each start checks the file, and `qBittorrent_new.conf` if it exists; each live check reads the running values over the Web API. Both cover every setting below unless noted:
 
-```
-qbittorrent/config/qBittorrent/config/qBittorrent.conf
-```
+- Anonymous mode: on.
+- Local Peer Discovery: off.
+- Peer encryption: required (`Session\Encryption=1`).
+- UPnP in qBittorrent: off.
+- NAT-PMP and qBittorrent's own port forwarding (`Connection\NAT-PMP`, `[Network] PortForwardingEnabled`): off; checked at start only.
+- CSRF protection, clickjacking protection and Host header validation: on.
+- Bypass authentication for clients on localhost (`WebUI\LocalHostAuth=false`): on, so Gluetun's port-forward hook and the tracker sync can use the Web API without a password; checked at start only.
+- Bypass authentication for whitelisted subnets: off, so that access reaches no further.
+- Network interface: `lo` or `tun0` in the file; `tun0` when running, where `lo` means not ready.
+- Random listening port: off; checked live only, except while parked.
+- UPnP for the Web UI port, and Run external program on torrent added or finished: off; always checked live, and checked at start if present in `qBittorrent.conf`.
 
-It never overwrites an existing configuration, and re-applies mode `600` on
-every run. The live file diverges over time — it gains a password hash, the
-session port, and the synchronized tracker list.
+Changing one in the Web UI fails the next live check (exit 1) or start that covers it; under the monitor, that stops the stack. Do not work around a failed setting check by changing the binding or turning the check off.
 
-One table, `QBT_SETTINGS` in `lib/stack_helpers.py`, drives two checks:
+Anything you add to Gluetun's network gets the same password-free control of qBittorrent, so do not add containers there. See [Security model](architecture.md#security-model).
 
-- **Every start** requires these lines in the configuration file:
+## Settings fixed in `compose.yaml`
 
-  ```
-  Session\AnonymousModeEnabled=true
-  Session\LSDEnabled=false
-  Session\Encryption=1
-  Connection\NAT-PMP=false
-  Connection\UPnP=false
-  WebUI\CSRFProtection=true
-  WebUI\ClickjackingProtection=true
-  WebUI\HostHeaderValidation=true
-  WebUI\LocalHostAuth=false
-  WebUI\AuthSubnetWhitelistEnabled=false
-  Session\Interface=lo  or  Session\Interface=tun0
-  ```
+These live in `compose.yaml` or a runtime overlay, and `.env` cannot change them. The [Compose file itself](../compose.yaml) has the full set, with comments.
 
-  and `[Network]` `PortForwardingEnabled=false` (so qBittorrent's built-in
-  torrent port-forwarding does not override Gluetun's Proton port sync).
+| Setting | Value | Safe to change? | Why |
+| --- | --- | --- | --- |
+| Gluetun healthcheck | `start_period: 60s`, `interval: 5s`, `timeout: 5s`, `retries: 3` | `start_period` only | For a slow first Proton handshake; see [dependency failed to start](troubleshooting.md#dependency-unhealthy). |
+| `stop_grace_period` | `30m` qBittorrent, `35s` trackers-sync | Yes | How long `./stop-stack.sh` waits for a clean exit. |
+| Log limits | Podman `k8s-file`, `10mb`; Docker `local`, `10m`, 3 files | Yes | Bounds container logs on disk. |
+| DNS inside the tunnel | DNS over TLS to `cloudflare,google`, caching on, IPv6 upstream off, `BLOCK_MALICIOUS=on` | With care | See [DNS and privacy](architecture.md#dns-and-privacy). |
+| Published port | `127.0.0.1:8080:8080/tcp` | No | The only one; it must match `QBT_WEBUI_PORT`. The live check fails on any other set. |
+| `restart` | `unless-stopped`; `"no"` in the Docker overlay | No | Docker never restores the stack by itself; Podman can, unwatched. See [After a reboot or VM restart](maintenance.md#after-a-reboot-or-vm-restart). |
+| Gluetun control server | `127.0.0.1:8000`, every route closed by `gluetun/control-server-auth.toml` | No | Its routes can stop the VPN. Do not open it without per-route authentication and TLS. |
+| `VPN_SERVICE_PROVIDER`, `VPN_TYPE`, `VPN_INTERFACE` | `protonvpn`, `wireguard`, `tun0` | No | The key, the modes and the live check assume them. |
+| `QBT_TORRENTING_PORT` | not set | No | The image would re-apply that fixed port after every restart, breaking forwarded-port sync. |
+| Images | pinned by digest | Only by the bump procedure | See [Bump a pinned image](../CONTRIBUTING.md#bump-a-pinned-image). |
 
-- **Every live check** reads the running preferences over the Web API and
-  requires the same safety values, plus four that the seed either omits or
-  relies on defaults for: random port off, WebUI UPnP off (`WebUI\UseUPnP=false`
-  in the seed; `NAT-PMP` is covered alongside `UPnP` by `upnp`), and both "run
-  external program" triggers (on torrent added, on completion) off. Explicit
-  unsafe values for `WebUI\UseUPnP` or `AutoRun` triggers in `qBittorrent.conf`
-  are also rejected at startup. A Web UI change applies immediately, so this is
-  what catches it before the next start.
+The rest, such as capabilities, hardening, Docker's `dns: [1.1.1.1]` and `UPDATER_PERIOD: "0"`, is explained in [Architecture](architecture.md).
 
-Changing any of them in the Web UI fails the next live check (exit `1`) and the
-next startup.
+## See also
 
-`WebUI\LocalHostAuth=false` is the localhost authentication bypass that Gluetun's
-port-forward hook and the tracker synchronizer depend on.
-`WebUI\AuthSubnetWhitelistEnabled=false` is enforced alongside it because a
-subnet whitelist would extend that same unauthenticated access to whatever the
-subnet covers.
+[Commands](commands.md) · [VPN modes and exit countries](vpn-modes.md) · [How it stays safe](verification.md) · [Architecture](architecture.md)

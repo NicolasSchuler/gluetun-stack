@@ -1,13 +1,31 @@
 # ProtonVPN non-EU/EEA/US country privacy ranking
 
-Generated on 2026-07-29 for the Gluetun and qBittorrent Podman stack, and
-rescored on 2026-10-07 with the intelligence-sharing adjustment described
-below.
+This page explains why the stack uses its 13 default exit countries and how
+every Proton location outside the EU/EEA and the US scores.
+
+Read this if you care about the legal setting of your VPN exit or want to
+change the default countries. Looking for how to change them? See
+[Change exit countries](vpn-modes.md#change-exit-countries).
+
+Generated on 2026-07-29 for this stack, and rescored on 2026-10-07 with the
+intelligence-sharing adjustment described below.
+
+## In short
+
+- The 13 default exit countries are the highest-scoring Proton locations
+  outside the EU/EEA and the United States, with the Five Eyes members left
+  out.
+- The score combines Freedom House ratings, EU data-protection adequacy and
+  formal intelligence-sharing ties with the United States. The same rule
+  applies to every country.
+- It is a reproducible proxy, not legal advice, and it ignores speed. If your
+  priorities differ, pick other countries with the
+  [country picker](vpn-modes.md#the-picker).
 
 ## Scope
 
-This list uses the exact country-filter names reported by the Gluetun image
-using:
+This list uses the exact country-filter names reported by this command inside
+the Gluetun image:
 
 ```sh
 format-servers -protonvpn
@@ -34,8 +52,8 @@ are the primary sources for this scope.
 ## Ranking method
 
 There is no authoritative worldwide "VPN server privacy" index. The score below
-is a reproducible proxy, not a legal opinion or guarantee. Every step applies
-the same rule to every country; there are no per-country adjustments.
+is a reproducible proxy, not a legal opinion. Every step applies the same rule
+to every country; there are no per-country adjustments.
 
 1. Start with 70% of the
    [Freedom in the World 2026](https://freedomhouse.org/country/scores?sort=desc)
@@ -44,9 +62,9 @@ the same rule to every country; there are no per-country adjustments.
    [Freedom on the Net 2025](https://freedomhouse.org/sites/default/files/2025-12/Freedom_on_the_Net_2025_DigitalFinal.pdf)
    score. Where that report does not cover a country, its Freedom in the World
    score is substituted so missing coverage is not treated as zero.
-3. Add five points when the European Commission currently recognizes adequate
-   data protection, then cap at 100. Adequacy is only a legal-data-protection
-   signal; it does not certify a VPN endpoint. See the
+3. Add five points when the European Commission recognizes the country's data
+   protection as adequate, then cap at 100. Adequacy is only a
+   legal-data-protection signal; it does not certify a VPN endpoint. See the
    [current adequacy decisions](https://commission.europa.eu/law/law-topic/data-protection/international-dimension-data-protection/adequacy-decisions_en).
 4. Subtract points for formal signals-intelligence sharing with the United
    States, because traffic observed at an exit can reach US intelligence
@@ -71,9 +89,9 @@ Tiers are A (85–100), B (70–84), C (50–69), D (30–49), and E (0–29).
 Small score differences should not be treated as meaningful precision.
 
 The ranking does not measure latency, live server load, data-center ownership,
-whether Proton uses Smart Routing for a location, or the laws governing the
-user. HTTPS still protects application payloads, and the VPN provider remains a
-trust boundary regardless of exit country.
+whether Proton uses Smart Routing for a location, or the laws that apply to
+you. HTTPS still protects application payloads, and Proton remains a
+[trust boundary](verification.md#trust-boundaries) whatever the exit country.
 
 ## Configured subset
 
@@ -85,15 +103,18 @@ Switzerland,Chile,Japan,Costa Rica,Mauritius,Argentina,Mongolia,Taiwan,Panama,So
 ```
 
 This is privacy-prioritized rather than latency-prioritized. All 13 have at
-least one WireGuard, port-forward-capable entry in the Gluetun v3.41.3 catalog.
-Seven of them (Chile, Japan, Argentina, Taiwan, South Africa, Korea, Brazil) also
-offer a Secure Core exit; the other six do not.
+least one WireGuard, port-forward-capable entry in the Proton server catalog of
+the pinned Gluetun image. Seven of them (Chile, Japan, Argentina, Taiwan, South
+Africa, Korea, Brazil) also offer a Secure Core exit; the other six do not.
 
 ## Complete ranked list
 
 `FIW` is Freedom in the World 2026. `FOTN` is Freedom on the Net 2025. A dash
 means FOTN did not cover that location. Equal scores are ordered by the
 unrounded score.
+
+<details>
+<summary>Full ranked list (94 locations)</summary>
 
 | Rank | Gluetun country value | Score | Tier | FIW | FOTN | EC adequacy | Intelligence sharing |
 | ---: | --- | ---: | :---: | ---: | ---: | :---: | :---: |
@@ -141,7 +162,7 @@ unrounded score.
 | 42 | Guatemala | 48 | D | 48 | — | No | — |
 | 43 | Honduras | 47 | D | 47 | — | No | — |
 | 44 | Cote d'Ivoire | 46 | D | 46 | — | No | — |
-| 45 | Singapore | 44 | D | 48 | 53 | No | Third party |
+| 45 | Singapore | 45 | D | 48 | 53 | No | Third party |
 | 46 | Bangladesh | 44 | D | 44 | 45 | No | — |
 | 47 | Morocco | 42 | D | 37 | 54 | No | — |
 | 48 | Tunisia | 42 | D | 42 | 59 | No | Third party |
@@ -177,7 +198,7 @@ unrounded score.
 | 78 | Cameroon | 15 | E | 15 | — | No | — |
 | 79 | Chad | 15 | E | 15 | — | No | — |
 | 80 | Azerbaijan | 14 | E | 6 | 34 | No | — |
-| 81 | Russian Federation | 13 | E | 12 | 17 | No | — |
+| 81 | Russian Federation | 14 | E | 12 | 17 | No | — |
 | 82 | Lao People's Democratic Republic | 13 | E | 13 | — | No | — |
 | 83 | Cuba | 13 | E | 9 | 21 | No | — |
 | 84 | Belarus | 11 | E | 7 | 20 | No | — |
@@ -191,3 +212,29 @@ unrounded score.
 | 92 | Eritrea | 3 | E | 3 | — | No | — |
 | 93 | Turkmenistan | 1 | E | 1 | — | No | — |
 | 94 | South Sudan | 0 | E | 0 | — | No | — |
+
+</details>
+
+## Updating this ranking
+
+Freedom House publishes both reports once a year, and the adequacy decisions
+and partner lists can change. To refresh the ranking:
+
+1. Update the FIW, FOTN, EC adequacy and intelligence-sharing columns from the
+   sources linked under [Ranking method](#ranking-method), and name any new
+   report edition there.
+2. Recompute every score with that method, rounding half up, and re-sort the
+   table by the unrounded score.
+3. After a Gluetun image update, re-check the scope against the image's
+   `format-servers -protonvpn` output.
+4. If the 13 highest-scoring locations outside the Five Eyes change, update the
+   `SERVER_COUNTRIES` default in `compose.yaml` and the list under
+   [Configured subset](#configured-subset) together. `tests/test_compose.py`
+   checks that the default has 13 names and appears on this page.
+5. Re-check which of the 13 offer a Secure Core exit, and update the dates at
+   the top of this page.
+
+Run the checks in [Contributing](../CONTRIBUTING.md#run-the-checks) before you
+open a pull request. After the change, installs without a recorded selection
+use the new defaults on their next start. Installs with a selection in `.env`
+keep it, and `D` in the picker offers the new set.
