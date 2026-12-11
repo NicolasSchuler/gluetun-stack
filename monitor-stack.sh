@@ -254,7 +254,7 @@ stack_signature() {
     "$sync_id" 2>/dev/null) || stack_trackers='inspect-failed'
   stack_ports=$(stack_engine_bounded 10 65536 port "$gluetun_id" 2>/dev/null || :)
   stack_tunnel=$(stack_engine_bounded 10 4096 exec "$gluetun_id" sh -c \
-    'for f in /sys/class/net/tun0/ifindex /tmp/gluetun/ip /tmp/gluetun/forwarded_port; do [ ! -e "$f" ] || cat "$f"; printf "|"; done' \
+    'cat /sys/class/net/tun0/ifindex 2>/dev/null; printf "|"; cat /tmp/gluetun/ip 2>/dev/null; printf "|"; cat /tmp/gluetun/forwarded_port 2>/dev/null; printf "|"' \
     2>/dev/null) || stack_tunnel='tunnel-unreadable'
   printf 'gluetun=%s\nqbittorrent=%s\ntrackers=%s\nports=%s\ntunnel=%s\nqbtconf=%s\nhost=%s\n' \
     "$stack_gluetun" "$stack_qbittorrent" "$stack_trackers" \
