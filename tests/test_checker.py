@@ -485,18 +485,23 @@ class CheckerTests(CheckerFixture):
         self.assertIn("https://api.ipify.org", public_ip_call(defaulted))
 
     def test_exit_address_is_identified_against_the_proton_catalog(self) -> None:
-        catalog = self.temporary_directory() / "protonvpn.json"
+        catalog = self.temporary_directory() / "servers.json"
         catalog.write_text(
             json.dumps(
                 {
-                    "servers": [
-                        {
-                            "vpn": "wireguard",
-                            "country": "Switzerland",
-                            "server_name": "CH#1",
-                            "ips": ["203.0.113.20"],
-                        }
-                    ]
+                    "version": 1,
+                    "protonvpn": {
+                        "version": 1,
+                        "timestamp": 1700000000,
+                        "servers": [
+                            {
+                                "vpn": "wireguard",
+                                "country": "Switzerland",
+                                "server_name": "CH#1",
+                                "ips": ["203.0.113.20"],
+                            }
+                        ],
+                    },
                 }
             )
         )
@@ -511,9 +516,16 @@ class CheckerTests(CheckerFixture):
     def test_unlisted_exit_address_is_reported_without_failing(self) -> None:
         # The catalog records the addresses Gluetun connects to, which need not
         # be the address it exits from. That is not a leak and must not fail.
-        catalog = self.temporary_directory() / "protonvpn.json"
+        catalog = self.temporary_directory() / "servers.json"
         catalog.write_text(
-            json.dumps({"servers": [{"country": "Chile", "ips": ["192.0.2.7"]}]})
+            json.dumps(
+                {
+                    "version": 1,
+                    "protonvpn": {
+                        "servers": [{"country": "Chile", "ips": ["192.0.2.7"]}]
+                    },
+                }
+            )
         )
         run = self.run_connection_checker(
             "8080/tcp -> 127.0.0.1:8080",
@@ -543,7 +555,7 @@ class CheckerTests(CheckerFixture):
         # The port-forward down command parks qBittorrent on lo, port 0, while
         # Gluetun reconnects, and qBittorrent then reports random_port=true
         # (its API derives that from port 0), as the 2026-10-11 Colima run saw.
-        # Under the monitor an exit 1 here tore down a stack that was
+        # Under the monitor an exit 1 here would tear down a stack that was
         # fail-closed and seconds from recovering.
         run = self.run_connection_checker(
             "8080/tcp -> 127.0.0.1:8080",
@@ -652,10 +664,23 @@ class CheckerTests(CheckerFixture):
         self.assertIn("expected port-forwarding", run.result.stderr)
 
     def test_an_exit_country_outside_the_selection_is_warned_about(self) -> None:
-        catalog = self.temporary_directory() / "protonvpn.json"
-        catalog.write_text(json.dumps({"servers": [{
-            "country": "Chile", "server_name": "CL#3", "ips": ["203.0.113.20"],
-        }]}))
+        catalog = self.temporary_directory() / "servers.json"
+        catalog.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "protonvpn": {
+                        "servers": [
+                            {
+                                "country": "Chile",
+                                "server_name": "CL#3",
+                                "ips": ["203.0.113.20"],
+                            }
+                        ]
+                    },
+                }
+            )
+        )
         for mode_env, expected in (
             ({}, "WARN: the exit server is in Chile"),
             ({"SECURE_CORE_ONLY": "on"}, "expected in Secure Core"),
@@ -1142,6 +1167,102 @@ class CheckerTests(CheckerFixture):
             timeout=30,
         )
         self.assertEqual(nc_res.returncode, 3, nc_res.stdout + nc_res.stderr)
+
+    def test_help_unknown_args_show_ips_and_leak_log_tail(self) -> None:
+        project = self.temporary_directory() / "project"
+        project.mkdir()
+        copy_project_files(project, "check-connection.sh", "stack-compose.sh")
+        (project / ".env").write_text("TZ=Europe/Berlin\n")
+
+        help_res = subprocess.run(
+            ["/bin/sh", str(project / "check-connection.sh"), "--help"],
+            cwd=project,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn("Usage: check-connection.sh", help_res.stdout)
+
+        bad_arg = subprocess.run(
+            ["/bin/sh", str(project / "check-connection.sh"), "--bogus"],
+            cwd=project,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(bad_arg.returncode, 2, bad_arg.stderr)
+        self.assertIn("UNKNOWN: unknown argument: --bogus", bad_arg.stderr)
+
+        bad_show = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", SHOW_IPS="true"
+        )
+        self.assertEqual(bad_show.result.returncode, 2, bad_show.result.stderr)
+        self.assertIn("SHOW_IPS must be 0 or 1", bad_show.result.stderr)
+        self.assertEqual(bad_show.podman_calls, [])
+
+        leak_logs = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_HOST_IP="198.51.100.10",
+            FAKE_VPN_IP="198.51.100.10",
+            FAKE_CONTAINER_LOGS="gluetun-line-1\ngluetun-line-2",
+        )
+        self.assert_emergency_shutdown(leak_logs)
+        self.assertIn("Last Gluetun logs before removal:", leak_logs.result.stderr)
+        self.assertIn("gluetun-line-2", leak_logs.result.stderr)
+        # Log capture happens after immediate stop and before compose down.
+        commands = [c[0] for c in leak_logs.podman_calls if c]
+        self.assertLess(commands.index("stop"), commands.index("logs"))
+        down_index = next(
+            i for i, c in enumerate(leak_logs.podman_calls) if "down" in c
+        )
+        self.assertLess(commands.index("logs"), down_index)
+
+        # Default PROTON_CATALOG_PATH reads state/servers.json in the project.
+        catalog = project / "state/servers.json"
+        catalog.parent.mkdir(parents=True)
+        catalog.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "protonvpn": {
+                        "servers": [
+                            {
+                                "vpn": "wireguard",
+                                "country": "Iceland",
+                                "server_name": "IS#7",
+                                "ips": ["203.0.113.20"],
+                            }
+                        ]
+                    },
+                }
+            )
+        )
+        root = self.temporary_directory()
+        fake_bin = root / "bin"
+        fake_bin.mkdir()
+        install_fake_podman(fake_bin)
+        from support import install_fake_runtime_curl
+
+        install_fake_runtime_curl(fake_bin)
+        env = {
+            **os.environ,
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+            "PODMAN_LOG": str(root / "podman.jsonl"),
+            "FAKE_PORTS": "8080/tcp -> 127.0.0.1:8080",
+            "GEOIP_DB_PATH": str(root / "missing.mmdb"),
+        }
+        env.pop("PROTON_CATALOG_PATH", None)
+        default_cat = subprocess.run(
+            ["/bin/sh", str(project / "check-connection.sh")],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(default_cat.returncode, 0, default_cat.stderr)
+        self.assertIn("Proton server IS#7 in Iceland", default_cat.stdout)
 
 
 if __name__ == "__main__":

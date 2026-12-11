@@ -418,6 +418,26 @@ class GeoIpUpdateTests(ScriptTestCase):
             HELPERS.geoip_install(src_file, sym_db)
         self.assertEqual(victim.read_text(), "keep")
 
+        help_res = subprocess.run(
+            ["/bin/sh", str(project / "update-geoip.sh"), "--help"],
+            cwd=project,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn("Usage: update-geoip.sh", help_res.stdout)
+
+        bad_res = subprocess.run(
+            ["/bin/sh", str(project / "update-geoip.sh"), "--bogus"],
+            cwd=project,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(bad_res.returncode, 1, bad_res.stderr)
+        self.assertIn("FAIL: unknown argument: --bogus", bad_res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

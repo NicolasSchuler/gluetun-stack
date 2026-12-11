@@ -16,6 +16,23 @@ fail() {
   exit 1
 }
 
+usage() {
+  printf 'Usage: %s\n' "${0##*/}"
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage >&2
+      fail "unknown argument: $1"
+      ;;
+  esac
+done
+
 require_regular_destination() {
   if [ -L "$db_path" ] || { [ -e "$db_path" ] && [ ! -f "$db_path" ]; }; then
     fail "$db_path must be a regular file"

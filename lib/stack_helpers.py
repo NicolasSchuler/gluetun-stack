@@ -23,6 +23,22 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any
 
+
+def check_python_version(
+    version_info: tuple[int, ...] | None = None, *, exit_code: int = 2
+) -> None:
+    current = sys.version_info if version_info is None else version_info
+    if current < (3, 11):
+        sys.stderr.write(
+            "FAIL: Python 3.11 or newer is required "
+            f"(found {current[0]}.{current[1]}); "
+            "install a current Python (for example, brew install python)\n"
+        )
+        raise SystemExit(exit_code)
+
+
+check_python_version()
+
 # --------------------------------------------------------------------------
 # Country labels and the Gluetun Proton catalog
 # --------------------------------------------------------------------------
@@ -62,7 +78,7 @@ def is_compatible(server: dict[str, Any], mode: str) -> bool:
 
 
 MAX_QBT_CONFIG_BYTES = 1024 * 1024
-MAX_CATALOG_BYTES = 16 * 1024 * 1024
+MAX_CATALOG_BYTES = 32 * 1024 * 1024
 
 
 def _open_dir_fd(name: str | Path, *, parent: int | None = None) -> int:
@@ -142,11 +158,17 @@ def load_servers(catalog_path: Path) -> list[Any]:
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise CatalogError(f"{catalog_path} could not be read: {exc}") from None
     try:
-        servers = json.loads(raw)["servers"]
-    except (KeyError, TypeError, ValueError, RecursionError) as exc:
+        catalog = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
         raise CatalogError(
             f"{catalog_path} is not a Gluetun server catalog: {exc}"
         ) from None
+    if not isinstance(catalog, dict):
+        raise CatalogError(f"{catalog_path} is not a Gluetun server catalog")
+    provider = catalog.get("protonvpn")
+    if not isinstance(provider, dict):
+        raise CatalogError(f"{catalog_path} contains no Proton VPN server catalog")
+    servers = provider.get("servers")
     if not isinstance(servers, list):
         raise CatalogError(f"{catalog_path} contains no server list")
     return servers
@@ -1584,7 +1606,7 @@ def _cmd_runtime_init(
             selected["engine"], selected["name"], selected["endpoint"]
         )
         if verify_status != 0:
-            return 2
+            return verify_status
     print(selected["engine"])
     print(selected["name"])
     print(selected["endpoint"])

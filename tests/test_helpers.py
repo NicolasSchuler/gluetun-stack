@@ -74,9 +74,11 @@ class VpnModeTableTests(ScriptTestCase):
 
 class CountryGrammarTests(ScriptTestCase):
     def test_catalog_country_names_cannot_inject_dotenv_syntax(self) -> None:
-        catalog = self.temporary_directory() / "catalog.json"
+        catalog = self.temporary_directory() / "servers.json"
         valid_server = {"vpn": "wireguard", "country": "Switzerland"}
-        catalog.write_text(json.dumps({"servers": [valid_server]}))
+        catalog.write_text(
+            json.dumps({"version": 1, "protonvpn": {"servers": [valid_server]}})
+        )
         self.assertEqual(
             HELPERS.countries_from_catalog(catalog, "port-forwarding-off"),
             ["Switzerland"],
@@ -94,7 +96,11 @@ class CountryGrammarTests(ScriptTestCase):
         for country in unsafe_names:
             with self.subTest(country=country):
                 malicious_server = {"vpn": "wireguard", "country": country}
-                catalog.write_text(json.dumps({"servers": [malicious_server]}))
+                catalog.write_text(
+                    json.dumps(
+                        {"version": 1, "protonvpn": {"servers": [malicious_server]}}
+                    )
+                )
                 with self.assertRaises(HELPERS.CatalogError):
                     HELPERS.countries_from_catalog(
                         catalog, "port-forwarding-off"
@@ -311,8 +317,32 @@ class NamespaceParserTests(ScriptTestCase):
 
 class CatalogTests(ScriptTestCase):
     def write_catalog(self, servers: list[dict[str, object]]) -> Path:
-        catalog = self.temporary_directory() / "protonvpn.json"
-        catalog.write_text(json.dumps({"servers": servers}))
+        catalog = self.temporary_directory() / "servers.json"
+        catalog.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "othervpn": {
+                        "version": 1,
+                        "timestamp": 1700000000,
+                        "servers": [
+                            {
+                                "vpn": "wireguard",
+                                "country": "IgnoredProviderLand",
+                                "secure_core": True,
+                                "port_forward": True,
+                                "ips": ["203.0.113.20"],
+                            }
+                        ],
+                    },
+                    "protonvpn": {
+                        "version": 1,
+                        "timestamp": 1700000000,
+                        "servers": servers,
+                    },
+                }
+            )
+        )
         return catalog
 
     def countries_for_mode(self, catalog: Path, mode: str, selected: str):
@@ -347,6 +377,23 @@ class CatalogTests(ScriptTestCase):
             HELPERS.proton_server(catalog, "203.0.113.20"),
             ("Switzerland]0;owned", "CH#1[2J"),
         )
+
+    def test_catalog_reads_protonvpn_section_and_rejects_flat_layout(self):
+        catalog = self.write_catalog(
+            [{"vpn": "wireguard", "country": "Iceland", "port_forward": True}]
+        )
+        self.assertEqual(
+            HELPERS.countries_from_catalog(catalog, "port-forwarding"),
+            ["Iceland"],
+        )
+        flat = self.temporary_directory() / "flat.json"
+        flat.write_text(
+            json.dumps(
+                {"servers": [{"vpn": "wireguard", "country": "Iceland"}]}
+            )
+        )
+        with self.assertRaises(HELPERS.CatalogError):
+            HELPERS.load_servers(flat)
 
 
 class SmallHelperTests(ScriptTestCase):
@@ -785,6 +832,21 @@ class SmallHelperTests(ScriptTestCase):
                 FakeScreen((3, 5), [-1]), ["Switzerland"], set(), "secure-core", []
             )
         )
+
+    def test_python_version_guard_rejects_python_below_3_11(self) -> None:
+        import io
+        from unittest import mock
+
+        HELPERS.check_python_version((3, 11, 0))
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(HELPERS.sys, "stderr", stderr),
+            self.assertRaises(SystemExit) as exited,
+        ):
+            HELPERS.check_python_version((3, 9, 6))
+        self.assertEqual(exited.exception.code, 2)
+        self.assertIn("Python 3.11 or newer", stderr.getvalue())
+        self.assertIn("3.9", stderr.getvalue())
 
 
 if __name__ == "__main__":

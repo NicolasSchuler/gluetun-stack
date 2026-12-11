@@ -16,6 +16,24 @@
 
 set -eu
 
+usage() {
+  printf 'Usage: %s\n' "${0##*/}"
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage >&2
+      printf 'FAIL: unknown argument: %s\n' "$1" >&2
+      exit 1
+      ;;
+  esac
+done
+
 # A monitor outlives startup and must never keep startup's lifecycle lock alive.
 if [ "${STACK_MONITOR_LOGGED_PID:-}" != "$$" ]; then
   exec 9>&-

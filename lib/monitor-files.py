@@ -10,6 +10,14 @@ import stat
 import sys
 from contextlib import suppress
 
+if sys.version_info < (3, 11):  # noqa: UP036 - guards macOS /usr/bin/python3 3.9
+    sys.stderr.write(
+        "FAIL: Python 3.11 or newer is required "
+        f"(found {sys.version_info.major}.{sys.version_info.minor}); "
+        "install a current Python (for example, brew install python)\n"
+    )
+    raise SystemExit(1)
+
 MONITOR_GUARD_FD = 8
 LIFECYCLE_GUARD_FD = 9
 

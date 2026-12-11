@@ -71,8 +71,10 @@ stack_runtime_init() {
   stack_compose_provider=''
   stack_compose_no_trunc=0
   stack_podman_machine=''
+  stack_init_status=0
   stack_init_out=$(stack_runtime_helper runtime-init -- "$project_dir" "${1:-}" "${2:-}") ||
-    return 2
+    stack_init_status=$?
+  [ "$stack_init_status" -eq 0 ] || return "$stack_init_status"
   stack_runtime_engine=$(printf '%s\n' "$stack_init_out" | sed -n '1p')
   stack_runtime_name=$(printf '%s\n' "$stack_init_out" | sed -n '2p')
   stack_runtime_endpoint_value=$(printf '%s\n' "$stack_init_out" | sed -n '3p')

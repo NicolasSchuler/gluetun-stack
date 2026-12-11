@@ -41,6 +41,29 @@ helper() {
   python3 "$helpers" "$@"
 }
 
+usage() {
+  printf 'Usage: %s\n' "${0##*/}"
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage >&2
+      unknown "unknown argument: $1"
+      ;;
+  esac
+done
+
+show_ips="${SHOW_IPS:-0}"
+case "$show_ips" in
+  0|1) ;;
+  *) unknown "SHOW_IPS must be 0 or 1" ;;
+esac
+
 command -v python3 >/dev/null 2>&1 || unknown "python3 is not installed or is not on PATH"
 if [ "${STACK_CHECKER_EXEC_PID:-}" != "$$" ]; then
   exec python3 "$helpers" checker-exec "$project_dir" "$project_dir/${0##*/}"
@@ -90,6 +113,13 @@ emergency_shutdown() {
     exit 4
   fi
   printf 'STOPPED: qBittorrent, the tracker synchronizer, and Gluetun\n' >&2
+  if [ -n "${gluetun_id:-}" ]; then
+    gluetun_leak_logs=$(stack_engine_bounded 5 16384 logs --tail 20 "$gluetun_id" 2>/dev/null) ||
+      gluetun_leak_logs=''
+    if [ -n "$gluetun_leak_logs" ]; then
+      printf 'Last Gluetun logs before removal:\n%s\n' "$gluetun_leak_logs" >&2
+    fi
+  fi
   if ! stack_compose_bounded 15 65536 "$project_dir/.env" down --timeout 0 --remove-orphans >/dev/null 2>&1; then
     printf 'WARN: the containers are stopped but Compose removal did not complete\n' >&2
     for label in com.docker.compose.project io.podman.compose.project; do
@@ -134,9 +164,8 @@ require_https_url() {
   esac
 }
 
-show_ips="${SHOW_IPS:-0}"
 geoip_db_path="${GEOIP_DB_PATH:-geoip/dbip-city-lite.mmdb}"
-proton_catalog_path="${PROTON_CATALOG_PATH:-state/servers/protonvpn.json}"
+proton_catalog_path="${PROTON_CATALOG_PATH:-state/servers.json}"
 # How long to wait before re-observing an absent listen socket; see the binding
 # assertion below for why only that one fault is re-observed.
 listen_recheck_seconds="${LISTEN_RECHECK_SECONDS:-2}"

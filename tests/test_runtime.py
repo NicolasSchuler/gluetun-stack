@@ -724,6 +724,17 @@ class RuntimeTests(ScriptTestCase):
         self.assertNotEqual(res_meta.returncode, 0)
         self.assertIn("exceeds", res_meta.stderr)
 
+    def test_stack_compose_exits_2_on_endpoint_mismatch(self):
+        root, project, env = self.prepare()
+        self.save_runtime(project, "docker", "colima")
+        env["FAKE_DOCKER_CONTEXTS"] = json.dumps(
+            {"colima": "unix:///tmp/different.sock"}
+        )
+        result = self.run_script(project, env, "stack-compose.sh", "config", "--quiet")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("now points to another endpoint", result.stderr)
+        self.assertEqual(read_json_lines(root / "engine.jsonl"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

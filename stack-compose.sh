@@ -143,7 +143,13 @@ if [ "${0##*/}" = "stack-compose.sh" ]; then
       stack_compose_mutating=1
       ;;
   esac
-  stack_runtime_init || exit 1
+  stack_init_status=0
+  stack_runtime_init || stack_init_status=$?
+  case "$stack_init_status" in
+    0) ;;
+    3) exit 2 ;;
+    *) exit 1 ;;
+  esac
   if [ "$stack_compose_mutating" -eq 1 ]; then
     stack_runtime_preflight || exit 1
     case "$1" in

@@ -335,12 +335,31 @@ class PreflightTests(PreflightFixture):
 
     def test_countries_without_a_server_in_the_new_mode_fail_early(self):
         project, fake_bin = self.prepared_project()
-        catalog = project / "state/servers/protonvpn.json"
+        catalog = project / "state/servers.json"
         catalog.parent.mkdir(parents=True)
-        catalog.write_text(json.dumps({"servers": [
-            {"vpn": "wireguard", "country": "Switzerland", "port_forward": True},
-            {"vpn": "wireguard", "country": "Chile", "secure_core": True},
-        ]}))
+        catalog.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "protonvpn": {
+                        "version": 1,
+                        "timestamp": 1700000000,
+                        "servers": [
+                            {
+                                "vpn": "wireguard",
+                                "country": "Switzerland",
+                                "port_forward": True,
+                            },
+                            {
+                                "vpn": "wireguard",
+                                "country": "Chile",
+                                "secure_core": True,
+                            },
+                        ],
+                    },
+                }
+            )
+        )
         before = (project / ".env").read_text()
         refused = self.run_preflight(project, fake_bin, VPN_MODE="secure-core")
         self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
@@ -368,6 +387,15 @@ class PreflightTests(PreflightFixture):
         result = self.run_preflight(project, fake_bin)
         self.assertEqual(result.returncode, 1)
         self.assertIn("WebUI\\AuthSubnetWhitelistEnabled=false", result.stderr)
+
+    def test_invalid_boolean_flags_are_refused_before_startup(self):
+        for env_var in ("CHECK_ONLY", "MONITOR_DISABLE"):
+            with self.subTest(env_var=env_var):
+                project, fake_bin = self.prepared_project()
+                result = self.run_preflight(project, fake_bin, **{env_var: "true"})
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"{env_var} must be 0 or 1", result.stderr)
+                self.assertFalse((project.parent / "podman.jsonl").exists())
 
 class TeardownTests(MonitorFixture):
     def test_stop_stack_keeps_the_log_that_records_the_teardown(self) -> None:

@@ -1191,6 +1191,31 @@ class MonitorTests(MonitorFixture):
             self.assertNotIn("containers are gone; the monitor exits", log_text)
             self.assertIn("could not be read", log_text)
 
+    def test_help_and_unknown_arguments_do_not_touch_monitor_state(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        help_res = subprocess.run(
+            ["/bin/sh", str(project / "monitor-stack.sh"), "--help"],
+            cwd=project,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn("Usage: monitor-stack.sh", help_res.stdout)
+        self.assertFalse((project / ".monitor").exists())
+
+        bad_res = subprocess.run(
+            ["/bin/sh", str(project / "monitor-stack.sh"), "--bogus"],
+            cwd=project,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(bad_res.returncode, 1, bad_res.stderr)
+        self.assertIn("FAIL: unknown argument: --bogus", bad_res.stderr)
+        self.assertFalse((project / ".monitor").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

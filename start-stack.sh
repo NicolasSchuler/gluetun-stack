@@ -15,7 +15,7 @@ esac
 
 env_file=.env
 helpers="$project_dir/lib/stack_helpers.py"
-catalog_path=state/servers/protonvpn.json
+catalog_path=state/servers.json
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
@@ -472,6 +472,15 @@ done
 if [ "$interactive" -eq 1 ] && [ ! -t 0 ]; then
   fail "--interactive requires an interactive terminal"
 fi
+
+case "${CHECK_ONLY:-0}" in
+  0|1) ;;
+  *) fail "CHECK_ONLY must be 0 or 1" ;;
+esac
+case "${MONITOR_DISABLE:-0}" in
+  0|1) ;;
+  *) fail "MONITOR_DISABLE must be 0 or 1" ;;
+esac
 
 command -v python3 >/dev/null 2>&1 || fail "python3 is not installed or is not on PATH"
 
