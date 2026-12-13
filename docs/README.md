@@ -1,76 +1,91 @@
 # Documentation
 
-Every page, grouped by task.
+<a id="start-here"></a>
+<a id="all-pages"></a>
+<a id="get-started"></a>
+<a id="look-something-up"></a>
 
-Read this if you are past the [project README](../README.md) and need the right page, or a term from the [Glossary](#glossary).
+[**Set up**](getting-started.md) · [Commands](commands.md) · [Settings](configuration.md) · [Glossary](#glossary)
 
-## Start here
+<a id="where-do-i-look-for"></a>
 
-- Trying it out? Follow [Getting started](getting-started.md).
-- Deciding whether to trust it? Read [How it stays safe](verification.md), [Live test results](live-test-results.md) and the [security policy](../SECURITY.md).
-- Contributing or auditing? Read [Contributing](../CONTRIBUTING.md), the [contributor guide](../AGENTS.md) and [Architecture](architecture.md).
+## Fix a problem
 
-## All pages
+- [I saw a leak warning](troubleshooting.md#exit-3-4-leak)
+- [My first start failed](troubleshooting.md#the-stack-wont-start)
+- [The monitor didn’t start](troubleshooting.md#monitor-not-running) or [sent an alert](troubleshooting.md#monitor-alerts)
+- [I can’t open qBittorrent](troubleshooting.md#web-ui-wont-load) or [I lost my password](troubleshooting.md#lost-password)
+- [Find a message](troubleshooting.md#look-up-a-message) or [look up an exit code](troubleshooting.md#look-up-an-exit-code)
 
-### Get started
+<a id="do-a-task"></a>
 
-- [Getting started](getting-started.md): from nothing to a verified, watched stack on Colima.
+## Use the stack
 
-### Do a task
+- [Choose a runtime](getting-started.md#choose-a-runtime) or [start again after a reboot](maintenance.md#after-a-reboot-or-vm-restart)
+- [Check the monitor](maintenance.md#check-that-the-monitor-is-running) or [start it at login](maintenance.md#monitor-at-login)
+- [Choose a VPN mode](vpn-modes.md#which-mode-should-i-use) or [exit countries](vpn-modes.md#change-exit-countries)
+- [Change the downloads folder](maintenance.md#change-the-downloads-folder)
+- [Update](maintenance.md#update-to-a-new-version), [back up](maintenance.md#back-up-and-restore) or [switch runtimes](maintenance.md#switch-runtimes)
+- [All maintenance tasks](maintenance.md) · [All troubleshooting topics](troubleshooting.md)
 
-- [VPN modes and exit countries](vpn-modes.md): Secure Core, port forwarding and the country picker.
-- [Maintenance](maintenance.md): updates, reboots, the monitor, backups and runtime switches.
-- [Troubleshooting](troubleshooting.md): fix a failure or an unexpected stop.
+<a id="understand-how-it-works"></a>
 
-### Look something up
+## Understand the checks
 
-- [Commands](commands.md): each script's options and exit codes.
-- [Configuration](configuration.md): what you can change, and what the stack enforces.
-- [Country privacy ranking](proton-country-privacy-ranking.md): why these are the default exit countries.
+- [How the stack works](verification.md) and [what it cannot verify](verification.md#what-it-cannot-do)
+- [What each check result means](verification.md#what-the-results-mean)
+- [What a dry run changes](verification.md#dry-run-what-it-checks)
+- [Who sees your IP address](verification.md#trust-boundaries) and [why private trackers are unsupported](maintenance.md#tracker-synchronization)
+- [What’s been tested live](live-test-results.md)
+- [Why these exit countries](proton-country-privacy-ranking.md)
 
-### Understand how it works
+<a id="project"></a>
 
-- [How it stays safe](verification.md): what protects your traffic, and what it cannot do.
-- [Architecture](architecture.md): design and rationale, for contributors and reviewers.
+## Contribute
 
-### Project
-
-- [Live test results](live-test-results.md): what was tested live, and what changed since.
-- [Contributing](../CONTRIBUTING.md): run the checks and propose a change.
-- [Security policy](../SECURITY.md): report a vulnerability.
-
-## Where do I look for…
-
-| I want to… | Go to |
-| --- | --- |
-| Use rootless Podman or Docker Desktop | [Choose a runtime](getting-started.md#choose-a-runtime) |
-| Fix a non-zero exit code | [Look up an exit code](troubleshooting.md#look-up-an-exit-code) |
-| Decode a script's message | [Look up a message](troubleshooting.md#look-up-a-message) |
-| Know which results stop the stack | [What the results mean](verification.md#what-the-results-mean) |
-| Know what a dry run checks and changes | [Dry run: what it checks](verification.md#dry-run-what-it-checks) |
-| Restart after a reboot | [After a reboot or VM restart](maintenance.md#after-a-reboot-or-vm-restart) |
-| Start the monitor at login | [Start the monitor at login](maintenance.md#monitor-at-login) |
-| Use private trackers | Not supported; see [Tracker synchronization](maintenance.md#tracker-synchronization) |
+[Architecture](architecture.md) · [Project rules](../AGENTS.md) · [Contributing](../CONTRIBUTING.md) · [Artwork](artwork.md) · [Security](../SECURITY.md) · [LLM guide](../llm.txt)
 
 ## Glossary
 
-- **Live check**: `./check-connection.sh`'s test of public addresses inside and outside the tunnel, IPv6 and qBittorrent.
-- **Monitor**: `monitor-stack.sh`, the watcher on your Mac; re-runs the live check on changes and daily.
-- **Passed**: exit 0; every check passed.
-- **Failed check**: exit 1, `FAIL:`; the check saw an unsafe or broken state.
-- **Could not check**: exit 2, `UNKNOWN:`; called "unmade" in monitor alerts and AGENTS.md.
-- **Leak**: exit 3 or 4, `LEAK:`; the exit address matched your Mac's or VM's, or IPv6 left the namespace.
-- **Leak shutdown**: the live check's emergency stop after a leak. Exit 4 means it was incomplete: run `./stop-stack.sh --timeout 0`.
-- **Not ready**: exit 5, `NOT READY:`; fail-closed or mid-transition, such as while qBittorrent is parked.
-- **Parked**: qBittorrent bound to `lo`, port 0, while the tunnel reconnects.
-- **Startup rollback**: a failed start, or one not passing the live check in time, is removed.
-- **Container VM**: the Linux VM running the containers: Colima, Docker Desktop or the Podman machine.
-- **Runtime, saved runtime**: rootless Podman, or Docker in Colima or Docker Desktop; recorded in `.runtime.json`; keep that file after a stop.
-- **Managed block**: the VPN mode and exit-country lines `./start-stack.sh` writes into `.env`.
-- **Lifecycle lock**: lets only one start, stop or Compose change run at a time.
-- **Network namespace**: Gluetun's private network stack, shared by qBittorrent and the tracker sync.
-- **Kill switch**: qBittorrent has only Gluetun's network, so no tunnel means no traffic.
-- **Port forwarding, NAT-PMP**: Proton opens one inbound port for qBittorrent via NAT-PMP; the default mode needs it turned on.
-- **Secure Core**: Proton's multi-hop servers; port forwarding is off.
-- **Rootless**: the container engine runs without root. Docker may run as root inside its VM.
-- **IP echo service**: the HTTPS service that reports a request's public address; set by `IP_CHECK_URL`.
+### Checking the connection
+
+- **Live check** · `./check-connection.sh` inspects the running stack and compares
+  the public IP addresses of the Mac, the container VM and the VPN exit.
+- **Monitor** · The background process on your Mac that repeats the live check
+  when it detects changes and about once a day by default.
+- **Parked** · qBittorrent waits on the loopback interface (`lo`, port `0`)
+  while the VPN connects or reconnects.
+- **Startup rollback** · If a start cannot complete verification, the script
+  tries to stop and remove the containers. Your saved settings remain.
+- **Leak shutdown** · The emergency stop triggered by a leak verdict.
+  [Exit 4 needs immediate action](troubleshooting.md#exit-3-4-leak).
+
+For **passed**, **failed check**, **could not check** (also called **unmade**),
+**leak** and **not ready**, see [the check results](verification.md#what-the-results-mean).
+
+### Running on a Mac
+
+- **Container VM** · The Linux virtual machine in which your containers run.
+- **Runtime** · Docker in Colima or Docker Desktop, or rootless Podman.
+  The **saved runtime** in `.runtime.json` identifies the engine, context or
+  connection, and endpoint. Keep this file after a stop.
+- **Rootless** · The engine runs as an unprivileged user. Docker may run as
+  root inside its VM.
+- **Managed block** · The lines in `.env` where `./start-stack.sh` records
+  your VPN mode and exit countries.
+- **Lifecycle lock** · Allows one start, stop or Compose change at a time.
+
+### Networking
+
+- **Network namespace** · Gluetun’s network interfaces, routes and firewall,
+  shared with qBittorrent and the tracker sync.
+- **Kill switch** · Gluetun’s firewall restricts traffic when the tunnel drops.
+- **Port forwarding** · Proton opens an inbound port for peers. The default
+  mode needs **NAT-PMP** enabled in your Proton WireGuard configuration.
+- **Secure Core** · Proton routes traffic through an extra VPN server.
+  Port forwarding is off in this mode.
+- **IP echo service** · An HTTPS service that reports your public address.
+  [You can use separate services](configuration.md#your-own-ip-echo-service)
+  for the VPN and the Mac/VM comparisons.
+
+[Back to gluetun-stack](../README.md)

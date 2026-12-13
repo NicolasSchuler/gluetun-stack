@@ -1,12 +1,12 @@
 # Contributing
 
-Issues and pull requests are welcome. Read this if you want to change code or
-docs; report security problems privately as the
-[security policy](./SECURITY.md) describes.
+[Project](README.md) / **Contributing** · [Run the checks](#run-the-checks) · [Write docs](#writing-documentation) · [Update images](#bump-a-pinned-image)
 
-[AGENTS.md](./AGENTS.md) is the authoritative contributor guide, including the
-safety rules every change must keep. Read [Architecture](./docs/architecture.md)
-before you change how the services relate.
+Issues and pull requests are welcome. Please [report security problems
+privately](SECURITY.md#reporting-a-vulnerability).
+
+[`AGENTS.md`](AGENTS.md) is the authoritative contributor guide. Read
+[Architecture](docs/architecture.md) before changing service relationships.
 
 ## Run the checks
 
@@ -22,7 +22,7 @@ shellcheck -s sh ./*.sh lib/*.sh qbittorrent/sync-trackers.sh
 
 The second command repeats the safety tests with the fake Docker engine.
 Pass all scripts to ShellCheck together so it can resolve sourced helpers.
-The [CI workflow](./.github/workflows/ci.yml) runs the offline tests on macOS
+The [CI workflow](.github/workflows/ci.yml) runs the offline tests on macOS
 with Python 3.11 and 3.13 for each push to `main` and pull request. It also
 runs `ruff` (version-pinned) and `shellcheck` (from Homebrew) on Python 3.13.
 
@@ -30,10 +30,13 @@ For faster local runs across CPU cores, `python3 tests/run_tests.py` (or with
 `TEST_CONTAINER_ENGINE=docker` and module names) runs the same `unittest`
 suite in parallel.
 
-With a configured checkout and a running container VM, also do a
-[dry run](./docs/verification.md#dry-run-what-it-checks): it starts no
-containers but can change local files. Only `0` and `1` are valid for
-`CHECK_ONLY`; other values such as `CHECK_ONLY=true` are refused.
+### Check a configured installation
+
+This separate [preflight](docs/verification.md#dry-run-what-it-checks)
+needs a configured checkout and a running container VM. It can write
+local files. Use `CHECK_ONLY=1` exactly to avoid starting containers.
+Include the [runtime flags](docs/getting-started.md#do-a-dry-run) for
+a first run.
 
 ```sh
 CHECK_ONLY=1 ./start-stack.sh
@@ -43,9 +46,9 @@ CHECK_ONLY=1 ./start-stack.sh
 
 The suite runs the real scripts against fake `podman`, `docker`,
 `docker-compose`, `curl`, `wget`, `timeout`, `date` and `route` commands, each
-test in its own temporary project; monitor and lifecycle tests also use real
-processes. Shared fakes live in `tests/support.py`. Put a new test in its
-subject's file; each test's comment names what it pins.
+test in its own temporary project. Monitor and lifecycle tests also use real
+processes. [Shared fakes](tests/support.py) keep setups consistent. Put a new
+test in its subject’s file and explain which behavior it protects.
 
 | File in `tests/` | Covers |
 | --- | --- |
@@ -58,6 +61,7 @@ subject's file; each test's comment names what it pins.
 | `test_helpers.py` | `lib/`: mode table, country grammar, dotenv reader, managed `.env` block, qBittorrent settings, namespace parsers. |
 | `test_geoip.py` | MMDB reader, decoding budgets, bounded DB-IP download. |
 | `test_trackers.py` | Tracker sync validation. |
+| [`test_documentation.py`](tests/test_documentation.py) | The first-time key import from the setup guide, using disposable files. |
 
 The fast fixtures can emulate engine and Compose verification. CI also runs
 `ProductionHelperTests` on both runtimes with those shortcuts disabled. These
@@ -70,10 +74,9 @@ applies service overrides from `compose.yaml` before the checker reads it.
 Run the additional Docker integration cases locally with
 `TEST_CONTAINER_ENGINE=docker python3 tests/run_tests.py test_runtime.ProductionHelperTests`.
 
-Test-only variables: `TEST_CONTAINER_ENGINE=docker` routes tests through the
-fake Docker engine with a saved `colima` context. `MONITOR_MAX_TICKS` makes the
-monitor exit `0` after that many ticks; never set it on a real stack, which
-would then go unwatched.
+Use `TEST_CONTAINER_ENGINE=docker` to run tests with the fake Docker engine
+and a saved `colima` context. Keep `MONITOR_MAX_TICKS` in tests only. It
+ends the monitor after a fixed number of polls, leaving a real stack unwatched.
 
 ## If the tests fail
 
@@ -100,34 +103,46 @@ python3 -m unittest discover -s tests
 
 ## Writing documentation
 
-- **One home per fact:** elsewhere, one sentence and a link
-  ([Where do I look for…](./docs/README.md#where-do-i-look-for)).
-- **Dated live-test status** only in [Live test results](./docs/live-test-results.md)
-  and the README Project status line (the country privacy ranking carries its
-  own scoring date).
-- **Plain style:** "you", outcome first, short sentences,
-  [glossary](./docs/README.md#glossary) terms, sentence-case headings.
-- **Code:** tagged fences, one command per line, shell variables instead of
-  `<placeholder>`, verbatim output with `…`, and example addresses only from
-  192.0.2.0/24, 198.51.100.0/24 or 203.0.113.0/24.
+Give each procedure one home. Keep the [README](README.md) short and
+link to the [task index](docs/README.md) or directly to the relevant step.
+Use repository-relative links so the docs work in a checkout.
 
-Keep mirrors identical: the README Quick start commands in Getting started,
-the Project status month with the newest live run, and the first block under
-[Run the checks](#run-the-checks) with AGENTS.md.
+| Change | Update |
+| --- | --- |
+| First installation or sign-in | [Getting started](docs/getting-started.md) |
+| Options, defaults or exit codes | [Commands](docs/commands.md) and [Configuration](docs/configuration.md) |
+| An operator task or failure | [Maintenance](docs/maintenance.md) or [Troubleshooting](docs/troubleshooting.md) |
+| Safety guarantees, checks or limits | [Verification](docs/verification.md) and [Architecture](docs/architecture.md) |
+| Application scope or key guidance for assistants | [`llm.txt`](llm.txt). Keep [`llms.txt`](llms.txt) as a short index. |
+| A real runtime test | [Live test results](docs/live-test-results.md). Mirror only the summary month in [Project status](README.md#project-status). |
+
+Write to “you” and lead with the outcome. Use short sentences, sentence-case
+headings and [glossary terms](docs/README.md#glossary). State side effects
+before a command and describe what success looks like afterwards.
+
+- Use language-tagged fences, one command per line and shell variables
+  for values users supply. Mark omissions in example output with `…`.
+- Use example addresses from `192.0.2.0/24`, `198.51.100.0/24` or
+  `203.0.113.0/24`. Keep real logs, secrets and personal paths private.
+- Check links and preserve incoming anchors when renaming sections.
+  Preview wide tables and diagrams on small screens in light and dark mode.
+- Test edited snippets with disposable data. Run
+  `PYTHONPATH=tests python3 -m unittest test_documentation` after changing
+  the key import. Keep the first block in [Run the checks](#run-the-checks)
+  consistent with [`AGENTS.md`](AGENTS.md).
 
 ## Bump a pinned image
 
-Both images in `compose.yaml` are pinned to a release tag and a
-multi-architecture digest, so nothing changes on its own; the YAML-anchored
-Gluetun image (`&gluetun-image`) also covers `trackers-sync`. Dependabot's
-weekly pull request per changed image is a notification: verify it with a
-real start before you merge. It also proposes monthly updates for the
-SHA-pinned GitHub Actions.
+Both images in `compose.yaml` use a release tag and multi-platform
+digest. The Gluetun YAML anchor (`&gluetun-image`) also covers
+`trackers-sync`. Dependabot checks images weekly and pinned GitHub
+Actions monthly. Verify image changes with an authorized live start
+before merging.
 
 1. Read the Gluetun or qBittorrent release notes.
 2. Update the tag and digest in `compose.yaml`, or check out the Dependabot
    branch.
-3. Validate and pull:
+3. Validate the configuration and pull the images.
 
    ```sh
    ./stack-compose.sh config --quiet
@@ -135,37 +150,32 @@ SHA-pinned GitHub Actions.
    ```
 
 4. Start the stack, which recreates changed services, runs the live check,
-   rolls back on failure and keeps the VPN mode and countries in `.env`:
+   attempts rollback on failure and keeps the saved VPN selection.
 
    ```sh
    ./start-stack.sh
    ```
 
-5. Run the offline checks; `tests/test_compose.py` fails if an image loses its
-   digest.
+5. Run the offline checks. `tests/test_compose.py` catches missing digests.
 
-Then confirm by hand:
+### Confirm the image behavior
 
-1. Gluetun's `CapEff` and `CapBnd` both read `0000000000001403`: only the four
-   capabilities `compose.yaml` adds, `CHOWN`, `DAC_OVERRIDE`,
-   `NET_BIND_SERVICE` and `NET_ADMIN`.
+1. Gluetun’s `CapEff` and `CapBnd` should both read `0000000000001403`.
+   The [four capabilities](docs/architecture.md#linux-capabilities) are
+   `CHOWN`, `DAC_OVERRIDE`, `NET_BIND_SERVICE` and `NET_ADMIN`.
 
    ```sh
    ./stack-compose.sh exec gluetun cat /proc/1/status
    ```
 
-2. The control server answers `401` in the response headers; its deny-all
-   role relies on upstream behaviour described in
-   `gluetun/control-server-auth.toml`.
-
-   ```sh
-   ./stack-compose.sh exec gluetun wget --no-config --no-proxy --max-redirect=0 -T 4 -t 1 -qS -O /dev/null http://127.0.0.1:8000/v1/vpn/status
-   ```
+2. Run the [control API spot check](docs/verification.md#manual-spot-checks).
+   Look for `401` in the response headers. The [deny-all role](gluetun/control-server-auth.toml)
+   depends on how the image handles an empty route list.
 
 3. `./check-connection.sh` exits `0`, which with the default IP echo service
    also shows that DNS works inside the tunnel.
-4. The forwarded-port file is rewritten, not only created, across at least two
-   port updates such as a VPN reconnect:
+4. In forwarding mode, confirm that Gluetun rewrites the forwarded-port
+   file across at least two port updates, such as a VPN reconnect.
 
    ```sh
    ./stack-compose.sh exec gluetun cat /tmp/gluetun/forwarded_port
@@ -179,27 +189,26 @@ writers, which need `CHOWN` and `DAC_OVERRIDE`, and the
 [health checker](https://github.com/qdm12/gluetun/blob/v3.41.3/internal/healthcheck/checker.go),
 whose DNS fallback lets `NET_RAW` stay dropped.
 
-Gluetun plans to deprecate `/tmp/gluetun/forwarded_port` for its
-authenticated control API; `start-stack.sh` and `check-connection.sh` read
-that file, so Gluetun v4 needs a code change first.
+Both `start-stack.sh` and `check-connection.sh` depend on
+`/tmp/gluetun/forwarded_port`. Check its availability before upgrading
+Gluetun. If an upgrade removes it, adapt both scripts while preserving
+the closed control server.
 
 ## Live runs
 
 Only a live run on a real container VM, with your Proton key, shows file
 sharing, privileges, loopback translation and containment. Follow
-[How a live run is performed](./docs/live-test-results.md#how-a-live-run-is-performed),
-then record the result on [Live test results](./docs/live-test-results.md).
+[How a live run is performed](docs/live-test-results.md#how-a-live-run-is-performed),
+then record the result on [Live test results](docs/live-test-results.md).
 
 ## Pull requests
 
-Explain the behaviour change, related issues, validation and operational
-impact. Also:
+Describe the change, related issues, validation and operational impact.
 
 - Add a regression test for security fixes and for verification, teardown or
   monitor changes.
 - Update the docs in the same pull request.
 - If the change affects a running stack, say whether you ran
   `./start-stack.sh`, `./check-connection.sh` and `./stop-stack.sh` on each
-  live runtime, with redacted output, or that you ran none: passing fakes do
-  not cover VM sharing, privileges or loopback translation.
+  live runtime. Include redacted observations and identify any unrun checks.
 - Start commit subjects with `feat:`, `fix:`, `docs:` or `chore:`.

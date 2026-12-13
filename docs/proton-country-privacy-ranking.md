@@ -1,14 +1,11 @@
 # ProtonVPN non-EU/EEA/US country privacy ranking
 
-This page explains why the stack uses its 13 default exit countries and how
-every Proton location outside the EU/EEA and the US scores.
+[Docs](README.md) / **Country ranking** · [Change your exit countries](vpn-modes.md#change-exit-countries)
 
-Read this if you care about the legal setting of your VPN exit or want to
-change the default countries. Looking for how to change them? See
-[Change exit countries](vpn-modes.md#change-exit-countries).
+[13 defaults](#configured-subset) · [All 94 locations](#complete-ranked-list) · [Scoring method](#ranking-method) · [Update the ranking](#updating-this-ranking)
 
-Generated on 2026-07-29 for this stack, and rescored on 2026-10-07 with the
-intelligence-sharing adjustment described below.
+The ranking was generated on 2026-07-29 and rescored on 2026-10-07 to
+include intelligence-sharing ties. The results describe that snapshot.
 
 ## In short
 
@@ -18,9 +15,8 @@ intelligence-sharing adjustment described below.
 - The score combines Freedom House ratings, EU data-protection adequacy and
   formal intelligence-sharing ties with the United States. The same rule
   applies to every country.
-- It is a reproducible proxy, not legal advice, and it ignores speed. If your
-  priorities differ, pick other countries with the
-  [country picker](vpn-modes.md#the-picker).
+- Use the score as a comparison aid. It doesn’t measure speed or provide
+  legal advice. You can [pick other countries](vpn-modes.md#the-picker).
 
 ## Scope
 
@@ -102,10 +98,10 @@ excluding the Five Eyes members outright:
 Switzerland,Chile,Japan,Costa Rica,Mauritius,Argentina,Mongolia,Taiwan,Panama,South Africa,Korea,Brazil,Ghana
 ```
 
-This is privacy-prioritized rather than latency-prioritized. All 13 have at
-least one WireGuard, port-forward-capable entry in the Proton server catalog of
-the pinned Gluetun image. Seven of them (Chile, Japan, Argentina, Taiwan, South
-Africa, Korea, Brazil) also offer a Secure Core exit; the other six do not.
+All 13 have a WireGuard server with port forwarding in the catalog used
+for this ranking. Seven also offer a Secure Core exit in that snapshot.
+They are Chile, Japan, Argentina, Taiwan, South Africa, Korea and Brazil.
+[What this means for the picker](vpn-modes.md#default-countries)
 
 ## Complete ranked list
 
@@ -238,3 +234,5 @@ Run the checks in [Contributing](../CONTRIBUTING.md#run-the-checks) before you
 open a pull request. After the change, installs without a recorded selection
 use the new defaults on their next start. Installs with a selection in `.env`
 keep it, and `D` in the picker offers the new set.
+
+[Default countries](#configured-subset) · [VPN modes](vpn-modes.md) · [All docs](README.md)

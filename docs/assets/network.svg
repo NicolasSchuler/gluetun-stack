@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 458" width="448" height="458"
+     font-family="system-ui, -apple-system, sans-serif" text-anchor="middle" fill="#f3f8ff">
+  <title>How the Mac and the three services connect</title>
+  <desc>The browser connects to qBittorrent on the Mac’s loopback port 8080.
+    A separate Mac process checks the stack. In the Linux VM, qBittorrent and
+    tracker sync share Gluetun’s firewall and WireGuard tunnel to Proton VPN.</desc>
+
+  <rect x="1" y="1" width="446" height="456" rx="22" fill="#0d203a" stroke="#516889" stroke-width="2"/>
+  <text x="224" y="31" font-size="15" font-weight="650" letter-spacing="2" fill="#bbd3f0">ON YOUR MAC</text>
+  <g fill="#203c60" stroke="#547399">
+    <rect x="22" y="46" width="193" height="68" rx="12"/>
+    <rect x="233" y="46" width="193" height="68" rx="12"/>
+  </g>
+  <g font-size="19" font-weight="650">
+    <text x="119" y="73">Browser</text>
+    <text x="329" y="73">Host monitor</text>
+  </g>
+  <g font-size="16" fill="#c6defc">
+    <text x="119" y="97" font-family="ui-monospace, monospace">127.0.0.1:8080</text>
+    <text x="329" y="97">Checks and alerts</text>
+  </g>
+
+  <rect x="12" y="151" width="424" height="204" rx="18" fill="#132e50" stroke="#6c94bf" stroke-width="1.5"/>
+  <text x="224" y="146" font-size="14" font-weight="650" letter-spacing="1.5" fill="#bbd3f0">LINUX VM</text>
+  <text x="224" y="179" font-size="17" font-weight="500" fill="#d2e7ff">Shared network</text>
+  <g fill="none" stroke="#90c6ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M119 115v76m-6-6 6 6 6-6"/>
+    <path d="M329 115v32" stroke-dasharray="3 6"/>
+    <path d="m323 140 6 6 6-6"/>
+  </g>
+  <g fill="#264a74" stroke="#7eaade">
+    <rect x="24" y="196" width="189" height="48" rx="10"/>
+    <rect x="235" y="196" width="189" height="48" rx="10"/>
+  </g>
+  <g font-size="18" font-weight="600">
+    <text x="119" y="226">qBittorrent</text>
+    <text x="329" y="226">Tracker sync</text>
+  </g>
+  <g fill="none" stroke="#5bf0c4" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M119 245v26m-6-6 6 6 6-6M329 245v26m-6-6 6 6 6-6"/>
+    <path d="M224 339v43m-6-6 6 6 6-6"/>
+  </g>
+  <rect x="24" y="276" width="400" height="63" rx="10" fill="#10434a" stroke="#52d9b4" stroke-width="1.5"/>
+  <text x="224" y="302" font-size="20" font-weight="700">Gluetun</text>
+  <text x="224" y="325" font-size="16" fill="#b4f7e3">Firewall and WireGuard tunnel (tun0)</text>
+  <rect x="125" y="388" width="198" height="48" rx="24" fill="#5bf0c4"/>
+  <text x="224" y="419" font-size="20" font-weight="700" fill="#0d203a">Proton VPN</text>
+</svg>

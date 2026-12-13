@@ -1,0 +1,19 @@
+# gluetun-stack
+
+> Local qBittorrent over Proton WireGuard on macOS, with verified startup and a host monitor.
+
+## Start here
+
+- [Project overview and guidance for assistants](llm.txt)
+- [User documentation by task](docs/README.md)
+- [Setup and runtime selection](docs/getting-started.md)
+- [Verification and its limits](docs/verification.md)
+- [Command reference](docs/commands.md)
+- [Troubleshooting](docs/troubleshooting.md)
+
+## Contributors
+
+- [Repository instructions](AGENTS.md)
+- [Architecture](docs/architecture.md)
+- [Offline tests and contributing](CONTRIBUTING.md)
+- [Security policy](SECURITY.md)

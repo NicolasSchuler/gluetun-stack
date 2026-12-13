@@ -1,7 +1,10 @@
 # Local secrets
 
-This folder holds one file, `wireguard_private_key`, with only the `PrivateKey` value from your Proton WireGuard configuration. The start checks that the folder has mode 700 and the file mode 600.
+Gluetun reads the `PrivateKey` from your Proton WireGuard configuration
+through `secrets/wireguard_private_key`. Keep only the key value in this file.
+Startup requires mode `700` on the folder and `600` on the file.
 
-Git ignores the key file. Never commit, print or share it.
+[Install your first key](../docs/getting-started.md#add-your-proton-wireguard-key) · [Replace an existing key](../docs/maintenance.md#replace-the-wireguard-key)
 
-To create it, follow [Add your Proton WireGuard key](../docs/getting-started.md#add-your-proton-wireguard-key).
+Git ignores local keys. Never print, commit or share the key or its original
+configuration file.

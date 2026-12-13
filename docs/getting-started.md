@@ -1,169 +1,355 @@
 # Getting started
 
-This tutorial takes you from a Mac with Homebrew to a running stack that has passed its [live check](README.md#glossary). It uses Colima, with rootless Podman and Docker Desktop as collapsed alternatives.
+[Docs](README.md) / **Set up on macOS** · [Already installed?](maintenance.md#after-a-reboot-or-vm-restart)
 
-Read this if you are setting up gluetun-stack for the first time. Looking for one task on an existing setup? See [Maintenance](maintenance.md).
+By the end you’ll have qBittorrent open in your browser, a verified VPN
+connection and a monitor watching for changes on your Mac.
+
+[Choose a runtime](#choose-a-runtime) · [Get the code](#get-the-code) · [Downloads](#choose-a-downloads-folder) · [Add your key](#add-your-proton-wireguard-key) · [Check the setup](#do-a-dry-run) · [Start](#start-the-stack) · [Sign in](#open-qbittorrent)
 
 ## Before you begin
 
-You need:
-
-- A Mac with [Homebrew](https://brew.sh): `brew --version` prints `Homebrew …`.
-- Python 3.11 or newer as `python3`; macOS ships 3.9, which the scripts refuse. Run `python3 --version`; if older, run `brew install python` and open a new terminal.
-- A paid Proton VPN plan; the free plan lacks port forwarding and Secure Core.
-- No VPN app running on your Mac, including Proton's own: [it can block the tunnel or trigger a leak stop](troubleshooting.md#vpn-app-on-mac).
-- Port 8080 free for the qBittorrent Web UI: `lsof -nP -iTCP:8080 -sTCP:LISTEN` prints nothing.
+- **Mac and Terminal** with [Homebrew](https://brew.sh) and Git. Run
+  `python3 --version`. If Python is missing or older than 3.11, run
+  `brew install python`, open a new terminal and check again.
+- **Paid Proton VPN plan** with a WireGuard configuration. You’ll create
+  one below. The default mode needs Proton’s port forwarding.
+- **Public torrents only.** A required service adds public trackers to new
+  torrents. [Private trackers are unsupported.](maintenance.md#tracker-synchronization)
+- **Other VPN apps** can [block setup or trigger a leak warning](troubleshooting.md#vpn-app-on-mac).
+  Disconnect them only if it’s safe for your other Mac apps to go without
+  that VPN. If you need it, postpone setup.
+- **Local access.** Check that the Web UI port is free.
+  `lsof -nP -iTCP:8080 -sTCP:LISTEN` should print nothing.
 
 ## Choose a runtime
 
-[Colima](https://github.com/abiosoft/colima) runs Docker in a small Linux virtual machine on your Mac, the container VM. Install and start it, then check the versions:
+Pick **one** way to run the containers. If you’re starting from scratch,
+[Colima](#colima) is the walkthrough’s default. Already have
+[Docker Desktop](#docker-desktop) or [rootless Podman](#rootless-podman)?
+Use that section and skip the other two.
+
+All three run containers in a Linux virtual machine (VM) on your Mac. Docker
+can run as root inside its VM. [Compare privileges](verification.md#rootless-podman-and-docker)
+and [live test coverage](live-test-results.md#coverage-by-runtime).
+Remote engines and Linux hosts are outside this guide’s scope.
+
+### Colima
+
+Install [Colima](https://github.com/abiosoft/colima), Docker’s command-line
+tools and standalone Compose. Skip installation if you already have them.
 
 ```sh
-brew install colima docker docker-compose
+brew install colima docker \
+  docker-compose
 colima start
-docker --context colima version --format '{{.Server.Version}}'
+docker --context colima version \
+  --format '{{.Server.Version}}'
 docker-compose version
 ```
 
-You should see `28.…` or higher, then `Docker Compose version …` at 2.20 or higher. Docker may run as root inside its VM; rootless Podman does not ([Rootless Podman and Docker](verification.md#rootless-podman-and-docker)). Live-tested runtimes: [Live test results](live-test-results.md).
+Look for Docker Engine 28 or newer and Docker Compose 2.20 or newer.
+[Continue to the checkout](#get-the-code).
 
-<details><summary>Use rootless Podman instead</summary>
+### Docker Desktop
 
-Install Podman and a Compose provider, then create, start and check a machine:
+Install and open [Docker Desktop](https://docs.docker.com/desktop/).
+Wait for its engine to start.
+
+```sh
+docker --context desktop-linux \
+  version --format \
+  '{{.Server.Version}}'
+docker compose version
+```
+
+Look for Docker Engine 28 or newer and Docker Compose 2.20 or newer.
+Leave host networking and privileged mode off.
+[Continue to the checkout](#get-the-code).
+
+### Rootless Podman
+
+On a fresh installation, create and start the default machine. If it already
+exists, skip `podman machine init`. If it’s running, skip the start too.
 
 ```sh
 brew install podman docker-compose
 podman machine init
 podman machine start
-podman --connection podman-machine-default info --format '{{.Host.Security.Rootless}}'
-podman machine inspect podman-machine-default --format '{{.Rootful}}'
-podman --connection podman-machine-default compose version
+machine=podman-machine-default
+podman --connection "$machine" info \
+  --format \
+  '{{.Host.Security.Rootless}}'
+podman machine inspect \
+  --format '{{.Rootful}}' "$machine"
+podman --connection "$machine" \
+  compose version
 ```
 
-You should see `true`, `false`, and `Docker Compose version …` at 2.20 or higher. If Podman picks another provider, add `export PODMAN_COMPOSE_PROVIDER="$(command -v docker-compose)"` to `~/.zshrc` (or your shell profile, and to the launch agent plist if you install it) so every shell exports the modern provider. In later steps, use `--runtime podman --connection podman-machine-default` instead, and check the downloads folder with `podman machine ssh podman-machine-default ls -ld "$HOME/Torrents"`.
-</details>
+Look for `true`, `false` and Docker Compose 2.20 or newer, in that order.
+[If the machine is rootful](troubleshooting.md#podman-socket-forwarding),
+resolve that before continuing.
 
-<details><summary>Use Docker Desktop instead</summary>
+<details>
+<summary>Podman picked a different Compose provider</summary>
 
-Install and start [Docker Desktop](https://docs.docker.com/desktop/). `docker --context desktop-linux version --format '{{.Server.Version}}'` should print `28.…` or higher, and `docker compose version` 2.20 or higher.
+Use the standalone Docker Compose provider. Run this in the current terminal
+and add it to your shell profile (usually `~/.zshrc`) for future sessions.
 
-It shares `/Users` with its VM; add other folders under [Settings → Resources → File sharing](https://docs.docker.com/desktop/settings-and-maintenance/settings/) and check that they are listed. Do not enable privileged containers or host networking. In later steps, use `--runtime docker --context desktop-linux` instead.
+```sh
+export PODMAN_COMPOSE_PROVIDER="$(
+  command -v docker-compose
+)"
+podman \
+  --connection podman-machine-default \
+  compose version
+```
+
+If you later [run the monitor at login](maintenance.md#monitor-at-login),
+give the launch agent the same provider path.
+
 </details>
 
 ## Get the code
 
-Clone the repository into your home folder; plain `colima start` shares only that folder with the VM, writable:
+Keep both the checkout and your downloads in your home folder so your VM
+can see them. Run all remaining commands from the `gluetun-stack` folder.
 
 ```sh
+cd "$HOME"
 git clone https://github.com/NicolasSchuler/gluetun-stack.git
 cd gluetun-stack
 ```
 
-You should see `Cloning into 'gluetun-stack'...`. Run every later command from this folder.
-
 ## Choose a downloads folder
 
-Create the folder and your settings file `.env`, write the folder's full path into it, and check that the VM sees the folder:
+This example uses `~/Torrents`. The following block creates a private
+`.env` with the absolute path and refuses to replace an existing file.
 
 ```sh
-mkdir -p ~/Torrents
-(umask 077 && cp .env.example .env)
-sed -i '' "s|^DOWNLOADS_PATH=.*|DOWNLOADS_PATH=$HOME/Torrents|" .env
-grep '^DOWNLOADS_PATH=' .env
-colima ssh -- ls -ld "$HOME/Torrents"
+(
+  set -eC
+  umask 077
+  if [ -e .env ] || [ -L .env ]; then
+    echo ".env already exists" >&2
+    exit 1
+  fi
+  mkdir -p "$HOME/Torrents"
+  awk '
+    /^DOWNLOADS_PATH=/ {
+      dir = ENVIRON["HOME"] "/Torrents"
+      $0 = "DOWNLOADS_PATH=" dir
+    }
+    { print }
+  ' .env.example > .env
+  grep '^DOWNLOADS_PATH=' .env
+)
 ```
 
-You should see `DOWNLOADS_PATH=/Users/…/Torrents`, then a line ending in `/Users/…/Torrents`; an error means the VM cannot see the folder. (The `colima ssh` check is for Colima: skip it on Docker Desktop, or use `podman machine ssh` for Podman as shown above.) `.env` needs an absolute path and mode 600, which the `umask` sets. Optionally, set `TZ` in `.env` to your time zone, such as `America/New_York`.
+Expect `DOWNLOADS_PATH=/Users/…/Torrents`. If you already have `.env`,
+[check the path and permissions](configuration.md#the-env-file) there.
+You can also set `TZ` to your time zone.
 
-<details><summary>Use a folder outside your home folder</summary>
+Check that your VM can see the folder. For Colima and Podman the last part
+of the output should be your downloads path.
 
-Before your first start, run `colima stop`, then `colima start --edit`. Under `mounts:`, add the folder and the checkout as `- location:` entries with `writable: true`; custom mounts replace the default home mount ([Colima FAQ](https://github.com/abiosoft/colima/blob/main/docs/FAQ.md)).
+- **Colima** · `colima ssh -- ls -ld "$HOME/Torrents"`
+- **Docker Desktop** · Check that your home folder is covered by
+  [Settings → Resources → File sharing](https://docs.docker.com/desktop/settings-and-maintenance/settings/).
+- **Podman** · `podman machine ssh podman-machine-default ls -ld "$HOME/Torrents"`
+
+<details>
+<summary>Use a different folder or an external drive</summary>
+
+Choose a dedicated, writable directory outside the checkout. Share it and
+the checkout with your VM, then enter its absolute path in `.env`.
+[Check the VM mounts](troubleshooting.md#the-vm-cannot-reach-your-folders-or-the-tun-device)
+if a folder is missing.
+
+On Colima, before starting this stack, run `colima stop`, then
+`colima start --edit`. This interrupts other containers in the same VM.
+Under `mounts:` include both folders as `- location:` entries with
+`writable: true`. Custom mounts replace the default home mount
+([Colima FAQ](https://github.com/abiosoft/colima/blob/main/docs/FAQ.md)).
+
 </details>
 
 ## Add your Proton WireGuard key
 
-1. In your [Proton VPN account](https://account.protonvpn.com), open **Downloads**, then **WireGuard configuration**.
-2. Choose **GNU/Linux** and turn on **NAT-PMP (Port Forwarding)**, which the default VPN mode needs. Without it, the first start times out after 180 seconds and rolls back.
-3. Create a configuration for any server and download it; the stack uses only its private key.
+1. Open [your Proton VPN account](https://account.protonvpn.com) and go to
+   **Downloads → WireGuard configuration**.
+2. Select **GNU/Linux**, a P2P server and **NAT-PMP (Port Forwarding)** for
+   the default mode. [Proton’s illustrated instructions](https://protonvpn.com/support/port-forwarding-manual-setup)
+   show the toggle. Leave qBittorrent’s own router port forwarding off.
+3. Download the configuration. The stack uses its private key and selects
+   servers according to your [VPN mode and countries](vpn-modes.md).
 
-Change the first line to your download (`ls ~/Downloads/*.conf` shows its name), then run:
-
-```sh
-conf="$HOME/Downloads/proton-wg.conf"
-mkdir -p secrets && chmod 700 secrets
-(umask 077 && sed -n 's/^PrivateKey[[:space:]]*=[[:space:]]*//p' "$conf" | tr -d '[:space:]' > secrets/wireguard_private_key)
-wc -c < secrets/wireguard_private_key
-```
-
-You should see `44`. If you see `0`, fix `conf` and run the lines again, or the start fails with `FAIL: secrets/wireguard_private_key is missing or empty`. The key never touches your clipboard or shell history. Then delete the download, which holds the same key; this line does nothing while the key file is empty:
+Replace `proton-wg.conf` below with your download’s filename. Copy the
+whole block. It checks for a single key of the expected shape, keeps it
+out of the terminal output and refuses to overwrite an installed key.
 
 ```sh
-[ -s secrets/wireguard_private_key ] && rm "$conf"
+(
+  set +x
+  set -euC
+  umask 077
+  conf="$HOME/Downloads/proton-wg.conf"
+  out=secrets/wireguard_private_key
+  if [ -L secrets ] || [ -e "$out" ] ||
+     [ -L "$out" ]; then
+    echo "Check the key path." >&2
+    exit 1
+  fi
+  chmod 700 secrets
+  wg_key=$(awk '
+    { sub(/^[[:space:]]*/, "") }
+    /^PrivateKey[[:space:]]*=/ {
+      sub(/^[^=]*=[[:space:]]*/, "")
+      sub(/[[:space:]]+$/, "")
+      key = $0
+      count++
+    }
+    END {
+      if (count != 1 ||
+          length(key) != 44 ||
+          key !~ /^[A-Za-z0-9+\/]+=$/)
+        exit 1
+      print key
+    }
+  ' "$conf") || {
+    echo "Check the Proton file." >&2
+    exit 1
+  }
+  printf '%s' "$wg_key" > "$out"
+  wc -c < "$out"
+)
 ```
+
+Expect `44` bytes. Only a real start can confirm that the key works.
+Keep the download private until then. If the destination already exists,
+even as an empty file, use [Replace the WireGuard key](maintenance.md#replace-the-wireguard-key).
 
 ## Do a dry run
 
-A dry run checks your setup without starting any containers:
+Run **only the command for your runtime**. The VM must be running.
+This step starts no containers and saves no runtime selection. It can
+[change local files](verification.md#dry-run-what-it-checks), including
+installing qBittorrent’s starting configuration.
+
+### Dry run with Colima
 
 ```sh
-CHECK_ONLY=1 ./start-stack.sh --runtime docker --context colima
+CHECK_ONLY=1 ./start-stack.sh \
+  --runtime docker --context colima
 ```
 
-The last line should be `PASS: static preflight completed without starting containers`. A `NOTE: state/servers.json is missing or unusable` line is normal on a first run. Only `0` and `1` are valid for `CHECK_ONLY`; other values such as `CHECK_ONLY=true` are refused. What it checks and changes: [Dry run: what it checks](verification.md#dry-run-what-it-checks).
+### Dry run with Docker Desktop
+
+```sh
+CHECK_ONLY=1 ./start-stack.sh \
+  --runtime docker \
+  --context desktop-linux
+```
+
+### Dry run with Rootless Podman
+
+```sh
+CHECK_ONLY=1 ./start-stack.sh \
+  --runtime podman \
+  --connection podman-machine-default
+```
+
+Look for `PASS: static preflight completed without starting containers`.
+A note about missing `state/servers.json` is normal before your first start.
+Use `CHECK_ONLY=1` exactly. Values such as `true` are refused.
 
 ## Start the stack
 
-Now start for real, with the same flags:
+Use the **same runtime** as in the dry run. The first start downloads two
+container images and tries to download the local IP location database.
+Allow a few minutes. A missing location database only affects the location
+shown in the report.
+
+### Start with Colima
 
 ```sh
-./start-stack.sh --runtime docker --context colima
+./start-stack.sh --runtime docker \
+  --context colima
 ```
 
-The first start downloads two container images and the DB-IP location database, so allow a few minutes; if that download fails, the start continues without the approximate location. Gluetun then has about a minute to connect to Proton, and the stack up to 180 seconds to pass the live check.
+### Start with Docker Desktop
 
-To watch Gluetun connect, run `./stack-compose.sh logs -f gluetun` in a second terminal in this folder as soon as `compose up` starts creating containers (do not wait for `Allowing up to 180 seconds for the stack to settle...`, which prints only after Gluetun turns healthy; if Gluetun fails before that, rollback removes the containers and their logs). Control-C stops only the watching.
+```sh
+./start-stack.sh --runtime docker \
+  --context desktop-linux
+```
 
-You should see `PASS: stack started and passed the live connection check`, then, within 45 seconds, `PASS: stack monitor is watching (pid …, log: .monitor/monitor.log)`. A start only counts once the live check passes; otherwise `compose down` rolls everything back, removing the containers and their logs. The [monitor](verification.md#continuous-watch) is a small process on your Mac that re-checks the stack after changes; it is launched detached with `nohup`, though its lifetime after a launching shell exits is still an open item in [Live test results](live-test-results.md#run-colima-october-2026).
+### Start with Rootless Podman
+
+```sh
+./start-stack.sh --runtime podman \
+  --connection podman-machine-default
+```
+
+With the default settings, wait for **both** confirmations.
+
+1. `PASS: stack started and passed the live connection check`<br>
+   The live check passed. A failed or timed-out verification triggers
+   an attempt to remove the containers.
+2. `PASS: stack monitor is watching (pid …, log: .monitor/monitor.log)`<br>
+   The monitor on your Mac completed its own check. Startup waits up to
+   45 seconds. A warning can leave the stack running without a ready
+   monitor. [Check readiness](maintenance.md#check-that-the-monitor-is-running)
+   before relying on it.
+
+Once the connection works, remove the extra WireGuard download from
+Downloads if you no longer need it. Keep `secrets/wireguard_private_key`.
 
 ## Open qBittorrent
 
-Open <http://127.0.0.1:8080> and sign in as `admin` with the temporary password from `./stack-compose.sh logs qbittorrent`; you should see a line that contains it. Then set your own under **Tools → Options → Web UI → Authentication**.
+1. Open <http://127.0.0.1:8080> on your Mac.
+2. Run `./stack-compose.sh logs qbittorrent` locally to find the temporary
+   password. Keep this output private.
+3. Sign in as `admin`. Set your own password under
+   **Tools → Options → Web UI → Authentication**.
 
-> [!WARNING]
-> Do not change the privacy settings the stack enforces, including **Run external program**. Changing one fails the next live check or start, and the monitor stops the stack on a failed check. See [qBittorrent settings the stack enforces](configuration.md#qbittorrent-settings-the-stack-enforces).
-
-Finished downloads land in `~/Torrents`, unfinished ones in `~/Torrents/temp`. Exactly three containers share Gluetun's network: Gluetun, qBittorrent and the tracker sync, which adds public trackers to new torrents.
+Finished downloads appear in `~/Torrents` and partial ones in
+`~/Torrents/temp` if you used the example folder.
+Leave the [enforced privacy settings](configuration.md#qbittorrent-settings-the-stack-enforces)
+in place, including the restrictions on running external programs.
 
 > [!CAUTION]
-> Never add another container to Gluetun's network. Anything there can control qBittorrent without a password, including settings that run programs inside the qBittorrent container.
+> Keep other containers out of Gluetun’s network. Anything there can
+> control qBittorrent without a password, including settings that run
+> programs inside its container.
 
 ## Stop and start again
 
-Stop the stack, then start it again without flags; your first start saved the runtime in `.runtime.json`:
+Run `./stop-stack.sh` when you want to stop. Look for
+`PASS: stack stopped, removed, and verified`. Next time, run
+`./start-stack.sh` without flags. The real start saved your target in
+`.runtime.json`. Keep it even when the stack is stopped.
 
-```sh
-./stop-stack.sh
-./start-stack.sh
-```
-
-The stop should end with `PASS: stack stopped, removed, and verified`, and the start with the same two `PASS` lines as before. Keep `.runtime.json` after you stop: the scripts use it to find the stack.
-
-Both Docker and rootless Podman leave the stack down after a Mac or VM restart. Start your VM, then run `./start-stack.sh` to verify the stack and launch the monitor. See [After a reboot or VM restart](maintenance.md#after-a-reboot-or-vm-restart).
+[After a reboot](maintenance.md#after-a-reboot-or-vm-restart) start the VM
+first. Neither runtime brings the stack back automatically.
 
 ## If something went wrong
 
-If your first start failed before containers were created, your runtime is not saved yet: rerun with the same `--runtime` flags (for example, `--runtime docker --context colima`). Then look up what you saw:
+> [!CAUTION]
+> If startup reports `LEAK:`, [confirm shutdown and investigate](troubleshooting.md#exit-3-4-leak)
+> before restarting. If shutdown or rollback was incomplete, run
+> `./stop-stack.sh --timeout 0` immediately and [verify removal](troubleshooting.md#stop-exit-1).
 
-- [`the stack did not become ready within …s`](troubleshooting.md#start-timed-out): usually NAT-PMP is off.
-- [`dependency failed to start: container … is unhealthy`](troubleshooting.md#dependency-unhealthy): Gluetun could not connect in time.
-- [`Runtime: could not validate the previous runtime; restore it before switching`](troubleshooting.md#previous-runtime): during your first dry run or start, usually a stopped `podman-machine-default` machine; run `podman machine start`.
-- [A VPN app is running on your Mac](troubleshooting.md#vpn-app-on-mac)
-- [The Web UI at 127.0.0.1:8080 does not load](troubleshooting.md#web-ui-wont-load)
-- [Any other message](troubleshooting.md#look-up-a-message)
+For other failures, [start with the terminal output](troubleshooting.md#first-collect-the-facts).
+After fixing the cause, retry with the same runtime flags. An early
+failure can happen before the runtime is saved.
+
+- [Startup timed out](troubleshooting.md#start-timed-out) · Check NAT-PMP in the default mode.
+- [Gluetun never became healthy](troubleshooting.md#dependency-unhealthy) · Check your key, network and Mac VPN apps.
+- [The previous runtime could not be validated](troubleshooting.md#previous-runtime) · An existing Podman machine may be stopped.
+- [The Web UI won’t load](troubleshooting.md#web-ui-wont-load) · Check the address and containers.
+- [Find a different message](troubleshooting.md#look-up-a-message)
 
 ## Next steps
 
-- Pick your VPN mode and exit countries with `./start-stack.sh --interactive`: [VPN modes and exit countries](vpn-modes.md).
-- Learn what the live check and the monitor look at: [How it stays safe](verification.md).
-- [Start the monitor at login](maintenance.md#monitor-at-login) if the stack can remain running across logins.
-- Look up every command and option: [Commands](commands.md).
+[Choose a VPN mode](vpn-modes.md) · [Understand the checks](verification.md) · [Manage the stack](maintenance.md) · [All docs](README.md)

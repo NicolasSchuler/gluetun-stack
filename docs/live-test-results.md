@@ -1,18 +1,18 @@
 # Live test results
 
-This page records which runtimes have been tested live, what passed, and what
-has changed since. Offline tests use fake engines; only a live run, inspected
-by hand on a real container VM through Proton, proves VM networking,
-privileges and containment.
+[Docs](README.md) / **Live tests** · [What the checker does](verification.md) · [Offline tests](../CONTRIBUTING.md#how-the-tests-are-organized)
 
-Read this to see how far a runtime is tested, or before a live run. For what
-the checks do, see [How it stays safe](verification.md).
+The last recorded run was on **Colima in October 2026**. It covered a
+real VM and Proton connection, with [two open items](#open-items).
+The current code has only been tested offline.
+
+[Coverage](#coverage-by-runtime) · [Changes since the run](#changed-since-the-last-live-run) · [Test procedure](#how-a-live-run-is-performed) · [Run record](#runs)
 
 ## Coverage by runtime
 
-No area is verified live on the current code: commits `51edb84` (which landed
-fixes after the Colima run), `b723879` and later commits changed all six areas.
-"Not run" means not since commit `51edb84`, which added the Docker runtimes.
+This table shows historical coverage. `51edb84` introduced Docker support
+and included fixes after the run. It, `b723879` and subsequent commits
+changed all six areas. “Not run” means no live run since `51edb84`.
 
 | Area | Colima | Rootless Podman | Docker Desktop |
 | --- | --- | --- | --- |
@@ -23,23 +23,21 @@ fixes after the Colima run), `b723879` and later commits changed all six areas.
 | Monitor | [October 2026, partial](#run-colima-october-2026) | Not run | Not run |
 | Teardown | [October 2026](#run-colima-october-2026) | Not run | Not run |
 
-Isolation is steps 2 to 7 of
-[How a live run is performed](#how-a-live-run-is-performed); the other areas
-match their step. Partial areas have open items or unexercised paths in the run
-entry (in October 2026, leak containment exercised the kill switch, not the
-leak tripwires exits 3/4).
+Isolation covers steps 2–7 of the [live procedure](#how-a-live-run-is-performed).
+“Partial” means open questions or untested paths. For example, the run
+exercised the kill switch. The leak tripwires and exit codes `3` and `4`
+remain untested live.
 
 ## Changed since the last live run
 
-Everything in `1ea48b9..main` (post-run fixes committed in `51edb84`, commit
-`b723879`, and later commits) is unverified live. To list those commits, run:
+Changes in `1ea48b9..main` remain unverified live. To list the commits,
+run the following command.
 
 ```sh
 git log --oneline 1ea48b9..main
 ```
 
-Commits `51edb84` and `b723879` (37 files in `b723879` alone) plus later fixes
-include these changes tested offline but not live:
+Changes covered by offline tests include the following.
 
 - Docker's `restart: "no"` policy.
 - Comparing the VPN exit address with the container VM's public address.
@@ -47,24 +45,31 @@ include these changes tested offline but not live:
   [lifecycle lock](README.md#glossary).
 - Retrying a failed first stop in the [leak shutdown](README.md#glossary).
 - `./stop-stack.sh` with an explicit target, for a lost `.runtime.json`.
-- Reporting a [parked](README.md#glossary) qBittorrent as not ready (exit 5),
-  not failed (exit 1).
+- Giving a [parked](README.md#glossary) qBittorrent the reconnect grace
+  window through checker exit `5`.
 
 ## How a live run is performed
 
-A live run uses real containers and your Proton key. Turn off any VPN app on
-your Mac first, run every step on each runtime you test, and never report an
-unrun step as passing.
+> [!WARNING]
+> This procedure uses a real VM, your Proton key and intentional network
+> interruptions. It can stop the stack. Obtain explicit authorization
+> before a live run. Keep unrelated workloads and personal data out of
+> the test.
+
+Run only when it’s safe to disconnect other VPN apps on your Mac.
+Disconnect them and repeat the procedure on each target, using
+[that runtime’s setup commands](getting-started.md#do-a-dry-run)
+for a fresh checkout. Record skipped steps explicitly.
 
 1. **Startup.** `CHECK_ONLY=1 ./start-stack.sh` passes, a complete start
    prints `PASS: stack started and passed the live connection check`, and a
    later `./check-connection.sh` exits 0.
 2. **Namespace and capabilities.** All three containers share one network
    namespace, each with only the capabilities `compose.yaml` grants.
-3. **Secrets and mounts.** The key and control-server auth file are read-only;
-   other mounts match `compose.yaml`.
+3. **Secrets and mounts.** The key and control-server auth file are read-only.
+   Other mounts match `compose.yaml`.
 4. **Writes and tracker sync.** qBittorrent writes config and downloads as its
-   own user; the tracker sync applies its list.
+   own user. The tracker sync applies its list.
 5. **Web UI from the host.** Unauthenticated requests get `403`.
 6. **Control server.** Its routes return `401`.
 7. **Published ports.** The only host listener is `127.0.0.1:8080`.
@@ -74,7 +79,7 @@ unrun step as passing.
    check fires during that window the monitor logs
    `NOT READY: the stack is fail-closed or mid-transition; re-checking (…)`.
    After recovery, qBittorrent listens on `tun0` on the new forwarded port.
-9. **Teardown.** `./stop-stack.sh` exits 0; independent sweeps find no
+9. **Teardown.** `./stop-stack.sh` exits 0. Independent sweeps find no
    containers, project network, monitor or checker processes, or port-8080
    listener.
 10. **Monitor.** A service restart makes the monitor log degradation, recovery
@@ -82,17 +87,22 @@ unrun step as passing.
     monitor. A `selected runtime: …` line in `.monitor/monitor.log` names the
     saved engine and context or connection.
 
-Also re-check the newest run's open items. Then add the run under
-[Runs](#runs), newest first: an `<a id="run-…"></a>` line directly above a
-"Runtime, Month YYYY" heading, the date, `git rev-parse --short HEAD`, and
-whether `git status --short` printed anything. Use 203.0.113.0/24 addresses;
-omit the Proton server name, usernames, home paths and pids. Update both
-sections above and the README [Project status](../README.md#project-status)
-month.
+### Record a result
+
+Recheck the newest run’s open items. Add the new result under [Runs](#runs),
+newest first. Place an `<a id="run-…"></a>` anchor above the “Runtime,
+Month YYYY” heading. Record the date, `git rev-parse --short HEAD` and
+whether `git status --short` printed anything.
+
+Use example addresses from `203.0.113.0/24`. Remove server names,
+usernames, home paths, process IDs and secrets. Update the coverage and
+change summary above. Mirror only the month and year in the README
+[project status](../README.md#project-status).
 
 ## Runs
 
 <a id="run-colima-october-2026"></a>
+
 ### Colima, October 2026
 
 Run on 2026-10-11. Exact commit not recorded; the run predates commit b723879.
@@ -155,7 +165,7 @@ app fixed it, with the Proton key, DNS settings and health timeouts unchanged;
 see [A VPN app is running on your Mac](troubleshooting.md#vpn-app-on-mac). A
 Docker DNS bypass reproduced earlier is now covered by the DNS checks above.
 
-Observation limits:
+#### Observation limits
 
 - Docker reported Gluetun healthy through the short fault and most of the long
   one; the brief unhealthy interval at its end logged no monitor event, unlike
@@ -166,8 +176,10 @@ Observation limits:
 - The first background monitor was gone after its launching shell ended, cause
   not established; later monitor tests kept that session open.
 
-Open items:
+#### Open items
 
 - A live re-check of the parked-state fix: park qBittorrent through the down
   hook, confirm exit 5 and the monitor's grace window, then recovery.
 - The monitor's lifetime after its launching shell ends.
+
+[Coverage by runtime](#coverage-by-runtime) · [Limits of verification](verification.md#what-it-cannot-do) · [All docs](README.md)

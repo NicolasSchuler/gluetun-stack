@@ -1,285 +1,528 @@
 # Architecture
 
-This page explains how the scripts enforce what [How it stays safe](./verification.md) describes. Terms follow the [glossary](./README.md#glossary).
+[Docs](README.md) / **Architecture** · [Verification](verification.md) · [Contributing](../CONTRIBUTING.md)
 
-Read this if you are changing service relationships, locks, the live check or the teardown path.
+[Services](#services-and-privileges) · [Security](#security-model) · [DNS](#dns-and-privacy) · [Locks](#locks-and-serialization) · [Startup](#startup) · [Checker](#checker-design-notes) · [Teardown](#teardown) · [Files](#file-map)
+
+<a id="the-shape-of-it"></a>
+
+## How the services connect
+
+qBittorrent and tracker sync share Gluetun’s [network namespace](README.md#glossary)
+in a Linux VM. Gluetun’s firewall is their kill switch. The monitor runs
+separately on your Mac.
+
+<p align="center">
+  <img src="assets/network.svg" width="448" alt="The Mac browser reaches qBittorrent at 127.0.0.1:8080. The host monitor checks the stack. qBittorrent and tracker sync both use Gluetun’s WireGuard tunnel to Proton VPN.">
+</p>
+
+The only published port is the Web UI. The dashed line represents checks
+from the Mac. The green arrows trace outbound traffic through the VPN.
 
 ## Invariants
 
-Keep these true. A change that weakens one needs a regression test and a reason in the pull request.
+Check changes against these properties and add regression coverage when
+a change affects them. [`AGENTS.md`](../AGENTS.md) is the authoritative
+contributor guide.
 
-- **One network, owned by Gluetun.** qBittorrent and `trackers-sync` use `network_mode: service:gluetun`; no other container joins.
-- **Loopback-only publishing.** Only `127.0.0.1:8080/tcp` is published; the live check fails on any other set, and teardown verifies the port is free.
-- **Closed control server.** It listens on namespace loopback and answers every route with `401`.
-- **Fail-closed verification.** A start counts only after a passing live check. Exit `1` means an observed unsafe state; a check that could not run is `2`, never `1`.
-- **Pinned runtime target.** Every engine and Compose call uses the target in `.runtime.json`, kept apart from `.env` and after a stop; global defaults never change.
-- **Serialized lifecycle.** `.monitor/lifecycle.guard` serializes startup, stop and mutating Compose commands; the monitor has its own guard; emergency stops never wait.
-- **Host-side monitoring.** The monitor is a host process; `.monitor/` is never mounted into a container.
-- **Runtime differences stay in overlays.** Rootless Podman with `label=disable` only in `compose.podman.yaml`; Docker with bounded `local` logs and `restart: "no"`.
-- **Least privilege and pinning.** Each service drops all capabilities but what its image needs and sets `no-new-privileges`. Images are pinned to a release tag plus a multi-architecture digest; the key is a Compose secret.
-
-## The shape of it
-
-qBittorrent and the tracker sync live in Gluetun's network namespace, behind its WireGuard tunnel, so Gluetun's firewall is their [kill switch](./README.md#glossary).
-
-```text
-Mac (host): every script, including monitor-stack.sh
- │  127.0.0.1:8080, the only published port
- ▼
-┌─────────────────────────────────────────────────────────┐
-│ network namespace owned by gluetun                      │
-│                                                         │
-│   gluetun ───── WireGuard tun0 ─────► Proton VPN        │
-│     └── control server 127.0.0.1:8000, every route 401  │
-│                                                         │
-│   qbittorrent      network_mode: service:gluetun        │
-│     └── Web UI 127.0.0.1:8080                           │
-│                                                         │
-│   trackers-sync    network_mode: service:gluetun        │
-└─────────────────────────────────────────────────────────┘
-```
+- **One network** · Only `qbittorrent` and `trackers-sync` join Gluetun
+  with `network_mode: service:gluetun`.
+- **Local access** · Gluetun publishes exactly `127.0.0.1:8080/tcp`.
+  Its control server uses namespace loopback and denies all routes.
+- **Verified startup** · A start commits only after a passing live check.
+  Checker exit `1` requires an observed problem. An unmade check is `2`.
+- **Pinned target** · Keep `.runtime.json` separate from `.env`, including
+  after a stop. Pin engine and Compose calls. Leave global defaults alone.
+- **Exclusive operations** · Serialize starts, stops and Compose mutations
+  on the lifecycle guard. Give the monitor its own guard. Emergency stops
+  bypass the wait.
+- **Host monitoring** · Keep the monitor and `.monitor/` outside containers.
+- **Runtime isolation** · Keep engine differences in the overlays, require
+  rootless Podman and set `restart: "no"` on both engines.
+- **Least privilege** · Drop all capabilities, add back only those needed
+  and set `no-new-privileges`. Pin images by release tag and multi-platform
+  digest. Mount the WireGuard key as a Compose secret.
 
 ## Services and privileges
 
-| Service | Network | Runs as | Writable paths | Starts after |
-| --- | --- | --- | --- | --- |
-| `gluetun` | owns the namespace, with `/dev/net/tun` | root | `./state` at `/gluetun` | — |
-| `qbittorrent` | `service:gluetun` | entrypoint UID 0, then `qbtUser` | `/config`, `/downloads`, 64 MiB `/tmp` | Gluetun healthy |
-| `trackers-sync` | `service:gluetun` | UID/GID `65534` | 1 MiB `/tmp` | Gluetun healthy, qBittorrent started |
+[`compose.yaml`](../compose.yaml) defines three services and their startup
+order. Tracker sync reuses the Gluetun image with its own entrypoint.
 
-- Both dependents have read-only roots and a `noexec,nosuid,nodev` tmpfs at `/tmp`. qBittorrent runs with `UMASK: "077"` so written config and downloads stay user-private.
-- `restart: true` on each dependency restarts the dependents when Compose restarts or recreates it, not after a crash.
-- `service_healthy` waits on `/gluetun-entrypoint healthcheck`. Compose extends the image's 10-second start period to 60 seconds so a slow first handshake has time to complete.
-- qBittorrent itself needs no capability, since its port is above 1024 and it owns its files. Its four serve the `doas` hand-off, after which only the entrypoint and tini stay UID 0 ([Rootless Podman and Docker](./verification.md#rootless-podman-and-docker)). `trackers-sync` keeps none.
+| Service | Starts when | User and writable storage |
+| --- | --- | --- |
+| `gluetun` | Compose starts the project | Root, `/dev/net/tun` and `./state` mounted at `/gluetun` |
+| `qbittorrent` | Gluetun is healthy | UID 0 at entry, then `qbtUser`. Writes to `/config`, `/downloads` and 64 MiB of temporary space. |
+| `trackers-sync` | Gluetun is healthy and qBittorrent has started | UID/GID `65534`. Only 1 MiB of temporary space. |
 
-| Service | Capability | Kept for | If dropped |
-| --- | --- | --- | --- |
-| `gluetun` | `NET_ADMIN` | the WireGuard interface and firewall | no tunnel, no kill switch |
-| `gluetun` | `NET_BIND_SERVICE` | its DNS server on port 53 | DNS cannot bind |
-| `gluetun` | `CHOWN` | handing the public-IP and forwarded-port files to PUID/PGID | that chown fails |
-| `gluetun` | `DAC_OVERRIDE` | rewriting those mode-644 files as root | the rewrite fails |
-| `gluetun` | `NET_RAW` (dropped) | — | health check uses DNS, not ICMP |
-| `qbittorrent` | `SETUID`, `SETGID` | the `doas` switch to `qbtUser` | crash loop on `doas: setresgid: Operation not permitted`; the live check never passes |
-| `qbittorrent` | `KILL` | tini forwarding `SIGTERM` across UIDs | a stop waits out the 30-minute grace period and loses resume data |
-| `qbittorrent` | `CHOWN` | `chown -R qbtUser /config` before the switch | per-file errors; access then relies on the macOS bind mount |
+Both dependents have read-only root filesystems. Their `/tmp` mounts use
+`noexec,nosuid,nodev`. qBittorrent uses `UMASK: "077"` for private files.
 
-Verify a changed set at runtime; see [Bump a pinned image](../CONTRIBUTING.md#bump-a-pinned-image).
+Compose runs `/gluetun-entrypoint healthcheck`. The 60-second start
+period extends the image’s 10-second default for slow handshakes.
+The dependency setting `restart: true` propagates an explicit Compose
+restart or recreation to dependent services. It does nothing after a
+crash.
+
+### Linux capabilities
+
+Gluetun needs four capabilities for the tunnel, DNS and state files.
+
+| Capability | Reason |
+| --- | --- |
+| `NET_ADMIN` | Configure WireGuard and the firewall. |
+| `NET_BIND_SERVICE` | Bind the DNS server to port 53. |
+| `CHOWN` | Give the public IP and forwarded port files to the configured UID and GID. |
+| `DAC_OVERRIDE` | Rewrite those mode-644 files as root after changing ownership. |
+
+`NET_RAW` stays dropped. The health check can use DNS when ICMP sockets
+are unavailable.
+
+qBittorrent’s four capabilities support the image’s entrypoint and signal
+handling. The peer process itself runs as `qbtUser`.
+
+| Capability | Reason |
+| --- | --- |
+| `SETUID`, `SETGID` | `doas` switches to `qbtUser`. Without them the container can fail at `setresgid`. |
+| `KILL` | `tini` forwards `SIGTERM` across UIDs. Otherwise the stop can exhaust its 30-minute grace period and lose resume data. |
+| `CHOWN` | The entrypoint runs `chown -R qbtUser /config`. Without it, access depends on macOS bind-mount behavior. |
+
+Tracker sync has no capabilities. Recheck privileges whenever you
+[change a pinned image](../CONTRIBUTING.md#bump-a-pinned-image).
 
 ## Security model
 
-qBittorrent lets loopback clients use its Web API without a password (`WebUI\LocalHostAuth=false`), which the port-forward hook and `trackers-sync` need. So anything in the namespace has admin access. `trackers-sync` is unprivileged and read-only but shares VPN egress and every local listener; a monitor container would need the same access or another published port.
+### Two loopback interfaces
+
+The Web UI is published on the **Mac’s loopback**. A request from the
+Mac to the qBittorrent version API without credentials must return `403`.
+This depends on how the VM forwards connections, so verify it on each
+runtime.
+
+Inside **Gluetun’s network**, qBittorrent permits password-free API access
+from loopback (`WebUI\LocalHostAuth=false`). The port-forwarding hooks
+and tracker sync depend on it. Tracker sync can reach every listener
+there, even with its read-only root and limited privileges.
 
 > [!CAUTION]
-> Do not add another container to Gluetun's network namespace. It would get the same password-free control of qBittorrent, including settings that run programs inside the qBittorrent container.
+> Any additional container in this namespace could administer qBittorrent,
+> including settings that run programs inside its container. Keep the
+> monitor on the host.
 
-The control server listens on `127.0.0.1:8000`, out of the engine bridge's reach. Unauthenticated, or with an empty auth file, the pinned release serves routes such as `GET /v1/publicip/ip` and `PUT /v1/vpn/status` (stop the VPN) to the namespace. `gluetun/control-server-auth.toml`, mounted read-only outside `./state`, defines one role covering no route, so every route answers `401`.
+### Closed Gluetun control server
 
-Startup requires the checked-in deny-all policy. After Gluetun becomes healthy, the checker verifies the control settings and sends an unauthenticated `GET /v1/vpn/status` from inside the namespace. Only `401` passes. A successful response is an unsafe state. Other responses and transport failures leave authentication unverified. The healthcheck uses Gluetun's separate health server.
+Gluetun listens on `127.0.0.1:8000` inside the namespace, away from the
+engine bridge. An empty auth file would expose routes for reading the
+public address and stopping the VPN. The [deny-all policy](../gluetun/control-server-auth.toml)
+defines one role with no routes, mounted read-only outside `./state`.
+
+Startup validates the policy file. The checker inspects the control
+settings and sends an unauthenticated `GET /v1/vpn/status` inside the
+namespace. A `401` passes, a `2xx` fails, and any other response or
+transport error is inconclusive. The health check uses a separate server.
 
 ## Runtime overlays
 
-| Setting | `compose.podman.yaml` | `compose.docker.yaml` |
+| Setting | [Podman](../compose.podman.yaml) | [Docker](../compose.docker.yaml) |
 | --- | --- | --- |
 | Logging | `k8s-file`, `max-size: 10mb` | `local`, `max-size: 10m`, `max-file: 3` |
-| Restart | `restart: "no"` on all three services | `restart: "no"` on all three services |
-| SELinux | `label=disable` on all three services | none |
+| Restart policy | `"no"` for all services | `"no"` for all services |
+| SELinux | `label=disable` on each service | No workaround |
 
-Both runtimes set `restart: "no"` on every service so neither Docker's daemon (`colima start`, Docker Desktop at login) nor Podman's `podman-restart.service` can restore containers after a reboot or VM restart without `service_healthy` ordering, `./start-stack.sh` verification, and the host monitor. An exited container stays down until the monitor tears the rest down; see [After a reboot or VM restart](./maintenance.md#after-a-reboot-or-vm-restart). Do not add a restart policy for torrenting at boot: the stack would run unverified and unwatched.
-`label=disable` turns off SELinux separation for the whole container. Without it the Podman VM denied the TUN device and the macOS bind mounts, one more reason Podman must be rootless. After a Podman upgrade, retest without it one service at a time, until connection, write, synchronization and kill-switch tests pass.
+Neither Docker’s daemon nor `podman-restart.service` should restore the
+project without health ordering, a live check and a monitor. An exited
+container stays down. A persistent failure triggers teardown by the
+monitor. [Restart after a reboot](maintenance.md#after-a-reboot-or-vm-restart)
+
+On Podman, `label=disable` removes SELinux separation for the whole
+container. The VM otherwise denied the TUN device and macOS mounts.
+Keep Podman rootless. When testing a Podman upgrade, retest without
+the workaround one service at a time, checking the connection, writes,
+tracker sync and kill switch.
 
 ## DNS and privacy
 
-Gluetun resolves names with DNS over TLS through the tunnel to Cloudflare and Quad9, with caching and malicious-domain blocking on and upstream IPv6 off; during bootstrap, before its TLS resolver is ready, it uses plaintext DNS, still through the tunnel.
+Gluetun uses DNS over TLS via Cloudflare and Quad9, with caching and
+malicious-domain blocking enabled and upstream IPv6 disabled. During
+bootstrap it uses plaintext DNS before the TLS resolver is ready.
+The firewall restricts that traffic. The checker inspects the resulting
+configuration and rules. [Limits of verification](verification.md#what-it-cannot-do)
 
-`compose.yaml` sets `dns: [1.1.1.1]` and `dns_search: ["."]` on Gluetun for both Podman and Docker, and mounts `gluetun/post-rules.txt` at `/iptables/post-rules.txt:ro`.
+### Why the upstream is explicit
 
-- On Docker, explicit `dns: [1.1.1.1]` keeps Docker's embedded `127.0.0.11` resolver inside the VPN namespace instead of forwarding inherited host DNS from the daemon's namespace outside Gluetun's firewall; see Docker's [upstream classification](https://github.com/moby/moby/blob/docker-v29.5.2/daemon/libnetwork/internal/resolvconf/resolvconf.go) and [resolver forwarding](https://github.com/moby/moby/blob/docker-v29.5.2/daemon/libnetwork/resolver.go). Do not use `127.0.0.1`, which can loop back through Docker's resolver.
-- On Podman, Compose creates a custom Netavark bridge whose gateway runs `aardvark-dns` (for example `10.89.0.1:53`) on the container's `eth0` subnet, which Gluetun's firewall permits for local-link traffic. Explicit `dns: [1.1.1.1]` and `dns_search: ["."]` keep Netavark's gateway and host search domains out of `/etc/resolv.conf`, while `gluetun/post-rules.txt` inserts `iptables` and `ip6tables` `OUTPUT` `DROP` rules for non-`tun0`, non-loopback UDP and TCP port `53` ahead of Gluetun's local-subnet `ACCEPT` rules.
-- The live check verifies the container's `Dns` (`["1.1.1.1"]`) and `DnsSearch` (`["."]`) config, Gluetun's DNS and firewall environment switches, `/etc/resolv.conf` pointing exclusively to `127.0.0.1` with no search domains, an active loopback listener on port `53` (`NOT READY` while Gluetun is still on bootstrap `1.1.1.1`), and live `iptables`/`ip6tables` `DROP` policies and port-`53` rules.
-- The first three `OUTPUT` rules must accept loopback and drop non-tunnel TCP and UDP port 53. Both transports must serve `127.0.0.1:53`. An IPv6 wildcard in `/proc/net` may also accept IPv4. For this ambiguous case the checker tests TCP on IPv4 loopback and sends an A query for `example.org.` to the same loopback resolver over UDP. The query can reach the configured upstream DNS resolver. No HTTP request goes to that domain.
-- No LAN resolver is set: `DNS_UPSTREAM_PLAIN_ADDRESSES` or a LAN subnet in `FIREWALL_OUTBOUND_SUBNETS` can leak DNS or overlap Proton's WireGuard and NAT-PMP route, breaking port forwarding.
-- Ad and surveillance blocklists stay off, as they break trackers and web seeds. Keep `cloudflare` first in `DNS_UPSTREAM_RESOLVERS` so Gluetun's bootstrap resolver stays `1.1.1.1`.
-- `UPDATER_PERIOD: "0"`: Proton's server-data updater needs full account credentials and waits a full interval before its first run, so the stack stores none.
-- The monitor's daily backstop is jittered so `IP_CHECK_URL` lookups have no fixed cadence; see [Trust boundaries](./verification.md#trust-boundaries).
-- GeoIP lookups are local; `update-geoip.sh` fetches the database over HTTPS within the [GeoIP size caps](./configuration.md#update-geoipsh). The reader refuses files over 256 MiB and caps each decode at 10,000 values, 1 MiB and one second, counting pointer expansion, so a tiny crafted file cannot expand exponentially.
+Both runtimes set `dns: [1.1.1.1]` and `dns_search: ["."]`. Search
+domains inherited from the host could otherwise survive Gluetun’s
+rewrite of `/etc/resolv.conf` and trigger local DNS forwarding.
+
+- **Docker** · The embedded `127.0.0.11` resolver can forward inherited
+  host DNS from the daemon’s network outside Gluetun’s firewall. An
+  explicit upstream keeps forwarding inside the VPN namespace. Setting
+  `127.0.0.1` here can loop through Docker’s resolver. See Docker’s
+  [upstream classification](https://github.com/moby/moby/blob/docker-v29.5.2/daemon/libnetwork/internal/resolvconf/resolvconf.go)
+  and [resolver forwarding](https://github.com/moby/moby/blob/docker-v29.5.2/daemon/libnetwork/resolver.go).
+- **Podman** · The Netavark bridge gateway can run `aardvark-dns` on
+  the container’s local subnet. Gluetun permits local subnet traffic.
+  Keep the gateway out of the resolver configuration and block DNS
+  before the local subnet `ACCEPT` rules.
+
+### What the checker inspects
+
+1. Confirm the engine’s `Dns` and `DnsSearch` values and Gluetun’s DNS
+   and firewall settings.
+2. Require `/etc/resolv.conf` to use only `127.0.0.1` without search
+   domains. Bootstrap `1.1.1.1` or a missing loopback listener gives
+   `NOT READY:`.
+3. Check live `iptables` and `ip6tables` default `DROP` policies. The first
+   three `OUTPUT` rules must accept loopback and drop non-tunnel TCP
+   and UDP port 53. The [post-rules file](../gluetun/post-rules.txt)
+   is mounted read-only at `/iptables/post-rules.txt`.
+4. Require TCP and UDP service on `127.0.0.1:53`. An IPv6 wildcard
+   socket may also serve IPv4. In that case the checker tests TCP on
+   IPv4 loopback and sends a UDP A query for `example.org.` there.
+   The query can reach upstream resolvers. No HTTP request goes to
+   that domain.
+
+Avoid `DNS_UPSTREAM_PLAIN_ADDRESSES` and LAN entries in
+`FIREWALL_OUTBOUND_SUBNETS`. They can expose DNS or overlap Proton’s
+WireGuard and NAT-PMP route. Keep `cloudflare` first for bootstrap.
+Ad and surveillance blocklists stay off for tracker and web seed
+compatibility.
+
+### Other external requests
+
+- `UPDATER_PERIOD: "0"` disables Gluetun’s Proton server updater.
+  The stack stores no full account credentials for updates.
+- The monitor randomizes its daily check time within the configured
+  window. [Who sees each request](verification.md#trust-boundaries)
+- GeoIP lookups use a local database fetched over HTTPS with
+  [download limits](configuration.md#update-geoipsh). The reader rejects
+  files over 256 MiB. It limits each decode to 10,000 values, 1 MiB and
+  one second, including pointer expansion.
 
 ## Why `stack-compose.sh` exists
 
-Every Compose call goes through this wrapper. It pins `--project-name gluetun-stack`, absolute `--file` paths for `compose.yaml` and the saved overlay, and `--env-file`, and clears the `COMPOSE_*` variables listed in [Runtime selection](./configuration.md#runtime-selection). Otherwise an inherited or dotenv `COMPOSE_FILE` or `COMPOSE_PROJECT_NAME` could aim a `down` or verification at another project, and a stop would report a running stack as stopped.
+[`stack-compose.sh`](../stack-compose.sh) pins `--project-name gluetun-stack`,
+absolute paths for the shared file and selected overlay, and `--env-file`.
+It clears [routing overrides](configuration.md#runtime-selection).
+Otherwise a stray `COMPOSE_FILE` or `COMPOSE_PROJECT_NAME` could point
+verification or shutdown at the wrong project.
 
-`lib/container-runtime.sh` pins engine calls too:
+[`lib/container-runtime.sh`](../lib/container-runtime.sh) applies the
+same principle to engine commands.
 
-- It clears routing overrides. Ordinary calls use the saved `--context` or `--connection` after verifying its endpoint. The [immediate stop](#immediate-stops) uses a direct endpoint when possible.
-- The endpoint must be a `unix://` socket or a Podman `ssh://` connection to localhost. Children inherit a snapshot and fail if the record changes.
-- Switching targets has its own checks; see [Switch runtimes](./maintenance.md#switch-runtimes).
-- Podman Compose uses the machine's forwarded API socket, which follows its `Rootful` setting. So the wrapper requires `Rootful` to be `false` on the one machine whose SSH port matches the saved endpoint, refusing on missing or ambiguous metadata ([Podman socket forwarding](./troubleshooting.md#podman-socket-forwarding)). Emergency stops still use the pinned rootless connection, and `stop-stack.sh` falls back to label-based removal.
-- On Docker, starting and checking need a minimum Engine version, since older engines can expose loopback-published ports; stopping does not. See [Choose a runtime](./getting-started.md#choose-a-runtime).
+- **Target** · Ordinary calls validate the endpoint before using the
+  saved Docker context or Podman connection. Endpoints are local Unix
+  sockets or Podman SSH connections to localhost. Children inherit a
+  snapshot and refuse a changed record. [Switching targets](maintenance.md#switch-runtimes)
+  also requires checking the previous runtime.
+- **Podman** · Docker Compose uses the machine’s forwarded socket. Only
+  one machine may match the saved SSH port and its `Rootful` setting
+  must be `false`. Missing or ambiguous metadata blocks Compose.
+  [Socket forwarding](troubleshooting.md#podman-socket-forwarding)
+  can differ from the named rootless connection. An emergency stop
+  can still use that pinned connection, and teardown can use labels.
+- **Docker** · Startup and checking require Engine 28 or newer for
+  loopback publication. Stopping remains possible on an older engine.
 
 ## Locks and serialization
 
+> [!CAUTION]
+> Keep both guard files in place. Unlinking one can let two processes
+> lock different files and operate at the same time.
+
 ### The lifecycle lock
 
-`start-stack.sh`, `stop-stack.sh` and every mutating `./stack-compose.sh` subcommand first take an exclusive, non-waiting `flock` on `.monitor/lifecycle.guard`. A second operation fails at once with `another stack lifecycle operation is running`. The [read-only subcommands](./commands.md#stack-composesh) skip it.
+Starts, stops and [mutating Compose commands](commands.md#stack-composesh)
+take an exclusive nonblocking `flock` on `.monitor/lifecycle.guard`.
+A second operation fails with `another stack lifecycle operation is running`.
 
-The lock sits on descriptor 9. A lifecycle script that inherits it reuses it, which is how startup's rollback runs `stop-stack.sh`; the monitor closes it. Startup releases the lock once the new monitor holds its own, so a teardown from the monitor's first check can take it.
-
-The monitor's teardown first stops the containers outside the lock. If your Compose command holds the lock, the follow-up `./stop-stack.sh --timeout 0` refuses; the monitor keeps the verdict and retries each tick until removal is verified.
+Descriptor 9 carries the lock. Startup rollback can reuse it when
+calling `stop-stack.sh`. The monitor closes its copy. Startup releases
+the lock once the new monitor holds its own guard so the monitor can
+initiate teardown during its first check.
 
 ### The monitor lock
 
-`lib/monitor-files.py` holds a POSIX record lock on `.monitor/monitor.guard` on descriptor 8, kept across `exec` into `monitor-stack.sh`. Children do not inherit it and the OS releases it at exit, so even a half-written PID record is covered; alert commands, the checker and `stop-stack.sh` run with descriptor 8 closed.
+[`lib/monitor-files.py`](../lib/monitor-files.py) takes a POSIX record
+lock on `.monitor/monitor.guard`. Descriptor 8 survives `exec` into the
+monitor. The checker, alert commands and stop script close their copies.
+The kernel releases the lock on exit, even with a partial PID record.
 
-Records in `.monitor/lock/` identify the monitor and its checker by pid, kernel start time and command name, so a recycled pid is never signalled. `monitor_stop` sends `SIGTERM`, then `SIGKILL` after 10 seconds, fails unless both are gone, and takes the monitor lock before deleting the records, so a monitor starting meanwhile keeps its lock.
-
-> [!CAUTION]
-> Do not delete or unlink either guard file to get past a lock. Two processes could then lock different files and run lifecycle operations at once.
+Records in `.monitor/lock/` identify the monitor and checker by PID,
+kernel start time and command name. `monitor_stop` checks those fields
+to avoid signaling a recycled PID. It sends `SIGTERM`, escalates to
+`SIGKILL` after 10 seconds and requires both processes to be gone.
+It takes the guard before clearing records to protect a new monitor.
 
 ### Immediate stops
 
-The checker and monitor use `stack_stop_immediately` for the IDs they obtained from the verified engine. Each stop attempt has a five-second command deadline. A failed stop gets one retry. The stop, fallback label checks and VM probe cleanup use the original Unix socket or local Podman SSH URL. Podman's identity path is captured from verified metadata for this operation only. No key contents are read by the scripts or added to `.runtime.json`.
+Emergency shutdown calls `stack_stop_immediately` on the IDs observed on
+the verified engine. Each stop attempt has a five-second command deadline
+and one retry. A busy lifecycle lock cannot delay the initial stop.
+If it blocks subsequent verified removal, the monitor keeps the verdict
+and retries on each tick.
 
-A Podman connection without an explicit identity needs fresh endpoint verification before each named call. Unavailable or changed metadata then leaves shutdown unconfirmed. Compose removal always requires fresh verification. The checker returns `4` if it cannot establish that the project stopped.
+Emergency stops, fallback label checks and VM probe cleanup use the
+original Unix socket or local Podman SSH URL. A Podman identity path
+comes from verified metadata for this operation. The scripts don’t
+read the key contents or save them in `.runtime.json`.
+
+Without an explicit Podman identity, named calls must reverify the
+endpoint each time. Compose removal always requires fresh verification.
+Changed or unavailable metadata can leave shutdown unconfirmed.
 
 ### Private monitor state
 
-- `.monitor/` is host-only: directory `700`, files `600`, owned by you, outside `./state`. An old `state/monitor` directory is neither trusted nor migrated.
-- `monitor.log` holds every checker transcript, including the VPN exit address, and survives a teardown.
-- `monitor-files.py` never follows links and rejects symlinks, hard links, non-regular files and other users' state. Non-blocking opens keep a planted FIFO from hanging startup or teardown.
-- The log rotates in place, keeping the monitor's inode, with no predictable temporary file. Past 2,000 lines or 1 MiB it keeps the newest 1,000 lines, at most 512 KiB.
-- Shutdown checks the process records apart from the log, so an unusable log never blocks teardown.
+- `.monitor/` stays on the host. The owner is the operator. Directories
+  use mode `700` and files use `600`. Old `state/monitor` data is ignored.
+- `monitor.log` includes the monitor’s checker transcripts and VPN exit
+  address. It survives teardown. Process checks work even if the log
+  cannot be opened.
+- The file helper rejects symbolic links, hard links, non-regular files
+  and state owned by another user. Nonblocking opens prevent a FIFO
+  from hanging a start or stop.
+- Past 2,000 lines or 1 MiB, the log is truncated in place to the newest
+  1,000 lines, at most 512 KiB. The inode stays open throughout.
 
 ### Internal environment variables
 
-`STACK_LIFECYCLE_PID`, `STACK_RUNTIME_TARGET`, `STACK_RUNTIME_PROJECT`, `STACK_MONITOR_LOGGED_PID`, `STACK_MONITOR_PID` and the `STACK_CHECKER_*` variables carry the lock holder, the inherited target, and monitor and checker hand-over state between the scripts. Do not set them yourself.
+The scripts pass lock ownership, target and monitor state through
+`STACK_LIFECYCLE_PID`, `STACK_RUNTIME_TARGET`, `STACK_RUNTIME_PROJECT`,
+`STACK_MONITOR_LOGGED_PID`, `STACK_MONITOR_PID` and `STACK_CHECKER_*`.
+Leave these to the scripts.
 
 ## Startup
 
-```text
-./start-stack.sh [--interactive] [--runtime …]
-  ├─ take the lifecycle lock
-  ├─ runtime: target · switch check · rootless Podman or Linux Docker
-  │           · Docker Engine floor for loopback publishing · Compose
-  ├─ preflight: .env 600 · secrets 700/600 · DOWNLOADS_PATH · sh -n sync-trackers.sh
-  │             · qBittorrent config (installs the seed) · port and timeout values
-  ├─ mode + countries (--interactive → picker) · catalog check once it exists
-  ├─ rewrite .env if the selection changed · compose config --quiet
-  ├─ CHECK_ONLY=1 → exit 0 here
-  ├─ ./update-geoip.sh             (a failure is only a WARN)
-  ├─ list the project; on a fresh start 127.0.0.1:8080 must be free
-  ├─ save .runtime.json, then stop the previous monitor and its checker
-  ══ transaction opens: the EXIT trap rolls back ═══════════════════
-  ├─ stop a running qBittorrent, then validate its config again
-  ├─ compose up -d, then wait_for_gluetun_health
-  ├─ port-forwarding:  reconcile_forwarded_qbittorrent   (best effort)
-  │  other modes:      configure_unforwarded_qbittorrent
-  ├─ ./check-connection.sh, retried until the deadline
-  │     exit 3 or 4 → abort · exit 5 in port-forwarding → reconcile, retry
-  ══ commit ═════════════════════════════════════════════════════════
-  ├─ PASS: stack started and passed the live connection check
-  └─ unless MONITOR_DISABLE=1: nohup python3 ./lib/monitor-files.py … run --detach
-     ├─ detaches into its own session (setsid), opens the log safely, then execs monitor-stack.sh
-     └─ fresh live check + stable signature → readiness marker → PASS
-```
+[`start-stack.sh`](../start-stack.sh) checks the selected target and
+configuration before changing the running project.
+
+1. Take the lifecycle lock. Check the target, any requested switch, the
+   engine’s privileges, Docker version where applicable and Compose.
+2. Check `.env` and secret permissions. Resolve the downloads folder
+   and reject aliases of protected locations. Validate the deny-all
+   policy before writing to the qBittorrent profile.
+3. Check tracker script syntax. Install the seed profile if needed,
+   validate qBittorrent’s settings, then check the port and timeout.
+4. Resolve the VPN mode and countries. Consult the catalog if available.
+   Persist a changed selection and validate the rendered Compose project.
+   **[Dry runs](verification.md#dry-run-what-it-checks) end here.**
+5. Try to refresh GeoIP. A download failure can warn without blocking
+   startup. List the project and check that `127.0.0.1:8080` is available
+   on a fresh start.
+6. Save `.runtime.json` before stopping the previous monitor and its
+   checker. A failed save leaves the old monitor and containers alone.
 
 ### Transactional startup
 
-- Preflight resolves the downloads directory and checks directory identities to reject aliases of protected locations. It also checks the deny-all control policy before creating anything in the qBittorrent profile.
-- **Save first.** `.runtime.json` is saved before the old monitor stops or anything is created; if that fails, the old monitor keeps running and no container changes.
-- **The trap owns the outcome.** After the transaction opens, a partial start or a failed or inconclusive check tears the project down; signals exit 129, 130 or 143 through the trap. After exit `4`, the rollback's `stop-stack.sh` completes the emergency stop.
-- **qBittorrent is checked twice** because it writes its settings on shutdown, possibly after the preflight read the file.
-- **Rollback.** `./stop-stack.sh --timeout 0` reuses startup's lock; exit `2` also counts as down. Otherwise startup tries `compose down --timeout 0 --remove-orphans`, and if that also fails prints `FAIL: automatic rollback was incomplete; run ./stop-stack.sh --timeout 0 now`.
-- **One settling budget.** Everything after `compose up -d` shares `STARTUP_TIMEOUT_SECONDS`, though one blocking command can overrun it. Waiting for Gluetun's health first avoids repeated public-IP requests while the tunnel comes up.
-- **qBittorrent's binding.** Outside port-forwarding mode the hook never fires, so startup posts the `tun0` binding and `QBT_UNFORWARDED_PORT`. In port-forwarding mode it applies a port the hook missed and prints `PASS: reconciled qBittorrent forwarded port (…) on tun0`.
-- **Monitor handoff.** The monitor learns the VPN mode only after verification, so it never reacts to startup's intermediate states. `CHECK_ONLY=1` never touches a monitor.
+**Open the transaction.** Install the rollback trap, then stop a running
+qBittorrent and recheck its profile. qBittorrent can flush new settings
+on shutdown after the first validation.
+
+**Start and configure.** Run Compose `up -d` and wait for Gluetun’s
+health. The settling steps share `STARTUP_TIMEOUT_SECONDS`. A blocking
+command can exceed it. In forwarding mode, reconcile the port if the
+hook missed it. Other modes set `tun0` and `QBT_UNFORWARDED_PORT` directly.
+
+**Verify.** Retry the live check until it passes or the deadline expires.
+Exit `5` in forwarding mode triggers another port reconciliation.
+A leak (`3` or `4`) ends retries immediately.
+
+**Roll back on failure.** An incomplete start, a failed or inconclusive
+final check, or a handled interruption runs `./stop-stack.sh --timeout 0`
+under the same lock. This includes a second shutdown attempt after
+checker exit `4`. Stop status `0` or `2` counts as down. Otherwise the
+script attempts Compose `down --timeout 0 --remove-orphans`. If that
+also fails, [finish the stop manually](troubleshooting.md#stop-exit-1).
+Handled signals exit `129`, `130` or `143`.
+
+**Hand off after a pass.** Startup removes the rollback trap and announces
+the first pass. Unless `MONITOR_DISABLE=1`, it passes the VPN mode to
+`nohup` and the monitor helper, which detaches with `setsid`, opens the
+private log and executes `monitor-stack.sh`. The second confirmation
+requires a fresh live check with an unchanged signature. [Monitor readiness](verification.md#continuous-watch)
+is separate from committing the start.
 
 ### Leak shutdown
 
-`check-connection.sh` has three final triggers, explained in [Leak tripwires](./verification.md#leak-tripwires).
+The checker tests [three leak conditions](verification.md#leak-tripwires)
+in this order.
 
-- **Order.** IPv6 runs first, so a namespace with an IPv6 path out is judged on that path. The Mac comparison, `curl -4` on the Mac against `wget -4` through the tunnel, precedes the VM probe, so an unmeasurable VM never hides a leak the Mac proves. Without the Mac's address the VM comparison still runs; without a leak the result is `2`.
-- **VM probe.** It catches a VM bridged onto your LAN, as in Colima's bridged mode, whose leak would pass the Mac comparison. A throwaway container on the engine's default network reuses the running Gluetun image by ID for its GNU `wget`, with `--rm --init --pull=never --cap-drop ALL`, `no-new-privileges`, a read-only root, user `65534:65534`, and no mounts or Compose labels (manual probe command in [The check could not finish](./troubleshooting.md#exit-2-unknown)). A non-canonical IPv4 answer, an engine that cannot start a container, or an echo service that rate-limits the three requests per check gives `2`, never a verdict.
-- **IPv6.** The checker always reads every route in every table, since a more specific route needs no default. Routes overlapping global unicast `2000::/3` or well-known/local-use NAT64 prefixes (`64:ff9b::/96`, `64:ff9b:1::/48`) count, not link-local or ULA ones. An unreadable route, or a counted route when `IPV6_CHECK_URL` is empty, is `2`, since dropping it would look like a pass. With a counted route, `wget -6` asks `IPV6_CHECK_URL`: an IPv6 address back is a leak, and a failed probe or other body is `2`.
-- **The stop.** `stack_stop_immediately` stops all three containers with a zero timeout, skipping qBittorrent's 30-minute grace period. Both engines leave the containers down. Before removal, the checker prints up to 20 lines of Gluetun's log (bounded to 5 seconds and 16 KiB) when the endpoint verifies. The checker then attempts `compose down --timeout 0 --remove-orphans`. If removal fails, it checks both project labels for running containers. Exit `3` confirms the stop. Exit `4` means the stop failed or could not be verified. See [A leak stopped the stack](./troubleshooting.md#exit-3-4-leak).
+1. **IPv6** · Inspect routes in every table, including specific routes
+   without a default. Count overlaps with global unicast `2000::/3`
+   and the NAT64 prefixes `64:ff9b::/96` and `64:ff9b:1::/48`. Link-local
+   and private ULA routes alone don’t count. With a matching route, an
+   IPv6 address from `wget -6` is a leak. Unreadable routes, an empty
+   `IPV6_CHECK_URL` despite a route, or a failed or malformed response
+   leave this probe inconclusive.
+2. **Mac** · Compare `curl -4` on the Mac with `wget -4` through Gluetun.
+   Equal addresses trigger shutdown even if the VM cannot be measured.
+3. **VM** · Compare the exit against the engine’s default network.
+   This catches a bridged VM taking another path. The probe still runs
+   if the Mac’s baseline is missing.
+
+The VM probe reuses the running Gluetun image by ID in a temporary
+container with `--rm --init --pull=never --cap-drop ALL`, a read-only
+root, `no-new-privileges`, user `65534:65534` and no mounts or Compose
+labels. A failed launch or rate-limited service can leave the comparison
+[unmade](troubleshooting.md#exit-2-unknown).
+
+A leak triggers an [immediate stop](#immediate-stops) with zero grace.
+When possible the checker prints up to 20 lines of Gluetun’s log, limited
+to five seconds and 16 KiB, then attempts Compose removal. If that fails,
+it checks both project labels for running containers. Exit `3` confirms
+the stop. Exit `4` means a failure or an unverified stop, even if an earlier
+line said `STOPPED:`. [Respond to a leak](troubleshooting.md#exit-3-4-leak)
 
 ## Checker design notes
 
-`check-connection.sh` re-executes itself in its own process group. It runs preparation, qBittorrent, IPv6 and IPv4 in separate worker process groups. Preparation includes stopped containers and compares namespaces with `readlink /proc/self/ns/net`. `SIGHUP`, `SIGINT` or `SIGTERM` kills the active phase and exits 129, 130 or 143. A failed preparation ends the check. Otherwise a confirmed leak (`3`, `4`) takes priority, followed by a failed Web UI or control authentication check (`1`), a qBittorrent failure (`1`) or not ready (`5`), then any check that could not run (`2`).
+### How results combine
 
-- **Web UI probe.** qBittorrent trusts loopback clients, so the Mac's `403` shows that the runtime gives host connections a non-loopback source; only a live run on each VM can show it.
-- **HTTP clients.** Requests skip proxies and user configuration (`curl --disable`, `wget --no-config --no-proxy`), make one attempt, follow no redirects and require HTTPS, so nobody on the path can answer legs differently. In-container requests run under `timeout`, within a host deadline that caps output. An echo answer must be one address within 64 bytes, optionally whitespace-padded; HTML or an IPv6 address is `2`.
-- **IPv4 pinning.** Every leg uses IPv4; otherwise a dual-stack Mac would report an IPv6 address that never equals the exit, and the comparison would always pass.
-- **The parked exemption.** While parked, with interface exactly `lo` and listen port exactly the integer `0`, `random_port` is exempt, since qBittorrent derives it from `port == 0`. Other unsafe preferences still fail, as does `random_port=true` on `tun0`. If the interface or port is missing and the other allows parking, `random_port=true` is no failure; the missing field gives `2` unless another setting fails. Both checks share `QBT_SETTINGS`; see [qBittorrent settings the stack enforces](./configuration.md#qbittorrent-settings-the-stack-enforces).
-- **Sockets and namespace containment.** `current_network_interface` is what qBittorrent was told, not what libtorrent bound: on the pinned image, deleting `tun0` and restarting qBittorrent leaves it at `tun0` with no socket. So the checker reads `ip -o addr show`, `/proc/net/tcp`, `/proc/net/tcp6`, `/proc/net/udp`, `/proc/net/udp6`, `/etc/resolv.conf`, `iptables -S` and `ip6tables -S` in one `exec`, since Gluetun has no `ss`. At least one TCP or UDP listener must be on the BitTorrent port, and every TCP and UDP socket on that port must bind to a `tun0` address in both families; the same snapshot verifies live DoT and firewall containment.
-- If preferences are unavailable, the checker still inspects the namespace firewall and DNS configuration. An observed containment violation gives `1`. Otherwise the missing preferences give `2`. A peer socket bound outside the tunnel fails immediately even while DNS is starting.
-- **Binding results.** A binding fault is not a leak, since the firewall still blocks egress on `eth0`. A listener elsewhere is `1`, never retried. A missing listener, missing `tun0` or stale `tun0` address is observed up to three times in total (initial check plus two retries), `LISTEN_RECHECK_SECONDS` apart, then gives `5`, `5` and `1`. An address on `tun0` and elsewhere, or an unreadable table, is `2`. A [parked](./README.md#glossary) binding is `5`.
-- **Forwarded port.** In port-forwarding mode the listen port must equal Gluetun's `/tmp/gluetun/forwarded_port`. A missing or unapplied port only affects inbound reachability, so it is `5`.
-- **Catalog lookup.** A miss never fails, since the catalog lists the addresses Gluetun connects to (which need not match the exit address) and may also lack newer servers. In Secure Core the match is the entry hop, so an out-of-country match is a `NOTE`, not a `WARN`. Catalog and GeoIP text is printed without control characters.
+[`check-connection.sh`](../check-connection.sh) re-executes in its own
+process group. Preparation, qBittorrent, IPv6 and IPv4 each run in a
+separate worker group. `SIGHUP`, `SIGINT` or `SIGTERM` stops the active
+group and exits `129`, `130` or `143`.
+
+Preparation includes stopped containers and compares namespaces via
+`readlink /proc/self/ns/net`. A failed preparation ends the check.
+Otherwise, the checker combines results in priority order.
+
+1. A confirmed leak (`3` or `4`).
+2. An observed Web UI or Gluetun authentication failure (`1`).
+3. A qBittorrent failure (`1`) or not-ready state (`5`).
+4. Any remaining inconclusive check (`2`).
+5. All required checks passed (`0`).
+
+[How the monitor responds to each result](verification.md#what-the-results-mean)
+
+### External probes
+
+The IP clients skip user configuration and proxies. They use HTTPS with
+one attempt, no redirects and bounded time and output. Requests inside
+Gluetun also run under `timeout`. Each echo response must fit in 64 bytes
+and contain one address of the expected family, optionally surrounded
+by whitespace. All three requests for the two IPv4 comparisons force IPv4
+so a dual-stack Mac can’t supply an address from the wrong family.
+
+The server catalog lists connection addresses, which can differ from exit
+addresses or lag new servers. A missing match is informational. In Secure
+Core a match can be an entry hop. An unexpected country then produces
+`NOTE:` instead of `WARN:`. The checker strips control characters from
+catalog and GeoIP text.
+
+### Preferences and sockets
+
+The [saved and running settings](configuration.md#qbittorrent-settings-the-stack-enforces)
+share `QBT_SETTINGS`. When parked on `lo` with integer port `0`, qBittorrent
+can derive `random_port=true` from its port. The checker allows this while
+parked. If a missing field leaves parking possible, the missing evidence
+gives `2` unless another setting fails. Random ports on `tun0` fail.
+
+The `current_network_interface` preference can still say `tun0` when
+libtorrent has no listening socket. The checker collects these in one
+namespace execution.
+
+- Interface addresses from `ip -o addr show`.
+- TCP and UDP sockets from `/proc/net/tcp`, `tcp6`, `udp` and `udp6`.
+- `/etc/resolv.conf` and the live `iptables -S` and `ip6tables -S` rules
+  where available.
+
+At least one TCP or UDP listener must use the peer port. Every such
+socket in either address family must bind to a `tun0` address. Even
+without preferences, the checker still inspects DNS and the firewall.
+A visible violation takes precedence over missing preferences.
+
+| Observation | Result |
+| --- | --- |
+| Socket on another interface | `1` immediately, even during DNS startup |
+| Address on both `tun0` and another interface, or unreadable socket data | `2` |
+| No listener or no `tun0` after retries | `5` |
+| Stale address still unassigned after retries | `1` |
+| Parked on `lo` | `5` |
+| Missing or unapplied forwarded port | `5` |
+
+A binding fault alone doesn’t establish a leak. The firewall can still
+block egress. During a reconnect the checker allows up to three
+observations of transient conditions, `LISTEN_RECHECK_SECONDS` apart.
+In forwarding mode it compares the listener with
+`/tmp/gluetun/forwarded_port` inside Gluetun.
 
 ## Teardown
 
-`stop-stack.sh` works in this order:
+[`stop-stack.sh`](../stop-stack.sh) records failures and continues where
+possible so one failure cannot hide another.
 
-1. Take the lifecycle lock and run the runtime preflight on the saved target.
-2. List the containers through Compose, or by labels if Compose cannot render the project. If neither works, exit before touching the monitor, so an engine hiccup cannot leave a stack unwatched.
-3. Stop the monitor and its checker, unless the caller is that monitor.
-4. Stop `trackers-sync`, `qbittorrent`, then `gluetun`, so qBittorrent's `stopped` announcements leave through the VPN.
-5. Run `compose down --remove-orphans`, or force-remove the found containers and labelled leftovers if that fails.
-6. Verify through Compose and the `com.docker.compose.project` and `io.podman.compose.project` labels that no container remains, the network is gone, and nothing answers on `127.0.0.1:8080`.
+1. Take the lifecycle lock and check the saved runtime.
+2. List containers through Compose or use the fixed project labels if
+   Compose cannot render. If both fail, leave the monitor watching.
+3. Stop the monitor and checker unless the caller is that monitor.
+4. Stop tracker sync, qBittorrent and finally Gluetun. This order lets
+   qBittorrent announce its stop through the VPN.
+5. Attempt Compose `down --remove-orphans`. On failure, force-remove
+   identified containers and sweep labeled leftovers.
+6. Verify removal with Compose where available and the
+   `com.docker.compose.project` and `io.podman.compose.project` labels.
+   Check the network and probe `127.0.0.1:8080` for release.
 
-Along the way:
+Each service gets its configured grace period unless `--timeout`
+overrides it. The script reports unclean exits and prints recent logs
+before removal. Gluetun’s port-forwarding down hook omits
+`--retry-connrefused` because qBittorrent has stopped by then and
+Gluetun has a five-second shutdown budget.
 
-- Grace periods are read back from each container unless `--timeout` overrides them; a service that outlasts its period is killed and reported.
-- Uncleanly exited services, including one the monitor stopped, get their last log lines printed before removal.
-- A leftover network only warns, since it carries no traffic. A label sweep that cannot run or an inconclusive port probe fails; Podman frees the port a moment late, hence up to five five-second probes.
-- Failures are recorded, not raised, so one cannot hide another or keep the rest running. The fixed project name keeps a missing or changed `.env` or Compose file from redirecting the label search.
-
-Gluetun's port-forward down command runs after qBittorrent is gone, so it omits `--retry-connrefused` to fit Gluetun's 5-second shutdown budget; see [the comment in `compose.yaml`](../compose.yaml). Exit codes are in [`stop-stack.sh`](./commands.md#stop-stacksh).
+An empty leftover network warns. An incomplete label sweep or
+inconclusive port check fails. Podman can release the port late, so
+the script allows up to five five-second probes.
+[Stop exit codes](commands.md#stop-stacksh)
 
 ## File map
 
-The host scripts target macOS; the monitor, for example, probes split-default FIB routes with `route -n get`. The third column lists constants changeable only in code.
-
 ### Scripts
 
-| File | Role | Constants in code |
+| File | Responsibility | Selected constants in code |
 | --- | --- | --- |
-| `start-stack.sh` | Preflight, VPN selection, transactional startup, monitor handoff | startup poll intervals; binding-post `wget` timeout; 45-second handoff |
-| `check-connection.sh` | Live check and leak shutdown | `expected_ports`; curl and wget timeouts |
-| `stop-stack.sh` | Verified teardown, monitor first | stop order; probe target `127.0.0.1:8080`; 10-second grace if `StopTimeout` is unreadable; five port-release attempts |
-| `monitor-stack.sh` | Event-driven watch | none; settings are environment variables |
-| `update-geoip.sh` | Bounded DB-IP City Lite download | URL template; curl retry and timeouts; current-then-previous-month releases |
-| `stack-compose.sh` | The Compose boundary, sourced by the lifecycle, checker and monitor scripts (not `update-geoip.sh`) and runnable by you | lock-free subcommand list |
-| `lib/container-runtime.sh` | Sourced: pinned engine calls, saved target, preflight, switch checks, immediate stop, lifecycle lock entry | project name `gluetun-stack`, matching `name:` in `compose.yaml` |
-| `lib/stack_helpers.py` | Every shared parser and rule table, as subcommands | `QBT_SETTINGS`; country-label grammar |
-| `lib/vpn-mode.sh` | Sourced, not executable: each mode's three Gluetun switches | the mode table |
-| `lib/monitor-lock.sh` | Sourced, not executable: monitor records, identity checks, `monitor_stop` | 10-second wait before `SIGKILL` |
-| `lib/monitor-files.py` | Monitor guard, private-state checks, safe log opening, rotation | rotation thresholds |
-| `lib/select-countries.py` | Curses country picker for `--interactive` | none |
-| `lib/geoip-lookup.py` | Stdlib MMDB reader | decode budgets; 256 MiB limit |
-| `qbittorrent/sync-trackers.sh` | `trackers-sync` entrypoint, mounted read-only; loops forever, so do not run it on the Mac | tracker URL grammar and 2,048-character limit; download and API timeouts |
+| [`start-stack.sh`](../start-stack.sh) | Preflight, VPN selection, startup and monitor handoff | Poll intervals, binding request timeout, 45-second handoff |
+| [`check-connection.sh`](../check-connection.sh) | Verification and leak shutdown | Expected ports and HTTP deadlines |
+| [`stop-stack.sh`](../stop-stack.sh) | Ordered teardown | Stop order, 10-second fallback grace, five Web UI probes |
+| [`monitor-stack.sh`](../monitor-stack.sh) | Watch local changes, including split routes via `route -n get` | [Monitor settings](configuration.md#monitor-stacksh) |
+| [`update-geoip.sh`](../update-geoip.sh) | DB-IP City Lite download | URL, retries, current and previous monthly releases |
+| [`stack-compose.sh`](../stack-compose.sh) | Operator wrapper, also sourced by the lifecycle scripts, checker and monitor | Lock-free commands |
+| [`lib/container-runtime.sh`](../lib/container-runtime.sh) | Engine targeting, preflight, switch checks, immediate stop, lifecycle lock | Project name `gluetun-stack` |
+| [`lib/stack_helpers.py`](../lib/stack_helpers.py) | Shared parsers and rules | `QBT_SETTINGS` and country grammar |
+| [`lib/vpn-mode.sh`](../lib/vpn-mode.sh) | Map modes to Gluetun switches | [Mode table](vpn-modes.md#under-the-hood) |
+| [`lib/monitor-lock.sh`](../lib/monitor-lock.sh) | Identify processes and stop the monitor | 10 seconds before `SIGKILL` |
+| [`lib/monitor-files.py`](../lib/monitor-files.py) | Monitor guard, private state and safe log handling | Rotation thresholds |
+| [`lib/select-countries.py`](../lib/select-countries.py) | Interactive country picker | Key bindings |
+| [`lib/geoip-lookup.py`](../lib/geoip-lookup.py) | Standard library MMDB reader | Decode budgets, 256 MiB file limit |
+| [`qbittorrent/sync-trackers.sh`](../qbittorrent/sync-trackers.sh) | Long-running container entrypoint. Keep it off the host. | Tracker URL grammar, 2,048-character limit, HTTP timeouts |
 
 ### Other tracked files
 
-- `compose.yaml`: shared services; see [Settings fixed in `compose.yaml`](./configuration.md#settings-fixed-in-composeyaml).
-- `compose.podman.yaml`, `compose.docker.yaml`: the [runtime overlays](#runtime-overlays).
-- `gluetun/control-server-auth.toml`: closes every control-server route.
-- `gluetun/post-rules.txt`: inserts `iptables`/`ip6tables` `OUTPUT` `DROP` rules blocking non-tunnel, non-loopback UDP and TCP port `53`.
-- `qbittorrent/defaults/qBittorrent.conf`: sanitized seed config for the first start.
-- `contrib/launchd/`: optional launch agent; see [Start the monitor at login](./maintenance.md#monitor-at-login).
-- `tests/`: offline regression suite; see [How the tests are organized](../CONTRIBUTING.md#how-the-tests-are-organized).
-- `ruff.toml`, `.github/workflows/ci.yml`: Python lint settings, and lint plus tests on macOS for pushes to `main` and pull requests.
-- `.github/dependabot.yml`: pull requests when a pinned image digest or CI action moves.
-- `AGENTS.md`: contributor guidance and safety invariants.
-- `.env.example`, `secrets/README.md`: templates for your settings and the key folder.
+- [`compose.yaml`](../compose.yaml) defines [shared settings](configuration.md#settings-fixed-in-composeyaml).
+  The [runtime overlays](#runtime-overlays) select logging and security options.
+- [`gluetun/`](../gluetun/) contains the control policy and DNS firewall rules.
+- [`qbittorrent/defaults/qBittorrent.conf`](../qbittorrent/defaults/qBittorrent.conf)
+  seeds a new profile.
+- [`contrib/launchd/`](../contrib/launchd/) contains the optional [login agent](maintenance.md#monitor-at-login).
+- [`tests/`](../tests/) contains the [offline tests](../CONTRIBUTING.md#how-the-tests-are-organized).
+  [Ruff](../ruff.toml), [macOS CI](../.github/workflows/ci.yml) and
+  [Dependabot](../.github/dependabot.yml) cover linting, tests and dependency updates.
+- [`AGENTS.md`](../AGENTS.md) governs contributions. [`llm.txt`](../llm.txt)
+  describes the application for assistants. [`llms.txt`](../llms.txt)
+  indexes the main documentation.
+- [`.env.example`](../.env.example) and [`secrets/README.md`](../secrets/README.md)
+  guide local setup.
 
 ### Local state, ignored by Git
 
-- `.env`: your settings and the managed block; `.env-*` exists briefly during a rewrite.
-- `.runtime.json`: the saved runtime, written just before containers are created; `.runtime-*` is its temporary file during a write.
-- `.monitor/`: both guards, the monitor's process records and `monitor.log`.
-- `secrets/*` except `README.md`: the WireGuard private key.
-- `qbittorrent/config/*`: the live qBittorrent profile, with password hash, cookies and torrent state.
-- `state/*`: Gluetun's server catalog (`state/servers.json`) and runtime state.
-- `geoip/*`: the DB-IP City Lite database.
-- `.devcontainer/`: machine-specific editor configuration.
-- `__pycache__/`, `.DS_Store`: Python bytecode and Finder metadata.
+| Path | Contents |
+| --- | --- |
+| `.env` | User settings and managed block. Rewrites use `.env-*`. |
+| `.runtime.json` | Saved target. Writes use `.runtime-*`. |
+| `.monitor/` | Both guards, process records, readiness marker and log |
+| `secrets/` except `README.md` | WireGuard private key |
+| `qbittorrent/config/` | Profile, password hash, cookies and torrent state |
+| `state/` | Gluetun state and `servers.json` catalog |
+| `geoip/` | DB-IP City Lite database |
+| `.devcontainer/` | Machine-specific editor configuration |
+| `__pycache__/` and `.DS_Store` | Python bytecode and Finder metadata |
+
+[Return to the diagram](#the-shape-of-it) · [Contributing](../CONTRIBUTING.md) · [All docs](README.md)

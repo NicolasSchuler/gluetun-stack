@@ -1,95 +1,126 @@
 # VPN modes and exit countries
 
-Choose how the stack connects to Proton, called the mode, and which countries your traffic exits from.
+[Docs](README.md) / **VPN choices** · [Change countries](#change-exit-countries) · [Restore defaults](#default-countries)
 
-Read this if your stack has started once and you want another mode or other countries.
+Your VPN mode controls how Proton routes traffic and whether peers can
+initiate connections. The country list controls where your traffic exits.
+You can change both after your [first start](getting-started.md#start-the-stack).
 
 ## Which mode should I use?
 
-| Mode | Best for | Peers can connect in | Trade-off |
-| --- | --- | --- | --- |
-| Port forwarding (default) | Downloading and seeding | Yes, through a port Proton forwards | Needs NAT-PMP |
-| Secure Core | An extra hop through Proton's Secure Core servers | No | Slower; exits in fewer countries |
-| Port forwarding off | Plain WireGuard without port forwarding (may still pick Secure Core servers) | No | Outgoing connections only |
+| Choose | When you want… | What to expect |
+| --- | --- | --- |
+| **Port forwarding** (default) | To download and seed with incoming peer connections | Proton forwards a port and the stack sets it in qBittorrent. Requires NAT-PMP. |
+| **Secure Core** | An extra hop through a Proton server | Fewer exits, potentially slower speeds and no forwarded port. |
+| **Port forwarding off** | Outgoing peer connections without requesting an inbound port | Any compatible WireGuard server can qualify, including Secure Core. |
 
-> [!IMPORTANT]
-> Port forwarding needs NAT-PMP turned on in the Proton WireGuard configuration your key came from. Otherwise the start times out with `the stack did not become ready within …s` and rolls back; see [the startup timeout entry](troubleshooting.md#start-timed-out).
+The stack doesn’t combine Secure Core with port forwarding. Without a
+forwarded port, qBittorrent listens on `6881` inside the tunnel by
+default. You can [change this port](configuration.md#start-stacksh).
 
-Secure Core and port forwarding cannot be combined: Proton's catalog has no server that offers both. Without port forwarding, qBittorrent listens inside the tunnel on port 6881 (`QBT_UNFORWARDED_PORT`).
+> [!TIP]
+> If the default mode [times out waiting for a port](troubleshooting.md#start-timed-out),
+> check that you enabled NAT-PMP in the [Proton configuration](getting-started.md#add-your-proton-wireguard-key)
+> used to create your key.
 
 ## Switch modes
 
-You don't need to stop the stack first: the start replaces the running containers, records the new mode in `.env`, and stops and removes everything if the live check does not pass (leaving nothing running while `.env` keeps the new mode).
-
-To pick from a menu, run:
+In Terminal, from the project folder, run the following command.
 
 ```sh
 ./start-stack.sh --interactive
 ```
 
-Type a mode's number, or press Enter to keep the current mode; the [country picker](#the-picker) opens next.
+1. Enter a mode number or press **Enter** to keep your current mode.
+2. [Select exit countries](#the-picker) and press **Enter** to confirm.
+3. Wait for [both startup messages](getting-started.md#start-the-stack).
 
-To switch without menus, name the mode:
+There’s no need to stop first. A start briefly interrupts qBittorrent.
+Startup writes a changed selection to [.env](configuration.md#the-managed-block)
+before it tests the connection. If verification fails, startup attempts
+to remove the containers. Your saved selection remains.
+
+### Switch without a menu
 
 ```sh
 VPN_MODE=secure-core ./start-stack.sh
 ```
 
-The other names are `port-forwarding` and `port-forwarding-off`. Adding `VPN_MODE=…` to an `--interactive` run skips the mode menu. The start records your choice in [the managed block](configuration.md#the-managed-block) in `.env`, so later plain starts keep it; editing `VPN_MODE` there by hand changes nothing.
+You can also use `port-forwarding` or `port-forwarding-off`. A mode
+change persists for future starts and keeps your saved countries.
+Setting `VPN_MODE` with `--interactive` skips the mode question and
+takes you straight to the country picker.
 
-A switch keeps your countries. Each start first checks your list against Gluetun's server catalog, warning about countries with no server in the mode and stopping if none has one. Before Gluetun's first start there is no catalog, so such a list fails only at the startup timeout.
+When the server catalog is available, startup warns about incompatible
+countries and refuses a list with no matching servers. If that happens,
+use the interactive command and change both selections together.
 
 ## Change exit countries
 
-To change countries for good, run `./start-stack.sh --interactive`, press Enter at the mode menu, and pick them in [the picker](#the-picker). The start records them in `.env`.
+**Keep the new selection** · Run `./start-stack.sh --interactive`, press
+Enter at the mode prompt and use the picker. You can also set
+`SERVER_COUNTRIES` directly in `.env`. Use the catalog’s exact spellings,
+for example `Korea`.
 
-For one start only, set them on the command line:
+**Try a selection once** · Set the variable for just one command.
 
 ```sh
-SERVER_COUNTRIES='Switzerland,Chile' ./start-stack.sh
+SERVER_COUNTRIES='Switzerland,Chile' \
+  ./start-stack.sh
 ```
 
-Without `--interactive`, this override is never recorded, even when the run also switches modes, so the next plain start uses `.env` again. With `--interactive`, the picker starts with it selected and records whatever you confirm.
-
-To skip the picker, set `SERVER_COUNTRIES=` in `.env` yourself. Use the picker's names, such as `Korea`, not `South Korea`.
+Without `--interactive`, this override lasts one start, even if you
+also change modes. With `--interactive`, it preselects the countries
+in the picker and saves what you confirm.
 
 ### The picker
 
-It lists every country with a server in the chosen mode, from the catalog Gluetun writes to `state/servers.json` on its first start. It needs one plain `./start-stack.sh` first, and a real terminal, not a script or a pipe. Your current countries come first, preselected.
+Use a real terminal. The picker reads `state/servers.json`, which Gluetun
+creates during startup. If the catalog is missing, [start without the
+menus first](getting-started.md#start-the-stack). Compatible selections
+appear first with a check mark.
 
 | Key | Action |
 | --- | --- |
-| `↑`/`↓`, `k`/`j`, `PgUp`/`PgDn`, `Home`/`End` | Move |
-| `Space` | Toggle a country |
-| `A` / `N` | Select all / clear all |
-| `D` | Select the [default countries](#default-countries); hidden if the mode offers none |
-| `Enter` | Confirm; needs at least one country |
-| `Q` / `Esc` | Cancel; the start stops with `FAIL: country selection was cancelled` |
+| `↑` / `↓` or `k` / `j` | Move one row |
+| `PgUp` / `PgDn`, `Home` / `End` | Move a page or jump to either end |
+| `Space` | Toggle the highlighted country |
+| `A` / `N` | Select all or clear all |
+| `D` | Select compatible [defaults](#default-countries). Hidden if none qualify. |
+| `Enter` | Confirm at least one selection |
+| `Q` / `Esc` | Cancel this start before applying the selection |
 
 ## Default countries
 
-The stack ships with 13 exit countries: the highest-scoring Proton locations outside the EU/EEA and the US, without Five Eyes members. For the list and scoring, see the [country privacy ranking](proton-country-privacy-ranking.md#configured-subset).
+The 13 defaults prioritize jurisdiction. They exclude the EU, EEA, US
+and Five Eyes members. The [country ranking](proton-country-privacy-ranking.md#configured-subset)
+explains the scoring and lists the countries.
 
-- `D` always restores these 13 from `compose.yaml`, never from `.env`, so a narrower saved list cannot shrink them.
-- Secure Core has exits in only 7 of them; `D` then selects those 7 and says 6 are not offered. The list still names exit countries; Gluetun picks the entry route itself.
-- If speed matters more than jurisdiction, narrow the list to Switzerland or a few nearby countries. Keep Gluetun's default WireGuard MTU unless before-and-after measurements show a change helps.
+Press **D** to restore the compatible defaults from `compose.yaml`,
+even if your saved list is shorter. In the catalog used for the ranking,
+seven of the 13 offered Secure Core exits. The picker uses the catalog on
+your Mac. You choose the exit country and Gluetun selects the entry route.
+
+If speed matters most, try a nearby country first. Keep the default
+WireGuard MTU unless measurements show a change helps.
 
 ## Under the hood
 
-A mode names one supported combination of three Gluetun settings:
+Startup and verification use the same [mode table](../lib/vpn-mode.sh).
+The three switches determine the mode. Editing the `VPN_MODE` label
+alone in `.env` has no effect.
 
-| Mode | `VPN_PORT_FORWARDING` | `PORT_FORWARD_ONLY` | `SECURE_CORE_ONLY` |
-| --- | --- | --- | --- |
-| `port-forwarding` | `on` | `on` | `off` |
-| `secure-core` | `off` | `off` | `on` |
-| `port-forwarding-off` | `off` | `off` | `off` |
+- **`port-forwarding`** enables `VPN_PORT_FORWARDING` and `PORT_FORWARD_ONLY`.
+  `SECURE_CORE_ONLY` is off.
+- **`secure-core`** enables only `SECURE_CORE_ONLY`.
+- **`port-forwarding-off`** leaves all three switches off.
 
-`lib/vpn-mode.sh` holds this table for both `start-stack.sh` and `check-connection.sh`, and wins if this page disagrees. Any other combination is reported as unsupported.
+Other combinations are unsupported. The stack validates country names
+before writing them to `.env`. In forwarding mode, Gluetun’s hooks set
+the port on `tun0` and park qBittorrent on `lo` during reconnects.
+[Startup](architecture.md#transactional-startup) also applies a late
+forwarded port or sets the unforwarded port in the other modes.
 
-- In port forwarding mode, Gluetun's hooks keep qBittorrent on the forwarded port on `tun0` and park it during reconnects. Startup applies the port itself if a hook is late, and binds qBittorrent to `tun0` in the other modes; see [Transactional startup](architecture.md#transactional-startup).
-- Country names must match a narrow pattern before `.env` gets them, so a hostile catalog entry cannot inject dotenv syntax.
+<a id="next-steps"></a>
 
-## Next steps
-
-- Downloads stall or the forwarded port reads `0`? See [Troubleshooting](troubleshooting.md#forwarded-port).
-- Change the unforwarded port or the startup timeout in [Configuration](configuration.md#start-stacksh).
+[Diagnose a missing forwarded port](troubleshooting.md#forwarded-port) · [All settings](configuration.md) · [All docs](README.md)

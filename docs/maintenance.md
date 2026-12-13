@@ -1,197 +1,342 @@
 # Maintenance
 
-Step-by-step tasks for a running stack. Run every command in your checkout, the `gluetun-stack` folder. A task that ends with `./start-stack.sh` is done when it prints `PASS: stack started and passed the live connection check`; if the live check fails, everything is rolled back.
+[Docs](README.md) / **Maintenance** · [Commands](commands.md) · [Troubleshooting](troubleshooting.md)
 
-Read this if your stack already runs. Looking for an error message? See [Troubleshooting](troubleshooting.md). Terms: [glossary](README.md#glossary).
+Run these commands from your `gluetun-stack` folder. After a start, look
+for [both confirmations](getting-started.md#start-the-stack). The stack
+can pass its live check before the monitor is ready.
 
 ## Tasks at a glance
 
-- **Routine:** [update](#update-to-a-new-version), [refresh GeoIP](#refresh-the-geoip-database), [back up and restore](#back-up-and-restore).
-- **Restarts:** [reboot or VM restart](#after-a-reboot-or-vm-restart), [monitor at login](#monitor-at-login), [check the monitor](#check-that-the-monitor-is-running).
-- **Changes:** [switch runtimes](#switch-runtimes), [downloads folder](#change-the-downloads-folder), [WireGuard key](#replace-the-wireguard-key).
-- **Other:** [tracker synchronization](#tracker-synchronization), [uninstall](#uninstall).
-
-## Update to a new version
-
-New images come only with a new version of this repository, which pins them in `compose.yaml`. Bumping one yourself: [Bump a pinned image](../CONTRIBUTING.md#bump-a-pinned-image).
-
-1. Run `git pull`, then `git diff --stat ORIG_HEAD HEAD -- .env.example contrib/launchd`. If it lists `.env.example`, copy new settings you want into `.env`. If it lists the plist example and you use the launch agent, [reinstall it](#remove).
-2. Validate the configuration, download the new images and restart:
-
-   ```sh
-   ./stack-compose.sh config --quiet
-   ./stack-compose.sh pull
-   ./start-stack.sh
-   ./check-connection.sh
-   ```
-
-`config --quiet` prints nothing when valid. The start recreates changed services, keeping your VPN mode and countries. Done when the start passes and `./check-connection.sh` exits 0; otherwise see [Look up an exit code](troubleshooting.md#look-up-an-exit-code).
-
-## Refresh the GeoIP database
-
-The live check's approximate location comes from a local DB-IP Lite copy in `geoip/`; your exit address is never sent to a geolocation service. `./start-stack.sh` refreshes it on every start, so you rarely need this.
-
-```sh
-./update-geoip.sh
-```
-
-- At most 35 days old: prints `PASS: local DB-IP City Lite database is current`.
-- Older: downloads the newest monthly release and prints `PASS: installed DB-IP City Lite … at geoip/dbip-city-lite.mmdb`.
-- Download failed: warns and keeps using a valid older copy.
-
-To force a download, run `GEOIP_DB_MAX_AGE_DAYS=0 ./update-geoip.sh`. Run `./update-geoip.sh --help` for usage; unknown arguments are refused. Settings: [`update-geoip.sh` settings](configuration.md#update-geoipsh).
+- **Restart** · [After a reboot](#after-a-reboot-or-vm-restart) · [Check the monitor](#check-that-the-monitor-is-running) · [Monitor at login](#monitor-at-login)
+- **Change** · [Runtime](#switch-runtimes) · [Downloads folder](#change-the-downloads-folder) · [WireGuard key](#replace-the-wireguard-key) · [VPN mode or countries](vpn-modes.md)
+- **Maintain** · [Update](#update-to-a-new-version) · [Refresh GeoIP](#refresh-the-geoip-database) · [Check tracker sync](#tracker-synchronization)
+- **Move or remove** · [Back up and restore](#back-up-and-restore) · [Uninstall](#uninstall)
 
 ## After a reboot or VM restart
 
-1. Start the container VM: run `colima start`, open Docker Desktop, or run `podman machine start`.
-2. Run `./start-stack.sh`. Done when it passes and then prints `PASS: stack monitor is watching (pid …, log: .monitor/monitor.log)`.
+1. Start your VM. Run `colima start`, open Docker Desktop or run
+   `podman machine start`, depending on your saved runtime.
+2. Run `./start-stack.sh` and wait for both the live check and the monitor.
+3. Open [qBittorrent](http://127.0.0.1:8080).
 
-Before step 2, both Colima/Docker Desktop and rootless Podman leave the containers down (`restart: "no"` across `compose.yaml` and both runtime overlays; see [Runtime overlays](architecture.md#runtime-overlays)). If only the VM restarted while the Mac stayed up, the old monitor may alert, then remove the stopped containers after its grace window. Do not change `restart: "no"`: a stack restored automatically by a daemon or VM boot service skips the live check and runs unwatched.
-After a restart through Compose, run `./check-connection.sh`, then [check that the monitor is running](#check-that-the-monitor-is-running); a check does not start one. `./stack-compose.sh restart gluetun` also restarts qBittorrent and the tracker sync. Gluetun reconnects the VPN by itself, so do not add a watchdog that restarts only Gluetun.
+Both runtimes leave containers down after a reboot. Keep `restart: "no"`
+so every start goes through verification. If just the VM restarted, the
+monitor on your Mac may still be running. It can alert or remove stopped
+containers after the [grace period](verification.md#continuous-watch).
+
+Gluetun reconnects the VPN itself. Avoid watchdogs that restart only
+Gluetun. A manual `./stack-compose.sh restart gluetun` also restarts
+qBittorrent and tracker sync. After a Compose restart, run
+[`./check-connection.sh`](commands.md#check-connectionsh) and check the
+monitor separately. The checker cannot start it.
+
+## Check that the monitor is running
+
+```sh
+ps -p "$(cat .monitor/lock/pid)" \
+  -o pid=,command=
+ls .monitor/lock/ready
+tail -n 10 .monitor/monitor.log
+```
+
+- **Running** · `ps` should show `monitor-stack.sh` for the recorded PID.
+- **Ready** · Look for the `ready` file. The monitor creates it after its
+  first stable check. The corresponding log line ends with
+  `the monitor is ready`.
+- **Still checking** · If the process exists without the file, follow the
+  log with `tail -f .monitor/monitor.log`. Ctrl-C ends the log stream.
+
+The log survives a stop. A past success alone cannot tell you whether
+the process is still watching. [Resolve a missing monitor](troubleshooting.md#monitor-not-running)
+or [respond to an alert](troubleshooting.md#monitor-alerts).
 
 <a id="monitor-at-login"></a>
+
 ## Start the monitor at login
 
-This optional agent starts the monitor once at login. Use it if the stack can stay running across logins. After a reboot, start the VM and run `./start-stack.sh` as described above. The agent cannot start containers.
-
-The monitor verifies a running stack and stops it on a failed verdict. It exits when the project is absent. If the VM is unavailable, the monitor alerts after four failed polls. The agent does not relaunch the monitor after an intentional stop.
+This optional macOS launch agent is useful if containers stay up across
+logins. It runs the monitor once at login. It cannot start containers or
+relaunch a monitor after an intentional stop. After a reboot, follow
+[the normal restart steps](#after-a-reboot-or-vm-restart).
 
 ### Install
 
-Run this in your checkout: the agent records its full path. `plutil -lint` prints `…: OK`, and `launchctl bootstrap` starts the monitor right away.
+The agent records the full path of this checkout. The block below refuses
+to overwrite an existing plist and starts the agent immediately. If a
+monitor is already running, the second one exits.
 
 ```sh
-mkdir -p ~/Library/LaunchAgents
-agent=~/Library/LaunchAgents/local.gluetun-stack.monitor.plist
-sed "s#__PROJECT_DIR__#$PWD#g" contrib/launchd/gluetun-stack-monitor.plist.example > "$agent"
-plutil -lint "$agent"
-launchctl bootstrap "gui/$(id -u)" "$agent"
+(
+  set -eC
+  dir="$HOME/Library/LaunchAgents"
+  agent="$dir/local.gluetun-stack.monitor.plist"
+  mkdir -p "$dir"
+  cat contrib/launchd/gluetun-stack-monitor.plist.example > "$agent"
+  plutil -replace WorkingDirectory -string "$PWD" "$agent"
+  plutil -replace ProgramArguments.2 -string \
+    "$PWD/lib/monitor-files.py" "$agent"
+  plutil -lint "$agent"
+  launchctl bootstrap "gui/$(id -u)" "$agent"
+)
 ```
 
-To confirm, run `launchctl print "gui/$(id -u)/local.gluetun-stack.monitor"` and `tail -5 .monitor/monitor.log`:
-
-- `Could not find service …`: the agent is not loaded.
-- `state = running`, then within minutes `… monitor: initial verification completed; the monitor is ready`: it watches a running stack.
-- `state = not running` and `… monitor: the project's containers are gone; the monitor exits`: no stack was running.
-- `last exit code = 0` and no new log line: another monitor already watches the stack.
-
-### Adjust the agent's environment
-
-The agent sees only the plist's `EnvironmentVariables`, not your shell's. Its `PATH` must reach `python3` 3.11 or newer, `curl`, your engine and its Compose provider; compare it with `command -v python3 curl podman docker docker-compose`. `last exit code = 127` usually means `python3` is missing.
-
-To change `PATH` (the whole string) or add a [monitor or checker setting](configuration.md#monitor-stacksh), edit the `plutil` line below and reload. `IP_CHECK_URL` can also live in `.env`.
+Expect `plutil` to print `OK`. Check the agent and the latest log entries.
 
 ```sh
-agent=~/Library/LaunchAgents/local.gluetun-stack.monitor.plist
-plutil -replace EnvironmentVariables.MONITOR_UNHEALTHY_GRACE_SECONDS -string 300 "$agent"
+launchctl print "gui/$(id -u)/local.gluetun-stack.monitor"
+tail -n 10 .monitor/monitor.log
+```
+
+- `Could not find service` means the agent isn’t loaded.
+- `state = running` means the agent is active. [Check readiness](#check-that-the-monitor-is-running).
+- If all containers are gone, the monitor logs that and exits.
+- Exit `0` without a new log entry can mean another monitor is running.
+- Exit `127` often means the agent couldn’t find `python3`.
+
+### Adjust the agent’s environment
+
+The agent doesn’t inherit your interactive shell settings. Check the
+`PATH` in its plist against `command -v python3 curl podman docker docker-compose`.
+It needs Python 3.11 or newer, curl, your engine and Docker Compose.
+Include `PODMAN_COMPOSE_PROVIDER` if you needed it during setup.
+
+To change an [environment setting](configuration.md#monitor-stacksh),
+edit the example below and reload. Reloading can interrupt the watch.
+[Verify the new monitor](#check-that-the-monitor-is-running) afterwards.
+
+```sh
+agent="$HOME/Library/LaunchAgents/local.gluetun-stack.monitor.plist"
+plutil -replace EnvironmentVariables.MONITOR_UNHEALTHY_GRACE_SECONDS \
+  -string 300 "$agent"
+plutil -lint "$agent"
 launchctl bootout "gui/$(id -u)" "$agent"
 launchctl bootstrap "gui/$(id -u)" "$agent"
 ```
 
 ### Remove
 
+Unload the agent before removing its plist from your LaunchAgents folder.
+
 ```sh
-agent=~/Library/LaunchAgents/local.gluetun-stack.monitor.plist
+agent="$HOME/Library/LaunchAgents/local.gluetun-stack.monitor.plist"
 launchctl bootout "gui/$(id -u)" "$agent"
-rm "$agent"
 ```
 
-A stack its monitor watched is now unwatched: run `./start-stack.sh` or start the monitor [by hand](commands.md#monitor-stacksh). After moving the checkout or a plist example change, [install](#install) it again with your settings.
+After a successful unload, open `~/Library/LaunchAgents` in Finder and
+move `local.gluetun-stack.monitor.plist` to the Trash. Leaving the plist
+in place can reload the agent at login and blocks reinstallation.
 
-## Check that the monitor is running
-
-Run:
-
-```sh
-ps -p "$(cat .monitor/lock/pid)" -o pid=,command=
-tail -5 .monitor/monitor.log
-```
-
-It runs if `ps` prints a line ending in `monitor-stack.sh`. Nothing, or an error such as `No such file or directory`, means it does not: see [The monitor is not running](troubleshooting.md#monitor-not-running).
+If the stack is running, make sure it still has a monitor or
+[start one by hand](commands.md#monitor-stacksh). To move the checkout
+or refresh the template, [install the agent again](#install) and reapply
+any custom settings.
 
 ## Switch runtimes
 
-Privilege differences between runtimes: [Rootless Podman and Docker](verification.md#rootless-podman-and-docker). The new engine downloads its own images; nothing on the old VM is moved or deleted.
+1. Run `./stop-stack.sh` on the old runtime. Wait for verified removal.
+   If it [exits 2](troubleshooting.md#stop-exit-2), review the unclean
+   shutdown before proceeding. **Leave the old VM available.**
+2. [Back up](#back-up-and-restore) your settings, key and qBittorrent profile.
+3. [Prepare the new runtime](getting-started.md#choose-a-runtime). Share
+   your checkout and [downloads folder](getting-started.md#choose-a-downloads-folder)
+   with its VM.
+4. Use the [start command for the new runtime](getting-started.md#start-the-stack)
+   once. Later starts reuse that selection.
 
-1. [Back up](#back-up-and-restore) your settings, key and qBittorrent profile.
-2. Run `./stop-stack.sh`. Continue once it prints `PASS: stack stopped, removed, and verified`, or exits 2 ([stopped, but not cleanly](troubleshooting.md#stop-exit-2)). Leave the old runtime running.
-3. Set up the new runtime and share your checkout and downloads folder with its VM: see [Choose a runtime](getting-started.md#choose-a-runtime) and [Choose a downloads folder](getting-started.md#choose-a-downloads-folder).
-4. Start once, naming the new runtime:
+The new engine downloads its own images. Docker and rootless Podman have
+[different privileges](verification.md#rootless-podman-and-docker).
+Your downloads stay on your Mac.
 
-   | New runtime | Command |
-   | --- | --- |
-   | Colima | `./start-stack.sh --runtime docker --context colima` |
-   | Docker Desktop | `./start-stack.sh --runtime docker --context desktop-linux` |
-   | Rootless Podman | `./start-stack.sh --runtime podman --connection podman-machine-default` |
-
-The start saves the new runtime in `.runtime.json` for later commands. It refuses the switch and keeps the saved runtime if the old runtime is unreachable, or still has this project's containers (even stopped ones), monitor or live check. See [The start refuses to switch runtimes](troubleshooting.md#previous-runtime).
-
-Keep `.runtime.json` after you stop: deleting it to force a switch can hide a stack still running on the old engine. If it was lost, stop with the **old** runtime's flags (using the table in step 4), as in [The saved runtime record is gone](troubleshooting.md#saved-runtime-missing).
+> [!IMPORTANT]
+> Keep `.runtime.json` after a stop. The start needs it to check the old
+> target for containers, even stopped ones, and for a monitor or checker.
+> If [the switch is refused](troubleshooting.md#previous-runtime), resolve
+> the old target first. If [the record is missing](troubleshooting.md#saved-runtime-missing),
+> stop with the old runtime’s flags.
 
 ## Change the downloads folder
 
-1. Run `./stop-stack.sh`.
-2. Create the new folder where your container VM can see and write it; see [Choose a downloads folder](getting-started.md#choose-a-downloads-folder).
-3. To keep existing torrents, move their files into it now. qBittorrent still sees the folder as `/downloads`, so it finds them.
-4. In `.env`, set `DOWNLOADS_PATH=` to its absolute path, such as `/Users/you/Torrents`.
-5. Run `./start-stack.sh`. A wrong path fails early; see [Look up a message](troubleshooting.md#look-up-a-message).
+1. Run `./stop-stack.sh` and confirm removal.
+2. [Create and share the new folder](getting-started.md#choose-a-downloads-folder).
+   Copy existing downloads and partial files into it, keeping their paths.
+3. Set `DOWNLOADS_PATH` in `.env` to the new absolute path.
+4. Run `./start-stack.sh`. qBittorrent still sees `/downloads`. Confirm
+   the torrents have their data before removing any old copies.
 
 ## Replace the WireGuard key
 
-Do this after making a new Proton WireGuard configuration with NAT-PMP (port forwarding) on, for example because the old key may be exposed.
+If a first import left an empty regular file and you’ve never started
+the stack, follow steps 2 and 3, then [return to your dry run](getting-started.md#do-a-dry-run)
+with the original runtime flags. If any part of the key path is a
+symbolic link, resolve that before proceeding.
 
-1. Run `./stop-stack.sh`, so Gluetun starts again with the new key.
-2. Write the new key with the recipe in [Add your Proton WireGuard key](getting-started.md#add-your-proton-wireguard-key); it overwrites `secrets/wireguard_private_key`.
-3. Run `./start-stack.sh`.
+1. For an existing stack, run `./stop-stack.sh` and confirm removal.
+   If the old key may be exposed, revoke it in your Proton account.
+2. [Create and import a new configuration](getting-started.md#add-your-proton-wireguard-key).
+   In the import block, use the download’s filename and **change the output line**
+   to `out=secrets/wireguard_private_key.new`. Leave the old key in place.
+3. Continue only if this import printed `44`. The following command asks
+   before replacing the old key. Confirm the destination before accepting.
 
-## Back up and restore
+   ```sh
+   mv -i secrets/wireguard_private_key.new \
+     secrets/wireguard_private_key
+   ```
 
-Back up these four items, and downloads separately. Everything else comes from Git or the next start.
+4. Run `./start-stack.sh`. Once the new key works, remove the extra
+   download if you no longer need it. Keep the installed key private.
 
-- `.env`: your settings and VPN selection.
-- `.runtime.json`: the saved runtime.
-- `secrets/wireguard_private_key`: your WireGuard key.
-- `qbittorrent/config/`: qBittorrent's settings, password hash and torrent list.
+## Update to a new version
 
-Leave out `.monitor/` (logs and locks), and do not delete its `.guard` files while you use this checkout. Stop the stack first so qBittorrent's files are complete:
-
-```sh
-./stop-stack.sh
-(umask 077 && tar -cf "$HOME/gluetun-stack-backup.tar" .env .runtime.json secrets/wireguard_private_key qbittorrent/config)
-tar -tvf "$HOME/gluetun-stack-backup.tar"
-./start-stack.sh
-```
-
-> [!CAUTION]
-> The archive contains your WireGuard private key and qBittorrent's password hash. Keep it only on encrypted storage, and delete copies you no longer need.
-
-To restore on the same Mac, into this checkout or a fresh clone, first stop any stack running from the existing checkout with `./stop-stack.sh`. Then extract and set the file modes the start requires:
+Images are [pinned in Compose](../CONTRIBUTING.md#bump-a-pinned-image).
+Check for local edits before pulling changes.
 
 ```sh
-tar -xpf "$HOME/gluetun-stack-backup.tar"
-chmod 600 .env secrets/wireguard_private_key
-chmod 700 secrets
-./start-stack.sh
+git status --short
 ```
 
-On another Mac, add `--exclude .runtime.json` to `tar -xpf`, since that record points to the old Mac's VM, and start as in [Switch runtimes](#switch-runtimes).
+When you’re ready to update, bring in the changes and review the settings
+and launch agent templates.
+
+```sh
+git pull --ff-only
+git diff ORIG_HEAD HEAD -- \
+  .env.example contrib/launchd
+```
+
+Apply any new settings you want to `.env`. If the plist changed and you use
+the agent, [remove](#remove) and [reinstall](#install) it. Then validate,
+pull the pinned images and start. Each step must succeed before the next.
+
+```sh
+./stack-compose.sh config --quiet &&
+  ./stack-compose.sh pull &&
+  ./start-stack.sh
+```
+
+A valid configuration produces no output from `config --quiet`. Startup
+recreates changed services and uses your saved mode and countries.
+
+## Refresh the GeoIP database
+
+Startup already checks the age of the local DB-IP City Lite database.
+To refresh it separately, run `./update-geoip.sh`.
+
+- **Current** · A valid copy up to 35 days old is reused by default.
+- **Installed** · A new monthly release is available in `geoip/`.
+- **Download failed** · A valid older copy remains usable. Without one,
+  the location line is unavailable. The live check can still pass.
+
+[Force a refresh](commands.md#update-geoipsh) · [Configure the database](configuration.md#update-geoipsh)
 
 ## Tracker synchronization
 
-The `trackers-sync` service sets qBittorrent's automatic trackers for new torrents. At every start and every 24 hours, it fetches the public `trackers_best.txt` list from ngosang/trackerslist through the tunnel. It drops blank lines and duplicates, and rejects a list that is too big, empty or malformed ([`sync-trackers.sh` settings](configuration.md#sync-trackerssh)).
-
-Existing torrents are unchanged. A failure before the update request leaves the previous list in place. If the request times out or readback fails, qBittorrent may already have applied the new list. The sync retries after 5 minutes. To confirm, look for `… trackers-sync: synchronized and verified … trackers for newly added torrents` in `./stack-compose.sh logs --tail 20 trackers-sync`. The ngosang/trackerslist project chooses which trackers learn your torrents and VPN exit address; see [Trust boundaries](verification.md#trust-boundaries).
-
 > [!WARNING]
-> Private trackers are not supported. The sync adds public trackers to every new torrent, which can break a private tracker's rules. You cannot switch it off: if `trackers-sync` is stopped or removed, every live check reports `NOT READY`. A start then rolls back, and the monitor stops a running stack after its grace window.
+> **Use public torrents only.** The required `trackers-sync` service
+> adds public trackers to new torrents. This can break private tracker
+> rules. Stopping the service makes the stack unready.
+
+At service startup and every 24 hours after a success, the sync fetches
+`trackers_best.txt` from [ngosang/trackerslist](https://github.com/ngosang/trackerslist)
+through the tunnel. It removes duplicates and blank lines, rejects
+oversized, empty or malformed lists, and checks qBittorrent’s saved
+preferences. Existing torrents keep their trackers.
+
+```sh
+./stack-compose.sh logs --tail 20 \
+  trackers-sync
+```
+
+Look for `synchronized and verified … trackers for newly added torrents`.
+A failure before the update leaves the previous list in place. If the
+request times out or readback fails, the new list may already apply.
+The service retries after five minutes by default.
+
+[Who receives torrent information](verification.md#trust-boundaries) · [Sync settings](configuration.md#sync-trackerssh)
+
+## Back up and restore
+
+Run `./stop-stack.sh` and confirm removal before copying the profile.
+Save downloads separately. Leave out `.monitor/` and leave its guard
+files in place.
+
+> [!CAUTION]
+> The backup contains your WireGuard private key, qBittorrent password
+> hash, torrent list and runtime details. The archive itself is unencrypted.
+> Use encrypted storage and keep the archive private.
+
+On encrypted storage, choose a new archive name. This example uses your
+home folder and refuses to replace an existing file.
+
+```sh
+(
+  set -eC
+  umask 077
+  archive="$HOME/gluetun-stack-backup.tar"
+  tar -cf - .env .runtime.json secrets/wireguard_private_key \
+    qbittorrent/config > "$archive"
+  tar -tf "$archive"
+)
+```
+
+Check the listing for all four items. If you’re only making a backup, you
+can now run `./start-stack.sh`.
+
+### Restore
+
+Use a trusted backup in a fresh checkout. Stop any stack using the old
+checkout first. Run only the matching block. Both restrict access to
+the key folder before restoring the files.
+
+#### Same Mac and original VM
+
+Restore the saved target along with the profile.
+
+```sh
+(
+  set -e
+  umask 077
+  chmod 700 secrets
+  tar -xpf "$HOME/gluetun-stack-backup.tar"
+  chmod 600 .env .runtime.json \
+    secrets/wireguard_private_key
+)
+```
+
+Restore your downloads and check `DOWNLOADS_PATH`. Start the original
+VM and run `./start-stack.sh`.
+
+#### Different Mac
+
+Exclude the runtime record because it points to the original Mac’s VM.
+
+```sh
+(
+  set -e
+  umask 077
+  chmod 700 secrets
+  tar --exclude .runtime.json \
+    -xpf "$HOME/gluetun-stack-backup.tar"
+  chmod 600 .env \
+    secrets/wireguard_private_key
+)
+```
+
+Restore downloads, update `DOWNLOADS_PATH` and share the new paths with
+the VM. [Run preflight with the new runtime flags](getting-started.md#do-a-dry-run)
+and use the same flags for the first start.
 
 ## Uninstall
 
-1. [Back up](#back-up-and-restore) anything you want to keep.
-2. Run `./stop-stack.sh` and wait for `PASS: stack stopped, removed, and verified`. If you installed the launch agent, [remove it](#remove).
-3. Delete the checkout, for example `rm -rf gluetun-stack` from its parent folder. This removes your settings, key, qBittorrent profile and saved runtime, not your downloads. Container images stay in the VM until you remove them, or the VM, with your runtime's tools.
+1. Run `./stop-stack.sh` and wait for verified removal. If you installed
+   the login agent, [unload it and remove its plist](#remove).
+2. [Back up](#back-up-and-restore) anything you need, including your
+   downloads separately. Leave the stack stopped.
+3. Confirm your downloads and backups are outside the checkout. Removing
+   the checkout also removes the key, settings, profile and saved runtime.
+   Container images stay in the VM until removed with your runtime’s tools.
 
-## Next steps
+<a id="next-steps"></a>
 
-- When the monitor stops the stack: [Continuous watch](verification.md#continuous-watch).
-- More: [VPN modes and exit countries](vpn-modes.md), [Configuration](configuration.md), [Commands](commands.md).
+[All tasks](#tasks-at-a-glance) · [Troubleshooting](troubleshooting.md) · [All docs](README.md)

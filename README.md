@@ -1,109 +1,78 @@
-# gluetun-stack
+<h1 align="center" id="gluetun-stack">
+  <img src="docs/assets/tunnel-crab-icon.webp" width="120" height="120" alt=""><br>
+  gluetun-stack
+</h1>
+<p align="center"><strong>qBittorrent through Proton VPN on macOS</strong></p>
+<a id="documentation"></a>
+<p align="center">
+  <a href="docs/getting-started.md"><strong>Get started</strong></a> ·
+  <a href="docs/verification.md">How it works</a> ·
+  <a href="docs/troubleshooting.md">Get help</a> ·
+  <a href="docs/README.md">Docs</a>
+</p>
 
-**qBittorrent behind Proton VPN on your Mac: verified on every start, watched while it runs.**
+<a id="what-you-get"></a>
+<a id="how-it-works"></a>
 
-[![CI](https://github.com/NicolasSchuler/gluetun-stack/actions/workflows/ci.yml/badge.svg)](https://github.com/NicolasSchuler/gluetun-stack/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![macOS: Colima, Podman, Docker Desktop](https://img.shields.io/badge/macOS-Colima%20%C2%B7%20Podman%20%C2%B7%20Docker%20Desktop-555)](docs/getting-started.md#choose-a-runtime)
+Use qBittorrent in your browser while Gluetun routes torrent traffic through
+Proton’s WireGuard tunnel. Your other Mac apps keep their usual connection.
+
+At startup, the stack checks the VPN exit address, firewall rules and
+qBittorrent’s network settings. If the checks don’t pass in time, it tries to
+stop and remove the containers. [See how traffic flows](docs/architecture.md#how-the-services-connect).
+
+<a id="good-to-know"></a>
+
+> [!IMPORTANT]
+> You’ll need a paid Proton VPN plan. The stack adds public trackers to new
+> torrents, so [private trackers are unsupported](docs/maintenance.md#tracker-synchronization).
+
+<a id="quick-start"></a>
+
+## Your first start
+
+[Set up on macOS](docs/getting-started.md) with Colima, Docker Desktop or
+rootless Podman. With the default settings, look for both messages.
 
 ```console
-$ ./start-stack.sh --runtime docker --context colima
-…
-VPN exit IP:       203.0.113.7
-Approx. location:  Zurich, Switzerland [47.37, 8.55] (DB-IP Lite)
-PASS: stack started and passed the live connection check
-PASS: stack monitor is watching (pid 4242, log: .monitor/monitor.log)
+PASS: … live connection check
+PASS: stack monitor is watching …
 ```
 
-Trimmed output of a first start on Colima; the address and location are examples.
-
-Most Gluetun + qBittorrent setups assume traffic uses the tunnel. gluetun-stack checks: a start counts only once the live check passes, otherwise everything is rolled back.
-
-## What you get
-
-- **[No tunnel, no traffic.](docs/verification.md#kill-switch-by-design)** qBittorrent has no network of its own, only Gluetun's VPN tunnel.
-- **[Verified or rolled back.](docs/verification.md#a-verified-start-or-a-rollback)** Every start runs the live check; a failure rolls everything back.
-- **[A leak stops everything.](docs/verification.md#leak-tripwires)** Triggered when the exit address matches your Mac's or VM's, or IPv6 gets out.
-- **[Keeps watching.](docs/verification.md#continuous-watch)** A watcher on your Mac re-checks after restarts, network changes, and daily.
-- **[Port forwarding built in.](docs/vpn-modes.md#which-mode-should-i-use)** Proton's forwarded port reaches qBittorrent automatically; Secure Core is a menu choice.
-- **[Locked down.](docs/verification.md#whats-locked-down)** Loopback-only Web UI, closed VPN control API, pinned images, key kept out of environment variables.
-
-## Quick start
-
-You need a Mac with [Homebrew](https://brew.sh), Python 3.11 or newer (`python3 --version`; if older, run `brew install python`), and a paid Proton VPN plan. Turn off any VPN app on your Mac first, Proton's included. Prefer rootless Podman or Docker Desktop? See [Choose a runtime](docs/getting-started.md#choose-a-runtime).
-
-1. Install and start Colima, then get the code:
-   ```sh
-   brew install colima docker docker-compose
-   colima start
-   git clone https://github.com/NicolasSchuler/gluetun-stack.git
-   cd gluetun-stack
-   ```
-2. Create a downloads folder and `.env`, and write the folder's full path into `DOWNLOADS_PATH`:
-   ```sh
-   mkdir -p ~/Torrents
-   (umask 077 && cp .env.example .env)
-   sed -i '' "s|^DOWNLOADS_PATH=.*|DOWNLOADS_PATH=$HOME/Torrents|" .env
-   ```
-3. In your Proton account, create and download a GNU/Linux WireGuard configuration with NAT-PMP (port forwarding) on. Replace `proton-wg.conf` with your download's filename, then run:
-   ```sh
-   conf="$HOME/Downloads/proton-wg.conf"
-   mkdir -p secrets && chmod 700 secrets
-   (umask 077 && sed -n 's/^PrivateKey[[:space:]]*=[[:space:]]*//p' "$conf" | tr -d '[:space:]' > secrets/wireguard_private_key)
-   [ -s secrets/wireguard_private_key ] && rm "$conf"
-   ```
-   The key never reaches your clipboard or shell history. [Help with this step](docs/getting-started.md#add-your-proton-wireguard-key).
-4. Start the stack, passing `--runtime` only the first time. Done when it prints `PASS: stack started and passed the live connection check`.
-   ```sh
-   ./start-stack.sh --runtime docker --context colima
-   ```
-5. Open `http://127.0.0.1:8080`, sign in as `admin` with the temporary password from `./stack-compose.sh logs qbittorrent`, and set your own.
-
-## How it works
-
-qBittorrent's only way out is Gluetun's WireGuard tunnel; a watcher on your Mac keeps checking.
-
-```mermaid
-flowchart LR
-  browser["Your browser<br/>127.0.0.1:8080"] --> shared
-  subgraph shared["Shared network owned by Gluetun"]
-    qbt["qBittorrent"] & sync["Tracker sync"] --> gluetun["Gluetun<br/>VPN + firewall"]
-  end
-  gluetun -->|WireGuard| proton["Proton VPN"] --> internet["Internet"]
-  watcher["Watcher on your Mac"] -.->|re-checks| shared
-```
-
-qBittorrent and the tracker sync share Gluetun's network, so if the tunnel drops, their traffic has nowhere to go. Details: [How it stays safe](docs/verification.md).
+The first line confirms the live check passed. The second means the monitor
+on your Mac has completed its own check and will check again when it detects
+changes. [Missing the second line?](docs/maintenance.md#check-that-the-monitor-is-running)
 
 ## Everyday use
 
-- `./start-stack.sh`: start and verify; it remembers your runtime.
-- `./start-stack.sh --interactive`: pick VPN mode and exit countries, after your first start.
-- `./check-connection.sh`: re-check a running stack.
-- `./stop-stack.sh`: stop everything and confirm it is gone.
+Open qBittorrent at [127.0.0.1:8080](http://127.0.0.1:8080). By default,
+the stack keeps qBittorrent’s listening port in sync with Proton’s forwarded port.
 
-All commands, options and exit codes: [Commands](docs/commands.md).
-
-## Good to know
-
-- Not a DNS leak test or packet inspector. The watcher polls for changes every 20 seconds, so it notices changes late ([What it cannot do](docs/verification.md#what-it-cannot-do)).
-- A VPN app on your Mac can block the tunnel or trigger a leak stop ([Troubleshooting](docs/troubleshooting.md#vpn-app-on-mac)).
-- Private trackers are not supported: the required tracker sync adds public trackers to new torrents ([Tracker synchronization](docs/maintenance.md#tracker-synchronization)).
-- After a reboot or container-VM restart, start your container VM (for example `colima start`) and run `./start-stack.sh` again ([After a reboot](docs/maintenance.md#after-a-reboot-or-vm-restart)).
-- You trust Proton, the public tracker list and the IP echo service ([Trust boundaries](docs/verification.md#trust-boundaries)).
+- [`./start-stack.sh`](docs/commands.md#start-stacksh)<br>
+  Start and verify the stack on your saved runtime, including [after a reboot](docs/maintenance.md#after-a-reboot-or-vm-restart).
+- [`./check-connection.sh`](docs/commands.md#check-connectionsh)<br>
+  Check the running stack. A leak verdict triggers an emergency stop.
+- [`./stop-stack.sh`](docs/commands.md#stop-stacksh)<br>
+  Stop the stack and confirm the containers are gone.
+- [`./start-stack.sh --interactive`](docs/vpn-modes.md)<br>
+  Choose a VPN mode or change exit countries after your first start.
 
 ## Project status
 
-Live-tested on Colima in October 2026. Later fixes, and rootless Podman and Docker Desktop, are tested offline only. Details: [Live test results](docs/live-test-results.md).
+The last live test used Colima in October 2026. Later changes, rootless Podman
+and Docker Desktop have only been tested offline.
+[Live results](docs/live-test-results.md) · [Offline CI](https://github.com/NicolasSchuler/gluetun-stack/actions/workflows/ci.yml) · [Limits of verification](docs/verification.md#what-it-cannot-do)
 
-## Documentation
+<a id="contributing-and-security"></a>
 
-[Getting started](docs/getting-started.md) · [How it stays safe](docs/verification.md) · [Commands](docs/commands.md) · [Configuration](docs/configuration.md) · [Troubleshooting](docs/troubleshooting.md) · [All documentation](docs/README.md)
+[Contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [Artwork](docs/artwork.md) · [LLM guide](llm.txt) · [MIT license](LICENSE)
 
-## Contributing and security
+<a id="license-and-credits"></a>
 
-The offline test suite needs no VPN, container VM or Proton account: see [Contributing](CONTRIBUTING.md). Report vulnerabilities privately via the [security policy](SECURITY.md).
+Built on [Gluetun](https://github.com/qdm12/gluetun) and the official
+[qBittorrent image](https://github.com/qbittorrent/docker-qbittorrent-nox).
+IP geolocation by [DB-IP.com](https://db-ip.com) (DB-IP Lite, CC BY 4.0).
+Public trackers from [ngosang/trackerslist](https://github.com/ngosang/trackerslist).
 
-## License and credits
-
-[MIT License](LICENSE). Built on [Gluetun](https://github.com/qdm12/gluetun) and the official [qBittorrent](https://github.com/qbittorrent/docker-qbittorrent-nox) image. IP geolocation by [DB-IP.com](https://db-ip.com) (DB-IP Lite, CC BY 4.0), downloaded to your machine and queried locally. Tracker list from [ngosang/trackerslist](https://github.com/ngosang/trackerslist).
-
-A personal project, not affiliated with Proton, Gluetun or qBittorrent. Share only content you may share; a VPN does not change what is legal where you live.
+An independent project with no affiliation to Proton, Gluetun or qBittorrent.
+Share only content you’re allowed to share.
