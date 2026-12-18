@@ -10,12 +10,12 @@
 if [ "${0##*/}" = "stack-compose.sh" ]; then
   set -eu
   CDPATH=
-  project_dir=$(cd -- "$(dirname -- "$0")" && pwd)
-  cd "$project_dir"
+  code_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+  project_dir=$code_dir
 fi
 
 # shellcheck source=lib/container-runtime.sh
-. "$project_dir/lib/container-runtime.sh"
+. "$code_dir/lib/container-runtime.sh"
 
 stack_compose_run() {
   stack_compose_runner=$1
@@ -25,8 +25,9 @@ stack_compose_run() {
   stack_compose_ready || return 1
   stack_runtime_verify_endpoint || return 2
   set -- --project-name "$stack_project_name" \
-    --file "$project_dir/compose.yaml" \
-    --file "$project_dir/compose.$stack_runtime_engine.yaml" \
+    --project-directory "$state_dir" \
+    --file "$code_dir/compose.yaml" \
+    --file "$code_dir/compose.$stack_runtime_engine.yaml" \
     --env-file "$stack_compose_env_file" "$@"
   case "$stack_compose_provider" in
     podman)
@@ -60,6 +61,8 @@ stack_compose_run() {
     COMPOSE_PROJECT_NAME="$stack_project_name" \
     COMPOSE_IGNORE_ORPHANS=false \
     COMPOSE_REMOVE_ORPHANS=false \
+    STACK_ASSETS_DIR="$stack_assets_dir" \
+    STACK_STATE_DIR="$state_dir" \
     "$@"
 }
 
@@ -73,10 +76,19 @@ stack_compose_bounded() {
   stack_compose_env_file=$3
   shift 3
   stack_compose_ready || return 1
-  stack_runtime_helper verified-compose "$stack_command_seconds" "$stack_command_bytes" \
-    "$stack_compose_provider" "$stack_runtime_engine" "$stack_runtime_name" \
-    "$stack_runtime_endpoint_value" "${stack_podman_machine:-}" \
-    "$project_dir" "$stack_compose_env_file" -- "$@"
+  if [ "$code_dir" = "$state_dir" ]; then
+    stack_runtime_helper verified-compose "$stack_command_seconds" "$stack_command_bytes" \
+      "$stack_compose_provider" "$stack_runtime_engine" "$stack_runtime_name" \
+      "$stack_runtime_endpoint_value" "${stack_podman_machine:-}" \
+      "$code_dir" "$stack_compose_env_file" -- "$@"
+  else
+    stack_runtime_helper verified-compose \
+      --state-dir "$state_dir" --assets-dir "$stack_assets_dir" \
+      "$stack_command_seconds" "$stack_command_bytes" \
+      "$stack_compose_provider" "$stack_runtime_engine" "$stack_runtime_name" \
+      "$stack_runtime_endpoint_value" "${stack_podman_machine:-}" \
+      "$code_dir" "$stack_compose_env_file" -- "$@"
+  fi
 }
 
 # One Compose listing for the services monitored as a unit. Include stopped
@@ -84,10 +96,10 @@ stack_compose_bounded() {
 stack_read_service_ids() {
   stack_compose_ready || return 2
   if [ "$stack_compose_no_trunc" -eq 1 ]; then
-    stack_inventory_json=$(stack_compose_bounded 15 262144 "$project_dir/.env" ps -a --no-trunc \
+    stack_inventory_json=$(stack_compose_bounded 15 262144 "$state_dir/.env" ps -a --no-trunc \
       --format json gluetun qbittorrent trackers-sync) || return 2
   else
-    stack_inventory_json=$(stack_compose_bounded 15 262144 "$project_dir/.env" ps -a \
+    stack_inventory_json=$(stack_compose_bounded 15 262144 "$state_dir/.env" ps -a \
       --format json gluetun qbittorrent trackers-sync) || return 2
   fi
   stack_inv_status=0
@@ -139,10 +151,25 @@ if [ "${0##*/}" = "stack-compose.sh" ]; then
     '') printf 'Usage: stack-compose.sh SUBCOMMAND [ARGS...]\n' >&2; exit 1 ;;
     -*) printf 'Supply a Compose subcommand first; project and file selection are fixed\n' >&2; exit 1 ;;
     *)
-      stack_lifecycle_lock "$@" || exit 1
       stack_compose_mutating=1
       ;;
   esac
+  stack_require_python || {
+    printf 'FAIL: python3 is not installed or is not on PATH\n' >&2
+    exit 1
+  }
+  if [ "$stack_compose_mutating" -eq 1 ]; then
+    stack_init_state_dir --create || exit 1
+    cd "$state_dir"
+    stack_lifecycle_lock "$@" || exit 1
+  else
+    stack_init_state_dir || exit 1
+    [ -d "$state_dir" ] || {
+      printf 'FAIL: stack state directory does not exist: %s\n' "$state_dir" >&2
+      exit 1
+    }
+    cd "$state_dir"
+  fi
   stack_init_status=0
   stack_runtime_init || stack_init_status=$?
   case "$stack_init_status" in
@@ -156,6 +183,7 @@ if [ "${0##*/}" = "stack-compose.sh" ]; then
       down|stop|rm|kill|pause|pull) ;;
       *)
         stack_runtime_require_loopback_publication || exit 1
+        stack_stage_assets || exit 1
         ;;
     esac
   fi
@@ -163,5 +191,5 @@ if [ "${0##*/}" = "stack-compose.sh" ]; then
     printf 'FAIL: .env is missing; copy .env.example and set DOWNLOADS_PATH\n' >&2
     exit 1
   }
-  stack_compose "$project_dir/.env" "$@"
+  stack_compose "$state_dir/.env" "$@"
 fi

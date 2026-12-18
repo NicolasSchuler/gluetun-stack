@@ -108,6 +108,51 @@ def rotate_log(descriptor: int) -> None:
         handle.truncate()
 
 
+def write_status_json(directory: int, payload: bytes) -> None:
+    """Atomically write mode-0600 status.json inside the private monitor dir."""
+    import json
+    import secrets
+
+    parsed = json.loads(payload.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise TypeError("status.json payload must be a JSON object")
+    encoded = (json.dumps(parsed, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if len(encoded) > 65536:
+        raise ValueError("status.json exceeds 64 KiB limit")
+    # Refuse replacing a symlink or hard-linked status.json.
+    try:
+        existing = os.open(
+            "status.json",
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=directory,
+        )
+    except FileNotFoundError:
+        pass
+    else:
+        try:
+            check_owner(existing, regular=True)
+        finally:
+            os.close(existing)
+    temp_name = f".status.tmp-{secrets.token_hex(12)}"
+    fd = os.open(
+        temp_name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+        dir_fd=directory,
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, "status.json", src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temp_name, dir_fd=directory)
+
+
 def _parse_monitor_args(argv: list[str]) -> tuple[str, str, bool, bool]:
     require_unlocked = False
     detach = False
@@ -130,7 +175,14 @@ def _parse_monitor_args(argv: list[str]) -> tuple[str, str, bool, bool]:
     if len(positional) != 2:
         raise ValueError("expected DIRECTORY and ACTION")
     directory_arg, action = positional
-    if action not in ("prepare", "inspect-lock", "clear-lock", "run", "rotate"):
+    if action not in (
+        "prepare",
+        "inspect-lock",
+        "clear-lock",
+        "run",
+        "rotate",
+        "write-status",
+    ):
         raise ValueError(f"unsupported action: {action}")
     if detach and action != "run":
         raise ValueError("--detach is only supported with the run action")
@@ -196,6 +248,9 @@ def main() -> int:
                         os.close(guard)
                 check_lock(directory)
                 return 0
+            if action == "write-status":
+                write_status_json(directory, sys.stdin.buffer.read(65537))
+                return 0
             check_lock(directory)
             descriptor = open_file(
                 directory, "monitor.log", create=True, append=action == "run"
@@ -206,6 +261,19 @@ def main() -> int:
                     rotate_log(descriptor)
                 elif action == "run":
                     from pathlib import Path
+
+                    resolved_dir = Path(directory_arg).resolve()
+                    if resolved_dir.name != ".monitor":
+                        raise ValueError("monitor directory must be named .monitor")
+                    state_dir = resolved_dir.parent
+                    existing_home = os.environ.get("GLUETUN_STACK_HOME")
+                    if (
+                        existing_home
+                        and Path(existing_home).resolve(strict=False) != state_dir
+                    ):
+                        raise ValueError(
+                            "GLUETUN_STACK_HOME disagrees with monitor directory"
+                        )
 
                     os.dup2(descriptor, 1)
                     os.dup2(descriptor, 2)
@@ -221,7 +289,10 @@ def main() -> int:
                     environment = os.environ.copy()
                     environment.pop("STACK_LIFECYCLE_PID", None)
                     environment["STACK_MONITOR_LOGGED_PID"] = str(os.getpid())
-                    script = Path(__file__).resolve().parents[1] / "monitor-stack.sh"
+                    code_dir = Path(__file__).resolve().parents[1]
+                    if state_dir != code_dir:
+                        environment["GLUETUN_STACK_HOME"] = str(state_dir)
+                    script = code_dir / "monitor-stack.sh"
                     # Fixed repository script; no command text from log/state.
                     os.execve("/bin/sh", ["sh", str(script)], environment)  # noqa: S606
             finally:
@@ -230,7 +301,7 @@ def main() -> int:
         finally:
             if directory_open:
                 os.close(directory)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, TypeError) as exc:
         print(f"FAIL: could not open private monitor state: {exc}", file=sys.stderr)
         return 1
     return 0

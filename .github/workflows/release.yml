@@ -1,0 +1,147 @@
+# Release pipeline for tagged semantic releases (vX.Y.Z).
+# Runs full offline CI + Swift tests, packages the clean source tarball and
+# Apple Silicon macOS .dmg (with SHA-256-verified standalone Python 3.13),
+# renders Homebrew Formula + Cask files, and publishes a GitHub Release.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version string (e.g. 1.0.0) for dry-run artifact build"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+      - name: Install linters
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          python -m pip install --disable-pip-version-check ruff==0.16.10
+          brew install shellcheck
+      - name: Lint Python and shell scripts
+        run: |
+          ruff check .
+          shellcheck -s sh ./*.sh gluetun-stack lib/*.sh qbittorrent/sync-trackers.sh packaging/*.sh
+      - name: Run Python regression suite (Podman & Docker fakes)
+        run: |
+          python3 tests/run_tests.py
+          PYTHONPATH=tests TEST_CONTAINER_ENGINE=docker python3 tests/run_tests.py \
+            test_checker test_lifecycle test_monitor test_compose \
+            test_runtime.ProductionHelperTests test_packaging_cli
+      - name: Run Swift macOS app unit tests
+        run: |
+          cd macos-app
+          swift test
+
+  package:
+    needs: verify
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      # Pinned astral-sh/python-build-standalone 3.13.18 (20261215) arm64 release;
+      # override via repository variables STANDALONE_PYTHON_URL / STANDALONE_PYTHON_SHA256.
+      STANDALONE_PYTHON_URL: ${{ vars.STANDALONE_PYTHON_URL || 'https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-aarch64-apple-darwin-install_only_stripped.tar.gz' }}
+      STANDALONE_PYTHON_SHA256: ${{ vars.STANDALONE_PYTHON_SHA256 || 'd48c41b0e03bb060c3a87e18b00e4b1947671fb0286fa6c9066e1637f40c82c8' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve and validate release version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -eu
+          repo_version=$(tr -d '[:space:]' <VERSION)
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            ver="${INPUT_VERSION:-$repo_version}"
+          else
+            ver="${REF_NAME#v}"
+            if [ "$ver" != "$repo_version" ]; then
+              printf 'FAIL: tag v%s does not match VERSION (%s)\n' "$ver" "$repo_version" >&2
+              exit 1
+            fi
+          fi
+          ver="${ver#v}"
+          case "$ver" in
+            ''|*[!A-Za-z0-9.+_-]*)
+              printf 'FAIL: invalid release version: %s\n' "$ver" >&2
+              exit 1
+              ;;
+          esac
+          printf 'version=%s\n' "$ver" >>"$GITHUB_OUTPUT"
+      - name: Build clean release tarball
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          packaging/build-release-tarball.sh \
+            --version "$RELEASE_VERSION" \
+            --output-dir dist
+      - name: Build Gluetun Stack.app and arm64 DMG
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -eu
+          if [ -z "${STANDALONE_PYTHON_URL:-}" ] || [ -z "${STANDALONE_PYTHON_SHA256:-}" ]; then
+            printf 'FAIL: STANDALONE_PYTHON_URL and STANDALONE_PYTHON_SHA256 are required for release DMGs\n' >&2
+            exit 1
+          fi
+          packaging/build-macos-app.sh \
+            --version "$RELEASE_VERSION" \
+            --output-dir dist \
+            --python-url "$STANDALONE_PYTHON_URL" \
+            --python-sha256 "$STANDALONE_PYTHON_SHA256"
+      - name: Render Homebrew Formula and Cask
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          tar_sha=$(awk '{print $1}' "dist/gluetun-stack-${RELEASE_VERSION}.tar.gz.sha256")
+          dmg_sha=$(awk '{print $1}' "dist/Gluetun-Stack-${RELEASE_VERSION}-arm64.dmg.sha256")
+          base="https://github.com/${GITHUB_REPO}/releases/download/v${RELEASE_VERSION}"
+          python3 packaging/render-homebrew.py formula \
+            --version "$RELEASE_VERSION" \
+            --url "${base}/gluetun-stack-${RELEASE_VERSION}.tar.gz" \
+            --sha256 "$tar_sha" \
+            --output dist/gluetun-stack.rb
+          python3 packaging/render-homebrew.py cask \
+            --version "$RELEASE_VERSION" \
+            --url "${base}/Gluetun-Stack-${RELEASE_VERSION}-arm64.dmg" \
+            --sha256 "$dmg_sha" \
+            --output dist/gluetun-stack-cask.rb
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -eu
+          gh release create "v${RELEASE_VERSION}" \
+            "dist/gluetun-stack-${RELEASE_VERSION}.tar.gz" \
+            "dist/gluetun-stack-${RELEASE_VERSION}.tar.gz.sha256" \
+            "dist/Gluetun-Stack-${RELEASE_VERSION}-arm64.dmg" \
+            "dist/Gluetun-Stack-${RELEASE_VERSION}-arm64.dmg.sha256" \
+            "dist/gluetun-stack.rb" \
+            "dist/gluetun-stack-cask.rb" \
+            --title "v${RELEASE_VERSION}" \
+            --generate-notes

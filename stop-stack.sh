@@ -3,14 +3,22 @@
 set -eu
 
 CDPATH=
-project_dir=$(cd -- "$(dirname -- "$0")" && pwd)
-cd "$project_dir"
+code_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+project_dir=$code_dir
 
 # shellcheck source=lib/container-runtime.sh
-. ./lib/container-runtime.sh
+. "$code_dir/lib/container-runtime.sh"
 case "${1:-}" in
   -h|--help) ;;
-  *) stack_lifecycle_lock "$@" || exit 1 ;;
+  *)
+    stack_require_python || {
+      printf 'FAIL: python3 is not installed or is not on PATH\n' >&2
+      exit 1
+    }
+    stack_init_state_dir --create || exit 1
+    cd "$state_dir"
+    stack_lifecycle_lock "$@" || exit 1
+    ;;
 esac
 
 # The single host port compose.yaml publishes. check-connection.sh asserts it
@@ -69,7 +77,7 @@ usage() {
 # stopped containers in view, so a half-stopped stack is still cleaned up and
 # still verified.
 compose_ids() {
-  stack_compose_bounded 15 262144 "$project_dir/.env" ps -aq "$@" 2>/dev/null
+  stack_compose_bounded 15 262144 "$state_dir/.env" ps -aq "$@" 2>/dev/null
 }
 
 # The fallback when Compose cannot render the project at all — a missing or
@@ -301,11 +309,12 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-[ -r ./stack-compose.sh ] || fail "./stack-compose.sh is missing or unreadable"
-. ./stack-compose.sh
-[ -r ./lib/monitor-lock.sh ] || fail "./lib/monitor-lock.sh is missing or unreadable"
+[ -r "$code_dir/stack-compose.sh" ] || fail "$code_dir/stack-compose.sh is missing or unreadable"
+# shellcheck source=stack-compose.sh
+. "$code_dir/stack-compose.sh"
+[ -r "$code_dir/lib/monitor-lock.sh" ] || fail "$code_dir/lib/monitor-lock.sh is missing or unreadable"
 # shellcheck source=lib/monitor-lock.sh
-. ./lib/monitor-lock.sh
+. "$code_dir/lib/monitor-lock.sh"
 
 # Target selection is independent of .env and must be known before shutdown.
 # An explicit target only replaces a lost record. It is never saved, and it may
@@ -370,9 +379,9 @@ force_remove_container() {
 
 remove_project() {
   if [ "$stop_timeout" = 0 ]; then
-    stack_compose_bounded 15 262144 "$project_dir/.env" "$@"
+    stack_compose_bounded 15 262144 "$state_dir/.env" "$@"
   else
-    stack_compose "$project_dir/.env" "$@"
+    stack_compose "$state_dir/.env" "$@"
   fi
 }
 

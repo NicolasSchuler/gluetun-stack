@@ -3,11 +3,14 @@
 set -eu
 
 CDPATH=
-project_dir=$(cd -- "$(dirname -- "$0")" && pwd)
-cd "$project_dir"
+code_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+project_dir=$code_dir
+
+# shellcheck source=lib/container-runtime.sh
+. "$code_dir/lib/container-runtime.sh"
 
 env_file=.env
-helpers="$project_dir/lib/stack_helpers.py"
+helpers="$code_dir/lib/stack_helpers.py"
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
@@ -38,7 +41,7 @@ not_ready() {
 }
 
 helper() {
-  python3 "$helpers" "$@"
+  "$stack_python" "$helpers" "$@"
 }
 
 usage() {
@@ -64,18 +67,31 @@ case "$show_ips" in
   *) unknown "SHOW_IPS must be 0 or 1" ;;
 esac
 
-command -v python3 >/dev/null 2>&1 || unknown "python3 is not installed or is not on PATH"
+stack_require_python || unknown "python3 is not installed or is not on PATH"
+stack_init_state_dir || unknown "could not resolve stack state directory"
+[ -d "$state_dir" ] || unknown "stack state directory does not exist: $state_dir"
+cd "$state_dir"
 if [ "${STACK_CHECKER_EXEC_PID:-}" != "$$" ]; then
-  exec python3 "$helpers" checker-exec "$project_dir" "$project_dir/${0##*/}"
+  if [ "$code_dir" = "$state_dir" ]; then
+    exec "$stack_python" "$helpers" checker-exec "$code_dir" "$code_dir/${0##*/}"
+  else
+    exec "$stack_python" "$helpers" checker-exec --state-dir "$state_dir" "$code_dir" "$code_dir/${0##*/}"
+  fi
 fi
 
 active_check_pid=''
 checker_state_file=''
+checker_qbt_report_file=''
+checker_ipv4_report_file=''
 
+# shellcheck disable=SC2329  # invoked from the traps below
 cleanup_checker_tmp() {
   [ -z "${checker_state_file:-}" ] || rm -f "$checker_state_file" || :
+  [ -z "${checker_qbt_report_file:-}" ] || rm -f "$checker_qbt_report_file" || :
+  [ -z "${checker_ipv4_report_file:-}" ] || rm -f "$checker_ipv4_report_file" || :
 }
 
+# shellcheck disable=SC2329  # invoked from the traps below
 cleanup_checker_signal() {
   trap '' HUP INT TERM
   if [ -n "$active_check_pid" ]; then
@@ -119,7 +135,7 @@ emergency_shutdown() {
       printf 'Last Gluetun logs before removal:\n%s\n' "$gluetun_leak_logs" >&2
     fi
   fi
-  if ! stack_compose_bounded 15 65536 "$project_dir/.env" down --timeout 0 --remove-orphans >/dev/null 2>&1; then
+  if ! stack_compose_bounded 15 65536 "$state_dir/.env" down --timeout 0 --remove-orphans >/dev/null 2>&1; then
     printf 'WARN: the containers are stopped but Compose removal did not complete\n' >&2
     for label in com.docker.compose.project io.podman.compose.project; do
       running_project=$(stack_emergency_engine ps -q --filter "label=$label=$stack_project_name" \
@@ -158,7 +174,8 @@ geoip_db_path="${GEOIP_DB_PATH:-geoip/dbip-city-lite.mmdb}"
 proton_catalog_path="${PROTON_CATALOG_PATH:-state/servers.json}"
 # How long to wait before re-observing an absent listen socket; see the binding
 # assertion below for why only that one fault is re-observed.
-listen_recheck_seconds="${LISTEN_RECHECK_SECONDS:-2}"
+listen_recheck_seconds="${LISTEN_RECHECK_SECONDS-$(stack_dotenv_default LISTEN_RECHECK_SECONDS 2)}"
+[ -n "$listen_recheck_seconds" ] || listen_recheck_seconds=2
 
 case "$listen_recheck_seconds" in
   ''|*[!0-9]*|0?*) unknown "LISTEN_RECHECK_SECONDS must be a non-negative integer" ;;
@@ -169,12 +186,12 @@ if command -v curl >/dev/null 2>&1; then
   curl_available=1
 fi
 
-[ -r ./lib/vpn-mode.sh ] || unknown "./lib/vpn-mode.sh is missing or unreadable"
+[ -r "$code_dir/lib/vpn-mode.sh" ] || unknown "$code_dir/lib/vpn-mode.sh is missing or unreadable"
 # shellcheck source=lib/vpn-mode.sh
-. ./lib/vpn-mode.sh
-[ -r ./stack-compose.sh ] || unknown "./stack-compose.sh is missing or unreadable"
+. "$code_dir/lib/vpn-mode.sh"
+[ -r "$code_dir/stack-compose.sh" ] || unknown "$code_dir/stack-compose.sh is missing or unreadable"
 # shellcheck source=stack-compose.sh
-. ./stack-compose.sh
+. "$code_dir/stack-compose.sh"
 
 observe_namespace() {
   namespace=$(stack_engine_bounded 10 64 exec "$1" readlink /proc/self/ns/net) ||
@@ -576,8 +593,16 @@ set -e
       not_ready "Gluetun has not been assigned a valid forwarded port yet"
     [ "$listen_port" = "$forwarded_port" ] ||
       not_ready "qBittorrent listens on $listen_port but Gluetun forwards $forwarded_port; the port-forward hook has not applied it yet"
+    if [ -n "${STACK_CHECKER_QBT_REPORT:-}" ]; then
+      helper write-checker-fragment -- "$STACK_CHECKER_QBT_REPORT" \
+        "listen_port=$listen_port" "forwarded_port=$forwarded_port" || :
+    fi
     pass "qBittorrent is bound to tun0 and synchronized to Proton's forwarded port"
   else
+    if [ -n "${STACK_CHECKER_QBT_REPORT:-}" ]; then
+      helper write-checker-fragment -- "$STACK_CHECKER_QBT_REPORT" \
+        "listen_port=$listen_port" "forwarded_port=" || :
+    fi
     pass "qBittorrent is bound to tun0 with port forwarding disabled"
   fi
 }
@@ -797,12 +822,23 @@ check_ipv4_egress() {
   if [ -n "$proton_server_name" ]; then
     printf 'Proton server:     %s (%s)\n' "$proton_server_name" "$proton_country"
   fi
+  geoip_json=''
   if [ ! -r "$geoip_db_path" ]; then
     printf 'Approx. location:  unavailable (no database; run ./update-geoip.sh)\n'
-  elif vpn_location=$(python3 ./lib/geoip-lookup.py -- "$geoip_db_path" "$vpn_ip" 2>&1); then
+  elif vpn_location=$("$stack_python" "$code_dir/lib/geoip-lookup.py" -- "$geoip_db_path" "$vpn_ip" 2>&1); then
     printf 'Approx. location:  %s (DB-IP Lite)\n' "$vpn_location"
+    if [ -n "${STACK_CHECKER_IPV4_REPORT:-}" ]; then
+      geoip_json=$("$stack_python" "$code_dir/lib/geoip-lookup.py" --json -- "$geoip_db_path" "$vpn_ip" 2>/dev/null) || geoip_json=''
+    fi
   else
     printf 'Approx. location:  unavailable (%s)\n' "$vpn_location"
+  fi
+  if [ -n "${STACK_CHECKER_IPV4_REPORT:-}" ]; then
+    helper write-checker-fragment -- "$STACK_CHECKER_IPV4_REPORT" \
+      "exit_ip=$vpn_ip" \
+      "proton_country=$proton_country" \
+      "proton_server_name=$proton_server_name" \
+      "geoip_json=$geoip_json" || :
   fi
   if [ "$show_ips" = "1" ]; then
     printf 'Host public IP:    %s\n' "$host_ip"
@@ -833,12 +869,20 @@ if [ "${STACK_CHECKER_PHASE:-}" = "ipv4" ]; then
   exit 0
 fi
 
+run_checker_worker() {
+  if [ "$code_dir" = "$state_dir" ]; then
+    exec "$stack_python" "$helpers" checker-worker "$code_dir" "$1"
+  else
+    exec "$stack_python" "$helpers" checker-worker --state-dir "$state_dir" "$code_dir" "$1"
+  fi
+}
+
 # Run all four phases in private worker process groups so signals abort stalled
 # foreground engine/network calls at once without touching pipeline peers.
 checker_state_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-checker-state.XXXXXX") ||
   unknown "could not create a temporary checker state file"
 prepare_status=0
-STACK_CHECKER_STATE_FILE="$checker_state_file" python3 "$helpers" checker-worker "$project_dir" prepare &
+STACK_CHECKER_STATE_FILE="$checker_state_file" run_checker_worker prepare &
 active_check_pid=$!
 wait "$active_check_pid" || prepare_status=$?
 active_check_pid=''
@@ -862,7 +906,7 @@ read_checker_state() {
 }
 read_checker_state <"$checker_state_file" || unknown "could not read the checker state file"
 STACK_RUNTIME_TARGET=$stack_runtime_json
-STACK_RUNTIME_PROJECT=$project_dir
+STACK_RUNTIME_PROJECT=$state_dir
 rm -f "$checker_state_file" || unknown "could not remove the checker state file"
 checker_state_file=''
 export gluetun_id qbt_id sync_id detected_vpn_mode configured_countries curl_available \
@@ -870,30 +914,48 @@ export gluetun_id qbt_id sync_id detected_vpn_mode configured_countries curl_ava
   stack_runtime_identity \
   STACK_RUNTIME_TARGET STACK_RUNTIME_PROJECT
 
+finish_checker() {
+  finish_code=$1
+  if [ -n "${STACK_CHECKER_REPORT_FILE:-}" ]; then
+    helper write-checker-report -- "$STACK_CHECKER_REPORT_FILE" "$finish_code" \
+      "${detected_vpn_mode:-}" "${checker_qbt_report_file:-}" \
+      "${checker_ipv4_report_file:-}" "${http_failed:-0}" "${http_unknown:-0}" || :
+  fi
+  exit "$finish_code"
+}
+
+if [ -n "${STACK_CHECKER_REPORT_FILE:-}" ]; then
+  checker_qbt_report_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-checker-qbt.XXXXXX") ||
+    checker_qbt_report_file=''
+  checker_ipv4_report_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-checker-ipv4.XXXXXX") ||
+    checker_ipv4_report_file=''
+fi
+
 qbt_status=0
-python3 "$helpers" checker-worker "$project_dir" qbittorrent &
+STACK_CHECKER_QBT_REPORT="$checker_qbt_report_file" run_checker_worker qbittorrent &
 active_check_pid=$!
 wait "$active_check_pid" || qbt_status=$?
 active_check_pid=''
 
 ipv6_status=0
-python3 "$helpers" checker-worker "$project_dir" ipv6 &
+run_checker_worker ipv6 &
 active_check_pid=$!
 wait "$active_check_pid" || ipv6_status=$?
 active_check_pid=''
-case "$ipv6_status" in 3|4) exit "$ipv6_status" ;; esac
+case "$ipv6_status" in 3|4) finish_checker "$ipv6_status" ;; esac
 
 ipv4_status=0
-python3 "$helpers" checker-worker "$project_dir" ipv4 &
+STACK_CHECKER_IPV4_REPORT="$checker_ipv4_report_file" run_checker_worker ipv4 &
 active_check_pid=$!
 wait "$active_check_pid" || ipv4_status=$?
 active_check_pid=''
-case "$ipv4_status" in 3|4) exit "$ipv4_status" ;; esac
+case "$ipv4_status" in 3|4) finish_checker "$ipv4_status" ;; esac
 if [ "$http_failed" -ne 0 ]; then
-  exit 1
+  finish_checker 1
 fi
-case "$qbt_status" in 1|5) exit "$qbt_status" ;; esac
+case "$qbt_status" in 1|5) finish_checker "$qbt_status" ;; esac
 if [ "$qbt_status" -ne 0 ] || [ "$http_unknown" -ne 0 ] ||
   [ "$ipv6_status" -ne 0 ] || [ "$ipv4_status" -ne 0 ]; then
-  exit 2
+  finish_checker 2
 fi
+finish_checker 0

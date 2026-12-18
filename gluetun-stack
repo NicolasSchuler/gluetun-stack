@@ -1,0 +1,134 @@
+#!/bin/sh
+
+# Unified operator CLI dispatcher for gluetun-stack.
+# Preserves each underlying script's argv[0] via `exec` so process matching
+# (`monitor-stack.sh`, `check-connection.sh`) and LIFECYCLE_SCRIPTS checks
+# stay identical between packaged installs and direct git-checkout invocations.
+
+set -eu
+
+CDPATH=
+self_path=$0
+while [ -L "$self_path" ]; do
+  link_target=$(readlink "$self_path")
+  case "$link_target" in
+    /*) self_path=$link_target ;;
+    *) self_path="$(dirname -- "$self_path")/$link_target" ;;
+  esac
+done
+code_dir=$(cd -- "$(dirname -- "$self_path")" && pwd)
+project_dir=$code_dir
+
+# shellcheck source=lib/container-runtime.sh
+. "$code_dir/lib/container-runtime.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: gluetun-stack COMMAND [ARGS...]
+
+Commands:
+  init          Guided or scripted first-run setup
+  start         Start and verify the VPN + qBittorrent stack
+  stop          Stop the stack and verify teardown
+  check         Verify the running stack (exit 0/1/2/3/4/5)
+  status        Show stack status (--json, --probe)
+  config        Inspect or update allowlisted .env settings (get|set|reset)
+  countries     List compatible Proton exit countries with privacy ranking
+  wireguard-key Inspect or replace secrets/wireguard_private_key from .conf
+  runtime       List local runtimes or switch saved runtime target
+  compose       Run a Compose command with pinned project and runtime
+  monitor       Run the host monitor
+  qbt-password  Set or rotate the qBittorrent Web UI password (user: admin)
+  launchd       Manage the login monitor LaunchAgent (install|uninstall|status)
+  migrate       Migrate state from an existing git checkout
+  update-geoip  Refresh the local DB-IP City Lite GeoIP database
+  version       Print the installed version
+  help          Show this message
+EOF
+}
+
+cmd=${1:-help}
+[ "$#" -eq 0 ] || shift
+
+case "$cmd" in
+  -h|--help|help)
+    usage
+    exit 0
+    ;;
+  start)
+    exec "$code_dir/start-stack.sh" "$@"
+    ;;
+  stop)
+    exec "$code_dir/stop-stack.sh" "$@"
+    ;;
+  check)
+    exec "$code_dir/check-connection.sh" "$@"
+    ;;
+  compose)
+    exec "$code_dir/stack-compose.sh" "$@"
+    ;;
+  monitor)
+    exec "$code_dir/monitor-stack.sh" "$@"
+    ;;
+  update-geoip)
+    exec "$code_dir/update-geoip.sh" "$@"
+    ;;
+  version|--version|-V)
+    if [ -r "$code_dir/VERSION" ]; then
+      cat "$code_dir/VERSION"
+    else
+      printf 'dev\n'
+    fi
+    exit 0
+    ;;
+  status|init|qbt-password|launchd|migrate|config|countries|wireguard-key|runtime)
+    stack_require_python || {
+      printf 'FAIL: python3 is not installed or is not on PATH\n' >&2
+      exit 1
+    }
+    stack_init_state_dir || exit 1
+    case "$cmd" in
+      status)
+        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
+          stack-status -- "$code_dir" "$state_dir" "$@"
+        ;;
+      qbt-password)
+        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
+          qbt-password -- "$code_dir" "$state_dir" "$@"
+        ;;
+      init)
+        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
+          cli-init -- "$code_dir" "$state_dir" "$stack_python" "$@"
+        ;;
+      launchd)
+        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
+          cli-launchd -- "$code_dir" "$state_dir" "$stack_python" "$@"
+        ;;
+      migrate)
+        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
+          cli-migrate -- "$code_dir" "$state_dir" "$@"
+        ;;
+      config)
+        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
+          cli-config -- "$code_dir" "$state_dir" "$@"
+        ;;
+      countries)
+        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
+          cli-countries -- "$state_dir" "$@"
+        ;;
+      wireguard-key)
+        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
+          cli-wireguard-key -- "$state_dir" "$@"
+        ;;
+      runtime)
+        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
+          cli-runtime -- "$code_dir" "$state_dir" "$@"
+        ;;
+    esac
+    ;;
+  *)
+    printf 'FAIL: unknown command: %s\n' "$cmd" >&2
+    usage >&2
+    exit 1
+    ;;
+esac

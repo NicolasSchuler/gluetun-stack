@@ -1,0 +1,72 @@
+# Packaging, CLI & macOS App Guide
+
+`gluetun-stack` supports three first-class installation modes on macOS that all share the same underlying POSIX `sh` + stdlib Python 3.11+ verification engine:
+
+1. **macOS Desktop App (`Gluetun Stack.app`)** — Apple Silicon (`arm64`), macOS 14+, distributed as a `.dmg` on GitHub Releases and via Homebrew Cask.
+2. **Homebrew CLI (`gluetun-stack`)** — Apple Silicon & Intel macOS via a personal Homebrew tap (`depends_on "python@3.13"`).
+3. **Direct Git Checkout (`./start-stack.sh`, etc.)** — Single-directory checkout for operators who prefer `git diff` auditing before updating.
+
+---
+
+## Code vs. State Directory Layout
+
+Linux container VMs (Docker Desktop, Colima, and Podman machines) share `$HOME` by default—not `/Applications` or `/opt/homebrew`. Packaged installs therefore keep immutable code and user-owned state separate:
+
+- **Packaged default state directory:** `~/.local/share/gluetun-stack` (overridable via `GLUETUN_STACK_HOME`, which must be an absolute, dedicated, non-symlink directory with no `:` characters; keep it under `$HOME` so macOS Linux VMs can bind-mount it by default).
+- **Direct git checkout:** When invoking `./start-stack.sh`, `./stop-stack.sh`, etc. directly without `GLUETUN_STACK_HOME`, `state_dir` defaults to the checkout directory (100% backward compatible).
+- **Verified read-only container assets:** In split mode, startup atomically stages `gluetun/control-server-auth.toml`, `gluetun/post-rules.txt`, and `qbittorrent/sync-trackers.sh` into `$state_dir/assets/` (outside Gluetun's writable `state/` mount), prunes unexpected files/links, verifies SHA-256 equality and the deny-all TOML policy, pins `STACK_ASSETS_DIR` / `STACK_STATE_DIR` in Compose, and verifies the resolved bind mounts and `read_only: true` flags in `compose config --format json`.
+- **CLI + GUI interoperability:** Both the Homebrew CLI and `Gluetun Stack.app` default to `~/.local/share/gluetun-stack` and honor the same `.runtime.json`, `lifecycle.guard`, and `monitor.guard`. You can start/stop/inspect from Terminal and watch live status in the Menu Bar interchangeably. (Because the Compose project name `gluetun-stack` and `127.0.0.1:8080` are global per engine, only one stack instance runs per container engine at a time.)
+
+---
+
+## Unified `gluetun-stack` CLI
+
+```sh
+gluetun-stack init            # Interactive or --non-interactive first-run setup
+gluetun-stack start           # Start and verify the stack
+gluetun-stack stop            # Ordered teardown and verification
+gluetun-stack check           # Run live verification (exit 0/1/2/3/4/5)
+gluetun-stack status --json   # Fast local status snapshot (--probe for live engine check)
+gluetun-stack config get      # Inspect effective settings (use `config set`/`reset` to edit)
+gluetun-stack countries       # List compatible Proton countries with privacy tiers & counts
+gluetun-stack wireguard-key   # Check or replace WireGuard PrivateKey from a .conf file
+gluetun-stack runtime list    # Discover local Docker/Podman runtimes (`runtime select` to switch)
+gluetun-stack compose logs    # Pinned Compose wrapper
+gluetun-stack qbt-password    # Set/rotate qBittorrent Web UI password (user: admin)
+gluetun-stack launchd install # Manage KeepAlive=false login monitor LaunchAgent
+gluetun-stack migrate OLD_DIR # Migrate state from an existing git checkout
+gluetun-stack update-geoip    # Refresh local DB-IP City Lite database
+```
+
+### Migrating an Existing Git Checkout
+
+Stop any running stack in the old checkout first, uninstall any old checkout plist, then run:
+
+```sh
+gluetun-stack migrate ~/gluetun-stack
+CHECK_ONLY=1 gluetun-stack start
+```
+
+---
+
+## macOS Desktop App (`Gluetun Stack.app`)
+
+`Gluetun Stack.app` is a thin native SwiftUI hybrid app (Dock window + Menu Bar icon) wrapping the bundled `gluetun-stack` CLI and an embedded standalone Python 3.13 runtime.
+
+- **Independent host monitor:** `monitor-stack.sh` stays detached on macOS outside the GUI process. Quitting the app prompts whether to keep the VPN + monitor running in the background or stop them first.
+- **Full 5-tab Settings window:** Manage **General** (downloads folder, IANA timezone, login items, update checks), **VPN** (mode + searchable Exit Countries picker with privacy tiers, live server counts, and Secure Core compatibility warnings), **Security** (WireGuard key rotation, qBittorrent `admin` password, read-only summary of enforced kill-switch protections), **Runtime** (pinned local Docker/Colima/Podman switching), and **Advanced** (split IP check URLs, unforwarded port, startup/monitor tuning, GeoIP refresh)—all delegating to the validated `gluetun-stack` CLI under `lifecycle.guard`.
+- **Unsigned distribution & Gatekeeper (macOS 15+ Sequoia):** Releases are built unsigned (bottom-up ad-hoc signed, without an Apple Developer ID). After verifying the `.dmg` SHA-256 checksum and dragging `Gluetun Stack.app` to `/Applications`, if macOS Gatekeeper blocks opening the app or its embedded Python runtime, approve it in **System Settings → Privacy & Security → Open Anyway**, or clear the download quarantine attribute:
+  ```sh
+  xattr -dr com.apple.quarantine "/Applications/Gluetun Stack.app"
+  ```
+- **App-only update checks (trust boundary):** The desktop app periodically checks `https://api.github.com/repos/NicolasSchuler/gluetun-stack/releases/latest` (bounded timeout, no telemetry, never auto-installs) and displays a banner when a newer release exists. This can be disabled in **Settings → Updates**. The CLI and `monitor-stack.sh` never make update-check requests.
+- **Upgrading while running:** Always stop the VPN (`Stop VPN` or `gluetun-stack stop`) and quit the app before replacing `/Applications/Gluetun Stack.app` or running `brew upgrade gluetun-stack`.
+
+---
+
+## Maintainer Release & Packaging Scripts
+
+- `packaging/build-release-tarball.sh --version X.Y.Z` — builds a clean runtime-only `.tar.gz` + `.sha256` (excluding `.git`, local `.env`, `secrets/`, `state/`, and `tests/`).
+- `packaging/build-macos-app.sh --version X.Y.Z [--python-url URL --python-sha256 SHA]` — builds the `arm64` release binary, bundles scripts and verified standalone Python 3.13, bottom-up ad-hoc signs all Mach-O binaries, and creates `Gluetun-Stack-X.Y.Z-arm64.dmg` + `.sha256`.
+- `packaging/render-homebrew.py formula|cask --version ... --url ... --sha256 ... --output ...` — renders `Formula/gluetun-stack.rb` and `Casks/gluetun-stack.rb` from `packaging/homebrew/*.tmpl`.
+- `.github/workflows/release.yml` — automated CI verification + artifact + GitHub Release pipeline on `v*` tags.

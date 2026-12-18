@@ -105,7 +105,7 @@ monitor_stop() {
     return 1
   }
   [ -d "$monitor_state_dir" ] || return 0
-  python3 ./lib/monitor-files.py "$monitor_state_dir" inspect-lock || return 1
+  "${stack_python:-python3}" "${code_dir:-.}/lib/monitor-files.py" "$monitor_state_dir" inspect-lock || return 1
 
   monitor_pid=$(monitor_lock_holder) || monitor_pid=''
   if [ -n "$monitor_pid" ] && [ "$monitor_pid" = "${STACK_MONITOR_PID:-}" ]; then
@@ -147,6 +147,6 @@ monitor_stop() {
   fi
   # Acquire the launcher's guard before deleting records so a concurrent new
   # monitor cannot lose its lock. Failure leaves that monitor and its state alone.
-  python3 ./lib/monitor-files.py "$monitor_state_dir" clear-lock || return 1
+  "${stack_python:-python3}" "${code_dir:-.}/lib/monitor-files.py" "$monitor_state_dir" clear-lock || return 1
   [ -z "$monitor_pid" ] || printf 'PASS: the stack monitor is stopped\n'
 }

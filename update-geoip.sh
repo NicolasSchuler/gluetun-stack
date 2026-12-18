@@ -3,11 +3,13 @@
 set -eu
 
 CDPATH=
-project_dir=$(cd -- "$(dirname -- "$0")" && pwd)
-cd "$project_dir"
+code_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+project_dir=$code_dir
+
+# shellcheck source=lib/container-runtime.sh
+. "$code_dir/lib/container-runtime.sh"
 
 db_path="${GEOIP_DB_PATH:-geoip/dbip-city-lite.mmdb}"
-max_age_days="${GEOIP_DB_MAX_AGE_DAYS:-35}"
 archive_max_bytes="${GEOIP_ARCHIVE_MAX_BYTES:-100663296}"
 database_max_bytes="${GEOIP_DATABASE_MAX_BYTES:-201326592}"
 
@@ -43,9 +45,6 @@ pass() {
   printf 'PASS: %s\n' "$*"
 }
 
-case "$max_age_days" in
-  ''|*[!0-9]*|0?*) fail "GEOIP_DB_MAX_AGE_DAYS must be a non-negative integer" ;;
-esac
 case "$archive_max_bytes" in
   ''|*[!0-9]*|0*) fail "GEOIP_ARCHIVE_MAX_BYTES must be a positive integer" ;;
 esac
@@ -54,16 +53,24 @@ case "$database_max_bytes" in
 esac
 
 command -v curl >/dev/null 2>&1 || fail "curl is not installed or is not on PATH"
-command -v python3 >/dev/null 2>&1 || fail "python3 is not installed or is not on PATH"
+stack_require_python || fail "python3 is not installed or is not on PATH"
+stack_init_state_dir --create || fail "could not resolve stack state directory"
+cd "$state_dir"
 
-helpers=./lib/stack_helpers.py
-geoip_lookup=./lib/geoip-lookup.py
+max_age_days="${GEOIP_DB_MAX_AGE_DAYS-$(stack_dotenv_default GEOIP_DB_MAX_AGE_DAYS 35)}"
+[ -n "$max_age_days" ] || max_age_days=35
+case "$max_age_days" in
+  ''|*[!0-9]*|0?*) fail "GEOIP_DB_MAX_AGE_DAYS must be a non-negative integer" ;;
+esac
+
+helpers="$code_dir/lib/stack_helpers.py"
+geoip_lookup="$code_dir/lib/geoip-lookup.py"
 
 require_regular_destination
 
 is_fresh=0
-if [ -r "$db_path" ] && python3 "$geoip_lookup" --validate -- "$db_path" &&
-  python3 "$helpers" geoip-fresh -- "$db_path" "$max_age_days"; then
+if [ -r "$db_path" ] && "$stack_python" "$geoip_lookup" --validate -- "$db_path" &&
+  "$stack_python" "$helpers" geoip-fresh -- "$db_path" "$max_age_days"; then
   is_fresh=1
 fi
 
@@ -87,10 +94,10 @@ trap 'exit 143' TERM
 
 # The current month's release, then the previous one for the first days of a
 # month before DB-IP has published.
-releases=$(python3 "$helpers" geoip-releases)
+releases=$("$stack_python" "$helpers" geoip-releases)
 
 decompress_bounded() {
-  python3 "$helpers" gunzip-bounded -- "$1" "$2" "$database_max_bytes"
+  "$stack_python" "$helpers" gunzip-bounded -- "$1" "$2" "$database_max_bytes"
 }
 
 for release in $releases; do
@@ -102,17 +109,17 @@ for release in $releases; do
     --max-redirs 5 --retry 1 --connect-timeout 15 --max-time 60 --retry-max-time 90 \
     --max-filesize "$archive_max_bytes" -o "$archive" -- "$url" &&
     decompress_bounded "$archive" "$candidate" &&
-    python3 "$geoip_lookup" --validate -- "$candidate"
+    "$stack_python" "$geoip_lookup" --validate -- "$candidate"
   then
     require_regular_destination
-    python3 "$helpers" geoip-install -- "$candidate" "$db_path"
+    "$stack_python" "$helpers" geoip-install -- "$candidate" "$db_path"
     pass "installed DB-IP City Lite $release at $db_path"
     exit 0
   fi
   rm -f -- "$archive" "$candidate"
 done
 
-if [ -r "$db_path" ] && python3 "$geoip_lookup" --validate -- "$db_path"; then
+if [ -r "$db_path" ] && "$stack_python" "$geoip_lookup" --validate -- "$db_path"; then
   printf 'WARN: GeoIP refresh failed; using the existing stale database at %s\n' "$db_path" >&2
   exit 0
 fi

@@ -305,14 +305,26 @@ def validate_city_database(reader: MmdbReader) -> None:
         raise InvalidDatabaseError(f"expected a city database, found {database_type!r}")
 
 
-def describe_address(reader: MmdbReader, address_text: str) -> str:
-    """Formats the located address, distinguishing a miss from a corrupt record."""
+def describe_address_structured(
+    reader: MmdbReader, address_text: str
+) -> dict[str, str]:
+    """Returns structured location fields alongside the display label."""
     record = reader.lookup(ipaddress.ip_address(address_text))
     if record is None:
         raise ValueError(f"no GeoIP record found for {address_text}")
     if not isinstance(record, dict):
         raise InvalidDatabaseError("the located database record is not a map")
-    return format_location(record)
+    return {
+        "city": english_name(record.get("city")),
+        "subdivision": subdivision_name(record),
+        "country": english_name(record.get("country")),
+        "label": format_location(record),
+    }
+
+
+def describe_address(reader: MmdbReader, address_text: str) -> str:
+    """Formats the located address, distinguishing a miss from a corrupt record."""
+    return describe_address_structured(reader, address_text)["label"]
 
 
 def parse_args() -> argparse.Namespace:
@@ -322,6 +334,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("database", type=Path)
     parser.add_argument("ip", nargs="?")
     parser.add_argument("--validate", action="store_true")
+    parser.add_argument("--json", action="store_true", dest="as_json")
     args = parser.parse_args()
     if not args.validate and args.ip is None:
         parser.error("ip is required unless --validate is used")
@@ -329,13 +342,18 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    import json
+
     args = parse_args()
     try:
         reader = MmdbReader(args.database)
         if args.validate:
             validate_city_database(reader)
             return 0
-        print(describe_address(reader, args.ip))
+        if args.as_json:
+            print(json.dumps(describe_address_structured(reader, args.ip)))
+        else:
+            print(describe_address(reader, args.ip))
     except (OSError, ValueError) as exc:
         print(f"geoip-lookup: {exc}", file=sys.stderr)
         return 1

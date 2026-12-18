@@ -1,13 +1,6 @@
 # Documentation
 
-<a id="start-here"></a>
-<a id="all-pages"></a>
-<a id="get-started"></a>
-<a id="look-something-up"></a>
-
-[**Set up**](getting-started.md) · [Commands](commands.md) · [Settings](configuration.md) · [Glossary](#glossary)
-
-<a id="where-do-i-look-for"></a>
+[**Set up**](getting-started.md) · [Packaging & Mac App](packaging.md) · [Commands](commands.md) · [Settings](configuration.md) · [Glossary](#glossary)
 
 ## Fix a problem
 
@@ -17,8 +10,6 @@
 - [I can’t open qBittorrent](troubleshooting.md#web-ui-wont-load) or [I lost my password](troubleshooting.md#lost-password)
 - [Find a message](troubleshooting.md#look-up-a-message) or [look up an exit code](troubleshooting.md#look-up-an-exit-code)
 
-<a id="do-a-task"></a>
-
 ## Use the stack
 
 - [Choose a runtime](getting-started.md#choose-a-runtime) or [start again after a reboot](maintenance.md#after-a-reboot-or-vm-restart)
@@ -27,8 +18,6 @@
 - [Change the downloads folder](maintenance.md#change-the-downloads-folder)
 - [Update](maintenance.md#update-to-a-new-version), [back up](maintenance.md#back-up-and-restore) or [switch runtimes](maintenance.md#switch-runtimes)
 - [All maintenance tasks](maintenance.md) · [All troubleshooting topics](troubleshooting.md)
-
-<a id="understand-how-it-works"></a>
 
 ## Understand the checks
 
@@ -43,7 +32,7 @@
 
 ## Contribute
 
-[Architecture](architecture.md) · [Project rules](../AGENTS.md) · [Contributing](../CONTRIBUTING.md) · [Artwork](artwork.md) · [Security](../SECURITY.md) · [LLM guide](../llm.txt)
+[Architecture](architecture.md) · [Project rules](../AGENTS.md) · [Contributing](../CONTRIBUTING.md) · [Artwork](artwork.md) · [Security](../SECURITY.md) · [LLM guide](../llms.txt)
 
 ## Glossary
 

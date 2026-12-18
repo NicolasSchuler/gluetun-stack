@@ -41,26 +41,33 @@ if [ "${STACK_MONITOR_LOGGED_PID:-}" != "$$" ]; then
 fi
 
 CDPATH=
-project_dir=$(cd -- "$(dirname -- "$0")" && pwd)
-cd "$project_dir"
+code_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+project_dir=$code_dir
 
-[ -r ./stack-compose.sh ] || {
-  printf 'FAIL: ./stack-compose.sh is missing or unreadable\n' >&2
+[ -r "$code_dir/stack-compose.sh" ] || {
+  printf 'FAIL: %s/stack-compose.sh is missing or unreadable\n' "$code_dir" >&2
   exit 1
 }
 # shellcheck source=stack-compose.sh
-. ./stack-compose.sh
-[ -r ./lib/monitor-lock.sh ] || {
-  printf 'FAIL: ./lib/monitor-lock.sh is missing or unreadable\n' >&2
+. "$code_dir/stack-compose.sh"
+stack_require_python || {
+  printf 'FAIL: python3 is not installed or is not on PATH\n' >&2
+  exit 1
+}
+stack_init_state_dir --create || exit 1
+cd "$state_dir"
+
+[ -r "$code_dir/lib/monitor-lock.sh" ] || {
+  printf 'FAIL: %s/lib/monitor-lock.sh is missing or unreadable\n' "$code_dir" >&2
   exit 1
 }
 # shellcheck source=lib/monitor-lock.sh
-. ./lib/monitor-lock.sh
+. "$code_dir/lib/monitor-lock.sh"
 
 # The helper opens the private log with O_NOFOLLOW before execing this script.
 # Exec preserves the PID, including the one start-stack.sh is waiting for.
 if [ "${STACK_MONITOR_LOGGED_PID:-}" != "$$" ]; then
-  exec python3 ./lib/monitor-files.py "$monitor_state_dir" run
+  exec "$stack_python" "$code_dir/lib/monitor-files.py" "$monitor_state_dir" run
 fi
 unset STACK_MONITOR_LOGGED_PID
 umask 077
@@ -82,14 +89,25 @@ require_non_negative_integer() {
   esac
 }
 
-tick_seconds="${MONITOR_TICK_SECONDS:-20}"
-backstop_seconds="${MONITOR_BACKSTOP_SECONDS:-86400}"
-backstop_jitter_seconds="${MONITOR_BACKSTOP_JITTER_SECONDS:-1800}"
-unhealthy_grace_seconds="${MONITOR_UNHEALTHY_GRACE_SECONDS:-180}"
-min_check_interval_seconds="${MONITOR_MIN_CHECK_INTERVAL_SECONDS:-60}"
-max_consecutive_unknown="${MONITOR_MAX_CONSECUTIVE_UNKNOWN:-4}"
+if [ -z "${PODMAN_COMPOSE_PROVIDER+x}" ]; then
+  dotenv_podman_provider=$(stack_dotenv_default PODMAN_COMPOSE_PROVIDER '')
+  [ -z "$dotenv_podman_provider" ] || export PODMAN_COMPOSE_PROVIDER="$dotenv_podman_provider"
+fi
+
+tick_seconds="${MONITOR_TICK_SECONDS-$(stack_dotenv_default MONITOR_TICK_SECONDS 20)}"
+[ -n "$tick_seconds" ] || tick_seconds=20
+backstop_seconds="${MONITOR_BACKSTOP_SECONDS-$(stack_dotenv_default MONITOR_BACKSTOP_SECONDS 86400)}"
+[ -n "$backstop_seconds" ] || backstop_seconds=86400
+backstop_jitter_seconds="${MONITOR_BACKSTOP_JITTER_SECONDS-$(stack_dotenv_default MONITOR_BACKSTOP_JITTER_SECONDS 1800)}"
+[ -n "$backstop_jitter_seconds" ] || backstop_jitter_seconds=1800
+unhealthy_grace_seconds="${MONITOR_UNHEALTHY_GRACE_SECONDS-$(stack_dotenv_default MONITOR_UNHEALTHY_GRACE_SECONDS 180)}"
+[ -n "$unhealthy_grace_seconds" ] || unhealthy_grace_seconds=180
+min_check_interval_seconds="${MONITOR_MIN_CHECK_INTERVAL_SECONDS-$(stack_dotenv_default MONITOR_MIN_CHECK_INTERVAL_SECONDS 60)}"
+[ -n "$min_check_interval_seconds" ] || min_check_interval_seconds=60
+max_consecutive_unknown="${MONITOR_MAX_CONSECUTIVE_UNKNOWN-$(stack_dotenv_default MONITOR_MAX_CONSECUTIVE_UNKNOWN 4)}"
+[ -n "$max_consecutive_unknown" ] || max_consecutive_unknown=4
 max_ticks="${MONITOR_MAX_TICKS:-}"
-alert_command="${MONITOR_ALERT_COMMAND:-}"
+alert_command="${MONITOR_ALERT_COMMAND-$(stack_dotenv_default MONITOR_ALERT_COMMAND '')}"
 
 require_positive_integer MONITOR_TICK_SECONDS "$tick_seconds"
 require_non_negative_integer MONITOR_BACKSTOP_SECONDS "$backstop_seconds"
@@ -163,7 +181,7 @@ monitor_lock_record "$$"
 # live for days, and a flapping stack writes several lines a tick plus a full
 # checker transcript per triggered check.
 bound_log() {
-  python3 ./lib/monitor-files.py "$monitor_state_dir" rotate
+  "$stack_python" "$code_dir/lib/monitor-files.py" "$monitor_state_dir" rotate
 }
 bound_log
 
@@ -171,8 +189,42 @@ log() {
   printf '%s monitor: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"
 }
 
+write_monitor_status() {
+  status_state=$1
+  status_exit_code=${2:-}
+  status_report=${3:-}
+  status_alert_severity=${4:-}
+  status_alert_message=${5:-}
+  status_ready=0
+  [ ! -f "$monitor_ready_file" ] || status_ready=1
+  status_pid=$$
+  if [ "$status_state" = "stopped" ]; then
+    status_pid=''
+    status_ready=0
+  fi
+  stack_runtime_helper build-monitor-status \
+    --state "$status_state" \
+    --pid "$status_pid" \
+    --ready "$status_ready" \
+    --exit-code "$status_exit_code" \
+    --engine "${stack_runtime_engine:-}" \
+    --runtime-name "${stack_runtime_name:-}" \
+    --vpn-mode "${VPN_MODE:-}" \
+    --checker-report "$status_report" \
+    --alert-severity "$status_alert_severity" \
+    --alert-message "$status_alert_message" \
+    -- "$code_dir" "$state_dir" 2>/dev/null |
+    "$stack_python" "$code_dir/lib/monitor-files.py" "$monitor_state_dir" write-status >/dev/null 2>&1 || :
+}
+
 alert() {
   log "ALERT: $*"
+  alert_sev=warn
+  case "$*" in
+    LEAK:*) alert_sev=leak ;;
+    *failed*|*stopped*) alert_sev=error ;;
+  esac
+  write_monitor_status "${current_monitor_state:-unknown}" "${last_check_exit_code:-}" "" "$alert_sev" "$*"
   if [ -n "$alert_command" ]; then
     # The operator's command runs with the message as $1. Keep `8>&-` inside a
     # subshell so it never closes monitor.guard (FD 8) in this process.
@@ -317,12 +369,26 @@ teardown_stack() {
   stop_containers_immediately
   log "stopping the stack: ./stop-stack.sh --timeout 0"
   teardown_status=0
-  STACK_MONITOR_PID=$$ ./stop-stack.sh --timeout 0 8>&- || teardown_status=$?
+  STACK_MONITOR_PID=$$ "$code_dir/stop-stack.sh" --timeout 0 8>&- || teardown_status=$?
   case "$teardown_status" in
     0|2)
-      if [ "$first_teardown" -eq 1 ]; then
-        alert "$pending_teardown_reason"
-      fi
+      case "$pending_teardown_reason" in
+        LEAK:*)
+          current_monitor_state=leak
+          if [ "$first_teardown" -eq 1 ]; then
+            alert "$pending_teardown_reason"
+          else
+            write_monitor_status leak 4 ""
+          fi
+          ;;
+        *)
+          if [ "$first_teardown" -eq 1 ]; then
+            alert "$pending_teardown_reason"
+          fi
+          current_monitor_state=stopped
+          write_monitor_status stopped "${last_check_exit_code:-1}" ""
+          ;;
+      esac
       log "verified teardown completed (exit $teardown_status); the monitor exits"
       exit 1
       ;;
@@ -344,39 +410,57 @@ run_check() {
   run_check_reason=$1
   last_check_epoch=$(date +%s)
   log "running the live check ($run_check_reason)"
+  checker_report_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-monitor-report.XXXXXX" 2>/dev/null) ||
+    checker_report_file=''
   check_status=0
-  ./check-connection.sh 8>&- &
+  STACK_CHECKER_REPORT_FILE="$checker_report_file" "$code_dir/check-connection.sh" 8>&- &
   checker_pid=$!
   monitor_checker_record "$checker_pid"
   wait "$checker_pid" || check_status=$?
   monitor_checker_clear
   checker_pid=''
+  last_check_exit_code=$check_status
 
   case "$check_status" in
     0)
       consecutive_unknown=0
       unknown_alerted=0
       not_ready_since_epoch=0
+      current_monitor_state=running
+      write_monitor_status running 0 "$checker_report_file"
+      [ -z "$checker_report_file" ] || rm -f "$checker_report_file" || :
       log "the live check passed"
       return 0
       ;;
     1)
+      current_monitor_state=degraded
+      write_monitor_status degraded 1 "$checker_report_file"
+      [ -z "$checker_report_file" ] || rm -f "$checker_report_file" || :
       # Exit 1 is an observed stack verdict, not an unmade check.
       teardown_stack "the live check failed; the monitor is stopping the stack" ||
         record_unknown "the failed stack could not be torn down"
       return 1
       ;;
     2)
+      current_monitor_state=unknown
+      write_monitor_status unknown 2 "$checker_report_file"
+      [ -z "$checker_report_file" ] || rm -f "$checker_report_file" || :
       record_unknown "the live check could not be completed"
       return 1
       ;;
     3)
+      current_monitor_state=leak
+      write_monitor_status leak 3 "$checker_report_file"
+      [ -z "$checker_report_file" ] || rm -f "$checker_report_file" || :
       # The checker stopped every container itself; only its log and alert remain.
       alert "LEAK: the live check detected a leak and stopped the stack (exit 3)"
       log "the checker already stopped the stack; the monitor exits"
       exit 1
       ;;
     4)
+      current_monitor_state=leak
+      write_monitor_status leak 4 "$checker_report_file"
+      [ -z "$checker_report_file" ] || rm -f "$checker_report_file" || :
       # Exit 4 is also a positive leak verdict, but its emergency stop was
       # incomplete. Fall back to the verified path and keep monitoring on error.
       teardown_stack "LEAK: the checker detected a leak but could not stop every container" ||
@@ -391,6 +475,9 @@ run_check() {
       # The window opens when the first not-ready result arrives, not when
       # that check began, so a slow check cannot spend the whole grace before
       # a second observation.
+      current_monitor_state=not_ready
+      write_monitor_status not_ready 5 "$checker_report_file"
+      [ -z "$checker_report_file" ] || rm -f "$checker_report_file" || :
       not_ready_observed_epoch=$(date +%s)
       if [ "$not_ready_since_epoch" -eq 0 ] || [ "$not_ready_since_epoch" -gt "$not_ready_observed_epoch" ]; then
         not_ready_since_epoch=$not_ready_observed_epoch
@@ -405,6 +492,9 @@ run_check() {
       return 1
       ;;
     *)
+      current_monitor_state=unknown
+      write_monitor_status unknown "$check_status" "$checker_report_file"
+      [ -z "$checker_report_file" ] || rm -f "$checker_report_file" || :
       record_unknown "the live checker exited unexpectedly ($check_status)"
       return 1
       ;;
@@ -421,6 +511,9 @@ down_since_epoch=0
 pending_check_reason=''
 pending_teardown_reason=''
 teardown_failure_alerted=0
+current_monitor_state=starting
+last_check_exit_code=''
+write_monitor_status starting '' ''
 tick_count=0
 stack_runtime_initialized=0
 
@@ -553,6 +646,7 @@ while :; do
             baseline_signature=$verified_signature
             pending_check_reason=''
             : >"$monitor_ready_file"
+            write_monitor_status running 0 ""
             next_backstop_epoch=$(($(date +%s) + backstop_seconds + $(random_jitter)))
             log "initial verification completed; the monitor is ready"
           else

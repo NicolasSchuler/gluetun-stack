@@ -1,0 +1,68 @@
+class GluetunStack < Formula
+  desc "Verified Proton WireGuard VPN and qBittorrent stack for macOS"
+  homepage "https://github.com/NicolasSchuler/gluetun-stack"
+  url "__TARBALL_URL__"
+  sha256 "__TARBALL_SHA256__"
+  license "MIT"
+
+  depends_on :macos
+  depends_on "python@3.13"
+
+  def install
+    libexec.install %w[
+      VERSION
+      .env.example
+      compose.yaml
+      compose.docker.yaml
+      compose.podman.yaml
+      gluetun-stack
+      start-stack.sh
+      stop-stack.sh
+      check-connection.sh
+      monitor-stack.sh
+      stack-compose.sh
+      update-geoip.sh
+      lib
+      gluetun
+      qbittorrent
+    ]
+
+    python313 = Formula["python@3.13"].opt_bin/"python3.13"
+    (bin/"gluetun-stack").write <<~SH
+      #!/bin/sh
+      set -eu
+      export GLUETUN_STACK_PYTHON="#{python313}"
+      export GLUETUN_STACK_HOME="${GLUETUN_STACK_HOME:-$HOME/.local/share/gluetun-stack}"
+      exec "#{opt_libexec}/gluetun-stack" "$@"
+    SH
+    chmod 0755, bin/"gluetun-stack"
+  end
+
+  def caveats
+    <<~EOS
+      gluetun-stack stores its configuration, secrets, and runtime state under:
+        ~/.local/share/gluetun-stack
+      (override with GLUETUN_STACK_HOME if needed; keep it inside $HOME so your
+      container VM can mount it).
+
+      First-time setup:
+        gluetun-stack init
+
+      Migrating from an existing git checkout:
+        gluetun-stack migrate /path/to/old/gluetun-stack
+
+      Before upgrading while the stack is running, stop it cleanly first:
+        gluetun-stack stop && brew upgrade gluetun-stack && gluetun-stack start
+    EOS
+  end
+
+  test do
+    assert_equal "__VERSION__", shell_output("#{bin}/gluetun-stack version").strip
+    state_dir = testpath/"state"
+    output = shell_output(
+      "GLUETUN_STACK_HOME=#{state_dir} #{bin}/gluetun-stack status --json"
+    )
+    assert_match '"schema_version": 1', output
+    assert_match '"state": "stopped"', output
+  end
+end

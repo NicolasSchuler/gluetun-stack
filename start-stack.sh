@@ -3,18 +3,26 @@
 set -eu
 
 CDPATH=
-project_dir=$(cd -- "$(dirname -- "$0")" && pwd)
-cd "$project_dir"
+code_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+project_dir=$code_dir
 
 # shellcheck source=lib/container-runtime.sh
-. ./lib/container-runtime.sh
+. "$code_dir/lib/container-runtime.sh"
 case "${1:-}" in
   -h|--help) ;;
-  *) stack_lifecycle_lock "$@" || exit 1 ;;
+  *)
+    stack_require_python || {
+      printf 'FAIL: python3 is not installed or is not on PATH\n' >&2
+      exit 1
+    }
+    stack_init_state_dir --create || exit 1
+    cd "$state_dir"
+    stack_lifecycle_lock "$@" || exit 1
+    ;;
 esac
 
 env_file=.env
-helpers="$project_dir/lib/stack_helpers.py"
+helpers="$code_dir/lib/stack_helpers.py"
 catalog_path=state/servers.json
 
 fail() {
@@ -42,15 +50,17 @@ file_mode() {
 }
 
 helper() {
-  python3 "$helpers" "$@"
+  "$stack_python" "$helpers" "$@"
 }
 
 # Reads what Compose would actually use right now, which is .env layered over
 # the defaults in compose.yaml. Resolving instead of re-deriving keeps a single
 # definition of those defaults and lets an existing .env survive this run.
 resolve_compose_settings() {
-  compose_json=$(stack_compose "$project_dir/$env_file" config --format json) ||
+  compose_json=$(stack_compose "$state_dir/$env_file" config --format json) ||
     fail "Compose config failed; check compose.yaml and $env_file"
+  printf '%s' "$compose_json" | helper validate-compose-mounts -- "$state_dir" "$stack_assets_dir" ||
+    fail "Compose mount verification failed; check compose.yaml and $env_file"
   compose_settings=$(printf '%s' "$compose_json" | helper compose-settings) ||
     fail "could not read Gluetun settings from the resolved Compose configuration"
 
@@ -118,7 +128,7 @@ recorded_server_countries() {
     return 0
   fi
   recorded_json=$(unset SERVER_COUNTRIES
-    stack_compose "$project_dir/$env_file" config --format json) || return 1
+    stack_compose "$state_dir/$env_file" config --format json) || return 1
   printf '%s' "$recorded_json" | helper compose-countries
 }
 
@@ -129,7 +139,7 @@ select_server_countries() {
   persisted_countries=$recorded_countries
 
   if [ "$interactive" -eq 1 ]; then
-    country_selector=./lib/select-countries.py
+    country_selector="$code_dir/lib/select-countries.py"
     [ -r "$country_selector" ] || fail "$country_selector is missing or unreadable"
     recommended_countries=$(default_server_countries) || recommended_countries=""
     country_selection_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-country-selection.XXXXXX")
@@ -139,7 +149,7 @@ select_server_countries() {
     trap 'rm -f "$country_selection_file"; exit 143' TERM
 
     selector_status=0
-    python3 "$country_selector" \
+    "$stack_python" "$country_selector" \
       --mode="$vpn_mode" \
       --selected="$server_countries" \
       --recommended="$recommended_countries" \
@@ -239,12 +249,12 @@ rollback_startup() {
     [ "$startup_status" -ne 0 ] || startup_status=1
     printf '\nStartup did not complete verification; stopping the stack...\n' >&2
     rollback_status=0
-    ./stop-stack.sh --timeout 0 || rollback_status=$?
+    "$code_dir/stop-stack.sh" --timeout 0 || rollback_status=$?
     case "$rollback_status" in
       0|2) ;;
       *)
         printf 'WARN: verified teardown failed; retrying Compose removal directly\n' >&2
-        stack_compose_bounded 15 262144 "$project_dir/$env_file" down --timeout 0 --remove-orphans ||
+        stack_compose_bounded 15 262144 "$state_dir/$env_file" down --timeout 0 --remove-orphans ||
           printf 'FAIL: automatic rollback was incomplete; run ./stop-stack.sh --timeout 0 now\n' >&2
         startup_status=1
         ;;
@@ -337,12 +347,12 @@ EOF
 # and the monitor's first observation, where a restart or route change could
 # otherwise become an unverified baseline.
 start_stack_monitor() {
-  if ! python3 ./lib/monitor-files.py "$monitor_state_dir" prepare; then
+  if ! "$stack_python" "$code_dir/lib/monitor-files.py" "$monitor_state_dir" prepare; then
     printf 'WARN: the stack monitor did not start; its private state is unsafe or unavailable\n' >&2
     return 0
   fi
   # The helper safely opens the log before exec, including for early failures.
-  VPN_MODE="$vpn_mode" nohup python3 ./lib/monitor-files.py "$monitor_state_dir" run --detach 9>&- </dev/null >/dev/null 2>&1 &
+  VPN_MODE="$vpn_mode" nohup "$stack_python" "$code_dir/lib/monitor-files.py" "$monitor_state_dir" run --detach 9>&- </dev/null >/dev/null 2>&1 &
   launched_pid=$!
 
   lifecycle_released=0
@@ -398,7 +408,7 @@ run_connection_check() {
 
   while :; do
     check_status=0
-    VPN_MODE="$vpn_mode" ./check-connection.sh >"$check_output" 2>&1 &
+    VPN_MODE="$vpn_mode" "$code_dir/check-connection.sh" >"$check_output" 2>&1 &
     check_child_pid=$!
     wait "$check_child_pid" || check_status=$?
     check_child_pid=
@@ -495,18 +505,25 @@ case "${MONITOR_DISABLE:-0}" in
   *) fail "MONITOR_DISABLE must be 0 or 1" ;;
 esac
 
-command -v python3 >/dev/null 2>&1 || fail "python3 is not installed or is not on PATH"
+stack_require_python || fail "python3 is not installed or is not on PATH"
 
 [ -r "$helpers" ] || fail "$helpers is missing or unreadable"
-[ -r ./lib/vpn-mode.sh ] || fail "./lib/vpn-mode.sh is missing or unreadable"
+[ -r "$code_dir/lib/vpn-mode.sh" ] || fail "$code_dir/lib/vpn-mode.sh is missing or unreadable"
 # shellcheck source=lib/vpn-mode.sh
-. ./lib/vpn-mode.sh
-[ -r ./stack-compose.sh ] || fail "./stack-compose.sh is missing or unreadable"
+. "$code_dir/lib/vpn-mode.sh"
+[ -r "$code_dir/stack-compose.sh" ] || fail "$code_dir/stack-compose.sh is missing or unreadable"
 # shellcheck source=stack-compose.sh
-. ./stack-compose.sh
-[ -r ./lib/monitor-lock.sh ] || fail "./lib/monitor-lock.sh is missing or unreadable"
+. "$code_dir/stack-compose.sh"
+[ -r "$code_dir/lib/monitor-lock.sh" ] || fail "$code_dir/lib/monitor-lock.sh is missing or unreadable"
 # shellcheck source=lib/monitor-lock.sh
-. ./lib/monitor-lock.sh
+. "$code_dir/lib/monitor-lock.sh"
+
+[ ! -L "$env_file" ] || fail "$env_file must not be a symbolic link"
+if [ -z "${PODMAN_COMPOSE_PROVIDER+x}" ]; then
+  dotenv_podman_provider=$(stack_dotenv_default PODMAN_COMPOSE_PROVIDER '') ||
+    fail "could not read PODMAN_COMPOSE_PROVIDER from $env_file"
+  [ -z "$dotenv_podman_provider" ] || export PODMAN_COMPOSE_PROVIDER="$dotenv_podman_provider"
+fi
 
 stack_runtime_request_name "$requested_runtime" "$requested_context" "$requested_connection" ||
   fail 'invalid runtime selection'
@@ -530,6 +547,7 @@ stack_compose_ready || fail 'a supported Compose provider is required'
   fail "secrets/wireguard_private_key must have mode 600"
 pass "local secret permissions are restricted"
 
+stack_stage_assets || fail "could not stage read-only container assets"
 resolve_compose_settings
 [ -n "$downloads_path" ] || fail "the resolved downloads bind mount is empty"
 case "$downloads_path" in
@@ -538,18 +556,19 @@ case "$downloads_path" in
 esac
 [ -d "$downloads_path" ] || fail "download directory does not exist: $downloads_path"
 [ -w "$downloads_path" ] || fail "download directory is not writable: $downloads_path"
-helper validate-host-paths -- "$downloads_path" ||
+helper validate-host-paths --code-dir "$code_dir" --state-dir "$state_dir" \
+  --auth-file "$stack_assets_dir/gluetun/control-server-auth.toml" -- "$downloads_path" ||
   fail "check DOWNLOADS_PATH and gluetun/control-server-auth.toml"
 # Keep the validated source even if a later mode change affects interpolation.
 export DOWNLOADS_PATH="$downloads_path"
 pass "downloads are separate from protected paths and the control policy denies access"
 
-tracker_sync_script=qbittorrent/sync-trackers.sh
+tracker_sync_script="$stack_assets_dir/qbittorrent/sync-trackers.sh"
 [ -r "$tracker_sync_script" ] || fail "$tracker_sync_script is missing or unreadable"
 sh -n "$tracker_sync_script" || fail "$tracker_sync_script has invalid shell syntax"
 pass "tracker synchronization script passed static validation"
 
-qbt_seed=qbittorrent/defaults/qBittorrent.conf
+qbt_seed="$code_dir/qbittorrent/defaults/qBittorrent.conf"
 qbt_config_root=qbittorrent/config
 qbt_config_rel=qBittorrent/config/qBittorrent.conf
 
@@ -571,14 +590,16 @@ validate_qbt_config() {
 validate_qbt_config
 pass "qBittorrent privacy and port-sync prerequisites are present"
 
-torrent_port=${QBT_UNFORWARDED_PORT:-6881}
+torrent_port="${QBT_UNFORWARDED_PORT-$(stack_dotenv_default QBT_UNFORWARDED_PORT 6881)}"
+[ -n "$torrent_port" ] || torrent_port=6881
 case "$torrent_port" in
   ''|*[!0-9]*|0*) fail "QBT_UNFORWARDED_PORT must be an integer from 1 to 65535" ;;
 esac
 [ "$torrent_port" -le 65535 ] ||
   fail "QBT_UNFORWARDED_PORT must be an integer from 1 to 65535"
 
-startup_timeout_seconds="${STARTUP_TIMEOUT_SECONDS:-180}"
+startup_timeout_seconds="${STARTUP_TIMEOUT_SECONDS-$(stack_dotenv_default STARTUP_TIMEOUT_SECONDS 180)}"
+[ -n "$startup_timeout_seconds" ] || startup_timeout_seconds=180
 case "$startup_timeout_seconds" in
   ''|*[!0-9]*|0*) fail "STARTUP_TIMEOUT_SECONDS must be a positive integer" ;;
 esac
@@ -592,26 +613,26 @@ export VPN_PORT_FORWARDING="$vpn_port_forwarding"
 export PORT_FORWARD_ONLY="$port_forward_only"
 export SECURE_CORE_ONLY="$secure_core_only"
 export SERVER_COUNTRIES="$server_countries"
-stack_compose "$project_dir/$env_file" config --quiet
+stack_compose "$state_dir/$env_file" config --quiet
 
 if [ "${CHECK_ONLY:-0}" = "1" ]; then
   pass "static preflight completed without starting containers"
   exit 0
 fi
 
-geoip_update_script=./update-geoip.sh
+geoip_update_script="$code_dir/update-geoip.sh"
 [ -x "$geoip_update_script" ] || fail "$geoip_update_script is missing or not executable"
 if ! "$geoip_update_script"; then
   printf 'WARN: GeoIP database is unavailable; the stack will start without an approximate location\n' >&2
 fi
 
-stop_stack_script=./stop-stack.sh
+stop_stack_script="$code_dir/stop-stack.sh"
 [ -x "$stop_stack_script" ] || fail "$stop_stack_script is missing or not executable"
 
 # A previous watcher carries the previous mode and must not react to the
 # container transitions this startup is about to perform. CHECK_ONLY never
 # reaches this point. Keep monitoring intact if the project cannot be listed.
-existing_gluetun=$(stack_compose "$project_dir/$env_file" ps -q --status running gluetun) ||
+existing_gluetun=$(stack_compose "$state_dir/$env_file" ps -q --status running gluetun) ||
   fail "could not inspect the project before replacing its monitor"
 
 # A fresh start publishes 127.0.0.1:8080. If another program already answers
@@ -636,18 +657,18 @@ trap 'exit 143' TERM
 
 # Ensure any running qBittorrent is quiescent and validate the persisted config
 # right before `compose up -d` so an unsafe shutdown flush cannot slip through.
-existing_qbt=$(stack_compose "$project_dir/$env_file" ps -q --status running qbittorrent) ||
+existing_qbt=$(stack_compose "$state_dir/$env_file" ps -q --status running qbittorrent) ||
   fail "could not inspect qBittorrent before validating configuration"
 if [ -n "$existing_qbt" ]; then
-  stack_compose "$project_dir/$env_file" stop qbittorrent >/dev/null ||
+  stack_compose "$state_dir/$env_file" stop qbittorrent >/dev/null ||
     fail "could not stop running qBittorrent before validating configuration"
 fi
 validate_qbt_config
 
-stack_compose "$project_dir/$env_file" up -d
-stack_compose "$project_dir/$env_file" ps
+stack_compose "$state_dir/$env_file" up -d
+stack_compose "$state_dir/$env_file" ps
 
-gluetun_id=$(stack_compose "$project_dir/$env_file" ps -q gluetun 2>/dev/null)
+gluetun_id=$(stack_compose "$state_dir/$env_file" ps -q gluetun 2>/dev/null)
 [ -n "$gluetun_id" ] || fail "Gluetun did not start"
 
 printf '\nAllowing up to %s seconds for the stack to settle...\n' "$startup_timeout_seconds"
@@ -669,9 +690,9 @@ pass "stack started and passed the live connection check"
 # finds no monitor and moves on. The monitor owns its own log and lock under
 # .monitor/. MONITOR_* settings pass through the environment.
 if [ "${MONITOR_DISABLE:-0}" != "1" ]; then
-  if [ -x ./monitor-stack.sh ]; then
+  if [ -x "$code_dir/monitor-stack.sh" ]; then
     start_stack_monitor
   else
-    printf 'WARN: ./monitor-stack.sh is missing; the stack runs without continuous monitoring\n' >&2
+    printf 'WARN: %s/monitor-stack.sh is missing; the stack runs without continuous monitoring\n' "$code_dir" >&2
   fi
 fi

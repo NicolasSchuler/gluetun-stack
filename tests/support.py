@@ -600,12 +600,56 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                             "SECURE_CORE_ONLY", "SERVER_COUNTRIES"):
                     if env.get(key):
                         environment[key] = env[key]
-                project = Path(args[args.index("--file") + 1]).parent
-                config["services"]["qbittorrent"] = {"volumes": [{
-                    "type": "bind", "target": "/downloads",
-                    "source": env.get("FAKE_DOWNLOADS_PATH",
-                                      str(project / "downloads")),
-                }]}
+                if "--project-directory" in args:
+                    state_root_str = args[args.index("--project-directory") + 1]
+                else:
+                    state_root_str = os.path.dirname(args[args.index("--file") + 1])
+                raw_assets = env.get("STACK_ASSETS_DIR") or state_root_str
+                assets_root_str = (
+                    raw_assets
+                    if os.path.isabs(raw_assets)
+                    else os.path.normpath(os.path.join(state_root_str, raw_assets))
+                )
+                raw_state = env.get("STACK_STATE_DIR") or state_root_str
+                state_src_str = (
+                    raw_state
+                    if os.path.isabs(raw_state)
+                    else os.path.normpath(os.path.join(state_root_str, raw_state))
+                )
+                config["services"]["gluetun"].setdefault("volumes", [
+                    {"type": "bind", "target": "/gluetun",
+                     "source": os.path.join(state_src_str, "state")},
+                    {"type": "bind", "target": "/gluetun-control",
+                     "source": os.path.join(assets_root_str, "gluetun"),
+                     "read_only": True},
+                    {"type": "bind", "target": "/iptables/post-rules.txt",
+                     "source": os.path.join(assets_root_str, "gluetun/post-rules.txt"),
+                     "read_only": True},
+                ])
+                config["services"].setdefault("qbittorrent", {})
+                config["services"]["qbittorrent"].setdefault("volumes", [
+                    {"type": "bind", "target": "/config",
+                     "source": os.path.join(state_src_str, "qbittorrent/config")},
+                    {"type": "bind", "target": "/downloads",
+                     "source": env.get("FAKE_DOWNLOADS_PATH",
+                                       os.path.join(state_root_str, "downloads"))},
+                ])
+                config["services"].setdefault("trackers-sync", {})
+                config["services"]["trackers-sync"].setdefault("volumes", [
+                    {"type": "bind",
+                     "target": "/usr/local/bin/sync-qbittorrent-trackers.sh",
+                     "source": os.path.join(
+                         assets_root_str, "qbittorrent/sync-trackers.sh"
+                     ),
+                     "read_only": True},
+                ])
+                config.setdefault("secrets", {
+                    "wireguard_private_key": {
+                        "file": os.path.join(
+                            state_src_str, "secrets/wireguard_private_key"
+                        ),
+                    }
+                })
             out_print(json.dumps(config))
         elif "down" in args:
             raw_partial = env.get("FAKE_COMPOSE_DOWN_REMOVE_IDS", "")
@@ -1138,9 +1182,26 @@ def _start_fake_engine_server(cache: Path, impl_module) -> tuple[Path, Path]:
                 return 2
             call_env = clean_env
         else:
-            byte_limit = int(clean[1])
-            provider, engine, name, endpoint, machine, pdir, efile = clean[2:9]
-            cmd_args = HELPERS._strip_separator(clean[9:])
+            vc_args = list(clean)
+            vc_state = None
+            vc_assets = None
+            while vc_args and vc_args[0] in ("--state-dir", "--assets-dir"):
+                opt = vc_args.pop(0)
+                val = vc_args.pop(0)
+                if opt == "--state-dir":
+                    vc_state = val
+                else:
+                    vc_assets = val
+            vc_args = HELPERS._strip_separator(vc_args)
+            byte_limit = int(vc_args[1])
+            provider, engine, name, endpoint, machine, pdir, efile = vc_args[2:9]
+            cmd_args = HELPERS._strip_separator(vc_args[9:])
+            effective_state = pdir if vc_state is None else vc_state
+            effective_assets = (
+                "."
+                if vc_assets is None and effective_state == pdir
+                else (f"{effective_state}/assets" if vc_assets is None else vc_assets)
+            )
             if (
                 _fast_verify_endpoint(engine, name, endpoint, clean_env, err_buf, cwd)
                 != 0
@@ -1149,6 +1210,8 @@ def _start_fake_engine_server(cache: Path, impl_module) -> tuple[Path, Path]:
             base_args = [
                 "--project-name",
                 "gluetun-stack",
+                "--project-directory",
+                effective_state,
                 "--file",
                 f"{pdir}/compose.yaml",
                 "--file",
@@ -1208,6 +1271,8 @@ def _start_fake_engine_server(cache: Path, impl_module) -> tuple[Path, Path]:
             call_env["COMPOSE_PROJECT_NAME"] = "gluetun-stack"
             call_env["COMPOSE_IGNORE_ORPHANS"] = "false"
             call_env["COMPOSE_REMOVE_ORPHANS"] = "false"
+            call_env["STACK_ASSETS_DIR"] = effective_assets
+            call_env["STACK_STATE_DIR"] = effective_state
             if engine == "docker":
                 call_env["DOCKER_CONTEXT"] = name
                 call_env["DOCKER_HOST"] = endpoint

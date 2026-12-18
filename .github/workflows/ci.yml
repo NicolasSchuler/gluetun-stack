@@ -39,7 +39,11 @@ jobs:
       - name: ruff
         run: ruff check .
       - name: shellcheck
-        run: shellcheck -s sh ./*.sh lib/*.sh qbittorrent/sync-trackers.sh
+        run: shellcheck -s sh ./*.sh gluetun-stack lib/*.sh qbittorrent/sync-trackers.sh packaging/*.sh
+      - name: Swift macOS app unit tests
+        run: |
+          cd macos-app
+          swift test
 
   test:
     runs-on: macos-latest
@@ -69,4 +73,4 @@ jobs:
           TEST_CONTAINER_ENGINE: docker
         run: >-
           python3 tests/run_tests.py -v test_checker test_lifecycle test_monitor
-          test_compose test_runtime.ProductionHelperTests
+          test_compose test_runtime.ProductionHelperTests test_packaging_cli

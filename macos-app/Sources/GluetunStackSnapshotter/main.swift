@@ -1,0 +1,357 @@
+import AppKit
+import Foundation
+import GluetunStackCore
+import GluetunStackUI
+import SwiftUI
+
+/// Renders every major SwiftUI view and state in Light and Dark Mode to PNGs
+/// for automated visual inspection.
+@MainActor
+func renderSnapshot<V: View>(
+    _ view: V,
+    width: CGFloat,
+    height: CGFloat,
+    dark: Bool,
+    to url: URL
+) throws {
+    let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
+    let wrapped = view
+        .frame(width: width, height: height)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .environment(\.colorScheme, dark ? .dark : .light)
+
+    let hosting = NSHostingView(rootView: wrapped)
+    hosting.frame = NSRect(x: 0, y: 0, width: width, height: height)
+    hosting.appearance = appearance
+
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+        styleMask: [.borderless],
+        backing: .buffered,
+        defer: false
+    )
+    window.appearance = appearance
+    window.contentView = hosting
+    window.layoutIfNeeded()
+    hosting.layoutSubtreeIfNeeded()
+
+    guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+        throw NSError(domain: "Snapshotter", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to allocate bitmap"])
+    }
+    hosting.cacheDisplay(in: hosting.bounds, to: rep)
+    guard let png = rep.representation(using: .png, properties: [:]) else {
+        throw NSError(domain: "Snapshotter", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to encode PNG"])
+    }
+    try png.write(to: url)
+    window.orderOut(nil)
+}
+
+func makeSampleConfigSnapshot(mode: String = "port-forwarding") -> ConfigSnapshot {
+    ConfigSnapshot(
+        schemaVersion: 1,
+        stateDir: "/Users/alex/.local/share/gluetun-stack",
+        localTz: "Europe/Berlin",
+        geoip: GeoIPStatus(exists: true, ageDays: 6, fresh: true),
+        settings: [
+            "DOWNLOADS_PATH": ConfigSettingEntry(value: "/Users/alex/Torrents", defaultValue: "", source: "env", requiresStop: true),
+            "TZ": ConfigSettingEntry(value: "Europe/Berlin", defaultValue: "UTC", source: "env", requiresRestart: true),
+            "VPN_MODE": ConfigSettingEntry(value: mode, defaultValue: "port-forwarding", source: "env", requiresRestart: true),
+            "SERVER_COUNTRIES": ConfigSettingEntry(
+                value: "Switzerland,Iceland,Norway,Japan,Costa Rica,Panama,Argentina,Chile,Moldova,Serbia,Montenegro,North Macedonia,Bosnia and Herzegovina",
+                defaultValue: "",
+                source: "env",
+                requiresRestart: true
+            ),
+            "IP_CHECK_URL": ConfigSettingEntry(value: "https://api.ipify.org", defaultValue: "https://api.ipify.org"),
+            "HOST_IP_CHECK_URL": ConfigSettingEntry(value: "", defaultValue: ""),
+            "QBT_UNFORWARDED_PORT": ConfigSettingEntry(value: "6881", defaultValue: "6881", requiresRestart: true),
+            "STARTUP_TIMEOUT_SECONDS": ConfigSettingEntry(value: "180", defaultValue: "180"),
+            "LISTEN_RECHECK_SECONDS": ConfigSettingEntry(value: "2", defaultValue: "2"),
+            "GEOIP_DB_MAX_AGE_DAYS": ConfigSettingEntry(value: "35", defaultValue: "35"),
+            "MONITOR_TICK_SECONDS": ConfigSettingEntry(value: "20", defaultValue: "20", requiresRestart: true),
+            "MONITOR_MIN_CHECK_INTERVAL_SECONDS": ConfigSettingEntry(value: "60", defaultValue: "60", requiresRestart: true),
+            "MONITOR_BACKSTOP_SECONDS": ConfigSettingEntry(value: "86400", defaultValue: "86400", requiresRestart: true),
+            "MONITOR_BACKSTOP_JITTER_SECONDS": ConfigSettingEntry(value: "1800", defaultValue: "1800", requiresRestart: true),
+            "MONITOR_UNHEALTHY_GRACE_SECONDS": ConfigSettingEntry(value: "180", defaultValue: "180", requiresRestart: true),
+            "MONITOR_MAX_CONSECUTIVE_UNKNOWN": ConfigSettingEntry(value: "4", defaultValue: "4", requiresRestart: true),
+            "MONITOR_ALERT_COMMAND": ConfigSettingEntry(value: "", defaultValue: "", requiresRestart: true),
+            "PODMAN_COMPOSE_PROVIDER": ConfigSettingEntry(value: "", defaultValue: "", requiresStop: true),
+        ]
+    )
+}
+
+func makeSampleCountryCatalog(secureCore: Bool = false) -> CountryCatalogResponse {
+    let defaultCountries = [
+        "Switzerland", "Iceland", "Norway", "Japan", "Costa Rica", "Panama",
+        "Argentina", "Chile", "Moldova", "Serbia", "Montenegro",
+        "North Macedonia", "Bosnia and Herzegovina",
+    ]
+    let scDefaults = [
+        "Argentina", "Chile", "Costa Rica", "Japan", "Moldova", "Norway", "Serbia",
+    ]
+    if secureCore {
+        return CountryCatalogResponse(
+            schemaVersion: 1,
+            mode: "secure-core",
+            catalogAvailable: true,
+            catalogTimestamp: 1_765_900_000,
+            selected: defaultCountries,
+            incompatibleSelected: [
+                "Bosnia and Herzegovina", "Iceland", "Montenegro",
+                "North Macedonia", "Panama", "Switzerland",
+            ],
+            defaults: scDefaults,
+            countries: [
+                CountryEntry(name: "Norway", compatible: true, selected: true, recommended: true, serverCount: 9, privacyRank: 3, privacyScore: 86, privacyTier: "B"),
+                CountryEntry(name: "Costa Rica", compatible: true, selected: true, recommended: true, serverCount: 4, privacyRank: 4, privacyScore: 84, privacyTier: "B"),
+                CountryEntry(name: "Japan", compatible: true, selected: true, recommended: true, serverCount: 16, privacyRank: 5, privacyScore: 82, privacyTier: "B"),
+                CountryEntry(name: "Argentina", compatible: true, selected: true, recommended: true, serverCount: 6, privacyRank: 7, privacyScore: 77, privacyTier: "B"),
+                CountryEntry(name: "Chile", compatible: true, selected: true, recommended: true, serverCount: 5, privacyRank: 8, privacyScore: 76, privacyTier: "B"),
+                CountryEntry(name: "Moldova", compatible: true, selected: true, recommended: true, serverCount: 3, privacyRank: 9, privacyScore: 74, privacyTier: "C"),
+                CountryEntry(name: "Serbia", compatible: true, selected: true, recommended: true, serverCount: 4, privacyRank: 10, privacyScore: 72, privacyTier: "C"),
+                CountryEntry(name: "Taiwan", compatible: true, selected: false, recommended: false, serverCount: 8, privacyRank: 15, privacyScore: 68, privacyTier: "C"),
+                CountryEntry(name: "Mexico", compatible: true, selected: false, recommended: false, serverCount: 7, privacyRank: 24, privacyScore: 61, privacyTier: "C"),
+            ]
+        )
+    }
+    return CountryCatalogResponse(
+        schemaVersion: 1,
+        mode: "port-forwarding",
+        catalogAvailable: true,
+        catalogTimestamp: 1_765_900_000,
+        selected: defaultCountries,
+        incompatibleSelected: [],
+        defaults: defaultCountries,
+        countries: [
+            CountryEntry(name: "Switzerland", compatible: true, selected: true, recommended: true, serverCount: 42, privacyRank: 1, privacyScore: 100, privacyTier: "A"),
+            CountryEntry(name: "Iceland", compatible: true, selected: true, recommended: true, serverCount: 14, privacyRank: 2, privacyScore: 95, privacyTier: "A"),
+            CountryEntry(name: "Norway", compatible: true, selected: true, recommended: true, serverCount: 24, privacyRank: 3, privacyScore: 86, privacyTier: "B"),
+            CountryEntry(name: "Costa Rica", compatible: true, selected: true, recommended: true, serverCount: 6, privacyRank: 4, privacyScore: 84, privacyTier: "B"),
+            CountryEntry(name: "Japan", compatible: true, selected: true, recommended: true, serverCount: 38, privacyRank: 5, privacyScore: 82, privacyTier: "B"),
+            CountryEntry(name: "Panama", compatible: true, selected: true, recommended: true, serverCount: 5, privacyRank: 6, privacyScore: 80, privacyTier: "B"),
+            CountryEntry(name: "Argentina", compatible: true, selected: true, recommended: true, serverCount: 12, privacyRank: 7, privacyScore: 77, privacyTier: "B"),
+            CountryEntry(name: "Chile", compatible: true, selected: true, recommended: true, serverCount: 10, privacyRank: 8, privacyScore: 76, privacyTier: "B"),
+            CountryEntry(name: "Moldova", compatible: true, selected: true, recommended: true, serverCount: 4, privacyRank: 9, privacyScore: 74, privacyTier: "C"),
+            CountryEntry(name: "Serbia", compatible: true, selected: true, recommended: true, serverCount: 8, privacyRank: 10, privacyScore: 72, privacyTier: "C"),
+            CountryEntry(name: "Montenegro", compatible: true, selected: true, recommended: true, serverCount: 3, privacyRank: 11, privacyScore: 70, privacyTier: "C"),
+            CountryEntry(name: "North Macedonia", compatible: true, selected: true, recommended: true, serverCount: 3, privacyRank: 12, privacyScore: 69, privacyTier: "C"),
+            CountryEntry(name: "Bosnia and Herzegovina", compatible: true, selected: true, recommended: true, serverCount: 2, privacyRank: 13, privacyScore: 68, privacyTier: "C"),
+            CountryEntry(name: "Taiwan", compatible: true, selected: false, recommended: false, serverCount: 16, privacyRank: 15, privacyScore: 68, privacyTier: "C"),
+            CountryEntry(name: "Netherlands", compatible: true, selected: false, recommended: false, serverCount: 95, privacyRank: nil, privacyScore: nil, privacyTier: nil),
+        ]
+    )
+}
+
+@MainActor
+func runAllSnapshots(outputDir: URL) throws {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+
+    try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+
+    let env = StackEnvironment(
+        codeDir: URL(fileURLWithPath: "/Applications/Gluetun Stack.app/Contents/Resources/stack"),
+        stateDir: URL(fileURLWithPath: "/Users/alex/.local/share/gluetun-stack"),
+        pythonExecutable: "/Applications/Gluetun Stack.app/Contents/Resources/python/bin/python3.13",
+        bundlePath: "/Applications/Gluetun Stack.app",
+        runtimePath: StackEnvironment.defaultRuntimePath()
+    )
+    let configured = ConfiguredFlags(env: true, wireguardKey: true, runtimeSaved: true, qbtPasswordSet: true)
+    let configSummary = StackConfigSummary(
+        downloadsPath: "/Users/alex/Torrents",
+        tz: "Europe/Berlin",
+        vpnMode: "port-forwarding",
+        serverCountries: "Switzerland,Iceland,Norway,Japan,Costa Rica"
+    )
+
+    // 1. Dashboard Connected
+    let connectedController = AppController(
+        environment: env,
+        initialStatus: StackStatus(
+            codeVersion: "1.0.0",
+            monitorCodeVersion: "1.0.0",
+            state: .running,
+            configured: configured,
+            monitor: MonitorInfo(running: true, pid: 4812, ready: true, lastCheckAt: "2026-12-18T05:10:00Z", lastExitCode: 0),
+            runtime: RuntimeInfo(engine: "docker", name: "desktop-linux", available: true, runningContainerCount: 3),
+            config: configSummary,
+            vpn: VpnInfo(mode: "port-forwarding", exitIp: "185.159.157.42", country: "Switzerland", city: "Zurich", forwardedPort: 51820),
+            webui: WebUIInfo(url: "http://127.0.0.1:8080", username: "admin", reachable: true, passwordConfigured: true)
+        ),
+        previewMode: true
+    )
+    connectedController.launchdStatus = LaunchdStatus(
+        label: "local.gluetun-stack.monitor",
+        plistPath: "/Users/alex/Library/LaunchAgents/local.gluetun-stack.monitor.plist",
+        installed: true,
+        loaded: true
+    )
+    connectedController.openAppAtLogin = true
+    connectedController.configSnapshot = makeSampleConfigSnapshot()
+    connectedController.countryCatalog = makeSampleCountryCatalog(secureCore: false)
+    connectedController.detectedRuntimes = [
+        DetectedRuntime(engine: "docker", name: "desktop-linux", label: "Docker Desktop", installed: true, running: true, saved: true),
+        DetectedRuntime(engine: "docker", name: "colima", label: "Colima (Docker)", installed: true, running: true, saved: false),
+        DetectedRuntime(engine: "podman", name: "podman-machine-default", label: "Rootless Podman", installed: true, running: false, saved: false),
+    ]
+
+    // 2. Secure Core mismatch preview controller (VPN tab)
+    let scMismatchController = AppController(
+        environment: env,
+        initialStatus: connectedController.status,
+        previewMode: true
+    )
+    scMismatchController.configSnapshot = makeSampleConfigSnapshot(mode: "port-forwarding")
+    scMismatchController.countryCatalog = makeSampleCountryCatalog(secureCore: true)
+
+    // 3. Dashboard Not Ready
+    let notReadyController = AppController(
+        environment: env,
+        initialStatus: StackStatus(
+            codeVersion: "1.0.0",
+            monitorCodeVersion: "1.0.0",
+            state: .notReady,
+            configured: configured,
+            monitor: MonitorInfo(running: true, pid: 4812, ready: true, lastCheckAt: "2026-12-18T05:12:00Z", lastExitCode: 5),
+            runtime: RuntimeInfo(engine: "docker", name: "colima", available: true, runningContainerCount: 3),
+            config: configSummary,
+            vpn: VpnInfo(mode: "port-forwarding"),
+            webui: WebUIInfo(url: "http://127.0.0.1:8080", username: "admin", reachable: false, passwordConfigured: true)
+        ),
+        previewMode: true
+    )
+
+    // 4. Dashboard Leak Alert + Update Banner
+    let leakController = AppController(
+        environment: env,
+        initialStatus: StackStatus(
+            codeVersion: "1.0.0",
+            state: .leak,
+            configured: configured,
+            monitor: MonitorInfo(running: false, pid: nil, ready: false, lastCheckAt: "2026-12-18T05:15:00Z", lastExitCode: 3),
+            runtime: RuntimeInfo(engine: "podman", name: "podman-machine-default", available: true, runningContainerCount: 0),
+            config: configSummary,
+            vpn: VpnInfo(mode: "port-forwarding"),
+            webui: WebUIInfo(url: "http://127.0.0.1:8080", username: "admin", reachable: false, passwordConfigured: true),
+            lastAlert: AlertRecord(
+                id: 99,
+                timestamp: "2026-12-18T05:15:00Z",
+                severity: "leak",
+                message: "LEAK: the live check detected a leak and stopped the stack (exit 3)"
+            )
+        ),
+        previewMode: true
+    )
+    leakController.acknowledgedAlertId = 0
+    leakController.availableUpdate = UpdateRelease(
+        version: "1.1.0",
+        releaseURL: URL(string: "https://github.com/NicolasSchuler/gluetun-stack/releases/tag/v1.1.0")!
+    )
+
+    // 5. Setup Wizard
+    let wizardController = AppController(environment: env, previewMode: true)
+    wizardController.detectedRuntimes = [
+        DetectedRuntime(engine: "docker", name: "desktop-linux", label: "Docker Desktop", installed: true, running: true),
+        DetectedRuntime(engine: "podman", name: "podman-machine-default", label: "Rootless Podman", installed: true, running: false),
+    ]
+
+    var count = 0
+    for (dark, suffix) in [(false, "light"), (true, "dark")] {
+        try renderSnapshot(
+            DashboardView(controller: connectedController),
+            width: 580, height: 390, dark: dark,
+            to: outputDir.appendingPathComponent("dashboard-connected-\(suffix).png")
+        )
+        try renderSnapshot(
+            DashboardView(controller: notReadyController),
+            width: 580, height: 390, dark: dark,
+            to: outputDir.appendingPathComponent("dashboard-not-ready-\(suffix).png")
+        )
+        try renderSnapshot(
+            DashboardView(controller: leakController),
+            width: 580, height: 520, dark: dark,
+            to: outputDir.appendingPathComponent("dashboard-leak-\(suffix).png")
+        )
+        try renderSnapshot(
+            SetupWizardView(controller: wizardController, initialStep: 1),
+            width: 580, height: 440, dark: dark,
+            to: outputDir.appendingPathComponent("setup-wizard-step1-\(suffix).png")
+        )
+        try renderSnapshot(
+            SetupWizardView(controller: wizardController, initialStep: 4),
+            width: 580, height: 540, dark: dark,
+            to: outputDir.appendingPathComponent("setup-wizard-step4-\(suffix).png")
+        )
+        try renderSnapshot(
+            MenuBarView(controller: connectedController, onOpenDashboard: {}, onQuit: {}),
+            width: 290, height: 220, dark: dark,
+            to: outputDir.appendingPathComponent("menubar-connected-\(suffix).png")
+        )
+        try renderSnapshot(
+            TranslocationAlertView(
+                bundlePath: "/Volumes/Gluetun Stack/Gluetun Stack.app",
+                onQuit: {}
+            ),
+            width: 480, height: 245, dark: dark,
+            to: outputDir.appendingPathComponent("translocation-\(suffix).png")
+        )
+
+        // All 5 Settings tabs
+        let generalModel = SettingsViewModel(selectedTab: .general, controller: connectedController)
+        try renderSnapshot(
+            SettingsView(controller: connectedController, model: generalModel, onDismiss: {}),
+            width: 650, height: 580, dark: dark,
+            to: outputDir.appendingPathComponent("settings-general-\(suffix).png")
+        )
+
+        let vpnModel = SettingsViewModel(selectedTab: .vpn, controller: connectedController)
+        try renderSnapshot(
+            SettingsView(controller: connectedController, model: vpnModel, onDismiss: {}),
+            width: 650, height: 610, dark: dark,
+            to: outputDir.appendingPathComponent("settings-vpn-\(suffix).png")
+        )
+
+        let vpnScModel = SettingsViewModel(selectedTab: .vpn, controller: scMismatchController)
+        vpnScModel.selectedVpnMode = .secureCore
+        try renderSnapshot(
+            SettingsView(controller: scMismatchController, model: vpnScModel, onDismiss: {}),
+            width: 650, height: 650, dark: dark,
+            to: outputDir.appendingPathComponent("settings-vpn-securecore-\(suffix).png")
+        )
+
+        let securityModel = SettingsViewModel(selectedTab: .security, controller: connectedController)
+        securityModel.showEnforcedProtections = true
+        try renderSnapshot(
+            SettingsView(controller: connectedController, model: securityModel, onDismiss: {}),
+            width: 650, height: 615, dark: dark,
+            to: outputDir.appendingPathComponent("settings-security-\(suffix).png")
+        )
+
+        let runtimeModel = SettingsViewModel(selectedTab: .runtime, controller: connectedController)
+        try renderSnapshot(
+            SettingsView(controller: connectedController, model: runtimeModel, onDismiss: {}),
+            width: 650, height: 500, dark: dark,
+            to: outputDir.appendingPathComponent("settings-runtime-\(suffix).png")
+        )
+
+        let advancedModel = SettingsViewModel(selectedTab: .advanced, controller: connectedController)
+        try renderSnapshot(
+            SettingsView(controller: connectedController, model: advancedModel, onDismiss: {}),
+            width: 650, height: 650, dark: dark,
+            to: outputDir.appendingPathComponent("settings-advanced-\(suffix).png")
+        )
+        count += 13
+    }
+    print("PASS: rendered \(count) snapshots to \(outputDir.path)")
+}
+
+let args = CommandLine.arguments
+let outPath = args.count > 1 ? args[1] : "/tmp/gluetun-stack-snapshots"
+do {
+    try MainActor.assumeIsolated {
+        try runAllSnapshots(outputDir: URL(fileURLWithPath: outPath))
+    }
+} catch {
+    fputs("FAIL: \(error)\n", stderr)
+    exit(1)
+}

@@ -3,14 +3,119 @@
 
 # One engine target per process. The saved selection is independent of Compose
 # and .env so even a broken project can still be stopped on the correct engine.
-: "${project_dir:?container-runtime.sh must be sourced by a stack entry point}"
+if [ -z "${code_dir:-}" ]; then
+  code_dir=${project_dir:?container-runtime.sh must be sourced by a stack entry point}
+fi
+if [ -z "${state_dir:-}" ]; then
+  state_dir=${project_dir:-$code_dir}
+fi
+project_dir=$state_dir
+if [ "$code_dir" = "$state_dir" ]; then
+  stack_assets_dir=$code_dir
+else
+  stack_assets_dir=$state_dir/assets
+fi
+if [ -n "${GLUETUN_STACK_PYTHON:-}" ]; then
+  stack_python=$GLUETUN_STACK_PYTHON
+else
+  stack_python=python3
+fi
 stack_project_name=gluetun-stack
 stack_compose_provider=''
 stack_compose_no_trunc=0
 stack_podman_machine=''
 
+stack_require_python() {
+  if [ -n "${GLUETUN_STACK_PYTHON:-}" ]; then
+    if [ -f "$GLUETUN_STACK_PYTHON" ] && [ -x "$GLUETUN_STACK_PYTHON" ]; then
+      stack_python=$GLUETUN_STACK_PYTHON
+      return 0
+    fi
+    case "$GLUETUN_STACK_PYTHON" in
+      */*)
+        printf 'FAIL: GLUETUN_STACK_PYTHON is not an executable file: %s\n' \
+          "$GLUETUN_STACK_PYTHON" >&2
+        return 1
+        ;;
+    esac
+    if command -v "$GLUETUN_STACK_PYTHON" >/dev/null 2>&1; then
+      stack_python=$GLUETUN_STACK_PYTHON
+      return 0
+    fi
+    printf 'FAIL: GLUETUN_STACK_PYTHON is not available: %s\n' \
+      "$GLUETUN_STACK_PYTHON" >&2
+    return 1
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    stack_python=python3
+    return 0
+  fi
+  return 1
+}
+
+stack_py() {
+  "$stack_python" "$@"
+}
+
 stack_runtime_helper() {
-  python3 "$project_dir/lib/stack_helpers.py" "$@"
+  "$stack_python" "$code_dir/lib/stack_helpers.py" "$@"
+}
+
+# Read an allowlisted optional setting with shell > .env > default precedence.
+stack_dotenv_default() {
+  stack_key=$1
+  stack_default=$2
+  case "$stack_key" in
+    '' | [0-9]* | *[!A-Za-z0-9_]*) return 1 ;;
+  esac
+  eval "stack_shell_val=\${$stack_key:-}"
+  if [ -n "$stack_shell_val" ]; then
+    printf '%s\n' "$stack_shell_val"
+    return 0
+  fi
+  if [ -r "${state_dir:-.}/.env" ]; then
+    stack_env_rc=0
+    stack_env_val=$(stack_runtime_helper env-value -- "${state_dir:-.}/.env" "$stack_key") ||
+      stack_env_rc=$?
+    if [ "$stack_env_rc" -eq 0 ] && [ -n "$stack_env_val" ]; then
+      printf '%s\n' "$stack_env_val"
+      return 0
+    fi
+    if [ "$stack_env_rc" -ne 0 ] && [ "$stack_env_rc" -ne 1 ]; then
+      return "$stack_env_rc"
+    fi
+  fi
+  printf '%s\n' "$stack_default"
+}
+
+stack_init_state_dir() {
+  stack_state_create=0
+  if [ "${1:-}" = "--create" ]; then
+    stack_state_create=1
+  fi
+  if [ -n "${GLUETUN_STACK_HOME:-}" ]; then
+    if [ "$stack_state_create" -eq 1 ]; then
+      state_dir=$(stack_runtime_helper resolve-state-dir --create -- "$GLUETUN_STACK_HOME") || return 1
+    else
+      state_dir=$(stack_runtime_helper resolve-state-dir -- "$GLUETUN_STACK_HOME") || return 1
+    fi
+  else
+    state_dir=$code_dir
+  fi
+  project_dir=$state_dir
+  if [ "$code_dir" = "$state_dir" ]; then
+    stack_assets_dir=$code_dir
+  else
+    stack_assets_dir=$state_dir/assets
+  fi
+}
+
+stack_stage_assets() {
+  if [ "$code_dir" = "$state_dir" ]; then
+    stack_assets_dir=$code_dir
+    return 0
+  fi
+  stack_assets_dir=$(stack_runtime_helper stage-assets -- "$code_dir" "$state_dir") || return 1
 }
 
 stack_runtime_error() {
@@ -36,7 +141,7 @@ stack_clean_env() {
 }
 
 stack_metadata_command() {
-  stack_clean_env python3 "$project_dir/lib/stack_helpers.py" bounded-output \
+  stack_clean_env "$stack_python" "$code_dir/lib/stack_helpers.py" bounded-output \
     10 262144 "$@"
 }
 
@@ -78,7 +183,7 @@ stack_runtime_init() {
   stack_podman_machine=''
   stack_runtime_identity=''
   stack_init_status=0
-  stack_init_out=$(stack_runtime_helper runtime-init -- "$project_dir" "${1:-}" "${2:-}") ||
+  stack_init_out=$(stack_runtime_helper runtime-init -- "$state_dir" "${1:-}" "${2:-}") ||
     stack_init_status=$?
   [ "$stack_init_status" -eq 0 ] || return "$stack_init_status"
   {
@@ -92,7 +197,7 @@ stack_runtime_init() {
 $stack_init_out
 EOF
   STACK_RUNTIME_TARGET=$stack_runtime_json
-  STACK_RUNTIME_PROJECT=$project_dir
+  STACK_RUNTIME_PROJECT=$state_dir
   export STACK_RUNTIME_TARGET STACK_RUNTIME_PROJECT
 }
 
@@ -204,7 +309,7 @@ stack_emergency_engine() {
       ;;
     *) stack_runtime_error 'no verified local endpoint for emergency operation'; return 2 ;;
   esac
-  stack_clean_env python3 "$project_dir/lib/stack_helpers.py" bounded-output 5 65536 "$@"
+  stack_clean_env "$stack_python" "$code_dir/lib/stack_helpers.py" bounded-output 5 65536 "$@"
 }
 
 stack_stop_immediately() {
@@ -285,7 +390,7 @@ stack_runtime_check_switch() {
   fi
   [ "$stack_previous_target" != "$stack_runtime_json" ] || return 0
   # Validate process records without depending on whether the log is usable.
-  python3 "$project_dir/lib/monitor-files.py" "$project_dir/.monitor" inspect-lock --require-unlocked || return 2
+  "$stack_python" "$code_dir/lib/monitor-files.py" "$state_dir/.monitor" inspect-lock --require-unlocked || return 2
   if monitor_lock_holder >/dev/null || monitor_checker_holder >/dev/null; then
     stack_runtime_error 'a monitor or checker is still active; stop the previous stack before switching'
     return 2
@@ -295,14 +400,17 @@ stack_runtime_check_switch() {
 
 stack_runtime_save() {
   printf '%s\n' "$stack_runtime_json" |
-    stack_runtime_helper runtime-save -- "$project_dir/.runtime.json"
+    stack_runtime_helper runtime-save -- "$state_dir/.runtime.json"
 }
 
 stack_lifecycle_lock() {
   if [ "${STACK_LIFECYCLE_PID:-}" = "$$" ]; then
-    stack_runtime_helper lifecycle-check "$project_dir"
+    stack_runtime_helper lifecycle-check "$state_dir"
+  elif [ "$code_dir" = "$state_dir" ]; then
+    exec "$stack_python" "$code_dir/lib/stack_helpers.py" lifecycle-exec \
+      "$code_dir" "$code_dir/${0##*/}" "$@"
   else
-    exec python3 "$project_dir/lib/stack_helpers.py" lifecycle-exec \
-      "$project_dir" "$project_dir/${0##*/}" "$@"
+    exec "$stack_python" "$code_dir/lib/stack_helpers.py" lifecycle-exec \
+      --state-dir "$state_dir" "$code_dir" "$code_dir/${0##*/}" "$@"
   fi
 }

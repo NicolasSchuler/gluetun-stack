@@ -1,0 +1,234 @@
+#!/bin/sh
+
+# Assemble Gluetun Stack.app (Apple Silicon arm64, macOS 14+), optionally bundle
+# a SHA-256-verified standalone Python 3.13 runtime, bottom-up ad-hoc sign all
+# Mach-O binaries/libraries, and package a drag-to-Applications .dmg + .sha256.
+
+set -eu
+
+CDPATH=
+repo_dir=$(cd -- "$(dirname -- "$0")/.." && pwd)
+
+usage() {
+  cat <<EOF
+Usage: ${0##*/} [OPTIONS]
+
+Options:
+  --version VERSION         Release version (default: VERSION file)
+  --output-dir DIR          Output directory (default: dist)
+  --python-tarball PATH     Local python-build-standalone .tar.gz/.tar.zst archive
+  --python-url URL          HTTPS URL to download standalone Python archive
+  --python-sha256 SHA256    Required SHA-256 when using --python-url or --python-tarball
+  --skip-dmg                Assemble .app only without creating a .dmg
+  -h, --help                Show this help message
+EOF
+}
+
+version=''
+output_dir="$repo_dir/dist"
+python_tarball=''
+python_url=''
+python_sha256=''
+skip_dmg=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --version)
+      [ "$#" -ge 2 ] || { printf 'FAIL: --version requires a value\n' >&2; exit 1; }
+      version=$2
+      shift 2
+      ;;
+    --output-dir)
+      [ "$#" -ge 2 ] || { printf 'FAIL: --output-dir requires a value\n' >&2; exit 1; }
+      output_dir=$2
+      shift 2
+      ;;
+    --python-tarball)
+      [ "$#" -ge 2 ] || { printf 'FAIL: --python-tarball requires a path\n' >&2; exit 1; }
+      python_tarball=$2
+      shift 2
+      ;;
+    --python-url)
+      [ "$#" -ge 2 ] || { printf 'FAIL: --python-url requires a URL\n' >&2; exit 1; }
+      python_url=$2
+      shift 2
+      ;;
+    --python-sha256)
+      [ "$#" -ge 2 ] || { printf 'FAIL: --python-sha256 requires a checksum\n' >&2; exit 1; }
+      python_sha256=$2
+      shift 2
+      ;;
+    --skip-dmg)
+      skip_dmg=1
+      shift
+      ;;
+    *)
+      printf 'FAIL: unknown argument: %s\n' "$1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [ -z "$version" ]; then
+  if [ -r "$repo_dir/VERSION" ]; then
+    version=$(tr -d '[:space:]' <"$repo_dir/VERSION")
+  else
+    version='0.0.0-dev'
+  fi
+fi
+case "$version" in
+  v*) version=${version#v} ;;
+esac
+case "$version" in
+  ''|*[!A-Za-z0-9.+_-]*)
+    printf 'FAIL: invalid version string: %s\n' "$version" >&2
+    exit 1
+    ;;
+esac
+
+if { [ -n "$python_url" ] || [ -n "$python_tarball" ]; } && [ -z "$python_sha256" ]; then
+  printf 'FAIL: --python-url and --python-tarball require --python-sha256\n' >&2
+  exit 1
+fi
+
+tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/gluetun-app-build.XXXXXX")
+# shellcheck disable=SC2329  # invoked from EXIT trap
+cleanup() {
+  rm -rf -- "$tmp_dir"
+}
+trap cleanup EXIT
+
+printf 'Building GluetunStack (arm64 release)...\n'
+(
+  cd "$repo_dir/macos-app"
+  swift build -c release --arch arm64 --product GluetunStack
+)
+bin_dir=$(cd "$repo_dir/macos-app" && swift build -c release --arch arm64 --show-bin-path)
+binary="$bin_dir/GluetunStack"
+[ -x "$binary" ] || { printf 'FAIL: built binary missing at %s\n' "$binary" >&2; exit 1; }
+
+mkdir -p "$output_dir"
+app_dir="$output_dir/Gluetun Stack.app"
+rm -rf -- "$app_dir"
+mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources/stack"
+
+cp -p "$binary" "$app_dir/Contents/MacOS/GluetunStack"
+chmod 0755 "$app_dir/Contents/MacOS/GluetunStack"
+
+cat >"$app_dir/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleExecutable</key>
+  <string>GluetunStack</string>
+  <key>CFBundleIdentifier</key>
+  <string>io.github.nicolasschuler.gluetun-stack</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Gluetun Stack</string>
+  <key>CFBundleDisplayName</key>
+  <string>Gluetun Stack</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${version}</string>
+  <key>CFBundleVersion</key>
+  <string>${version}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSUserNotificationAlertStyle</key>
+  <string>alert</string>
+</dict>
+</plist>
+EOF
+
+# Stage clean runtime files into Contents/Resources/stack via build-release-tarball.sh
+"$repo_dir/packaging/build-release-tarball.sh" --version "$version" --output-dir "$tmp_dir" >/dev/null
+tar -xzf "$tmp_dir/gluetun-stack-${version}.tar.gz" -C "$tmp_dir"
+cp -Rp "$tmp_dir/gluetun-stack-${version}/." "$app_dir/Contents/Resources/stack/"
+chmod -R go-w "$app_dir/Contents/Resources/stack"
+
+# Optional bundled standalone Python 3.13 (required for self-contained release DMGs)
+if [ -n "$python_url" ] || [ -n "$python_tarball" ]; then
+  if [ -n "$python_url" ]; then
+    case "$python_url" in
+      *.tar.gz|*.tgz)
+        python_tarball="$tmp_dir/python-standalone.tar.gz"
+        ;;
+      *)
+        printf 'FAIL: --python-url must point to a .tar.gz archive\n' >&2
+        exit 1
+        ;;
+    esac
+    printf 'Downloading pinned standalone Python archive...\n'
+    curl --disable -fL --tlsv1.2 --proto '=https' --proto-redir '=https' \
+      --max-redirs 5 --connect-timeout 15 --max-time 180 \
+      -o "$python_tarball" -- "$python_url"
+  fi
+  if [ -n "$python_sha256" ]; then
+    actual_sha=$(shasum -a 256 "$python_tarball" | awk '{print $1}')
+    if [ "$actual_sha" != "$python_sha256" ]; then
+      printf 'FAIL: standalone Python sha256 mismatch (expected %s, got %s)\n' \
+        "$python_sha256" "$actual_sha" >&2
+      exit 1
+    fi
+  fi
+  py_extract="$tmp_dir/python-extract"
+  mkdir -p "$py_extract"
+  tar -xf "$python_tarball" -C "$py_extract"
+  if [ -d "$py_extract/python/install" ]; then
+    cp -Rp "$py_extract/python/install" "$app_dir/Contents/Resources/python"
+  elif [ -d "$py_extract/python" ]; then
+    cp -Rp "$py_extract/python" "$app_dir/Contents/Resources/python"
+  else
+    printf 'FAIL: unexpected standalone Python archive layout\n' >&2
+    exit 1
+  fi
+  [ -x "$app_dir/Contents/Resources/python/bin/python3.13" ] || {
+    printf 'FAIL: bundled python3.13 executable not found after extraction\n' >&2
+    exit 1
+  }
+fi
+
+# Bottom-up ad-hoc code signing for all nested Mach-O libraries/binaries and bundle
+if command -v codesign >/dev/null 2>&1; then
+  printf 'Ad-hoc signing nested binaries and app bundle...\n'
+  if [ -d "$app_dir/Contents/Resources/python" ]; then
+    find "$app_dir/Contents/Resources/python" -type f \( -name '*.dylib' -o -name '*.so' -o -perm -111 \) |
+      while IFS= read -r target; do
+        if file -b "$target" 2>/dev/null | grep -q 'Mach-O'; then
+          codesign --force --sign - "$target" >/dev/null 2>&1 || :
+        fi
+      done
+  fi
+  codesign --force --sign - "$app_dir/Contents/MacOS/GluetunStack"
+  codesign --force --sign - "$app_dir"
+  codesign --verify --deep --strict "$app_dir"
+fi
+
+printf 'PASS: assembled %s\n' "$app_dir"
+
+if [ "$skip_dmg" -eq 0 ]; then
+  dmg_stage="$tmp_dir/dmg-stage"
+  mkdir -p "$dmg_stage"
+  cp -Rp "$app_dir" "$dmg_stage/"
+  ln -s /Applications "$dmg_stage/Applications"
+  dmg_path="$output_dir/Gluetun-Stack-${version}-arm64.dmg"
+  rm -f -- "$dmg_path"
+  hdiutil create -volname "Gluetun Stack" -srcfolder "$dmg_stage" \
+    -ov -format UDZO "$dmg_path" >/dev/null
+  dmg_sha=$(shasum -a 256 "$dmg_path" | awk '{print $1}')
+  printf '%s  %s\n' "$dmg_sha" "$(basename -- "$dmg_path")" >"${dmg_path}.sha256"
+  printf 'PASS: packaged %s (sha256: %s)\n' "$dmg_path" "$dmg_sha"
+fi

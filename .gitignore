@@ -5,9 +5,11 @@
 .runtime-*
 .monitor/
 
-# Generated per machine: it records absolute host paths and bind-mounts local
-# agent credentials into the container, neither of which is shareable.
+# Local tooling and editor state: may contain absolute host paths or
+# per-machine credentials and is not shareable.
 .devcontainer/
+.claude/
+.pi/
 
 state/*
 !state/.gitkeep
@@ -22,3 +24,7 @@ secrets/*
 !secrets/README.md
 
 __pycache__/
+.ruff_cache/
+assets/
+dist/
+macos-app/.build/

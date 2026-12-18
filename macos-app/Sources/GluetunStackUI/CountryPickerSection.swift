@@ -1,0 +1,295 @@
+import GluetunStackCore
+import SwiftUI
+
+public enum CountryFilterMode: String, CaseIterable, Identifiable, Sendable {
+    case all = "All"
+    case recommended = "Recommended"
+    case selected = "Selected"
+
+    public var id: String { rawValue }
+}
+
+public struct CountryPickerSection: View {
+    @ObservedObject var controller: AppController
+    @ObservedObject var model: SettingsViewModel
+
+    private var catalog: CountryCatalogResponse {
+        controller.countryCatalog ?? CountryCatalogResponse(
+            mode: model.selectedVpnMode.rawValue,
+            catalogAvailable: false,
+            selected: Array(model.selectedCountries).sorted(),
+            incompatibleSelected: [],
+            defaults: [],
+            countries: []
+        )
+    }
+
+    private var offeredNames: Set<String> {
+        Set(catalog.countries.map(\.name))
+    }
+
+    private var incompatibleSelected: [String] {
+        guard !offeredNames.isEmpty else { return [] }
+        return model.selectedCountries.filter { !offeredNames.contains($0) }.sorted()
+    }
+
+    private var compatibleSelectedCount: Int {
+        guard !offeredNames.isEmpty else { return model.selectedCountries.count }
+        return model.selectedCountries.filter { offeredNames.contains($0) }.count
+    }
+
+    private var filteredCountries: [CountryEntry] {
+        let query = model.countrySearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return catalog.countries.filter { entry in
+            switch model.countryFilter {
+            case .all:
+                break
+            case .recommended:
+                if !entry.recommended { return false }
+            case .selected:
+                if !model.selectedCountries.contains(entry.name) { return false }
+            }
+            if !query.isEmpty {
+                return entry.name.lowercased().contains(query)
+                    || (entry.privacyTier?.lowercased().contains(query) ?? false)
+            }
+            return true
+        }
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Exit Countries")
+                    .font(.callout.weight(.semibold))
+                Spacer()
+                Text("\(compatibleSelectedCount) compatible selected")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            if !catalog.catalogAvailable {
+                NoticeBanner(
+                    symbol: "globe",
+                    tint: .accentColor,
+                    title: "Showing Built-In Privacy Defaults",
+                    message: "Start the VPN once to download Proton's live server catalog and browse all available countries with server counts."
+                )
+            }
+
+            if compatibleSelectedCount == 0 {
+                NoticeBanner(
+                    symbol: "exclamationmark.octagon.fill",
+                    tint: .red,
+                    title: "No Compatible Countries Selected",
+                    message: "Select at least one country supported by \(model.selectedVpnMode.title), or apply this mode's privacy defaults.",
+                    actionTitle: "Use Mode Defaults",
+                    onAction: {
+                        model.selectedCountries = Set(catalog.defaults)
+                        model.vpnSavedMessage = nil
+                    }
+                )
+            } else if !incompatibleSelected.isEmpty {
+                let preview = incompatibleSelected.prefix(5).joined(separator: ", ")
+                let overflow = incompatibleSelected.count > 5
+                    ? " (+\(incompatibleSelected.count - 5) more)"
+                    : ""
+                NoticeBanner(
+                    symbol: "exclamationmark.triangle.fill",
+                    tint: .orange,
+                    title: "\(incompatibleSelected.count) Countries Unsupported in \(model.selectedVpnMode.shortTitle)",
+                    message: "Not offered for this mode: \(preview)\(overflow).",
+                    actionTitle: "Keep Compatible",
+                    onAction: {
+                        model.selectedCountries = model.selectedCountries.intersection(offeredNames)
+                        model.vpnSavedMessage = nil
+                    }
+                )
+            }
+
+            // Search + filter bar
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                        .font(.callout)
+                    TextField("Filter countries…", text: $model.countrySearch)
+                        .textFieldStyle(.plain)
+                        .font(.callout)
+                    if !model.countrySearch.isEmpty {
+                        Button {
+                            model.countrySearch = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color(nsColor: .textBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                )
+
+                Picker("Filter", selection: $model.countryFilter) {
+                    ForEach(CountryFilterMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 225)
+            }
+
+            // Quick preset buttons
+            HStack(spacing: 8) {
+                Button("Privacy Defaults (\(catalog.defaults.count))") {
+                    model.selectedCountries = Set(catalog.defaults)
+                    model.vpnSavedMessage = nil
+                }
+                .controlSize(.small)
+                .disabled(catalog.defaults.isEmpty)
+
+                Button("Select All (\(catalog.countries.count))") {
+                    model.selectedCountries = offeredNames
+                    model.vpnSavedMessage = nil
+                }
+                .controlSize(.small)
+                .disabled(catalog.countries.isEmpty)
+
+                Button("Clear") {
+                    model.selectedCountries = []
+                    model.vpnSavedMessage = nil
+                }
+                .controlSize(.small)
+                .disabled(model.selectedCountries.isEmpty)
+
+                Spacer()
+
+                Text("Tier A–D ranks privacy & jurisdiction")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            // Country list container
+            VStack(spacing: 0) {
+                if filteredCountries.isEmpty {
+                    VStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                        Text("No matching countries")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 140)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(filteredCountries.enumerated()), id: \.element.id) { idx, entry in
+                                countryRow(entry)
+                                if idx < filteredCountries.count - 1 {
+                                    Divider().padding(.leading, 34)
+                                }
+                            }
+                        }
+                    }
+                    .frame(height: 196)
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+            )
+        }
+    }
+
+    private func countryRow(_ entry: CountryEntry) -> some View {
+        let isChecked = model.selectedCountries.contains(entry.name)
+        return HStack(spacing: 10) {
+            Image(systemName: isChecked ? "checkmark.square.fill" : "square")
+                .font(.system(size: 15))
+                .foregroundStyle(isChecked ? Color.accentColor : .secondary)
+
+            Text(entry.name)
+                .font(.callout.weight(isChecked ? .medium : .regular))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            if entry.recommended {
+                Text("Default")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Color.secondary.opacity(0.14))
+                    )
+            }
+
+            Spacer(minLength: 8)
+
+            if let tier = entry.privacyTier {
+                let tierColor = colorForTier(tier)
+                let scorePart = entry.privacyScore.map { " · \($0)" } ?? ""
+                Text("Tier \(tier)\(scorePart)")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(tierColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(tierColor.opacity(0.14))
+                    )
+            }
+
+            if let count = entry.serverCount {
+                Text("\(count) \(count == 1 ? "server" : "servers")")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 72, alignment: .trailing)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if isChecked {
+                model.selectedCountries.remove(entry.name)
+            } else {
+                model.selectedCountries.insert(entry.name)
+            }
+            model.vpnSavedMessage = nil
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+    }
+
+    private func colorForTier(_ tier: String) -> Color {
+        switch tier.uppercased() {
+        case "A": return .green
+        case "B": return .accentColor
+        case "C": return .orange
+        default: return .secondary
+        }
+    }
+}
+
+extension VpnModeOption {
+    public var shortTitle: String {
+        switch self {
+        case .portForwarding: return "Port Forwarding"
+        case .portForwardingOff: return "Standard"
+        case .secureCore: return "Secure Core"
+        }
+    }
+}

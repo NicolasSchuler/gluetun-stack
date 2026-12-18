@@ -93,35 +93,59 @@ def _open_dir_fd(name: str | Path, *, parent: int | None = None) -> int:
     return descriptor
 
 
-def open_parent_directory(path: Path) -> tuple[int, str]:
+def _check_code_dir_stat(info: os.stat_result) -> None:
+    import stat
+
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("expected a directory")
+    if info.st_uid != os.getuid() and (info.st_mode & 0o022) != 0:
+        raise ValueError("code directory must not be group- or world-writable")
+
+
+def _open_code_dir_fd(name: str | Path, *, parent: int | None = None) -> int:
+    descriptor = os.open(
+        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
+    )
+    try:
+        _check_code_dir_stat(os.fstat(descriptor))
+    except (OSError, ValueError):
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def open_parent_directory(
+    path: Path, *, base_dir: Path | None = None, allow_code_owner: bool = False
+) -> tuple[int, str]:
     """Open path's parent directory without following symlinks in workspace paths."""
     from pathlib import Path as _Path
 
     if not path.name or path.name in (".", ".."):
         raise ValueError("expected a regular file path")
+    opener = _open_code_dir_fd if allow_code_owner else _open_dir_fd
     parent = path.parent
-    cwd = _Path.cwd()
+    anchor = _Path.cwd() if base_dir is None else base_dir
     rel_parts: tuple[str, ...] | None = None
     if not path.is_absolute():
         rel_parts = parent.parts
-    elif parent.is_relative_to(cwd):
-        rel_parts = parent.relative_to(cwd).parts
+    elif parent.is_relative_to(anchor):
+        rel_parts = parent.relative_to(anchor).parts
     if rel_parts is not None:
         if ".." in rel_parts:
             raise ValueError("parent traversal is not allowed")
-        current = _open_dir_fd(".")
+        current = opener(anchor if base_dir is not None else ".")
         try:
             for part in rel_parts:
                 if part == ".":
                     continue
-                nxt = _open_dir_fd(part, parent=current)
+                nxt = opener(part, parent=current)
                 os.close(current)
                 current = nxt
         except BaseException:
             os.close(current)
             raise
         return current, path.name
-    return _open_dir_fd(parent), path.name
+    return opener(parent), path.name
 
 
 def read_safe_bytes(path: Path, *, max_bytes: int) -> bytes:
@@ -143,8 +167,213 @@ def read_safe_bytes(path: Path, *, max_bytes: int) -> bytes:
         os.close(directory)
 
 
+def read_safe_code_bytes(
+    path: Path, *, max_bytes: int, base_dir: Path | None = None
+) -> bytes:
+    """Read an immutable template/script from code_dir without following symlinks.
+
+    Allows root- or admin-owned packaged installs (/Applications, /opt/homebrew)
+    so long as the file is regular and not group- or world-writable.
+    """
+    import stat
+
+    directory, name = open_parent_directory(
+        path, base_dir=base_dir, allow_code_owner=True
+    )
+    try:
+        descriptor = os.open(
+            name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=directory,
+        )
+        with os.fdopen(descriptor, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("code file must be a regular file")
+            if info.st_uid != os.getuid() and (info.st_mode & 0o022) != 0:
+                raise ValueError("code file must not be group- or world-writable")
+            data = handle.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ValueError(f"{path} exceeds {max_bytes} bytes")
+            return data
+    finally:
+        os.close(directory)
+
+
 def read_safe_text(path: Path, *, max_bytes: int) -> str:
     return read_safe_bytes(path, max_bytes=max_bytes).decode("utf-8")
+
+
+def read_safe_code_text(
+    path: Path, *, max_bytes: int, base_dir: Path | None = None
+) -> str:
+    return read_safe_code_bytes(path, max_bytes=max_bytes, base_dir=base_dir).decode(
+        "utf-8"
+    )
+
+
+def _reject_unsafe_path_chars(raw: str, label: str) -> None:
+    if not raw or any(ch in raw for ch in (":", "\n", "\r", "\x00")):
+        raise ValueError(f"{label} must not be empty or contain ':', NUL, or newlines")
+
+
+def resolve_state_dir(raw: str, *, create: bool = False) -> Path:
+    """Validate and canonicalize a GLUETUN_STACK_HOME directory path."""
+    import stat
+    from pathlib import Path as _Path
+
+    _reject_unsafe_path_chars(raw, "GLUETUN_STACK_HOME")
+    candidate = _Path(raw)
+    if not candidate.is_absolute():
+        raise ValueError("GLUETUN_STACK_HOME must be an absolute path")
+    if ".." in candidate.parts:
+        raise ValueError("GLUETUN_STACK_HOME must not contain parent traversal")
+    if candidate.is_symlink():
+        raise ValueError("GLUETUN_STACK_HOME must not be a symbolic link")
+    home_resolved = _Path.home().resolve(strict=False)
+    resolved = candidate.resolve(strict=False)
+    if resolved == _Path("/") or resolved == home_resolved:
+        raise ValueError("GLUETUN_STACK_HOME must be a dedicated subdirectory")
+    if candidate.exists():
+        info = os.lstat(candidate)
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("GLUETUN_STACK_HOME must be a directory")
+        check_private_owner(info)
+        return candidate.resolve(strict=True)
+    if create:
+        candidate.mkdir(mode=0o755, parents=True, exist_ok=True)
+        descriptor = _open_dir_fd(candidate)
+        os.close(descriptor)
+        return candidate.resolve(strict=True)
+    return resolved
+
+
+STAGE_ASSET_FILES: tuple[tuple[str, str], ...] = (
+    ("gluetun", "control-server-auth.toml"),
+    ("gluetun", "post-rules.txt"),
+    ("qbittorrent", "sync-trackers.sh"),
+)
+MAX_STAGED_ASSET_BYTES = 262144
+DENY_ALL_POLICY = {"roles": [{"name": "deny-all", "auth": "none", "routes": []}]}
+
+
+def _ensure_owned_subdir(parent_fd: int, name: str, mode: int) -> int:
+    from contextlib import suppress
+
+    with suppress(FileExistsError):
+        os.mkdir(name, mode, dir_fd=parent_fd)
+    child_fd = _open_dir_fd(name, parent=parent_fd)
+    try:
+        os.fchmod(child_fd, mode)
+    except OSError:
+        os.close(child_fd)
+        raise
+    return child_fd
+
+
+def _prune_unexpected_entries(dir_fd: int, allowed: set[str]) -> None:
+    import stat
+
+    with os.scandir(dir_fd) as entries:
+        for entry in entries:
+            if entry.name in allowed:
+                continue
+            info = os.lstat(entry.name, dir_fd=dir_fd)
+            if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+                raise ValueError(
+                    f"unexpected directory in staged assets: {entry.name}"
+                )
+            os.unlink(entry.name, dir_fd=dir_fd)
+
+
+def stage_assets(code_dir: Path, state_dir: Path) -> Path:
+    """Atomically stage read-only container assets under state_dir/assets.
+
+    In git-checkout mode (code_dir == state_dir), returns code_dir without
+    copying. In split mode, copies the fixed asset set into state_dir/assets
+    with 0755 dirs and 0444 files so non-owner container UIDs (65534) can read
+    them over macOS VM mounts, prunes unexpected entries, and verifies SHA-256
+    equality plus the deny-all Gluetun control policy.
+    """
+    import hashlib
+    import secrets
+    import tomllib
+    from contextlib import suppress
+
+    code_root = code_dir.resolve(strict=True)
+    state_root = state_dir.resolve(strict=True)
+    if code_root == state_root:
+        return code_root
+
+    state_fd = _open_dir_fd(state_root)
+    try:
+        assets_fd = _ensure_owned_subdir(state_fd, "assets", 0o755)
+    finally:
+        os.close(state_fd)
+
+    expected_by_subdir: dict[str, set[str]] = {}
+    for subdir, filename in STAGE_ASSET_FILES:
+        expected_by_subdir.setdefault(subdir, set()).add(filename)
+
+    try:
+        _prune_unexpected_entries(assets_fd, set(expected_by_subdir))
+        for subdir, filenames in expected_by_subdir.items():
+            sub_fd = _ensure_owned_subdir(assets_fd, subdir, 0o755)
+            try:
+                _prune_unexpected_entries(sub_fd, filenames)
+                for filename in sorted(filenames):
+                    src = code_root / subdir / filename
+                    payload = read_safe_code_bytes(
+                        src, max_bytes=MAX_STAGED_ASSET_BYTES, base_dir=code_root
+                    )
+                    expected_digest = hashlib.sha256(payload).digest()
+                    if (subdir, filename) == ("gluetun", "control-server-auth.toml"):
+                        policy = tomllib.loads(payload.decode("utf-8"))
+                        if policy != DENY_ALL_POLICY:
+                            raise ValueError(
+                                f"restore the deny-all policy in {src}"
+                            )
+                    tmp_name = f".{filename}.tmp-{secrets.token_hex(12)}"
+                    tmp_fd = os.open(
+                        tmp_name,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        0o644,
+                        dir_fd=sub_fd,
+                    )
+                    try:
+                        with os.fdopen(tmp_fd, "wb") as handle:
+                            handle.write(payload)
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                            os.fchmod(handle.fileno(), 0o444)
+                        os.replace(
+                            tmp_name,
+                            filename,
+                            src_dir_fd=sub_fd,
+                            dst_dir_fd=sub_fd,
+                        )
+                        os.fsync(sub_fd)
+                    finally:
+                        with suppress(FileNotFoundError):
+                            os.unlink(tmp_name, dir_fd=sub_fd)
+
+                    verify_fd = os.open(
+                        filename,
+                        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                        dir_fd=sub_fd,
+                    )
+                    with os.fdopen(verify_fd, "rb") as handle:
+                        check_private_owner(os.fstat(handle.fileno()), regular=True)
+                        staged = handle.read(MAX_STAGED_ASSET_BYTES + 1)
+                    if hashlib.sha256(staged).digest() != expected_digest:
+                        raise ValueError(
+                            f"staged asset verification failed for {subdir}/{filename}"
+                        )
+            finally:
+                os.close(sub_fd)
+    finally:
+        os.close(assets_fd)
+    return state_root / "assets"
 
 
 def load_servers(catalog_path: Path) -> list[Any]:
@@ -268,25 +497,123 @@ def compose_settings(config: dict[str, Any]) -> list[str]:
 STACK_SERVICES = ("gluetun", "qbittorrent", "trackers-sync")
 
 
-def validate_host_paths(downloads: Path) -> None:
+def validate_compose_mounts(
+    config: dict[str, Any], *, state_dir: Path, assets_dir: Path
+) -> None:
+    """Verify resolved Compose bind mounts and secret path against expected roots."""
+    from pathlib import Path as _Path
+
+    state_root = state_dir.resolve(strict=False)
+    assets_root = assets_dir.resolve(strict=False)
+    services = config.get("services")
+    if not isinstance(services, dict):
+        raise TypeError("Compose configuration is missing services")
+
+    def _resolve_src(raw_src: str) -> Path:
+        candidate = _Path(raw_src)
+        if not candidate.is_absolute():
+            candidate = state_root / candidate
+        return candidate.resolve(strict=False)
+
+    expected_mounts: tuple[tuple[str, str, Path, bool], ...] = (
+        ("gluetun", "/gluetun", (state_root / "state").resolve(strict=False), False),
+        (
+            "gluetun",
+            "/gluetun-control",
+            (assets_root / "gluetun").resolve(strict=False),
+            True,
+        ),
+        (
+            "gluetun",
+            "/iptables/post-rules.txt",
+            (assets_root / "gluetun/post-rules.txt").resolve(strict=False),
+            True,
+        ),
+        (
+            "qbittorrent",
+            "/config",
+            (state_root / "qbittorrent/config").resolve(strict=False),
+            False,
+        ),
+        (
+            "trackers-sync",
+            "/usr/local/bin/sync-qbittorrent-trackers.sh",
+            (assets_root / "qbittorrent/sync-trackers.sh").resolve(strict=False),
+            True,
+        ),
+    )
+
+    for service_name, target, expected_source, require_ro in expected_mounts:
+        service = services.get(service_name)
+        if not isinstance(service, dict):
+            raise TypeError(f"Compose configuration is missing service {service_name}")
+        volumes = service.get("volumes")
+        if not isinstance(volumes, list):
+            raise TypeError(f"service {service_name} has no resolved volume mounts")
+        matches = [
+            vol
+            for vol in volumes
+            if isinstance(vol, dict)
+            and vol.get("type") == "bind"
+            and vol.get("target") == target
+        ]
+        if len(matches) != 1:
+            raise ValueError(
+                f"service {service_name} must define one bind mount for {target}"
+            )
+        mount = matches[0]
+        source = mount.get("source")
+        if not isinstance(source, str) or _resolve_src(source) != expected_source:
+            raise ValueError(
+                f"service {service_name} mount {target} uses an unexpected host path"
+            )
+        if require_ro and mount.get("read_only") is not True:
+            raise ValueError(f"service {service_name} mount {target} must be read-only")
+
+    secrets_cfg = config.get("secrets")
+    if not isinstance(secrets_cfg, dict):
+        raise TypeError("Compose configuration is missing secrets")
+    wg_secret = secrets_cfg.get("wireguard_private_key")
+    if not isinstance(wg_secret, dict) or not isinstance(wg_secret.get("file"), str):
+        raise TypeError("Compose secret wireguard_private_key must use a host file")
+    expected_secret = (state_root / "secrets/wireguard_private_key").resolve(
+        strict=False
+    )
+    if _resolve_src(wg_secret["file"]) != expected_secret:
+        raise ValueError("Compose secret wireguard_private_key escapes state_dir")
+
+
+def validate_host_paths(
+    downloads: Path,
+    *,
+    code_dir: Path | None = None,
+    state_dir: Path | None = None,
+    auth_file: Path | None = None,
+) -> None:
     """Keep the /downloads bind separate from host code, credentials and state."""
     import tomllib
     from pathlib import Path as _Path
 
-    project = _Path.cwd().resolve(strict=True)
+    _reject_unsafe_path_chars(str(downloads), "DOWNLOADS_PATH")
+    state_root = (_Path.cwd() if state_dir is None else state_dir).resolve(strict=True)
+    code_root = (state_root if code_dir is None else code_dir).resolve(strict=True)
+    _reject_unsafe_path_chars(str(state_root), "GLUETUN_STACK_HOME")
     downloads = downloads.resolve(strict=True)
     if not downloads.is_dir():
         raise ValueError("DOWNLOADS_PATH must be a directory")
-    if any(downloads.samefile(path) for path in (project, *project.parents)):
-        raise ValueError("DOWNLOADS_PATH must not contain the checkout")
+    roots = [state_root] if code_root == state_root else [state_root, code_root]
+    for root in roots:
+        if any(downloads.samefile(path) for path in (root, *root.parents)):
+            raise ValueError("DOWNLOADS_PATH must not contain stack code or state")
 
     # Compare identities as well as resolving symlinks. APFS can present the
     # same directory under differently capitalized names.
-    for name in (
+    protected_names = (
         ".devcontainer",
         ".git",
         ".github",
         ".monitor",
+        "assets",
         "contrib",
         "docs",
         "geoip",
@@ -296,31 +623,40 @@ def validate_host_paths(downloads: Path) -> None:
         "secrets",
         "state",
         "tests",
-    ):
-        protected = project / name
-        is_symlink = protected.is_symlink()
-        exists = protected.exists()
-        if not exists and not is_symlink:
-            continue
-        overlaps = exists and any(
-            protected.samefile(path) for path in (downloads, *downloads.parents)
-        )
-        if not overlaps and is_symlink:
-            target = protected.resolve(strict=False)
-            overlaps = any(
-                path.exists() and downloads.samefile(path)
-                for path in (target, *target.parents)
+    )
+    for root in roots:
+        for name in protected_names:
+            protected = root / name
+            is_symlink = protected.is_symlink()
+            exists = protected.exists()
+            if not exists and not is_symlink:
+                continue
+            overlaps = exists and any(
+                protected.samefile(path) for path in (downloads, *downloads.parents)
             )
-        if overlaps:
-            raise ValueError(f"DOWNLOADS_PATH overlaps protected directory {name}")
+            if not overlaps and is_symlink:
+                target = protected.resolve(strict=False)
+                overlaps = any(
+                    path.exists() and downloads.samefile(path)
+                    for path in (target, *target.parents)
+                )
+            if overlaps:
+                raise ValueError(f"DOWNLOADS_PATH overlaps protected directory {name}")
 
-    auth_file = _Path("gluetun/control-server-auth.toml")
+    if auth_file is None:
+        auth_path = (
+            state_root / "gluetun/control-server-auth.toml"
+            if code_root == state_root
+            else state_root / "assets/gluetun/control-server-auth.toml"
+        )
+    else:
+        auth_path = auth_file
     try:
-        policy = tomllib.loads(read_safe_text(auth_file, max_bytes=16384))
+        policy = tomllib.loads(read_safe_text(auth_path, max_bytes=16384))
     except (OSError, ValueError) as exc:
-        raise ValueError(f"restore a regular, readable {auth_file}") from exc
-    if policy != {"roles": [{"name": "deny-all", "auth": "none", "routes": []}]}:
-        raise ValueError(f"restore the deny-all policy in {auth_file}")
+        raise ValueError(f"restore a regular, readable {auth_path}") from exc
+    if policy != DENY_ALL_POLICY:
+        raise ValueError(f"restore the deny-all policy in {auth_path}")
 
 
 def _parse_compose_rows(text: str) -> list[dict[str, Any]]:
@@ -525,7 +861,9 @@ def dotenv_value(path: Path, key: str) -> str | None:
     such as interpolation in DOWNLOADS_PATH stay usable.
     """
     found: str | None = None
-    for number, raw in enumerate(path.read_text().splitlines(), 1):
+    for number, raw in enumerate(
+        read_safe_text(path, max_bytes=1024 * 1024).splitlines(), 1
+    ):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -779,15 +1117,21 @@ def qbt_prepare_config(
         or relative_path.name in (".", "..")
     ):
         raise ValueError("invalid qBittorrent configuration relative path")
-    if root.is_absolute():
-        root.mkdir(mode=0o700, exist_ok=True)
+    cwd = _Path.cwd()
+    rel_root: tuple[str, ...] | None = None
+    if not root.is_absolute():
+        rel_root = root.parts
+    elif root.is_relative_to(cwd):
+        rel_root = root.relative_to(cwd).parts
+    if rel_root is None:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
         current = open_runtime_directory(root)
     else:
-        if ".." in root.parts:
+        if ".." in rel_root:
             raise ValueError("parent traversal is not allowed")
         current = _open_dir_fd(".")
         try:
-            for part in root.parts:
+            for part in rel_root:
                 if part == ".":
                     continue
                 with suppress(FileExistsError):
@@ -814,7 +1158,7 @@ def qbt_prepare_config(
                 leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=current
             )
         except FileNotFoundError:
-            seed_bytes = read_safe_bytes(seed, max_bytes=MAX_QBT_CONFIG_BYTES)
+            seed_bytes = read_safe_code_bytes(seed, max_bytes=MAX_QBT_CONFIG_BYTES)
             seed_problems = qbt_config_problems(seed_bytes.decode("utf-8"))
             if seed_problems:
                 return False, seed_problems
@@ -2072,19 +2416,30 @@ def _cmd_verified_compose(
     name: str,
     expected_endpoint: str,
     podman_machine: str,
-    project_dir: str,
+    code_dir: str,
     env_file: str,
     arguments: list[str],
+    *,
+    state_dir: str | None = None,
+    assets_dir: str | None = None,
 ) -> int:
     if _verify_live_endpoint(engine, name, expected_endpoint) != 0:
         return 2
+    effective_state = code_dir if state_dir is None else state_dir
+    effective_assets = (
+        "."
+        if assets_dir is None and effective_state == code_dir
+        else (f"{effective_state}/assets" if assets_dir is None else assets_dir)
+    )
     base_args = [
         "--project-name",
         "gluetun-stack",
+        "--project-directory",
+        effective_state,
         "--file",
-        f"{project_dir}/compose.yaml",
+        f"{code_dir}/compose.yaml",
         "--file",
-        f"{project_dir}/compose.{engine}.yaml",
+        f"{code_dir}/compose.{engine}.yaml",
         "--env-file",
         env_file,
         *arguments,
@@ -2106,6 +2461,8 @@ def _cmd_verified_compose(
     env["COMPOSE_PROJECT_NAME"] = "gluetun-stack"
     env["COMPOSE_IGNORE_ORPHANS"] = "false"
     env["COMPOSE_REMOVE_ORPHANS"] = "false"
+    env["STACK_ASSETS_DIR"] = effective_assets
+    env["STACK_STATE_DIR"] = effective_state
     if engine == "docker":
         env["DOCKER_CONTEXT"] = name
         env["DOCKER_HOST"] = expected_endpoint
@@ -2165,20 +2522,27 @@ def lifecycle_check(project: Path) -> bool:
         os.close(guard)
 
 
-def lifecycle_exec(project: Path, script: str, arguments: list[str]) -> None:
+def lifecycle_exec(
+    code_dir: Path,
+    script: str,
+    arguments: list[str],
+    *,
+    state_dir: Path | None = None,
+) -> None:
     import fcntl
     from pathlib import Path as _Path
 
-    project = project.resolve()
+    code_root = code_dir.resolve()
+    state_root = code_root if state_dir is None else state_dir.resolve()
     script_path = _Path(script)
     in_project = script_path == _Path(script_path.name) or (
-        script_path.is_absolute() and script_path.parent.resolve() == project
+        script_path.is_absolute() and script_path.parent.resolve() == code_root
     )
     if script_path.name not in LIFECYCLE_SCRIPTS or not in_project:
         raise ValueError("invalid lifecycle entry point")
     # Capture inherited identity before new opens could occupy a previously closed 9.
-    inherited_valid = lifecycle_check(project)
-    guard = lifecycle_guard(project, create=True)
+    inherited_valid = lifecycle_check(state_root)
+    guard = lifecycle_guard(state_root, create=True)
     if inherited_valid and inherited_lifecycle_guard(guard):
         os.close(guard)
     else:
@@ -2193,21 +2557,26 @@ def lifecycle_exec(project: Path, script: str, arguments: list[str]) -> None:
     os.set_inheritable(LIFECYCLE_DESCRIPTOR, True)
     environment = os.environ.copy()
     environment["STACK_LIFECYCLE_PID"] = str(os.getpid())
+    if state_root != code_root:
+        environment["GLUETUN_STACK_HOME"] = str(state_root)
     os.execve(  # noqa: S606
         "/bin/sh",
-        ["sh", str(project / script_path.name), *arguments],
+        ["sh", str(code_root / script_path.name), *arguments],
         environment,
     )
 
 
-def checker_exec(project: Path, script: str) -> None:
+def checker_exec(
+    code_dir: Path, script: str, *, state_dir: Path | None = None
+) -> None:
     from contextlib import suppress
     from pathlib import Path as _Path
 
-    project = project.resolve()
+    code_root = code_dir.resolve()
+    state_root = code_root if state_dir is None else state_dir.resolve()
     script_path = _Path(script)
     in_project = script_path == _Path(script_path.name) or (
-        script_path.is_absolute() and script_path.parent.resolve() == project
+        script_path.is_absolute() and script_path.parent.resolve() == code_root
     )
     if script_path.name != "check-connection.sh" or not in_project:
         raise ValueError("invalid connection checker entry point")
@@ -2218,36 +2587,43 @@ def checker_exec(project: Path, script: str) -> None:
     environment = os.environ.copy()
     pid_str = str(os.getpid())
     environment["STACK_CHECKER_EXEC_PID"] = pid_str
+    if state_root != code_root:
+        environment["GLUETUN_STACK_HOME"] = str(state_root)
     if pgid_owned:
         environment["STACK_CHECKER_PGID"] = pid_str
     else:
         environment.pop("STACK_CHECKER_PGID", None)
     os.execve(  # noqa: S606
         "/bin/sh",
-        ["sh", str(project / "check-connection.sh")],
+        ["sh", str(code_root / "check-connection.sh")],
         environment,
     )
 
 
-def checker_worker(project: Path, phase: str) -> None:
+def checker_worker(
+    code_dir: Path, phase: str, *, state_dir: Path | None = None
+) -> None:
     from contextlib import suppress
 
     if phase not in ("prepare", "qbittorrent", "ipv6", "ipv4"):
         raise ValueError("invalid checker worker phase")
-    project = project.resolve()
+    code_root = code_dir.resolve()
+    state_root = code_root if state_dir is None else state_dir.resolve()
     with suppress(PermissionError, OSError):
         os.setpgid(0, 0)
     environment = os.environ.copy()
     pid_str = str(os.getpid())
     environment["STACK_CHECKER_EXEC_PID"] = pid_str
     environment["STACK_CHECKER_PHASE"] = phase
+    if state_root != code_root:
+        environment["GLUETUN_STACK_HOME"] = str(state_root)
     if os.getpgrp() == os.getpid():
         environment["STACK_CHECKER_PGID"] = pid_str
     else:
         environment.pop("STACK_CHECKER_PGID", None)
     os.execve(  # noqa: S606
         "/bin/sh",
-        ["sh", str(project / "check-connection.sh")],
+        ["sh", str(code_root / "check-connection.sh")],
         environment,
     )
 
@@ -2352,7 +2728,19 @@ def _dispatch(command: str, raw: list[str]) -> int:
             seconds, byte_limit, engine, name, endpoint, cmd_args
         )
     elif command == "verified-compose":
-        clean = _strip_separator(raw)
+        clean = list(raw)
+        state_dir_arg: str | None = None
+        assets_dir_arg: str | None = None
+        while clean and clean[0] in ("--state-dir", "--assets-dir"):
+            opt = clean.pop(0)
+            if not clean:
+                raise ValueError(f"{opt} requires a path")
+            val = clean.pop(0)
+            if opt == "--state-dir":
+                state_dir_arg = val
+            else:
+                assets_dir_arg = val
+        clean = _strip_separator(clean)
         if len(clean) < 10:
             raise ValueError("verified-compose requires limits, target, and command")
         seconds = float(clean[0])
@@ -2370,6 +2758,8 @@ def _dispatch(command: str, raw: list[str]) -> int:
             pdir,
             efile,
             cmd_args,
+            state_dir=state_dir_arg,
+            assets_dir=assets_dir_arg,
         )
     elif command == "podman-machine-name":
         (endpoint,) = _expect_args(command, raw, 1)
@@ -2387,13 +2777,27 @@ def _dispatch(command: str, raw: list[str]) -> int:
     elif command == "checker-exec":
         from pathlib import Path as _Path
 
-        project, script = _expect_args(command, raw, 2)
-        checker_exec(_Path(project), script)
+        clean = list(raw)
+        state_dir_opt: Path | None = None
+        if clean[:1] == ["--state-dir"]:
+            if len(clean) < 2:
+                raise ValueError("--state-dir requires a path")
+            state_dir_opt = _Path(clean[1])
+            clean = clean[2:]
+        project, script = _expect_args(command, clean, 2)
+        checker_exec(_Path(project), script, state_dir=state_dir_opt)
     elif command == "checker-worker":
         from pathlib import Path as _Path
 
-        project, phase = _expect_args(command, raw, 2)
-        checker_worker(_Path(project), phase)
+        clean = list(raw)
+        state_dir_opt = None
+        if clean[:1] == ["--state-dir"]:
+            if len(clean) < 2:
+                raise ValueError("--state-dir requires a path")
+            state_dir_opt = _Path(clean[1])
+            clean = clean[2:]
+        project, phase = _expect_args(command, clean, 2)
+        checker_worker(_Path(project), phase, state_dir=state_dir_opt)
     elif command == "docker-loopback-version":
         (version_arg,) = _expect_args(command, raw, 1)
         version = re.fullmatch(
@@ -2419,10 +2823,39 @@ def _dispatch(command: str, raw: list[str]) -> int:
     elif command == "lifecycle-exec":
         from pathlib import Path as _Path
 
-        clean = _strip_separator(raw)
+        clean = list(raw)
+        state_dir_opt: Path | None = None
+        if clean[:1] == ["--state-dir"]:
+            if len(clean) < 2:
+                raise ValueError("--state-dir requires a path")
+            state_dir_opt = _Path(clean[1])
+            clean = clean[2:]
+        clean = _strip_separator(clean)
         if len(clean) < 2:
             raise ValueError("lifecycle-exec requires project and script")
-        lifecycle_exec(_Path(clean[0]), clean[1], clean[2:])
+        lifecycle_exec(_Path(clean[0]), clean[1], clean[2:], state_dir=state_dir_opt)
+    elif command == "resolve-state-dir":
+        clean = list(raw)
+        create_dir = False
+        while clean and clean[0] == "--create":
+            create_dir = True
+            clean.pop(0)
+        (path_arg,) = _expect_args(command, clean, 1)
+        print(resolve_state_dir(path_arg, create=create_dir))
+    elif command == "stage-assets":
+        from pathlib import Path as _Path
+
+        code_arg, state_arg = _expect_args(command, raw, 2)
+        print(stage_assets(_Path(code_arg), _Path(state_arg)))
+    elif command == "validate-compose-mounts":
+        from pathlib import Path as _Path
+
+        state_arg, assets_arg = _expect_args(command, raw, 2)
+        validate_compose_mounts(
+            json.load(sys.stdin),
+            state_dir=_Path(state_arg),
+            assets_dir=_Path(assets_arg),
+        )
     elif command == "compose-settings":
         _expect_args(command, raw, 0)
         print("\n".join(compose_settings(json.load(sys.stdin))))
@@ -2515,8 +2948,28 @@ def _dispatch(command: str, raw: list[str]) -> int:
     elif command == "validate-host-paths":
         from pathlib import Path as _Path
 
-        (downloads,) = _expect_args(command, raw, 1)
-        validate_host_paths(_Path(downloads))
+        clean = list(raw)
+        code_opt: Path | None = None
+        state_opt: Path | None = None
+        auth_opt: Path | None = None
+        while clean and clean[0] in ("--code-dir", "--state-dir", "--auth-file"):
+            opt = clean.pop(0)
+            if not clean:
+                raise ValueError(f"{opt} requires a path")
+            val = _Path(clean.pop(0))
+            if opt == "--code-dir":
+                code_opt = val
+            elif opt == "--state-dir":
+                state_opt = val
+            else:
+                auth_opt = val
+        (downloads,) = _expect_args(command, clean, 1)
+        validate_host_paths(
+            _Path(downloads),
+            code_dir=code_opt,
+            state_dir=state_opt,
+            auth_file=auth_opt,
+        )
     elif command == "qbt-config":
         from pathlib import Path as _Path
 
@@ -2648,6 +3101,248 @@ def _dispatch(command: str, raw: list[str]) -> int:
 
         src_arg, dst_arg, limit_arg = _expect_args(command, raw, 3)
         gunzip_bounded(_Path(src_arg), _Path(dst_arg), int(limit_arg))
+    elif command == "write-checker-fragment":
+        from pathlib import Path as _Path
+
+        clean = _strip_separator(raw)
+        if len(clean) < 1:
+            raise ValueError("write-checker-fragment requires a path")
+        target = _Path(clean[0])
+        payload: dict[str, Any] = {}
+        for item in clean[1:]:
+            key, sep, val = item.partition("=")
+            if not sep:
+                raise ValueError(f"invalid fragment entry: {item}")
+            if key in ("forwarded_port", "listen_port"):
+                payload[key] = int(val) if val.isdigit() else None
+            elif key == "geoip_json":
+                if val:
+                    try:
+                        geoip_obj = json.loads(val)
+                    except ValueError:
+                        geoip_obj = {}
+                    if isinstance(geoip_obj, dict):
+                        payload["geoip_country"] = str(geoip_obj.get("country", ""))
+                        payload["geoip_city"] = str(geoip_obj.get("city", ""))
+            else:
+                payload[key] = val
+        import stack_cli
+
+        stack_cli._atomic_write_private(
+            target, (json.dumps(payload) + "\n").encode("utf-8"), mode=0o600
+        )
+    elif command == "write-checker-report":
+        from pathlib import Path as _Path
+
+        import stack_cli
+
+        (
+            report_arg,
+            exit_arg,
+            mode_arg,
+            qbt_arg,
+            ipv4_arg,
+            http_failed_arg,
+            http_unknown_arg,
+        ) = _expect_args(command, raw, 7)
+        stack_cli.write_checker_report(
+            _Path(report_arg),
+            int(exit_arg),
+            mode_arg,
+            qbt_arg,
+            ipv4_arg,
+            int(http_failed_arg),
+            int(http_unknown_arg),
+        )
+    elif command == "build-monitor-status":
+        from pathlib import Path as _Path
+
+        import stack_cli
+
+        clean = list(raw)
+        opts: dict[str, str] = {}
+        while clean and clean[0].startswith("--") and clean[0] != "--":
+            key = clean.pop(0)
+            if not clean:
+                raise ValueError(f"{key} requires a value")
+            opts[key[2:]] = clean.pop(0)
+        code_arg, state_arg = _expect_args(command, clean, 2)
+        pid_val = opts.get("pid", "")
+        exit_val = opts.get("exit-code", "")
+        status_obj = stack_cli.build_monitor_status(
+            _Path(code_arg),
+            _Path(state_arg),
+            state=opts.get("state", "unknown"),
+            pid=int(pid_val) if pid_val.isdigit() else None,
+            ready=opts.get("ready", "0") == "1",
+            last_exit_code=int(exit_val) if exit_val.lstrip("-").isdigit() else None,
+            runtime_engine=opts.get("engine", ""),
+            runtime_name=opts.get("runtime-name", ""),
+            vpn_mode=opts.get("vpn-mode", ""),
+            checker_report_path=opts.get("checker-report", ""),
+            alert_severity=opts.get("alert-severity", ""),
+            alert_message=opts.get("alert-message", ""),
+        )
+        print(json.dumps(status_obj, indent=2, sort_keys=True))
+    elif command == "stack-status":
+        from pathlib import Path as _Path
+
+        import stack_cli
+
+        clean = _strip_separator(raw)
+        if len(clean) < 2:
+            raise ValueError("stack-status requires code_dir and state_dir")
+        code_arg, state_arg = clean[0], clean[1]
+        as_json = False
+        do_probe = False
+        for item in clean[2:]:
+            if item == "--json":
+                as_json = True
+            elif item == "--probe":
+                do_probe = True
+            elif item in ("-h", "--help"):
+                print("Usage: gluetun-stack status [--json] [--probe]")
+                return 0
+            elif item.startswith("-"):
+                raise ValueError(f"unknown status option: {item}")
+            else:
+                raise ValueError(f"unexpected status argument: {item}")
+        status_obj = stack_cli.collect_stack_status(
+            _Path(code_arg), _Path(state_arg), probe=do_probe
+        )
+        if as_json:
+            print(json.dumps(status_obj, indent=2, sort_keys=True))
+        else:
+            print(stack_cli.format_status_human(status_obj))
+    elif command == "qbt-password":
+        import getpass
+        from pathlib import Path as _Path
+
+        import stack_cli
+
+        clean = _strip_separator(raw)
+        if len(clean) < 2:
+            raise ValueError("qbt-password requires code_dir and state_dir")
+        code_arg, state_arg = clean[0], clean[1]
+        from_stdin = False
+        skip_running_check = False
+        for item in clean[2:]:
+            if item == "--password-stdin":
+                from_stdin = True
+            elif item == "--no-running-check":
+                skip_running_check = True
+            elif item in ("-h", "--help"):
+                print("Usage: gluetun-stack qbt-password [--password-stdin]")
+                return 0
+            elif item.startswith("-"):
+                raise ValueError(f"unknown qbt-password option: {item}")
+            else:
+                raise ValueError(f"unexpected qbt-password argument: {item}")
+        if from_stdin:
+            password = sys.stdin.readline().rstrip("\r\n")
+        else:
+            if not sys.stdin.isatty():
+                raise ValueError(
+                    "pass --password-stdin when stdin is not a terminal"
+                )
+            password = getpass.getpass("New qBittorrent Web UI password (user admin): ")
+            confirm = getpass.getpass("Confirm password: ")
+            if password != confirm:
+                raise ValueError("passwords do not match")
+        stack_cli.set_qbt_password(
+            _Path(code_arg),
+            _Path(state_arg),
+            password,
+            check_running=not skip_running_check,
+        )
+        print("PASS: updated qBittorrent Web UI password (username: admin)")
+    elif command == "cli-init":
+        from pathlib import Path as _Path
+
+        import stack_cli
+
+        clean = _strip_separator(raw)
+        if len(clean) < 3:
+            raise ValueError("cli-init requires code_dir, state_dir, and python")
+        return stack_cli.run_init(
+            _Path(clean[0]), _Path(clean[1]), clean[2], clean[3:]
+        )
+    elif command == "cli-launchd":
+        from pathlib import Path as _Path
+
+        import stack_cli
+
+        clean = _strip_separator(raw)
+        if len(clean) < 3:
+            raise ValueError("cli-launchd requires code_dir, state_dir, and python")
+        return stack_cli.manage_launchd(
+            _Path(clean[0]), _Path(clean[1]), clean[2], clean[3:]
+        )
+    elif command == "cli-migrate":
+        from pathlib import Path as _Path
+
+        import stack_cli
+
+        clean = _strip_separator(raw)
+        if len(clean) < 2:
+            raise ValueError("cli-migrate requires code_dir and state_dir")
+        code_arg, state_arg = clean[0], clean[1]
+        rest_args = clean[2:]
+        force = False
+        old_arg = ""
+        for item in rest_args:
+            if item in ("-h", "--help"):
+                print("Usage: gluetun-stack migrate OLD_CHECKOUT_DIR [--force]")
+                return 0
+            if item == "--force":
+                force = True
+            elif item.startswith("-"):
+                raise ValueError(f"unknown migrate option: {item}")
+            elif not old_arg:
+                old_arg = item
+            else:
+                raise ValueError(f"unexpected migrate argument: {item}")
+        if not old_arg:
+            raise ValueError("migrate requires OLD_CHECKOUT_DIR")
+        return stack_cli.migrate_checkout(
+            _Path(old_arg), _Path(code_arg), _Path(state_arg), force=force
+        )
+    elif command == "cli-config":
+        from pathlib import Path as _Path
+
+        import stack_cli
+
+        clean = _strip_separator(raw)
+        if len(clean) < 2:
+            raise ValueError("cli-config requires code_dir and state_dir")
+        return stack_cli.manage_config(_Path(clean[0]), _Path(clean[1]), clean[2:])
+    elif command == "cli-countries":
+        from pathlib import Path as _Path
+
+        import stack_cli
+
+        clean = _strip_separator(raw)
+        if len(clean) < 1:
+            raise ValueError("cli-countries requires state_dir")
+        return stack_cli.manage_countries(_Path(clean[0]), clean[1:])
+    elif command == "cli-wireguard-key":
+        from pathlib import Path as _Path
+
+        import stack_cli
+
+        clean = _strip_separator(raw)
+        if len(clean) < 1:
+            raise ValueError("cli-wireguard-key requires state_dir")
+        return stack_cli.manage_wireguard_key(_Path(clean[0]), clean[1:])
+    elif command == "cli-runtime":
+        from pathlib import Path as _Path
+
+        import stack_cli
+
+        clean = _strip_separator(raw)
+        if len(clean) < 2:
+            raise ValueError("cli-runtime requires code_dir and state_dir")
+        return stack_cli.manage_runtime(_Path(clean[0]), _Path(clean[1]), clean[2:])
     else:
         return fail(f"unknown command: {command}", 2)
     return 0

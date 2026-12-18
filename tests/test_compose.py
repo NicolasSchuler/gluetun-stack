@@ -16,6 +16,7 @@ from support import (
     compose_service_block,
     copy_project_files,
     install_fake_podman,
+    load_script,
     read_json_lines,
 )
 
@@ -147,6 +148,8 @@ class ComposeTests(ScriptTestCase):
                 "compose",
                 "--project-name",
                 "gluetun-stack",
+                "--project-directory",
+                str(project),
                 "--file",
                 str(project / "compose.yaml"),
                 "--file",
@@ -206,7 +209,7 @@ class ComposeTests(ScriptTestCase):
         self.assertEqual(environment["HTTP_CONTROL_SERVER_ADDRESS"], "127.0.0.1:8000")
         auth_path = environment["HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH"]
         volumes = compose_service(REPO / "compose.yaml", "gluetun")["volumes"]
-        self.assertIn("./gluetun:/gluetun-control:ro", volumes)
+        self.assertIn("${STACK_ASSETS_DIR:-.}/gluetun:/gluetun-control:ro", volumes)
         self.assertTrue(auth_path.startswith("/gluetun-control/"))
         local = REPO / "gluetun" / auth_path.removeprefix("/gluetun-control/")
         roles = tomllib.loads(local.read_text())["roles"]
@@ -220,6 +223,16 @@ class ComposeTests(ScriptTestCase):
         self.assertTrue(all(HELPERS.is_safe_country_name(c) for c in countries))
         ranking = (REPO / "docs/proton-country-privacy-ranking.md").read_text()
         self.assertIn(default, ranking)
+        country_ranking = load_script("country_ranking", "country_ranking.py")
+        self.assertEqual(list(country_ranking.DEFAULT_COUNTRIES), countries)
+        self.assertEqual(len(country_ranking.RANKED_COUNTRIES), 94)
+        self.assertEqual(len(country_ranking.RANKING_BY_COUNTRY), 94)
+        self.assertTrue(
+            all(
+                HELPERS.is_safe_country_name(entry.name)
+                for entry in country_ranking.RANKED_COUNTRIES
+            )
+        )
 
     def test_compose_security_and_hardening_invariants(self) -> None:
         gluetun = compose_service(REPO / "compose.yaml", "gluetun")
@@ -256,7 +269,7 @@ class ComposeTests(ScriptTestCase):
             )
         self.assertIn("--timeout=5", gluetun_env["VPN_PORT_FORWARDING_UP_COMMAND"])
         self.assertIn(
-            "./gluetun/post-rules.txt:/iptables/post-rules.txt:ro",
+            "${STACK_ASSETS_DIR:-.}/gluetun/post-rules.txt:/iptables/post-rules.txt:ro",
             gluetun["volumes"],
         )
         post_rules = (REPO / "gluetun/post-rules.txt").read_text().splitlines()

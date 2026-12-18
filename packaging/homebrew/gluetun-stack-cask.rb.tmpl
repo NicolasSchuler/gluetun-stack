@@ -1,0 +1,32 @@
+cask "gluetun-stack" do
+  version "__VERSION__"
+  sha256 "__DMG_SHA256__"
+
+  url "__DMG_URL__"
+  name "Gluetun Stack"
+  desc "Verified Proton WireGuard VPN and qBittorrent desktop controller for macOS"
+  homepage "https://github.com/NicolasSchuler/gluetun-stack"
+
+  depends_on macos: ">= :sonoma"
+  depends_on arch: :arm64
+
+  app "Gluetun Stack.app"
+
+  caveats <<~EOS
+    Gluetun Stack.app is distributed unsigned (without an Apple Developer ID).
+    On macOS 15 (Sequoia) and later, if Gatekeeper blocks opening the app or its
+    embedded Python runtime, approve it in System Settings -> Privacy & Security
+    -> Open Anyway, or remove the download quarantine attribute after verifying
+    the release SHA-256 checksum:
+      xattr -dr com.apple.quarantine "/Applications/Gluetun Stack.app"
+
+    The app shares its state directory (~/.local/share/gluetun-stack) with the
+    Homebrew CLI formula (`brew install NicolasSchuler/tap/gluetun-stack`).
+    Before upgrading while the stack is running, stop the stack and quit the app.
+  EOS
+
+  zap trash: [
+    "~/Library/LaunchAgents/local.gluetun-stack.monitor.plist",
+    "~/Library/Preferences/io.github.nicolasschuler.gluetun-stack.plist",
+  ]
+end
