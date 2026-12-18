@@ -4,14 +4,14 @@
 
 This repository runs Gluetun and qBittorrent over Proton WireGuard using rootless Podman or standard local Linux Docker in Colima or Docker Desktop on macOS. Docker may be rootful inside its VM and is not equivalent to rootless Podman. Remote endpoints and Linux hosts are out of scope. `compose.yaml` defines shared services; `compose.podman.yaml` and `compose.docker.yaml` supply explicitly selected runtime settings. The root holds only operator entry points: `start-stack.sh`, `check-connection.sh`, `stop-stack.sh`, `monitor-stack.sh`, `update-geoip.sh`, and the Compose wrapper `stack-compose.sh`. Everything they share lives in `lib/`: the sourced shell helpers `container-runtime.sh`, `vpn-mode.sh`, and `monitor-lock.sh`, the Python scripts `select-countries.py`, `geoip-lookup.py`, and `monitor-files.py`, and `stack_helpers.py`, which holds every parser and rule table the shell scripts use. Do not embed Python in shell scripts; add a `stack_helpers.py` subcommand instead so ruff and unit tests cover it.
 
-`qbittorrent/` contains tracker synchronization and configuration assets; `gluetun/` holds the read-only control-server auth file; `contrib/` holds optional host integration. Regression tests live in `tests/` (shared fakes and fixtures in `tests/support.py`); operational documentation lives in `docs/`. This file is the authoritative contributor guide. Read `docs/architecture.md` before changing service relationships.
+`qbittorrent/` contains tracker synchronization and configuration assets; `gluetun/` holds the read-only control-server auth file and custom DNS firewall rules; `contrib/` holds optional host integration. Regression tests live in `tests/` (shared fakes and fixtures in `tests/support.py`); operational documentation lives in `docs/`. This file is the authoritative contributor guide. Read `docs/architecture.md` before changing service relationships.
 
 ## Build, Test, and Development Commands
 
 There is no application build step. Run from the repository root:
 
 - `python3 -m unittest discover -s tests`: run regression tests (default Podman fake engine).
-- `PYTHONPATH=tests TEST_CONTAINER_ENGINE=docker python3 -m unittest test_checker test_lifecycle test_monitor test_compose -v`: run Docker fake-engine safety regressions.
+- `PYTHONPATH=tests TEST_CONTAINER_ENGINE=docker python3 -m unittest test_checker test_lifecycle test_monitor test_compose test_runtime.ProductionHelperTests -v`: run Docker fake-engine safety regressions.
 - `ruff check .`: lint Python helpers and tests.
 - `shellcheck -s sh ./*.sh lib/*.sh qbittorrent/sync-trackers.sh`: lint all shell scripts together so sourced helpers resolve.
 - `CHECK_ONLY=1 ./start-stack.sh`: validate startup configuration without starting containers; may update local configuration but does not save `.runtime.json`.
@@ -31,7 +31,7 @@ Use `unittest` with `test_*` methods and focused regression fixtures; put tests 
 
 ## Commit & Pull Request Guidelines
 
-History commonly uses `feat:`, `chore:`, and `docs:` prefixes. Write concise, descriptive subjects. Pull requests should explain behavior changes, relevant issues, validation results, and operational impact. Update affected documentation alongside flags, configuration, or verification changes. Detailed dated live-test results belong only in `docs/live-test-results.md` (with only the summary month mirrored in `README.md`).
+History commonly uses `feat:`, `fix:`, `chore:`, and `docs:` prefixes. Write concise, descriptive subjects. Pull requests should explain behavior changes, relevant issues, validation results, and operational impact. Update affected documentation alongside flags, configuration, or verification changes. Detailed dated live-test results belong only in `docs/live-test-results.md` (with only the summary month mirrored in `README.md`).
 
 ## Security & Configuration
 

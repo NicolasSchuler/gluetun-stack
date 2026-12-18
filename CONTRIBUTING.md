@@ -15,7 +15,7 @@ Run these from the repository root. They need Python 3.11 or newer, `ruff` and
 
 ```sh
 python3 -m unittest discover -s tests
-PYTHONPATH=tests TEST_CONTAINER_ENGINE=docker python3 -m unittest test_checker test_lifecycle test_monitor test_compose -v
+PYTHONPATH=tests TEST_CONTAINER_ENGINE=docker python3 -m unittest test_checker test_lifecycle test_monitor test_compose test_runtime.ProductionHelperTests -v
 ruff check .
 shellcheck -s sh ./*.sh lib/*.sh qbittorrent/sync-trackers.sh
 ```
@@ -55,7 +55,7 @@ test in its subject’s file and explain which behavior it protects.
 | `test_checker.py` | `check-connection.sh`: leak verdicts and shutdown, address comparisons, IPv6 routes, socket binding, not-ready states including parked, port forwarding, live qBittorrent settings, bounded HTTPS probes. |
 | `test_monitor.py` | `monitor-stack.sh`: triggers, re-checks, verdicts, teardown, degraded grace, unreadable engines, locks, signals, private state, log bounds, alerts. |
 | `test_lifecycle.py` | `start-stack.sh` and `stop-stack.sh`: dry run, rollback, monitor handoff, `.env` recording, country checks, teardown. |
-| `test_compose.py` | `compose.yaml` and overlays: capabilities, hook retries, closed control server, digest pins, default countries, Docker's `restart: "no"`, the Compose wrapper. |
+| `test_compose.py` | `compose.yaml` and overlays: capabilities, hook retries, closed control server, DNS and search-domain pinning, `post-rules.txt`, digest pins, default countries, `restart: "no"` on both runtimes, the Compose wrapper. |
 | `test_runtime.py` | Saved-runtime routing and switching, Docker provider selection, Podman pinning and socket forwarding, label-based and explicit-target teardown. |
 | `test_runtime_helpers.py` | `.runtime.json` safety, endpoint and machine metadata, Compose versions, lifecycle guard ownership. |
 | `test_helpers.py` | `lib/`: mode table, country grammar, dotenv reader, managed `.env` block, qBittorrent settings, namespace parsers. |
@@ -71,7 +71,7 @@ When updating Gluetun, compare the pinned image environment on both Mac CPU
 architectures with `GLUETUN_IMAGE_DEFAULTS` in `tests/support.py`. The fixture
 applies service overrides from `compose.yaml` before the checker reads it.
 
-Run the additional Docker integration cases locally with
+Run only the Docker integration cases locally with
 `TEST_CONTAINER_ENGINE=docker python3 tests/run_tests.py test_runtime.ProductionHelperTests`.
 
 Use `TEST_CONTAINER_ENGINE=docker` to run tests with the fake Docker engine
@@ -113,7 +113,7 @@ Use repository-relative links so the docs work in a checkout.
 | Options, defaults or exit codes | [Commands](docs/commands.md) and [Configuration](docs/configuration.md) |
 | An operator task or failure | [Maintenance](docs/maintenance.md) or [Troubleshooting](docs/troubleshooting.md) |
 | Safety guarantees, checks or limits | [Verification](docs/verification.md) and [Architecture](docs/architecture.md) |
-| Application scope or key guidance for assistants | [`llm.txt`](llm.txt). Keep [`llms.txt`](llms.txt) as a short index. |
+| Application scope or key guidance for assistants | [`llms.txt`](llms.txt) |
 | A real runtime test | [Live test results](docs/live-test-results.md). Mirror only the summary month in [Project status](README.md#project-status). |
 
 Write to “you” and lead with the outcome. Use short sentences, sentence-case
@@ -187,7 +187,10 @@ and
 [forwarded-port](https://github.com/qdm12/gluetun/blob/v3.41.3/internal/portforward/service/fs.go)
 writers, which need `CHOWN` and `DAC_OVERRIDE`, and the
 [health checker](https://github.com/qdm12/gluetun/blob/v3.41.3/internal/healthcheck/checker.go),
-whose DNS fallback lets `NET_RAW` stay dropped.
+whose DNS fallback lets `NET_RAW` stay dropped. Also confirm that Gluetun still
+places `-A OUTPUT -o lo -j ACCEPT` at rule 1 and loads and deletes
+[`gluetun/post-rules.txt`](gluetun/post-rules.txt) (`/iptables/post-rules.txt`)
+cleanly across reconnects.
 
 Both `start-stack.sh` and `check-connection.sh` depend on
 `/tmp/gluetun/forwarded_port`. Check its availability before upgrading

@@ -1,7 +1,5 @@
 # How verification works
 
-<a id="how-it-stays-safe"></a>
-
 [Docs](README.md) / **Verification** · [Troubleshooting](troubleshooting.md) · [Architecture](architecture.md)
 
 Gluetun’s firewall restricts where qBittorrent can send traffic. The

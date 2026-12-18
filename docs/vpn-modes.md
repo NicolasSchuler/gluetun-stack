@@ -65,8 +65,7 @@ for example `Korea`.
 **Try a selection once** · Set the variable for just one command.
 
 ```sh
-SERVER_COUNTRIES='Switzerland,Chile' \
-  ./start-stack.sh
+SERVER_COUNTRIES='Switzerland,Chile' ./start-stack.sh
 ```
 
 Without `--interactive`, this override lasts one start, even if you
@@ -120,7 +119,5 @@ before writing them to `.env`. In forwarding mode, Gluetun’s hooks set
 the port on `tun0` and park qBittorrent on `lo` during reconnects.
 [Startup](architecture.md#transactional-startup) also applies a late
 forwarded port or sets the unforwarded port in the other modes.
-
-<a id="next-steps"></a>
 
 [Diagnose a missing forwarded port](troubleshooting.md#forwarded-port) · [All settings](configuration.md) · [All docs](README.md)

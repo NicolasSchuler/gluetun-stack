@@ -30,8 +30,7 @@ remain in `qbittorrent/config/qBittorrent/data/logs/`.
 
 ```sh
 ./stack-compose.sh ps -a
-./stack-compose.sh logs --tail 100 \
-  gluetun
+./stack-compose.sh logs --tail 100 gluetun
 tail -n 50 .monitor/monitor.log
 ```
 
@@ -78,6 +77,7 @@ IDs and numbers that change.
 | `LEAK:` or a request to run `--timeout 0 now` | [Emergency stop](#exit-3-4-leak) or [incomplete rollback](#stop-exit-1) |
 | `dependency failed to start` | [Gluetun health](#dependency-unhealthy) |
 | `FAIL: … within …s` | [Startup timeout](#start-timed-out) |
+| `FAIL: Python 3.11 or newer is required` | [Install Python 3.11+](getting-started.md#before-you-begin) or check your `PATH` |
 | `FAIL: DOWNLOADS_PATH` or `download directory` | [VM folders](#the-vm-cannot-reach-your-folders-or-the-tun-device) |
 | `Runtime: no saved runtime` | [Missing runtime record](#saved-runtime-missing) |
 | `could not validate the previous runtime` | [Runtime switch](#previous-runtime) |
@@ -241,9 +241,7 @@ refers to the machine’s forwarded API socket. A rootless named connection
 alone cannot confirm that Compose uses the same store.
 
 ```sh
-podman machine inspect \
-  --format '{{.Rootful}}' \
-  podman-machine-default
+podman machine inspect --format '{{.Rootful}}' podman-machine-default
 ```
 
 Expect `false`. If the machine is rootful, stop any existing stack on
@@ -270,7 +268,6 @@ Keep the saved record and both guard files.
 [Leak](#exit-3-4-leak) · [Failure](#exit-1-fail) · [Unknown](#exit-2-unknown) · [Not ready](#exit-5-not-ready) · [Warnings](#lines-that-are-not-faults)
 
 <a id="exit-3-4-leak"></a>
-<a id="a-leak-stopped-the-stack"></a>
 
 ### A leak triggered an emergency stop
 
@@ -396,8 +393,9 @@ catalog hasn’t been created yet. Read the final verdict.
 
 - `no … server in …` means the mode excludes some selected countries.
   [Review your selection](vpn-modes.md#change-exit-countries).
-- `the exit server is in …` comes from a catalog lookup. In Secure Core
-  it can identify the entry hop. [How the lookup works](architecture.md#checker-design-notes)
+- `the exit server is in …` or `the matched server is in …` comes from a
+  catalog lookup. In Secure Core it can identify the entry hop and prints as
+  `NOTE:`. [How the lookup works](architecture.md#checker-design-notes)
 - `qBittorrent has no automatic tracker list yet` means the initial sync may
   still be pending. [Check tracker synchronization](maintenance.md#tracker-synchronization).
 
@@ -495,8 +493,7 @@ In the default mode, incoming peers need a port from Proton.
 With the stack running, check for a port number.
 
 ```sh
-./stack-compose.sh exec gluetun \
-  cat /tmp/gluetun/forwarded_port
+./stack-compose.sh exec gluetun cat /tmp/gluetun/forwarded_port
 ```
 
 A missing, empty or zero value during a reconnect can be temporary. If
@@ -533,8 +530,7 @@ qBittorrent’s own log for the reason.
 
 ```sh
 profile=qbittorrent/config/qBittorrent
-tail -n 50 \
-  "$profile/data/logs/qbittorrent.log"
+tail -n 50 "$profile/data/logs/qbittorrent.log"
 ```
 
 <a id="stop-exit-1"></a>
@@ -591,8 +587,7 @@ in `.env`.
 **Colima** · Check the shared folders and tunnel device.
 
 ```sh
-colima ssh -- ls -ld \
-  "$PWD" "$HOME/Torrents"
+colima ssh -- ls -ld "$PWD" "$HOME/Torrents"
 colima ssh -- ls -l /dev/net/tun
 ```
 
@@ -601,10 +596,8 @@ Keep the SELinux workaround confined to the [Podman overlay](architecture.md#run
 
 ```sh
 machine=podman-machine-default
-podman machine ssh "$machine" \
-  ls -ld "$PWD" "$HOME/Torrents"
-podman machine ssh "$machine" \
-  ls -l /dev/net/tun
+podman machine ssh "$machine" ls -ld "$PWD" "$HOME/Torrents"
+podman machine ssh "$machine" ls -l /dev/net/tun
 ```
 
 **Docker Desktop** · Confirm both paths are covered by

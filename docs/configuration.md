@@ -122,7 +122,8 @@ Docker requires Engine 28+ for startup and live checks.
 <details>
 <summary>Record fields and ignored environment variables</summary>
 
-The private JSON file belongs to you and requires mode `600`.
+The private JSON file is written at mode `600` and must be a regular,
+unshared file owned by you.
 
 - `engine` selects `docker` or `podman` and the corresponding overlay.
 - `name` identifies the context or connection. Use up to 128 letters,
@@ -184,8 +185,8 @@ flags, `1` is on and `0` or empty is off.
 - `VPN_MODE` (unset) · Require the running mode to match one of the three
   mode names above. Startup supplies the name to its checks and monitor.
 - `LISTEN_RECHECK_SECONDS` (default `2`) · Delay between up to three
-  listener observations when a socket or `tun0` is missing or the address
-  has changed. Accepts `0`.
+  listener observations when a socket or `tun0` is missing, the address
+  has changed, or local DNS-over-TLS is still starting. Accepts `0`.
 - `GEOIP_DB_PATH` (default `geoip/dbip-city-lite.mmdb`) · Optional local
   location lookup. The updater uses the same path.
 - `PROTON_CATALOG_PATH` (default `state/servers.json`) · Optional server

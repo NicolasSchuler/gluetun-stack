@@ -34,9 +34,12 @@ monitor separately. The checker cannot start it.
 ## Check that the monitor is running
 
 ```sh
-ps -p "$(cat .monitor/lock/pid)" \
-  -o pid=,command=
-ls .monitor/lock/ready
+if [ -f .monitor/lock/pid ]; then
+  ps -p "$(cat .monitor/lock/pid)" -o pid=,command=
+else
+  echo "no monitor PID file"
+fi
+ls .monitor/lock/ready 2>/dev/null || echo "not ready"
 tail -n 10 .monitor/monitor.log
 ```
 
@@ -92,6 +95,10 @@ tail -n 10 .monitor/monitor.log
 - `state = running` means the agent is active. [Check readiness](#check-that-the-monitor-is-running).
 - If all containers are gone, the monitor logs that and exits.
 - Exit `0` without a new log entry can mean another monitor is running.
+- Exit `1` without a new log entry often means `PATH` resolved macOS’s older
+  `/usr/bin/python3` (below 3.11) or `.monitor/` state failed validation
+  (stderr goes to `/dev/null`). Verify that the first `python3` in the plist
+  `PATH` prints 3.11 or newer.
 - Exit `127` often means the agent couldn’t find `python3`.
 
 ### Adjust the agent’s environment
@@ -102,8 +109,11 @@ It needs Python 3.11 or newer, curl, your engine and Docker Compose.
 Include `PODMAN_COMPOSE_PROVIDER` if you needed it during setup.
 
 To change an [environment setting](configuration.md#monitor-stacksh),
-edit the example below and reload. Reloading can interrupt the watch.
-[Verify the new monitor](#check-that-the-monitor-is-running) afterwards.
+edit the example below and reload. Reloading can interrupt the watch. If a
+monitor started by `./start-stack.sh` is already running, `launchctl bootout`
+won’t stop it, so the reloaded agent will exit `0` without taking over; stop
+that monitor (or restart the stack) so the agent acquires the lock, then
+[verify the new monitor](#check-that-the-monitor-is-running).
 
 ```sh
 agent="$HOME/Library/LaunchAgents/local.gluetun-stack.monitor.plist"
@@ -180,8 +190,7 @@ symbolic link, resolve that before proceeding.
    before replacing the old key. Confirm the destination before accepting.
 
    ```sh
-   mv -i secrets/wireguard_private_key.new \
-     secrets/wireguard_private_key
+   mv -i secrets/wireguard_private_key.new secrets/wireguard_private_key
    ```
 
 4. Run `./start-stack.sh`. Once the new key works, remove the extra
@@ -196,13 +205,13 @@ Check for local edits before pulling changes.
 git status --short
 ```
 
-When you’re ready to update, bring in the changes and review the settings
-and launch agent templates.
+When you’re ready to update, bring in the changes. If `git pull` updates your
+checkout, review changes to the settings, qBittorrent defaults and launch agent
+templates (`ORIG_HEAD` exists only when `git pull` moved `HEAD`).
 
 ```sh
 git pull --ff-only
-git diff ORIG_HEAD HEAD -- \
-  .env.example contrib/launchd
+git diff ORIG_HEAD HEAD -- .env.example qbittorrent/defaults/qBittorrent.conf contrib/launchd
 ```
 
 Apply any new settings you want to `.env`. If the plist changed and you use
@@ -235,7 +244,9 @@ To refresh it separately, run `./update-geoip.sh`.
 > [!WARNING]
 > **Use public torrents only.** The required `trackers-sync` service
 > adds public trackers to new torrents. This can break private tracker
-> rules. Stopping the service makes the stack unready.
+> rules. Stopping the service makes the stack unready because the verification
+> scripts treat all three services as one monitored unit, and private-tracker
+> setups are intentionally out of scope.
 
 At service startup and every 24 hours after a success, the sync fetches
 `trackers_best.txt` from [ngosang/trackerslist](https://github.com/ngosang/trackerslist)
@@ -244,8 +255,7 @@ oversized, empty or malformed lists, and checks qBittorrent’s saved
 preferences. Existing torrents keep their trackers.
 
 ```sh
-./stack-compose.sh logs --tail 20 \
-  trackers-sync
+./stack-compose.sh logs --tail 20 trackers-sync
 ```
 
 Look for `synchronized and verified … trackers for newly added torrents`.
@@ -299,8 +309,7 @@ Restore the saved target along with the profile.
   umask 077
   chmod 700 secrets
   tar -xpf "$HOME/gluetun-stack-backup.tar"
-  chmod 600 .env .runtime.json \
-    secrets/wireguard_private_key
+  chmod 600 .env .runtime.json secrets/wireguard_private_key
 )
 ```
 
@@ -316,10 +325,8 @@ Exclude the runtime record because it points to the original Mac’s VM.
   set -e
   umask 077
   chmod 700 secrets
-  tar --exclude .runtime.json \
-    -xpf "$HOME/gluetun-stack-backup.tar"
-  chmod 600 .env \
-    secrets/wireguard_private_key
+  tar --exclude .runtime.json -xpf "$HOME/gluetun-stack-backup.tar"
+  chmod 600 .env secrets/wireguard_private_key
 )
 ```
 
@@ -336,7 +343,5 @@ and use the same flags for the first start.
 3. Confirm your downloads and backups are outside the checkout. Removing
    the checkout also removes the key, settings, profile and saved runtime.
    Container images stay in the VM until removed with your runtime’s tools.
-
-<a id="next-steps"></a>
 
 [All tasks](#tasks-at-a-glance) · [Troubleshooting](troubleshooting.md) · [All docs](README.md)

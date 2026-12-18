@@ -505,9 +505,8 @@ the script allows up to five five-second probes.
 - [`tests/`](../tests/) contains the [offline tests](../CONTRIBUTING.md#how-the-tests-are-organized).
   [Ruff](../ruff.toml), [macOS CI](../.github/workflows/ci.yml) and
   [Dependabot](../.github/dependabot.yml) cover linting, tests and dependency updates.
-- [`AGENTS.md`](../AGENTS.md) governs contributions. [`llm.txt`](../llm.txt)
-  describes the application for assistants. [`llms.txt`](../llms.txt)
-  indexes the main documentation.
+- [`AGENTS.md`](../AGENTS.md) governs contributions. [`llms.txt`](../llms.txt)
+  summarizes the project and links the main documentation for assistants.
 - [`.env.example`](../.env.example) and [`secrets/README.md`](../secrets/README.md)
   guide local setup.
 
@@ -522,7 +521,7 @@ the script allows up to five five-second probes.
 | `qbittorrent/config/` | Profile, password hash, cookies and torrent state |
 | `state/` | Gluetun state and `servers.json` catalog |
 | `geoip/` | DB-IP City Lite database |
-| `.devcontainer/` | Machine-specific editor configuration |
-| `__pycache__/` and `.DS_Store` | Python bytecode and Finder metadata |
+| `.devcontainer/`, `.claude/`, `.pi/` | Machine-specific editor and assistant configuration |
+| `__pycache__/`, `.ruff_cache/`, `.DS_Store` | Python bytecode, Ruff cache and Finder metadata |
 
 [Return to the diagram](#the-shape-of-it) · [Contributing](../CONTRIBUTING.md) · [All docs](README.md)

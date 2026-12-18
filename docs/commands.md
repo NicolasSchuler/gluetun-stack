@@ -187,8 +187,7 @@ stack is already running, [check for an existing monitor](maintenance.md#check-t
 before launching one yourself.
 
 ```sh
-nohup ./monitor-stack.sh \
-  </dev/null >/dev/null 2>&1 &
+nohup ./monitor-stack.sh </dev/null >/dev/null 2>&1 &
 ```
 
 Follow [monitor messages](troubleshooting.md#monitor-alerts) in a separate

@@ -3,16 +3,12 @@
   gluetun-stack
 </h1>
 <p align="center"><strong>qBittorrent through Proton VPN on macOS</strong></p>
-<a id="documentation"></a>
 <p align="center">
   <a href="docs/getting-started.md"><strong>Get started</strong></a> ·
   <a href="docs/verification.md">How it works</a> ·
   <a href="docs/troubleshooting.md">Get help</a> ·
   <a href="docs/README.md">Docs</a>
 </p>
-
-<a id="what-you-get"></a>
-<a id="how-it-works"></a>
 
 Use qBittorrent in your browser while Gluetun routes torrent traffic through
 Proton’s WireGuard tunnel. Your other Mac apps keep their usual connection.
@@ -21,18 +17,15 @@ At startup, the stack checks the VPN exit address, firewall rules and
 qBittorrent’s network settings. If the checks don’t pass in time, it tries to
 stop and remove the containers. [See how traffic flows](docs/architecture.md#how-the-services-connect).
 
-<a id="good-to-know"></a>
-
 > [!IMPORTANT]
 > You’ll need a paid Proton VPN plan. The stack adds public trackers to new
 > torrents, so [private trackers are unsupported](docs/maintenance.md#tracker-synchronization).
 
-<a id="quick-start"></a>
-
 ## Your first start
 
 [Set up on macOS](docs/getting-started.md) with Colima, Docker Desktop or
-rootless Podman. With the default settings, look for both messages.
+rootless Podman. When you run `./start-stack.sh` with the default settings,
+look for both messages.
 
 ```console
 PASS: … live connection check
@@ -63,11 +56,7 @@ The last live test used Colima in October 2026. Later changes, rootless Podman
 and Docker Desktop have only been tested offline.
 [Live results](docs/live-test-results.md) · [Offline CI](https://github.com/NicolasSchuler/gluetun-stack/actions/workflows/ci.yml) · [Limits of verification](docs/verification.md#what-it-cannot-do)
 
-<a id="contributing-and-security"></a>
-
-[Contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [Artwork](docs/artwork.md) · [LLM guide](llm.txt) · [MIT license](LICENSE)
-
-<a id="license-and-credits"></a>
+[Contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [Artwork](docs/artwork.md) · [LLM guide](llms.txt) · [MIT license](LICENSE)
 
 Built on [Gluetun](https://github.com/qdm12/gluetun) and the official
 [qBittorrent image](https://github.com/qbittorrent/docker-qbittorrent-nox).

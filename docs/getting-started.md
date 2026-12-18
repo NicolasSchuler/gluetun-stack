@@ -40,15 +40,14 @@ Install [Colima](https://github.com/abiosoft/colima), Docker’s command-line
 tools and standalone Compose. Skip installation if you already have them.
 
 ```sh
-brew install colima docker \
-  docker-compose
+brew install colima docker docker-compose
 colima start
-docker --context colima version \
-  --format '{{.Server.Version}}'
+docker --context colima version --format '{{.Server.Version}}'
 docker-compose version
 ```
 
-Look for Docker Engine 28 or newer and Docker Compose 2.20 or newer.
+Look for Docker Engine 28 or newer and Docker Compose 2.20 or newer (or run
+`docker compose version` if you already use the Compose plugin).
 [Continue to the checkout](#get-the-code).
 
 ### Docker Desktop
@@ -57,9 +56,7 @@ Install and open [Docker Desktop](https://docs.docker.com/desktop/).
 Wait for its engine to start.
 
 ```sh
-docker --context desktop-linux \
-  version --format \
-  '{{.Server.Version}}'
+docker --context desktop-linux version --format '{{.Server.Version}}'
 docker compose version
 ```
 
@@ -77,13 +74,9 @@ brew install podman docker-compose
 podman machine init
 podman machine start
 machine=podman-machine-default
-podman --connection "$machine" info \
-  --format \
-  '{{.Host.Security.Rootless}}'
-podman machine inspect \
-  --format '{{.Rootful}}' "$machine"
-podman --connection "$machine" \
-  compose version
+podman --connection "$machine" info --format '{{.Host.Security.Rootless}}'
+podman machine inspect --format '{{.Rootful}}' "$machine"
+podman --connection "$machine" compose version
 ```
 
 Look for `true`, `false` and Docker Compose 2.20 or newer, in that order.
@@ -97,12 +90,8 @@ Use the standalone Docker Compose provider. Run this in the current terminal
 and add it to your shell profile (usually `~/.zshrc`) for future sessions.
 
 ```sh
-export PODMAN_COMPOSE_PROVIDER="$(
-  command -v docker-compose
-)"
-podman \
-  --connection podman-machine-default \
-  compose version
+export PODMAN_COMPOSE_PROVIDER="$(command -v docker-compose)"
+podman --connection podman-machine-default compose version
 ```
 
 If you later [run the monitor at login](maintenance.md#monitor-at-login),
@@ -148,7 +137,8 @@ This example uses `~/Torrents`. The following block creates a private
 
 Expect `DOWNLOADS_PATH=/Users/…/Torrents`. If you already have `.env`,
 [check the path and permissions](configuration.md#the-env-file) there.
-You can also set `TZ` to your time zone.
+You can also set `TZ` to your time zone (`.env.example` defaults to
+`Europe/Berlin`).
 
 Check that your VM can see the folder. For Colima and Podman the last part
 of the output should be your downloads path.
@@ -180,20 +170,23 @@ Under `mounts:` include both folders as `- location:` entries with
    **Downloads → WireGuard configuration**.
 2. Select **GNU/Linux**, a P2P server and **NAT-PMP (Port Forwarding)** for
    the default mode. [Proton’s illustrated instructions](https://protonvpn.com/support/port-forwarding-manual-setup)
-   show the toggle. Leave qBittorrent’s own router port forwarding off.
+   show the toggle. Leave qBittorrent’s own router port forwarding off. If you
+   don’t want port forwarding, pass `VPN_MODE=port-forwarding-off` or
+   `VPN_MODE=secure-core` on your first dry run and start below.
 3. Download the configuration. The stack uses its private key and selects
    servers according to your [VPN mode and countries](vpn-modes.md).
 
-Replace `proton-wg.conf` below with your download’s filename. Copy the
-whole block. It checks for a single key of the expected shape, keeps it
-out of the terminal output and refuses to overwrite an installed key.
+Edit the `conf=` path on the first line below to match your download’s
+filename, then run the whole block. It checks for a single key of the
+expected shape, keeps it out of the terminal output and refuses to overwrite
+an installed key.
 
 ```sh
 (
+  conf="$HOME/Downloads/proton-wg.conf"
   set +x
   set -euC
   umask 077
-  conf="$HOME/Downloads/proton-wg.conf"
   out=secrets/wireguard_private_key
   if [ -L secrets ] || [ -e "$out" ] ||
      [ -L "$out" ]; then
@@ -239,24 +232,19 @@ installing qBittorrent’s starting configuration.
 ### Dry run with Colima
 
 ```sh
-CHECK_ONLY=1 ./start-stack.sh \
-  --runtime docker --context colima
+CHECK_ONLY=1 ./start-stack.sh --runtime docker --context colima
 ```
 
 ### Dry run with Docker Desktop
 
 ```sh
-CHECK_ONLY=1 ./start-stack.sh \
-  --runtime docker \
-  --context desktop-linux
+CHECK_ONLY=1 ./start-stack.sh --runtime docker --context desktop-linux
 ```
 
 ### Dry run with Rootless Podman
 
 ```sh
-CHECK_ONLY=1 ./start-stack.sh \
-  --runtime podman \
-  --connection podman-machine-default
+CHECK_ONLY=1 ./start-stack.sh --runtime podman --connection podman-machine-default
 ```
 
 Look for `PASS: static preflight completed without starting containers`.
@@ -273,22 +261,19 @@ shown in the report.
 ### Start with Colima
 
 ```sh
-./start-stack.sh --runtime docker \
-  --context colima
+./start-stack.sh --runtime docker --context colima
 ```
 
 ### Start with Docker Desktop
 
 ```sh
-./start-stack.sh --runtime docker \
-  --context desktop-linux
+./start-stack.sh --runtime docker --context desktop-linux
 ```
 
 ### Start with Rootless Podman
 
 ```sh
-./start-stack.sh --runtime podman \
-  --connection podman-machine-default
+./start-stack.sh --runtime podman --connection podman-machine-default
 ```
 
 With the default settings, wait for **both** confirmations.
@@ -311,7 +296,9 @@ Downloads if you no longer need it. Keep `secrets/wireguard_private_key`.
 2. Run `./stack-compose.sh logs qbittorrent` locally to find the temporary
    password. Keep this output private.
 3. Sign in as `admin`. Set your own password under
-   **Tools → Options → Web UI → Authentication**.
+   **Tools → Options → Web UI → Authentication**, then scroll down and click
+   **Save**. Until you save one, qBittorrent generates a new temporary password
+   on every start.
 
 Finished downloads appear in `~/Torrents` and partial ones in
 `~/Torrents/temp` if you used the example folder.

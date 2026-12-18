@@ -39,8 +39,17 @@ git log --oneline 1ea48b9..main
 
 Changes covered by offline tests include the following.
 
-- Docker's `restart: "no"` policy.
-- Comparing the VPN exit address with the container VM's public address.
+- `restart: "no"` enforced on both Docker and Podman.
+- Non-tunnel TCP/UDP port-53 `DROP` rules in `gluetun/post-rules.txt`
+  (mounted read-only at `/iptables/post-rules.txt`), `dns_search: ["."]` on
+  both runtimes, and live inspection of `/etc/resolv.conf`, `127.0.0.1:53`
+  listeners, and `iptables`/`ip6tables` rules.
+- `HOST_IP_CHECK_URL` to separate Mac and VM IP lookups from the VPN exit
+  lookup, plus comparing the VPN exit address with the container VM's public
+  address.
+- UDP peer-socket binding checks, stricter qBittorrent safety and
+  `qBittorrent_new.conf` validation, host-path overlap checks, and pinned
+  Podman SSH identity emergency stops.
 - Monitor teardown without waiting for the
   [lifecycle lock](README.md#glossary).
 - Retrying a failed first stop in the [leak shutdown](README.md#glossary).
@@ -66,7 +75,8 @@ for a fresh checkout. Record skipped steps explicitly.
    later `./check-connection.sh` exits 0.
 2. **Namespace and capabilities.** All three containers share one network
    namespace, each with only the capabilities `compose.yaml` grants.
-3. **Secrets and mounts.** The key and control-server auth file are read-only.
+3. **Secrets and mounts.** The WireGuard key, control-server auth file,
+   `gluetun/post-rules.txt`, and `qbittorrent/sync-trackers.sh` are read-only.
    Other mounts match `compose.yaml`.
 4. **Writes and tracker sync.** qBittorrent writes config and downloads as its
    own user. The tracker sync applies its list.
