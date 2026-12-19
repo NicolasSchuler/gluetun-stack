@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -999,6 +1000,7 @@ class SmallHelperTests(ScriptTestCase):
             "DNS_UPSTREAM_IPV6=on",
             "HTTPPROXY=on",
             "SHADOWSOCKS=on",
+            "SOCKS5_ENABLED=on",
         ):
             _, env_violations = HELPERS.gluetun_env_settings(valid_env + "\n" + bad_env)
             self.assertTrue(env_violations, bad_env)
@@ -1065,6 +1067,108 @@ class SmallHelperTests(ScriptTestCase):
                 ).startswith("fail "),
                 bad_v4,
             )
+
+    def test_read_safe_text_handles_root_cwd_and_rejects_symlinks(self) -> None:
+        if os.getuid() == 0:
+            self.skipTest("requires a non-root user so / is not self-owned")
+        root = self.temporary_directory().resolve()
+        env_file = root / ".env"
+        env_file.write_text("DOWNLOADS_PATH=/Users/example/Downloads\n")
+        symlink_dir = root / "linked"
+        symlink_dir.symlink_to(root)
+        symlink_file = root / "linked.env"
+        symlink_file.symlink_to(env_file)
+
+        previous_cwd = Path.cwd()
+        self.addCleanup(os.chdir, previous_cwd)
+        os.chdir("/")
+
+        # GUI apps launched from Finder/Dock/open run with cwd="/"; reading
+        # absolute user-owned state files must succeed.
+        self.assertEqual(
+            HELPERS.read_safe_text(env_file, max_bytes=1024),
+            "DOWNLOADS_PATH=/Users/example/Downloads\n",
+        )
+        # Symlinked parents and files remain rejected even from cwd="/".
+        with self.assertRaises((OSError, ValueError)):
+            HELPERS.read_safe_text(symlink_dir / ".env", max_bytes=1024)
+        with self.assertRaises((OSError, ValueError)):
+            HELPERS.read_safe_text(symlink_file, max_bytes=1024)
+        # Paths inside an explicit base_dir still walk strictly.
+        sub = root / "sub"
+        sub.mkdir()
+        sub_link = sub / "dir-link"
+        sub_link.symlink_to(root)
+        with self.assertRaises((OSError, ValueError)):
+            HELPERS.open_parent_directory(sub_link / ".env", base_dir=root)
+
+    def test_split_proton_catalog_and_qbt_hardening_defaults(self) -> None:
+        # Gluetun v3.41+ writes per-provider files under state/servers/protonvpn.json.
+        state_dir = self.temporary_directory() / "state"
+        servers_dir = state_dir / "servers"
+        servers_dir.mkdir(parents=True)
+        split_file = servers_dir / "protonvpn.json"
+        split_file.write_text(
+            json.dumps(
+                {
+                    "version": 4,
+                    "timestamp": 1765900000,
+                    "servers": [
+                        {
+                            "vpn": "wireguard",
+                            "country": "Switzerland",
+                            "port_forward": True,
+                            "server_name": "CH#42",
+                            "ips": ["198.51.100.42"],
+                        }
+                    ],
+                }
+            )
+            + "\n"
+        )
+        legacy_path = state_dir / "servers.json"
+        self.assertEqual(
+            HELPERS.resolve_proton_catalog_path(legacy_path), split_file
+        )
+        self.assertEqual(HELPERS.catalog_timestamp(legacy_path), 1765900000)
+        self.assertEqual(
+            HELPERS.countries_from_catalog(legacy_path, "port-forwarding"),
+            ["Switzerland"],
+        )
+        self.assertEqual(
+            HELPERS.proton_server(legacy_path, "198.51.100.42"),
+            ("Switzerland", "CH#42"),
+        )
+
+        # Updated default seed passes validation cleanly and explicitly sets
+        # security/privacy defaults; explicitly disabling SSRF or HTTPS cert
+        # validation is rejected both on disk and in live Web API preferences.
+        seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
+        self.assertEqual(HELPERS.qbt_config_problems(seed), [])
+        self.assertIn("Session\\BlockPeersOnPrivilegedPorts=true", seed)
+        self.assertIn("Session\\SSRFMitigation=true", seed)
+        self.assertIn("Session\\ValidateHTTPSTrackerCertificate=true", seed)
+        self.assertIn("Session\\WebTorrentSTUNServer=", seed)
+        self.assertIn("Connection\\ResolvePeerHostNames=false", seed)
+        for bad_seed in (
+            seed.replace(
+                "Session\\SSRFMitigation=true", "Session\\SSRFMitigation=false"
+            ),
+            seed.replace(
+                "Session\\ValidateHTTPSTrackerCertificate=true",
+                "Session\\ValidateHTTPSTrackerCertificate=false",
+            ),
+        ):
+            self.assertTrue(HELPERS.qbt_config_problems(bad_seed))
+
+        base_prefs = {
+            "current_network_interface": "tun0",
+            "listen_port": 51820,
+            **{key: expected for _, key, expected in HELPERS.QBT_SETTINGS if key},
+        }
+        for bad_key in ("ssrf_mitigation", "validate_https_tracker_certificate"):
+            _, violations = HELPERS.evaluate_preferences({**base_prefs, bad_key: False})
+            self.assertTrue(any(bad_key in v for v in violations), bad_key)
 
 if __name__ == "__main__":
     unittest.main()

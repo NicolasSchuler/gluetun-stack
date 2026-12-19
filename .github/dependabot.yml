@@ -1,37 +1,19 @@
-# Both images in compose.yaml are pinned to a release tag *and* a
-# multi-architecture digest, and the CI actions to commit SHAs. Pinning is
-# deliberate — it is also why nothing changes on its own, so this exists to make
-# staleness visible rather than to apply updates.
-#
-# An image pull request is a notification, not a deployment. The manual upgrade
-# steps still apply before merging: read the release notes, then
-# `./stack-compose.sh pull` and `./start-stack.sh`. See
-# CONTRIBUTING.md#bump-a-pinned-image.
-#
-# The Gluetun image is YAML-anchored (`&gluetun-image`) and reused by
-# trackers-sync through an alias, so a single update covers both services.
+# Container images in compose.yaml track `:latest` directly. GitHub Actions
+# remain pinned to commit SHAs because zizmor enforces `unpinned-uses` in CI;
+# Dependabot proposes weekly updates for those workflow actions.
 version: 2
 updates:
-  - package-ecosystem: docker-compose
-    directory: /
-    schedule:
-      interval: weekly
-    commit-message:
-      prefix: chore
-      include: scope
-    labels:
-      - dependencies
-    # Each image arrives in its own pull request: the two have unrelated
-    # release notes, and each upgrade is verified by a real ./start-stack.sh
-    # run before merging.
-    open-pull-requests-limit: 3
-
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: monthly
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns: ["*"]
     commit-message:
-      prefix: chore
+      prefix: ci
       include: scope
     labels:
       - dependencies

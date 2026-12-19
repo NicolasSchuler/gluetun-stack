@@ -105,9 +105,12 @@ public struct StackEnvironment: Equatable, Sendable {
 
         let pythonExecutable: String
         if let resURL = bundle.resourceURL {
-            let bundledPy = resURL.appendingPathComponent("python/bin/python3.13").path
-            if fm.isExecutableFile(atPath: bundledPy) {
-                pythonExecutable = bundledPy
+            let bundledPy3 = resURL.appendingPathComponent("python/bin/python3").path
+            let bundledPy313 = resURL.appendingPathComponent("python/bin/python3.13").path
+            if fm.isExecutableFile(atPath: bundledPy3) {
+                pythonExecutable = bundledPy3
+            } else if fm.isExecutableFile(atPath: bundledPy313) {
+                pythonExecutable = bundledPy313
             } else if let envPy = processEnvironment["GLUETUN_STACK_PYTHON"], !envPy.isEmpty {
                 pythonExecutable = envPy
             } else {
@@ -133,7 +136,7 @@ public struct StackEnvironment: Equatable, Sendable {
 
     private static func findFallbackPython(in searchPath: String) -> String {
         let fm = FileManager.default
-        let names = ["python3.13", "python3.12", "python3.11", "python3"]
+        let names = ["python3", "python3.15", "python3.14", "python3.13", "python3.12", "python3.11"]
         for dir in searchPath.split(separator: ":") {
             for name in names {
                 let candidate = URL(fileURLWithPath: String(dir)).appendingPathComponent(name).path

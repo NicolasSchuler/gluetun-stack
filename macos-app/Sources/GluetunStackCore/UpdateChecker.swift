@@ -1,5 +1,11 @@
 import Foundation
 
+public enum UpdateCheckOutcome: Equatable, Sendable {
+    case updateAvailable(UpdateRelease)
+    case upToDate
+    case unavailable(String)
+}
+
 /// App-only periodic check against the GitHub Releases API.
 /// Never auto-installs unsigned binaries; only surfaces an in-app banner.
 public struct UpdateChecker: Sendable {
@@ -56,6 +62,13 @@ public struct UpdateChecker: Sendable {
     }
 
     public func checkLatest(currentVersion: String) async -> UpdateRelease? {
+        if case let .updateAvailable(release) = await checkLatestResult(currentVersion: currentVersion) {
+            return release
+        }
+        return nil
+    }
+
+    public func checkLatestResult(currentVersion: String) async -> UpdateCheckOutcome {
         var request = URLRequest(url: endpoint)
         request.timeoutInterval = 8
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
@@ -68,24 +81,33 @@ public struct UpdateChecker: Sendable {
         defer { session.invalidateAndCancel() }
 
         guard let (data, response) = try? await session.data(for: request),
-              let http = response as? HTTPURLResponse,
-              http.statusCode == 200,
+              let http = response as? HTTPURLResponse else {
+            return .unavailable("Could not check for updates.")
+        }
+        if http.statusCode == 404 {
+            return .unavailable("No published release found yet.")
+        }
+        guard http.statusCode == 200,
               data.count <= 262_144,
               let payload = try? JSONDecoder().decode(GitHubReleasePayload.self, from: data),
               let url = URL(string: payload.htmlUrl),
               url.scheme == "https",
               url.host == "github.com",
-              url.path.hasPrefix("/NicolasSchuler/gluetun-stack/releases/"),
-              Self.isNewer(payload.tagName, than: currentVersion) else {
-            return nil
+              url.path.hasPrefix("/NicolasSchuler/gluetun-stack/releases/") else {
+            return .unavailable("Could not check for updates.")
+        }
+        guard Self.isNewer(payload.tagName, than: currentVersion) else {
+            return .upToDate
         }
         let cleanVersion = payload.tagName.hasPrefix("v")
             ? String(payload.tagName.dropFirst())
             : payload.tagName
-        return UpdateRelease(
-            version: cleanVersion,
-            releaseURL: url,
-            publishedAt: payload.publishedAt
+        return .updateAvailable(
+            UpdateRelease(
+                version: cleanVersion,
+                releaseURL: url,
+                publishedAt: payload.publishedAt
+            )
         )
     }
 }

@@ -1,7 +1,7 @@
 #!/bin/sh
 
 # Assemble Gluetun Stack.app (Apple Silicon arm64, macOS 14+), optionally bundle
-# a SHA-256-verified standalone Python 3.13 runtime, bottom-up ad-hoc sign all
+# a SHA-256-verified standalone Python 3 runtime, bottom-up ad-hoc sign all
 # Mach-O binaries/libraries, and package a drag-to-Applications .dmg + .sha256.
 
 set -eu
@@ -137,6 +137,8 @@ cat >"$app_dir/Contents/Info.plist" <<EOF
   <string>Gluetun Stack</string>
   <key>CFBundleDisplayName</key>
   <string>Gluetun Stack</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -153,13 +155,21 @@ cat >"$app_dir/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
+# Generate the macOS app icon from the documentation artwork
+icon_source="$repo_dir/docs/assets/tunnel-crab.png"
+[ -f "$icon_source" ] || { printf 'FAIL: app icon source missing at %s\n' "$icon_source" >&2; exit 1; }
+printf 'Generating AppIcon.icns from %s...\n' "${icon_source#"$repo_dir"/}"
+swift "$repo_dir/packaging/generate-app-icon.swift" \
+  --input "$icon_source" \
+  --output "$app_dir/Contents/Resources/AppIcon.icns"
+
 # Stage clean runtime files into Contents/Resources/stack via build-release-tarball.sh
 "$repo_dir/packaging/build-release-tarball.sh" --version "$version" --output-dir "$tmp_dir" >/dev/null
 tar -xzf "$tmp_dir/gluetun-stack-${version}.tar.gz" -C "$tmp_dir"
 cp -Rp "$tmp_dir/gluetun-stack-${version}/." "$app_dir/Contents/Resources/stack/"
 chmod -R go-w "$app_dir/Contents/Resources/stack"
 
-# Optional bundled standalone Python 3.13 (required for self-contained release DMGs)
+# Optional bundled standalone Python 3 (required for self-contained release DMGs)
 if [ -n "$python_url" ] || [ -n "$python_tarball" ]; then
   if [ -n "$python_url" ]; then
     case "$python_url" in
@@ -171,7 +181,7 @@ if [ -n "$python_url" ] || [ -n "$python_tarball" ]; then
         exit 1
         ;;
     esac
-    printf 'Downloading pinned standalone Python archive...\n'
+    printf 'Downloading standalone Python archive...\n'
     curl --disable -fL --tlsv1.2 --proto '=https' --proto-redir '=https' \
       --max-redirs 5 --connect-timeout 15 --max-time 180 \
       -o "$python_tarball" -- "$python_url"
@@ -195,8 +205,8 @@ if [ -n "$python_url" ] || [ -n "$python_tarball" ]; then
     printf 'FAIL: unexpected standalone Python archive layout\n' >&2
     exit 1
   fi
-  [ -x "$app_dir/Contents/Resources/python/bin/python3.13" ] || {
-    printf 'FAIL: bundled python3.13 executable not found after extraction\n' >&2
+  [ -x "$app_dir/Contents/Resources/python/bin/python3" ] || {
+    printf 'FAIL: bundled python3 executable not found after extraction\n' >&2
     exit 1
   }
 fi
@@ -226,8 +236,13 @@ if [ "$skip_dmg" -eq 0 ]; then
   ln -s /Applications "$dmg_stage/Applications"
   dmg_path="$output_dir/Gluetun-Stack-${version}-arm64.dmg"
   rm -f -- "$dmg_path"
-  hdiutil create -volname "Gluetun Stack" -srcfolder "$dmg_stage" \
-    -ov -format UDZO "$dmg_path" >/dev/null
+  if diskutil help image create from >/dev/null 2>&1; then
+    diskutil image create from --format UDZO --volumeName "Gluetun Stack" \
+      "$dmg_stage" "$dmg_path" >/dev/null
+  else
+    hdiutil create -volname "Gluetun Stack" -srcfolder "$dmg_stage" \
+      -ov -format UDZO "$dmg_path" >/dev/null
+  fi
   dmg_sha=$(shasum -a 256 "$dmg_path" | awk '{print $1}')
   printf '%s  %s\n' "$dmg_sha" "$(basename -- "$dmg_path")" >"${dmg_path}.sha256"
   printf 'PASS: packaged %s (sha256: %s)\n' "$dmg_path" "$dmg_sha"

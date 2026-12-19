@@ -15,16 +15,17 @@ Run these from the repository root. They need Python 3.11 or newer, `ruff` and
 
 ```sh
 python3 -m unittest discover -s tests
-PYTHONPATH=tests TEST_CONTAINER_ENGINE=docker python3 -m unittest test_checker test_lifecycle test_monitor test_compose test_runtime.ProductionHelperTests -v
+PYTHONPATH=tests TEST_CONTAINER_ENGINE=docker python3 -m unittest test_checker test_lifecycle test_monitor test_compose test_runtime.ProductionHelperTests test_packaging_cli -v
 ruff check .
-shellcheck -s sh ./*.sh lib/*.sh qbittorrent/sync-trackers.sh
+shellcheck -s sh ./*.sh gluetun-stack lib/*.sh qbittorrent/sync-trackers.sh packaging/*.sh
 ```
 
 The second command repeats the safety tests with the fake Docker engine.
 Pass all scripts to ShellCheck together so it can resolve sourced helpers.
 The [CI workflow](.github/workflows/ci.yml) runs the offline tests on macOS
-with Python 3.11 and 3.13 for each push to `main` and pull request. It also
-runs `ruff` (version-pinned) and `shellcheck` (from Homebrew) on Python 3.13.
+with Python 3.11, 3.13 and latest 3.x (plus Swift unit tests) for each push to
+`main` and pull request. It also runs `ruff`, `shellcheck`,
+`actionlint`, `zizmor`, `hadolint` and `betterleaks` on Ubuntu.
 
 For faster local runs across CPU cores, `python3 tests/run_tests.py` (or with
 `TEST_CONTAINER_ENGINE=docker` and module names) runs the same `unittest`
@@ -55,7 +56,7 @@ test in its subject’s file and explain which behavior it protects.
 | `test_checker.py` | `check-connection.sh`: leak verdicts and shutdown, address comparisons, IPv6 routes, socket binding, not-ready states including parked, port forwarding, live qBittorrent settings, bounded HTTPS probes. |
 | `test_monitor.py` | `monitor-stack.sh`: triggers, re-checks, verdicts, teardown, degraded grace, unreadable engines, locks, signals, private state, log bounds, alerts. |
 | `test_lifecycle.py` | `start-stack.sh` and `stop-stack.sh`: dry run, rollback, monitor handoff, `.env` recording, country checks, teardown. |
-| `test_compose.py` | `compose.yaml` and overlays: capabilities, hook retries, closed control server, DNS and search-domain pinning, `post-rules.txt`, digest pins, default countries, `restart: "no"` on both runtimes, the Compose wrapper. |
+| `test_compose.py` | `compose.yaml` and overlays: capabilities, hook retries, closed control server, DNS and search-domain pinning, `post-rules.txt`, `:latest` image tags, default countries, `restart: "no"` on both runtimes, the Compose wrapper. |
 | `test_runtime.py` | Saved-runtime routing and switching, Docker provider selection, Podman pinning and socket forwarding, label-based and explicit-target teardown. |
 | `test_runtime_helpers.py` | `.runtime.json` safety, endpoint and machine metadata, Compose versions, lifecycle guard ownership. |
 | `test_helpers.py` | `lib/`: mode table, country grammar, dotenv reader, managed `.env` block, qBittorrent settings, namespace parsers. |
@@ -133,30 +134,28 @@ before a command and describe what success looks like afterwards.
 
 ## Bump a pinned image
 
-Both images in `compose.yaml` use a release tag and multi-platform
-digest. The Gluetun YAML anchor (`&gluetun-image`) also covers
-`trackers-sync`. Dependabot checks images weekly and pinned GitHub
-Actions monthly. Verify image changes with an authorized live start
-before merging.
+Both images in `compose.yaml` track `:latest` (`qmcgaw/gluetun:latest` and
+`qbittorrentofficial/qbittorrent-nox:latest`). The Gluetun YAML anchor
+(`&gluetun-image`) also covers `trackers-sync`. Dependabot checks the
+SHA-pinned GitHub Actions weekly (required by `zizmor` in CI). Verify image
+pulls with an authorized live start before relying on a new upstream build.
 
 1. Read the Gluetun or qBittorrent release notes.
-2. Update the tag and digest in `compose.yaml`, or check out the Dependabot
-   branch.
-3. Validate the configuration and pull the images.
+2. Validate the configuration and pull the latest images.
 
    ```sh
    ./stack-compose.sh config --quiet
    ./stack-compose.sh pull
    ```
 
-4. Start the stack, which recreates changed services, runs the live check,
+3. Start the stack, which recreates changed services, runs the live check,
    attempts rollback on failure and keeps the saved VPN selection.
 
    ```sh
    ./start-stack.sh
    ```
 
-5. Run the offline checks. `tests/test_compose.py` catches missing digests.
+4. Run the offline checks to verify Compose and helper invariants.
 
 ### Confirm the image behavior
 

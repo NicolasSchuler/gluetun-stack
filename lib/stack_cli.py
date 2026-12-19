@@ -834,7 +834,9 @@ def detect_available_runtimes() -> list[dict[str, str]]:
     for engine, name, label in candidates:
         if not shutil.which(engine):
             continue
-        status, endpoint, _ = helpers._resolve_live_endpoint(engine, name)
+        status, endpoint, _ = helpers._resolve_live_endpoint(
+            engine, name, stderr=subprocess.DEVNULL
+        )
         if status == 0 and endpoint:
             found.append(
                 {
@@ -1763,7 +1765,9 @@ def get_config_snapshot(state_dir: Path) -> dict[str, Any]:
 def _check_countries_against_catalog(
     state_dir: Path, mode: str, countries_csv: str
 ) -> list[str]:
-    catalog_path = state_dir / "state/servers.json"
+    catalog_path = helpers.resolve_proton_catalog_path(
+        state_dir / "state/servers.json"
+    )
     if not catalog_path.is_file():
         return []
     try:
@@ -1865,7 +1869,9 @@ def _apply_config_mutation(
                 updates["VPN_MODE"] = "port-forwarding"
             elif key == "SERVER_COUNTRIES":
                 mode_now = updates.get("VPN_MODE") or current["VPN_MODE"]["value"]
-                catalog_path = state_dir / "state/servers.json"
+                catalog_path = helpers.resolve_proton_catalog_path(
+                    state_dir / "state/servers.json"
+                )
                 defaults_fallback = (
                     ranking.SECURE_CORE_DEFAULT_COUNTRIES
                     if mode_now == "secure-core"
@@ -1979,21 +1985,16 @@ def build_countries_response(
     selected = helpers.split_countries(snap["SERVER_COUNTRIES"]["value"])
     selected_set = set(selected)
 
-    catalog_path = state_dir / "state/servers.json"
+    catalog_path = helpers.resolve_proton_catalog_path(
+        state_dir / "state/servers.json"
+    )
     catalog_available = False
     catalog_timestamp: int | None = None
     counts: dict[str, int] = {}
 
     if catalog_path.is_file():
         try:
-            raw_text = helpers.read_safe_text(
-                catalog_path, max_bytes=helpers.MAX_CATALOG_BYTES
-            )
-            parsed = json.loads(raw_text)
-            if isinstance(parsed, dict) and isinstance(parsed.get("protonvpn"), dict):
-                ts = parsed["protonvpn"].get("timestamp")
-                if isinstance(ts, int):
-                    catalog_timestamp = ts
+            catalog_timestamp = helpers.catalog_timestamp(catalog_path)
             servers = helpers.load_servers(catalog_path)
             offered = helpers.countries_from_catalog(catalog_path, effective_mode)
             for srv in servers:
@@ -2215,7 +2216,9 @@ def _discover_local_runtimes(state_dir: Path) -> dict[str, Any]:
         seen.add((engine, name))
         resolved_ep = endpoint
         if installed and not resolved_ep:
-            st, ep, _ = helpers._resolve_live_endpoint(engine, name)
+            st, ep, _ = helpers._resolve_live_endpoint(
+                engine, name, stderr=subprocess.DEVNULL
+            )
             if st == 0:
                 resolved_ep = ep
         running = False
@@ -2233,7 +2236,13 @@ def _discover_local_runtimes(state_dir: Path) -> dict[str, Any]:
                 ]
             )
             try:
-                rc, _ = helpers._run_bounded(cmd, 4.0, 65536, env=clean_env)
+                rc, _ = helpers._run_bounded(
+                    cmd,
+                    4.0,
+                    65536,
+                    env=clean_env,
+                    stderr=subprocess.DEVNULL,
+                )
                 running = rc == 0
             except (OSError, ValueError, helpers._CommandTimeout):
                 running = False
@@ -2426,7 +2435,9 @@ def manage_runtime(code_dir: Path, state_dir: Path, argv: list[str]) -> int:
         try:
             _assert_monitor_and_checker_inactive(code_dir, state_dir)
             previous = helpers.runtime_load(state_dir / ".runtime.json")
-            status, endpoint, _ = helpers._resolve_live_endpoint(engine, name)
+            status, endpoint, _ = helpers._resolve_live_endpoint(
+            engine, name, stderr=subprocess.DEVNULL
+        )
             if status != 0:
                 raise ValueError(f"could not resolve {engine} target {name}")
             selected = helpers.runtime_record(engine, name, endpoint)

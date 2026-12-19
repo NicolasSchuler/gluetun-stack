@@ -287,6 +287,10 @@ block startup or trigger [monitor teardown](verification.md#what-the-results-mea
   by qBittorrent while [parked on port zero](architecture.md#checker-design-notes).
 - Leave the explicit interface address and tracker announce IP blank.
   Set the BitTorrent proxy type to `None`.
+- Keep SSRF mitigation and HTTPS tracker certificate validation on. The seed
+  also blocks peers on privileged ports (`< 1024`), disables peer reverse-DNS
+  lookups and WebTorrent STUN pings, appends `.!qB` to incomplete files, and
+  sets a short tracker stop timeout (`2s`) for clean shutdowns.
 
 ### Web UI and automation
 
@@ -326,12 +330,13 @@ cannot override them.
 - Use `protonvpn`, `wireguard` and `tun0` for `VPN_SERVICE_PROVIDER`,
   `VPN_TYPE` and `VPN_INTERFACE`. Leave `QBT_TORRENTING_PORT` unset
   so it cannot overwrite the forwarded port.
-- The HTTP proxy is off. Gluetun’s control server listens on
-  `127.0.0.1:8000` in the namespace with the read-only
+- The HTTP, Shadowsocks and SOCKS5 proxies are off, and Gluetun's startup
+  version check (`VERSION_INFORMATION`) is off. Gluetun’s control server
+  listens on `127.0.0.1:8000` in the namespace with the read-only
   [deny-all policy](../gluetun/control-server-auth.toml).
 - Preserve [DNS and firewall containment](architecture.md#dns-and-privacy)
   and [service privileges](architecture.md#services-and-privileges).
-  Update pinned images through the [image update procedure](../CONTRIBUTING.md#bump-a-pinned-image).
+  Pull and verify image updates through the [image update procedure](../CONTRIBUTING.md#bump-a-pinned-image).
 
 ### Timing and storage
 

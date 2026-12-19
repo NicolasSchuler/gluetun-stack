@@ -5,8 +5,13 @@ class GluetunStack < Formula
   sha256 "__TARBALL_SHA256__"
   license "MIT"
 
+  livecheck do
+    url :stable
+    strategy :github_latest
+  end
+
   depends_on :macos
-  depends_on "python@3.13"
+  depends_on "python3"
 
   def install
     libexec.install %w[
@@ -27,11 +32,11 @@ class GluetunStack < Formula
       qbittorrent
     ]
 
-    python313 = Formula["python@3.13"].opt_bin/"python3.13"
+    python3 = Formula["python3"].opt_bin/"python3"
     (bin/"gluetun-stack").write <<~SH
       #!/bin/sh
       set -eu
-      export GLUETUN_STACK_PYTHON="#{python313}"
+      export GLUETUN_STACK_PYTHON="#{python3}"
       export GLUETUN_STACK_HOME="${GLUETUN_STACK_HOME:-$HOME/.local/share/gluetun-stack}"
       exec "#{opt_libexec}/gluetun-stack" "$@"
     SH

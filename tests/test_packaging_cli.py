@@ -14,6 +14,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from support import (
     EFFECTIVE_COMPOSE_CONFIG,
@@ -260,6 +261,27 @@ class SplitLifecycleAndCliTests(ScriptTestCase):
 
     def test_split_init_start_status_and_stop_with_spaces_in_app_paths(self) -> None:
         root, code_dir, state_dir, env = self._prepare_split_env()
+        # Registered after _prepare_split_env() so LIFO cleanup stops any
+        # detached monitor before temporary_directory() deletes root.
+        self.addCleanup(
+            subprocess.run,
+            [
+                "/bin/sh",
+                "-c",
+                (
+                    "code_dir=$1; stack_python=$2; "
+                    '. "$code_dir/lib/monitor-lock.sh"; monitor_stop'
+                ),
+                "cleanup",
+                str(code_dir),
+                env["GLUETUN_STACK_PYTHON"],
+            ],
+            cwd=state_dir,
+            env=env,
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
         downloads = root / "downloads"
         wg_conf = root / "proton-wg.conf"
         wg_conf.write_text(
@@ -572,7 +594,10 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
         _install_code_bundle(code_dir)
         new_state = root / "new-state"
 
-        rc = CLI.migrate_checkout(old_checkout, code_dir, new_state)
+        with patch.object(
+            CLI.helpers, "_resolve_live_endpoint", return_value=(2, "", "")
+        ):
+            rc = CLI.migrate_checkout(old_checkout, code_dir, new_state)
         self.assertEqual(rc, 0)
         self.assertTrue((new_state / ".env").is_file())
         self.assertEqual(stat.S_IMODE((new_state / ".env").stat().st_mode), 0o600)
@@ -588,7 +613,12 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
         self.assertFalse((new_state / ".monitor/monitor.guard").exists())
 
         # Re-running without --force must refuse.
-        with self.assertRaises(ValueError):
+        with (
+            patch.object(
+                CLI.helpers, "_resolve_live_endpoint", return_value=(2, "", "")
+            ),
+            self.assertRaises(ValueError),
+        ):
             CLI.migrate_checkout(old_checkout, code_dir, new_state)
 
     def test_geoip_lookup_json_output(self) -> None:
@@ -705,7 +735,7 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
             self.assertIn(sha, rendered)
             self.assertNotIn("__VERSION__", rendered)
             self.assertNotIn("--no-quarantine", rendered)
-        self.assertIn('depends_on "python@3.13"', formula_out.read_text())
+        self.assertIn('depends_on "python3"', formula_out.read_text())
         self.assertIn('opt_libexec', formula_out.read_text())
         self.assertIn('app "Gluetun Stack.app"', cask_out.read_text())
 

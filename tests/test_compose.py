@@ -257,6 +257,9 @@ class ComposeTests(ScriptTestCase):
 
         gluetun_env = compose_environment(REPO / "compose.yaml", "gluetun")
         self.assertEqual(gluetun_env["HTTPPROXY"], '"off"')
+        self.assertEqual(gluetun_env["SHADOWSOCKS"], '"off"')
+        self.assertEqual(gluetun_env["SOCKS5_ENABLED"], '"off"')
+        self.assertEqual(gluetun_env["VERSION_INFORMATION"], '"off"')
         for key in (
             "VPN_PORT_FORWARDING_UP_COMMAND",
             "VPN_PORT_FORWARDING_DOWN_COMMAND",
@@ -315,8 +318,13 @@ class ComposeTests(ScriptTestCase):
         )
 
         compose_text = (REPO / "compose.yaml").read_text()
-        self.assertIn("@sha256:", gluetun["image"])
-        self.assertIn("@sha256:", qbt["image"])
+        self.assertEqual(
+            gluetun["image"], "&gluetun-image docker.io/qmcgaw/gluetun:latest"
+        )
+        self.assertEqual(
+            qbt["image"],
+            "docker.io/qbittorrentofficial/qbittorrent-nox:latest",
+        )
         self.assertIn("wireguard_private_key", compose_text)
 
 

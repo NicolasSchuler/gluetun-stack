@@ -11,9 +11,9 @@ This repository runs Gluetun and qBittorrent over Proton WireGuard using rootles
 There is no application build step. Run from the repository root:
 
 - `python3 -m unittest discover -s tests`: run regression tests (default Podman fake engine).
-- `PYTHONPATH=tests TEST_CONTAINER_ENGINE=docker python3 -m unittest test_checker test_lifecycle test_monitor test_compose test_runtime.ProductionHelperTests -v`: run Docker fake-engine safety regressions.
+- `PYTHONPATH=tests TEST_CONTAINER_ENGINE=docker python3 -m unittest test_checker test_lifecycle test_monitor test_compose test_runtime.ProductionHelperTests test_packaging_cli -v`: run Docker fake-engine safety regressions.
 - `ruff check .`: lint Python helpers and tests.
-- `shellcheck -s sh ./*.sh lib/*.sh qbittorrent/sync-trackers.sh`: lint all shell scripts together so sourced helpers resolve.
+- `shellcheck -s sh ./*.sh gluetun-stack lib/*.sh qbittorrent/sync-trackers.sh packaging/*.sh`: lint all shell scripts together so sourced helpers resolve.
 - `CHECK_ONLY=1 ./start-stack.sh`: validate startup configuration without starting containers; may update local configuration but does not save `.runtime.json`.
 - `./start-stack.sh`: start and verify the live stack.
 - `./check-connection.sh`: verify a running stack; a leak verdict triggers teardown. Exit codes: `0` pass, `1` failed check, `2` unmade check, `3`/`4` leak, `5` not ready (fail-closed or mid-transition). Keep that split when adding checks: only an observed unsafe state may be `1`.

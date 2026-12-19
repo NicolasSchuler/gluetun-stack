@@ -2,9 +2,9 @@ name: gluetun-stack
 
 services:
   gluetun:
-    image: &gluetun-image docker.io/qmcgaw/gluetun:v3.41.3@sha256:fa19cc76b2af13d57a8d3dc3066f2ada061b1c761b8aecf989b3877c0486e027
+    image: &gluetun-image docker.io/qmcgaw/gluetun:latest
     restart: "no"
-    # WireGuard/firewall need NET_ADMIN; DNS binds port 53. The pinned image
+    # WireGuard/firewall need NET_ADMIN; DNS binds port 53. Gluetun
     # chowns its public-IP and forwarded-port files to PUID/PGID, then rewrites
     # those mode-644 files as root: both CHOWN and DAC_OVERRIDE are required.
     # NET_RAW stays dropped; Gluetun supports a DNS healthcheck fallback when
@@ -52,6 +52,9 @@ services:
       VPN_TYPE: wireguard
       VPN_INTERFACE: tun0
       HTTPPROXY: "off"
+      SHADOWSOCKS: "off"
+      SOCKS5_ENABLED: "off"
+      VERSION_INFORMATION: "off"
       VPN_PORT_FORWARDING: "${VPN_PORT_FORWARDING:-on}"
       # Retries here are wanted: Gluetun can hold a forwarded port before
       # qBittorrent's Web API is listening, and this is the call that keeps the
@@ -92,7 +95,7 @@ services:
       UPDATER_PERIOD: "0"
 
   qbittorrent:
-    image: docker.io/qbittorrentofficial/qbittorrent-nox:5.2.3-1@sha256:9ebb534fe30bab98622cb84a8c3acecfd88319b2d540f52ecdec7b9f866374d7
+    image: docker.io/qbittorrentofficial/qbittorrent-nox:latest
     restart: "no"
     network_mode: service:gluetun
     depends_on:

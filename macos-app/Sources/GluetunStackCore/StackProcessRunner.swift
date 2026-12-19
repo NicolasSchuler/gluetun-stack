@@ -39,6 +39,13 @@ public final class StackProcessRunner: @unchecked Sendable {
                 process.executableURL = self.environment.cliPath
                 process.arguments = arguments
                 process.environment = self.environment.childEnvironment(extra: extraEnv)
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(
+                    atPath: self.environment.stateDir.path,
+                    isDirectory: &isDir
+                ), isDir.boolValue {
+                    process.currentDirectoryURL = self.environment.stateDir
+                }
 
                 let stdoutPipe = Pipe()
                 let stderrPipe = Pipe()

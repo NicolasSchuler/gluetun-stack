@@ -129,7 +129,17 @@ def open_parent_directory(
     if not path.is_absolute():
         rel_parts = parent.parts
     elif parent.is_relative_to(anchor):
-        rel_parts = parent.relative_to(anchor).parts
+        # Ignore an incidental cwd (such as `/` for GUI apps or `/Users`) when
+        # callers pass an absolute path without an explicit base_dir.
+        if base_dir is not None:
+            rel_parts = parent.relative_to(anchor).parts
+        elif not allow_code_owner:
+            try:
+                anchor_is_private = os.lstat(anchor).st_uid == os.getuid()
+            except OSError:
+                anchor_is_private = False
+            if anchor_is_private:
+                rel_parts = parent.relative_to(anchor).parts
     if rel_parts is not None:
         if ".." in rel_parts:
             raise ValueError("parent traversal is not allowed")
@@ -376,27 +386,65 @@ def stage_assets(code_dir: Path, state_dir: Path) -> Path:
     return state_root / "assets"
 
 
-def load_servers(catalog_path: Path) -> list[Any]:
+def resolve_proton_catalog_path(catalog_path: Path) -> Path:
+    """Resolve the active Proton server catalog, supporting Gluetun's split layout.
+
+    Gluetun v3.41+ writes per-provider files under ``state/servers/protonvpn.json``
+    instead of the legacy combined ``state/servers.json``. When callers pass the
+    default ``.../servers.json`` path, transparently select the sibling split file
+    if ``servers.json`` is absent or older than ``servers/protonvpn.json``.
+    """
+    if catalog_path.name != "servers.json":
+        return catalog_path
+    split_path = catalog_path.parent / "servers" / "protonvpn.json"
+    if not split_path.is_file() or split_path.is_symlink():
+        return catalog_path
+    if not catalog_path.exists():
+        return split_path
     try:
-        raw = read_safe_text(catalog_path, max_bytes=MAX_CATALOG_BYTES)
+        if split_path.stat().st_mtime > catalog_path.stat().st_mtime:
+            return split_path
+    except OSError:
+        return catalog_path
+    return catalog_path
+
+
+def _load_proton_catalog_object(catalog_path: Path) -> dict[str, Any]:
+    resolved = resolve_proton_catalog_path(catalog_path)
+    try:
+        raw = read_safe_text(resolved, max_bytes=MAX_CATALOG_BYTES)
     except FileNotFoundError:
         raise CatalogError(
             f"{catalog_path} does not exist yet. Gluetun writes it on startup; "
             "run ./start-stack.sh once without --interactive, then retry."
         ) from None
     except (OSError, UnicodeDecodeError, ValueError) as exc:
-        raise CatalogError(f"{catalog_path} could not be read: {exc}") from None
+        raise CatalogError(f"{resolved} could not be read: {exc}") from None
     try:
         catalog = json.loads(raw)
     except (ValueError, RecursionError) as exc:
         raise CatalogError(
-            f"{catalog_path} is not a Gluetun server catalog: {exc}"
+            f"{resolved} is not a Gluetun server catalog: {exc}"
         ) from None
     if not isinstance(catalog, dict):
-        raise CatalogError(f"{catalog_path} is not a Gluetun server catalog")
+        raise CatalogError(f"{resolved} is not a Gluetun server catalog")
+    if resolved.name == "protonvpn.json" and isinstance(catalog.get("servers"), list):
+        return catalog
     provider = catalog.get("protonvpn")
-    if not isinstance(provider, dict):
-        raise CatalogError(f"{catalog_path} contains no Proton VPN server catalog")
+    if isinstance(provider, dict) and isinstance(provider.get("servers"), list):
+        return provider
+    raise CatalogError(f"{resolved} contains no Proton VPN server catalog")
+
+
+def catalog_timestamp(catalog_path: Path) -> int | None:
+    """Return the integer catalog timestamp from split or legacy Gluetun storage."""
+    provider = _load_proton_catalog_object(catalog_path)
+    ts = provider.get("timestamp")
+    return ts if isinstance(ts, int) and not isinstance(ts, bool) else None
+
+
+def load_servers(catalog_path: Path) -> list[Any]:
+    provider = _load_proton_catalog_object(catalog_path)
     servers = provider.get("servers")
     if not isinstance(servers, list):
         raise CatalogError(f"{catalog_path} contains no server list")
@@ -1043,6 +1091,15 @@ def qbt_config_problems(config_text: str) -> list[str]:
                 f"unsafe qBittorrent setting must be empty: [{section}] {key}"
             )
     for section, key in (
+        ("BitTorrent", "Session\\SSRFMitigation"),
+        ("BitTorrent", "Session\\ValidateHTTPSTrackerCertificate"),
+    ):
+        entry = normalized.get((section.lower(), key.lower()))
+        if entry is not None and entry[1].strip().lower() != "true":
+            problems.append(
+                f"unsafe qBittorrent setting must be true: [{section}] {key}"
+            )
+    for section, key in (
         ("Network", "Proxy\\Type"),
         ("Preferences", "Proxy\\Type"),
     ):
@@ -1268,6 +1325,17 @@ def evaluate_preferences(preferences: object) -> tuple[list[str], list[str]]:
             violations.append(
                 f"qBittorrent preference {key} has an unsafe value, "
                 f"expected {json.dumps(expected)}"
+            )
+    for optional_true_key in (
+        "ssrf_mitigation",
+        "validate_https_tracker_certificate",
+    ):
+        if optional_true_key in preferences and not same_value(
+            preferences[optional_true_key], True
+        ):
+            violations.append(
+                f"qBittorrent preference {optional_true_key} has an unsafe value, "
+                "expected true"
             )
     if has_iface and raw_iface not in ("tun0", "lo"):
         violations.append(
@@ -1534,6 +1602,8 @@ def gluetun_env_settings(env_text: str) -> tuple[list[str], list[str]]:
         violations.append("Gluetun HTTPPROXY must be 'off'")
     if env.get("SHADOWSOCKS", "off") != "off":
         violations.append("Gluetun SHADOWSOCKS must be 'off'")
+    if env.get("SOCKS5_ENABLED", "off") != "off":
+        violations.append("Gluetun SOCKS5_ENABLED must be 'off'")
 
     fields = [
         printable(env.get("VPN_PORT_FORWARDING", "")),
@@ -2152,7 +2222,9 @@ def _runtime_error(message: str) -> int:
     return 2
 
 
-def _resolve_live_endpoint(engine: str, name: str) -> tuple[int, str, str]:
+def _resolve_live_endpoint(
+    engine: str, name: str, *, stderr: int | None = None
+) -> tuple[int, str, str]:
     if engine not in ("podman", "docker"):
         return _runtime_error("runtime must be podman or docker"), "", ""
     if RUNTIME_NAME.fullmatch(name) is None:
@@ -2163,7 +2235,9 @@ def _resolve_live_endpoint(engine: str, name: str) -> tuple[int, str, str]:
         else ["docker", "context", "inspect", "--", name]
     )
     try:
-        status, raw = _run_bounded(cmd, 10.0, 262144, env=_clean_routing_env())
+        status, raw = _run_bounded(
+            cmd, 10.0, 262144, env=_clean_routing_env(), stderr=stderr
+        )
     except _CommandTimeout as exc:
         fail(str(exc), 2)
         return 2, "", ""

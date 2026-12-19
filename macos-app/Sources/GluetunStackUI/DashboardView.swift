@@ -34,14 +34,11 @@ public struct DashboardView: View {
         VStack(spacing: 0) {
             // Top status bar
             HStack(spacing: 14) {
-                ZStack {
-                    Circle()
-                        .fill(appearance.tint.opacity(0.14))
-                        .frame(width: 44, height: 44)
-                    Image(systemName: appearance.symbolName)
-                        .font(.system(size: 21, weight: .semibold))
-                        .foregroundStyle(appearance.tint)
-                }
+                StatusIconBadge(
+                    symbol: appearance.symbolName,
+                    tint: appearance.tint,
+                    size: 44
+                )
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(appearance.title)
@@ -67,7 +64,7 @@ public struct DashboardView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     bannersSection
                     detailsSection
-                    if viewModel.showActivityLog || !controller.liveLogLines.isEmpty {
+                    if viewModel.showActivityLog {
                         activityLogSection
                     }
                 }
@@ -83,6 +80,7 @@ public struct DashboardView: View {
                 } label: {
                     Label("Verify Now", systemImage: "checkmark.seal")
                 }
+                .keyboardShortcut("r", modifiers: .command)
                 .disabled(controller.busyOperation != nil || !controller.status.state.isActiveOrTransitioning)
 
                 Button {
@@ -90,6 +88,7 @@ public struct DashboardView: View {
                 } label: {
                     Label("Open qBittorrent", systemImage: "safari")
                 }
+                .keyboardShortcut("o", modifiers: .command)
                 .disabled(controller.status.state != .running)
 
                 Spacer()
@@ -99,9 +98,10 @@ public struct DashboardView: View {
                 } label: {
                     Label(
                         viewModel.showActivityLog ? "Hide Log" : "Activity Log",
-                        systemImage: "text.alignleft"
+                        systemImage: "terminal"
                     )
                 }
+                .keyboardShortcut("l", modifiers: .command)
 
                 Button {
                     viewModel.settingsModel.syncFromController(controller, force: true)
@@ -115,14 +115,19 @@ public struct DashboardView: View {
             .padding(.vertical, 12)
             .background(Color(nsColor: .windowBackgroundColor))
         }
-        .frame(minWidth: 560, minHeight: 390)
+        .frame(minWidth: 580, minHeight: 390)
+        .onChange(of: controller.busyOperation) { _, op in
+            if op != nil {
+                viewModel.showActivityLog = true
+            }
+        }
         .sheet(isPresented: $viewModel.showSettingsSheet) {
             SettingsView(
                 controller: controller,
                 model: viewModel.settingsModel,
                 onDismiss: { viewModel.showSettingsSheet = false }
             )
-            .frame(width: 650, height: 570)
+            .frame(width: 660, height: 580)
         }
     }
 
@@ -133,22 +138,28 @@ public struct DashboardView: View {
                 ProgressView()
                     .controlSize(.small)
                 if controller.busyOperation == .starting {
-                    Button("Cancel") {
+                    Button {
                         controller.cancelActiveOperation()
+                    } label: {
+                        Label("Cancel", systemImage: "xmark")
                     }
                     .controlSize(.regular)
                 }
             }
         } else if controller.status.state.isActiveOrTransitioning {
-            Button("Stop VPN") {
+            Button {
                 Task { await controller.stopStack() }
+            } label: {
+                Label("Stop VPN", systemImage: "stop.fill")
             }
             .buttonStyle(.borderedProminent)
             .tint(.red)
             .disabled(!controller.canMutateStack)
         } else {
-            Button("Start VPN") {
+            Button {
                 Task { await controller.startStack() }
+            } label: {
+                Label("Start VPN", systemImage: "play.fill")
             }
             .buttonStyle(.borderedProminent)
             .disabled(!controller.canMutateStack)
@@ -162,7 +173,7 @@ public struct DashboardView: View {
                 symbol: alert.severity == "leak" ? "xmark.shield.fill" : "exclamationmark.triangle.fill",
                 tint: alert.severity == "leak" ? .red : .orange,
                 title: alert.severity == "leak" ? "Leak Protection Triggered" : "Safety Monitor Alert",
-                message: "\(alert.message) (\(alert.timestamp))",
+                message: "\(alert.message) · \(formatAlertTimestamp(alert.timestamp))",
                 actionTitle: "Acknowledge",
                 onAction: { controller.acknowledgeAlert() }
             )
@@ -225,39 +236,45 @@ public struct DashboardView: View {
     private var detailsSection: some View {
         VStack(alignment: .leading, spacing: 0) {
             detailRow(
+                symbol: "globe",
                 label: "VPN Exit",
                 value: vpnExitSummary,
-                monospaced: controller.status.vpn.exitIp != nil
+                monospacedDigits: controller.status.vpn.exitIp != nil
             )
-            Divider().padding(.leading, 14)
+            Divider().padding(.leading, 38)
             detailRow(
+                symbol: "arrow.left.arrow.right",
                 label: "Forwarded Port",
                 value: forwardedPortSummary,
-                monospaced: controller.status.vpn.forwardedPort != nil
+                monospacedDigits: controller.status.vpn.forwardedPort != nil
             )
-            Divider().padding(.leading, 14)
+            Divider().padding(.leading, 38)
             detailRow(
+                symbol: "shield.lefthalf.filled",
                 label: "Host Monitor",
                 value: monitorSummary,
-                monospaced: false
+                monospacedDigits: controller.status.monitor.pid != nil
             )
-            Divider().padding(.leading, 14)
+            Divider().padding(.leading, 38)
             detailRow(
+                symbol: "shippingbox",
                 label: "Container Runtime",
                 value: controller.status.runtime.displayName,
-                monospaced: false
+                monospacedDigits: false
             )
-            Divider().padding(.leading, 14)
+            Divider().padding(.leading, 38)
             detailRow(
+                symbol: "safari",
                 label: "qBittorrent Web UI",
                 value: "\(controller.status.webui.url) · Username: \(controller.status.webui.username)",
-                monospaced: true
+                monospacedDigits: true
             )
-            Divider().padding(.leading, 14)
+            Divider().padding(.leading, 38)
             detailRow(
+                symbol: "folder",
                 label: "Downloads Folder",
                 value: controller.status.config.downloadsPath ?? "Not configured",
-                monospaced: false
+                monospacedDigits: false
             )
         }
         .background(
@@ -270,14 +287,24 @@ public struct DashboardView: View {
         )
     }
 
-    private func detailRow(label: String, value: String, monospaced: Bool) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
+    private func detailRow(
+        symbol: String,
+        label: String,
+        value: String,
+        monospacedDigits: Bool
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: symbol)
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .frame(width: 16, alignment: .center)
+                .accessibilityHidden(true)
             Text(label)
                 .font(.callout)
                 .foregroundStyle(.secondary)
-                .frame(width: 140, alignment: .leading)
+                .frame(width: 132, alignment: .leading)
             Text(value)
-                .font(monospaced ? .callout.monospacedDigit() : .callout)
+                .font(monospacedDigits ? .callout.monospacedDigit() : .callout)
                 .foregroundStyle(.primary)
                 .textSelection(.enabled)
                 .lineLimit(1)
@@ -300,13 +327,20 @@ public struct DashboardView: View {
     }
 
     private var forwardedPortSummary: String {
+        let rawMode = controller.status.vpn.mode ?? controller.status.config.vpnMode
+        let modeLabel = rawMode.map {
+            VpnModeOption(rawValue: $0)?.shortTitle ?? $0
+        }
         if let port = controller.status.vpn.forwardedPort {
-            return "\(port) · Mode: \(controller.status.vpn.mode ?? "port-forwarding")"
+            if let modeLabel {
+                return "\(port) · \(modeLabel)"
+            }
+            return "\(port)"
         }
-        if let mode = controller.status.vpn.mode {
-            return "None · Mode: \(mode)"
+        if let modeLabel {
+            return "Off · \(modeLabel)"
         }
-        return "None"
+        return "Off"
     }
 
     private var monitorSummary: String {
@@ -321,33 +355,48 @@ public struct DashboardView: View {
     private var activityLogSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("Activity Output")
+                Label("Activity Output", systemImage: "terminal")
                     .font(.callout.weight(.semibold))
                 Spacer()
-                Button("Open Monitor Log") {
+                Button {
                     controller.openMonitorLog()
+                } label: {
+                    Label("Open Monitor Log", systemImage: "doc.text")
                 }
                 .buttonStyle(.link)
                 .font(.callout)
             }
 
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 3) {
-                    if controller.liveLogLines.isEmpty {
-                        Text("No output from this session yet. Click Open Monitor Log to view historical checks.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(Array(controller.liveLogLines.enumerated()), id: \.offset) { _, line in
-                            Text(line)
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(.primary)
-                                .textSelection(.enabled)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 3) {
+                        if controller.liveLogLines.isEmpty {
+                            Text("No output from this session yet. Click Open Monitor Log to view historical checks.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(Array(controller.liveLogLines.enumerated()), id: \.offset) { idx, line in
+                                Text(line)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.primary)
+                                    .textSelection(.enabled)
+                                    .id(idx)
+                            }
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10)
+                .onAppear {
+                    if let last = controller.liveLogLines.indices.last {
+                        proxy.scrollTo(last, anchor: .bottom)
+                    }
+                }
+                .onChange(of: controller.liveLogLines.count) { _, count in
+                    if count > 0 {
+                        proxy.scrollTo(count - 1, anchor: .bottom)
+                    }
+                }
             }
             .frame(height: 120)
             .background(

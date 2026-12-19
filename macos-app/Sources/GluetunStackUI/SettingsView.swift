@@ -226,6 +226,7 @@ public struct SettingsView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
             }
         }
         .frame(maxWidth: .infinity)
@@ -340,6 +341,7 @@ public struct SettingsView: View {
                                     model.generalSavedMessage = nil
                                 }
                             }
+                            .frame(width: 78)
                             .disabled(stackIsRunning || !controller.canMutateStack)
                             Button("Save") {
                                 Task {
@@ -350,6 +352,7 @@ public struct SettingsView: View {
                                     }
                                 }
                             }
+                            .frame(width: 54)
                             .disabled(stackIsRunning || !controller.canMutateStack || !downloadsChanged)
                         }
                     }
@@ -375,6 +378,7 @@ public struct SettingsView: View {
                                 model.timezone = localTz
                                 model.generalSavedMessage = nil
                             }
+                            .frame(width: 78)
                             .disabled(!controller.canMutateStack || model.timezone == localTz)
                             Button("Save") {
                                 Task {
@@ -386,6 +390,7 @@ public struct SettingsView: View {
                                     }
                                 }
                             }
+                            .frame(width: 54)
                             .disabled(!controller.canMutateStack || !tzChanged)
                         }
                     }
@@ -442,13 +447,23 @@ public struct SettingsView: View {
                     }
                 }
                 HStack {
-                    Text("Installed version: \(controller.status.codeVersion)")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Check Now") {
-                        Task { await controller.checkForUpdates() }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Installed version: \(controller.status.codeVersion)")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        if let statusText = controller.updateCheckStatus {
+                            Text(statusText)
+                                .font(.caption)
+                                .foregroundStyle(
+                                    controller.availableUpdate != nil ? Color.accentColor : .secondary
+                                )
+                        }
                     }
+                    Spacer()
+                    Button(controller.isCheckingForUpdates ? "Checking…" : "Check Now") {
+                        Task { await controller.checkForUpdates(userInitiated: true) }
+                    }
+                    .disabled(controller.isCheckingForUpdates)
                 }
             }
 
@@ -494,54 +509,12 @@ public struct SettingsView: View {
                         Text("VPN Mode")
                             .font(.callout.weight(.semibold))
 
-                        VStack(spacing: 0) {
-                            ForEach(Array(VpnModeOption.allCases.enumerated()), id: \.element.id) { idx, option in
-                                HStack(alignment: .top, spacing: 10) {
-                                    Image(
-                                        systemName: model.selectedVpnMode == option
-                                            ? "largecircle.fill.circle"
-                                            : "circle"
-                                    )
-                                    .foregroundStyle(
-                                        model.selectedVpnMode == option ? Color.accentColor : .secondary
-                                    )
-                                    .padding(.top, 2)
-
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(option.title)
-                                            .font(.callout.weight(.medium))
-                                        Text(option.subtitle)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                }
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    if model.selectedVpnMode != option {
-                                        model.selectedVpnMode = option
-                                        model.vpnSavedMessage = nil
-                                        Task {
-                                            await controller.loadCountries(forMode: option.rawValue)
-                                        }
-                                    }
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
-
-                                if idx < VpnModeOption.allCases.count - 1 {
-                                    Divider().padding(.leading, 34)
-                                }
+                        VpnModePickerList(selection: $model.selectedVpnMode) { option in
+                            model.vpnSavedMessage = nil
+                            Task {
+                                await controller.loadCountries(forMode: option.rawValue)
                             }
                         }
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Color(nsColor: .controlBackgroundColor))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-                        )
                     }
 
                     CountryPickerSection(controller: controller, model: model)
@@ -663,10 +636,22 @@ public struct SettingsView: View {
             }
 
             Section("qBittorrent Web UI Password (Username: admin)") {
-                SecureField("New password", text: $model.newPassword, prompt: Text("Enter new password"))
-                    .disabled(stackIsRunning || !controller.canMutateStack)
-                SecureField("Confirm password", text: $model.confirmPassword, prompt: Text("Re-enter password"))
-                    .disabled(stackIsRunning || !controller.canMutateStack)
+                LabeledContent("New password") {
+                    SecureField("", text: $model.newPassword, prompt: Text("Enter new password"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.leading)
+                        .frame(width: 265)
+                        .disabled(stackIsRunning || !controller.canMutateStack)
+                }
+                LabeledContent("Confirm password") {
+                    SecureField("", text: $model.confirmPassword, prompt: Text("Re-enter password"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.leading)
+                        .frame(width: 265)
+                        .disabled(stackIsRunning || !controller.canMutateStack)
+                }
                 HStack {
                     if let msg = model.passwordSavedMessage {
                         Text(msg)
@@ -705,7 +690,7 @@ public struct SettingsView: View {
                         protectionRow("Kill switch & firewall", "Enabled inside Gluetun; outbound DNS and non-VPN egress blocked")
                         protectionRow("Namespace isolation", "qBittorrent shares Gluetun's network namespace (service:gluetun)")
                         protectionRow("Web UI binding", "Loopback only (127.0.0.1:8080)")
-                        protectionRow("Control server", "Disabled externally; authenticated read-only config")
+                        protectionRow("Control server", "Namespace loopback only; deny-all policy (401 on all routes)")
                         protectionRow("IPv6 & restart policy", "IPv6 disabled; restart: \"no\" prevents unverified auto-recovery")
                     }
                     .padding(.vertical, 4)
@@ -716,10 +701,14 @@ public struct SettingsView: View {
     }
 
     private func protectionRow(_ title: String, _ detail: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "checkmark.shield.fill")
+                .font(.caption)
+                .foregroundStyle(.green)
+                .accessibilityHidden(true)
             Text(title)
                 .font(.caption.weight(.medium))
-                .frame(width: 145, alignment: .leading)
+                .frame(width: 140, alignment: .leading)
             Text(detail)
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -791,9 +780,7 @@ public struct SettingsView: View {
                             Spacer()
 
                             if rt.saved {
-                                Text("Pinned")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                EmptyView()
                             } else if rt.running {
                                 Button("Switch") {
                                     Task {
@@ -834,25 +821,33 @@ public struct SettingsView: View {
             if isPodmanSaved || !savedProvider.isEmpty {
                 Section("Podman Compose Provider") {
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            TextField(
-                                "Auto-detect docker-compose / podman-compose",
-                                text: $model.podmanComposeProvider
-                            )
-                            .disabled(stackIsRunning || !controller.canMutateStack)
-                            Button("Save") {
-                                Task {
-                                    if await controller.updateConfig(
-                                        arguments: [
-                                            "--podman-compose-provider",
-                                            model.podmanComposeProvider.trimmingCharacters(in: .whitespaces),
-                                        ]
-                                    ) != nil {
-                                        model.runtimeSavedMessage = "Podman Compose provider updated."
+                        LabeledContent("Compose Binary") {
+                            HStack(spacing: 8) {
+                                TextField(
+                                    "",
+                                    text: $model.podmanComposeProvider,
+                                    prompt: Text("Auto-detect (leave blank)")
+                                )
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                                .multilineTextAlignment(.leading)
+                                .frame(width: 280)
+                                .disabled(stackIsRunning || !controller.canMutateStack)
+                                Button("Save") {
+                                    Task {
+                                        if await controller.updateConfig(
+                                            arguments: [
+                                                "--podman-compose-provider",
+                                                model.podmanComposeProvider.trimmingCharacters(in: .whitespaces),
+                                            ]
+                                        ) != nil {
+                                            model.runtimeSavedMessage = "Podman Compose provider updated."
+                                        }
                                     }
                                 }
+                                .frame(width: 54)
+                                .disabled(stackIsRunning || !controller.canMutateStack || !providerChanged)
                             }
-                            .disabled(stackIsRunning || !controller.canMutateStack || !providerChanged)
                         }
                         Text("Optional absolute path to a Compose binary when using rootless Podman. Leave blank for auto-detection.")
                             .font(.caption)
@@ -950,12 +945,14 @@ public struct SettingsView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Refresh Now") {
+                        Button {
                             Task {
                                 if await controller.refreshGeoIP() {
                                     model.advancedSavedMessage = "GeoIP database refreshed."
                                 }
                             }
+                        } label: {
+                            Label("Refresh Now", systemImage: "arrow.clockwise")
                         }
                         .disabled(controller.busyOperation != nil)
                     }
@@ -967,13 +964,15 @@ public struct SettingsView: View {
             Divider()
 
             HStack(spacing: 10) {
-                Button("Reset Advanced to Defaults") {
+                Button {
                     Task {
                         if await controller.resetConfig(keys: Self.advancedResetKeys) {
                             model.syncFromController(controller, force: true)
                             model.advancedSavedMessage = "Advanced settings reset to defaults."
                         }
                     }
+                } label: {
+                    Label("Reset Advanced to Defaults", systemImage: "arrow.counterclockwise")
                 }
                 .disabled(!controller.canMutateStack)
 

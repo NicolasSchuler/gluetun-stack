@@ -1,7 +1,9 @@
 # Release pipeline for tagged semantic releases (vX.Y.Z).
 # Runs full offline CI + Swift tests, packages the clean source tarball and
-# Apple Silicon macOS .dmg (with SHA-256-verified standalone Python 3.13),
-# renders Homebrew Formula + Cask files, and publishes a GitHub Release.
+# Apple Silicon macOS .dmg (with SHA-256-verified latest standalone Python 3),
+# renders and syntax-checks Homebrew Formula + Cask files, attests build
+# provenance, publishes a GitHub Release, and opens a Homebrew tap PR.
+# Manual `workflow_dispatch` runs build and upload dry-run artifacts without publishing.
 name: Release
 
 on:
@@ -16,7 +18,11 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   verify:
@@ -26,14 +32,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
+          python-version: "3.x"
       - name: Install linters
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
-          python -m pip install --disable-pip-version-check ruff==0.16.10
+          python -m pip install --disable-pip-version-check ruff
           brew install shellcheck
       - name: Lint Python and shell scripts
         run: |
@@ -54,11 +60,13 @@ jobs:
     needs: verify
     runs-on: macos-latest
     timeout-minutes: 30
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     env:
-      # Pinned astral-sh/python-build-standalone 3.13.18 (20261215) arm64 release;
-      # override via repository variables STANDALONE_PYTHON_URL / STANDALONE_PYTHON_SHA256.
-      STANDALONE_PYTHON_URL: ${{ vars.STANDALONE_PYTHON_URL || 'https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-aarch64-apple-darwin-install_only_stripped.tar.gz' }}
-      STANDALONE_PYTHON_SHA256: ${{ vars.STANDALONE_PYTHON_SHA256 || 'd48c41b0e03bb060c3a87e18b00e4b1947671fb0286fa6c9066e1637f40c82c8' }}
+      # Optional overrides for standalone Python; when unset, the latest stable
+      # astral-sh/python-build-standalone arm64 release is resolved below.
+      STANDALONE_PYTHON_URL: ${{ vars.STANDALONE_PYTHON_URL }}
+      STANDALONE_PYTHON_SHA256: ${{ vars.STANDALONE_PYTHON_SHA256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -96,21 +104,77 @@ jobs:
           packaging/build-release-tarball.sh \
             --version "$RELEASE_VERSION" \
             --output-dir dist
+      - name: Resolve latest standalone Python 3 release
+        id: py
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -n "${STANDALONE_PYTHON_URL:-}" ] || [ -n "${STANDALONE_PYTHON_SHA256:-}" ]; then
+            if [ -z "${STANDALONE_PYTHON_URL:-}" ] || [ -z "${STANDALONE_PYTHON_SHA256:-}" ]; then
+              printf 'FAIL: STANDALONE_PYTHON_URL and STANDALONE_PYTHON_SHA256 must both be set when overriding\n' >&2
+              exit 1
+            fi
+            printf 'url=%s\n' "$STANDALONE_PYTHON_URL" >>"$GITHUB_OUTPUT"
+            printf 'sha256=%s\n' "$STANDALONE_PYTHON_SHA256" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          release_json="$(mktemp)"
+          gh api repos/astral-sh/python-build-standalone/releases/latest >"$release_json"
+          asset_info="$(python3 - "$release_json" <<'PY'
+          import json, re, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          pat = re.compile(r"^cpython-(3)\.(\d+)\.(\d+)\+[^-]+-aarch64-apple-darwin-install_only_stripped\.tar\.gz$")
+          candidates = []
+          sums_url = ""
+          for asset in data.get("assets", []):
+              name = asset.get("name", "")
+              url = asset.get("browser_download_url", "")
+              if name == "SHA256SUMS":
+                  sums_url = url
+              match = pat.match(name)
+              if match:
+                  ver = tuple(int(g) for g in match.groups())
+                  candidates.append((ver, name, url))
+          if not candidates or not sums_url:
+              sys.exit("FAIL: could not locate latest stable arm64 standalone Python asset")
+          _, name, url = max(candidates)
+          print(name)
+          print(url)
+          print(sums_url)
+          PY
+          )"
+          rm -f "$release_json"
+          asset_name="$(printf '%s\n' "$asset_info" | sed -n '1p')"
+          asset_url="$(printf '%s\n' "$asset_info" | sed -n '2p')"
+          sums_url="$(printf '%s\n' "$asset_info" | sed -n '3p')"
+          sums_file="$(mktemp)"
+          curl --fail --silent --show-error --location --retry 3 --output "$sums_file" "$sums_url"
+          asset_sha="$(awk -v f="$asset_name" '$2 == f { print $1; exit }' "$sums_file")"
+          rm -f "$sums_file"
+          if [ -z "$asset_sha" ]; then
+            printf 'FAIL: SHA256SUMS did not list %s\n' "$asset_name" >&2
+            exit 1
+          fi
+          printf 'url=%s\n' "$asset_url" >>"$GITHUB_OUTPUT"
+          printf 'sha256=%s\n' "$asset_sha" >>"$GITHUB_OUTPUT"
       - name: Build Gluetun Stack.app and arm64 DMG
         env:
           RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+          PY_URL: ${{ steps.py.outputs.url }}
+          PY_SHA256: ${{ steps.py.outputs.sha256 }}
         run: |
           set -eu
-          if [ -z "${STANDALONE_PYTHON_URL:-}" ] || [ -z "${STANDALONE_PYTHON_SHA256:-}" ]; then
-            printf 'FAIL: STANDALONE_PYTHON_URL and STANDALONE_PYTHON_SHA256 are required for release DMGs\n' >&2
+          if [ -z "${PY_URL:-}" ] || [ -z "${PY_SHA256:-}" ]; then
+            printf 'FAIL: standalone Python URL and SHA-256 are required for release DMGs\n' >&2
             exit 1
           fi
           packaging/build-macos-app.sh \
             --version "$RELEASE_VERSION" \
             --output-dir dist \
-            --python-url "$STANDALONE_PYTHON_URL" \
-            --python-sha256 "$STANDALONE_PYTHON_SHA256"
-      - name: Render Homebrew Formula and Cask
+            --python-url "$PY_URL" \
+            --python-sha256 "$PY_SHA256"
+      - name: Render and syntax-check Homebrew Formula and Cask
         env:
           RELEASE_VERSION: ${{ steps.ver.outputs.version }}
           GITHUB_REPO: ${{ github.repository }}
@@ -129,11 +193,42 @@ jobs:
             --url "${base}/Gluetun-Stack-${RELEASE_VERSION}-arm64.dmg" \
             --sha256 "$dmg_sha" \
             --output dist/gluetun-stack-cask.rb
+          ruby -c dist/gluetun-stack.rb
+          ruby -c dist/gluetun-stack-cask.rb
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist/
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/gluetun-stack-*.tar.gz
+            dist/Gluetun-Stack-*-arm64.dmg
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ needs.package.outputs.version }}
         run: |
           set -eu
           gh release create "v${RELEASE_VERSION}" \
@@ -143,5 +238,75 @@ jobs:
             "dist/Gluetun-Stack-${RELEASE_VERSION}-arm64.dmg.sha256" \
             "dist/gluetun-stack.rb" \
             "dist/gluetun-stack-cask.rb" \
+            --repo "$GH_REPO" \
             --title "v${RELEASE_VERSION}" \
             --generate-notes
+
+  publish-homebrew:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [package, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check for Homebrew tap token
+        id: tap-token
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew tap update."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Download release artifacts
+        if: steps.tap-token.outputs.present == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist/
+      - name: Check out NicolasSchuler/homebrew-tap
+        if: steps.tap-token.outputs.present == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: NicolasSchuler/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+          persist-credentials: false
+      - name: Open Homebrew tap pull request
+        if: steps.tap-token.outputs.present == 'true'
+        working-directory: tap
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p Formula Casks
+          cp ../dist/gluetun-stack.rb Formula/gluetun-stack.rb
+          cp ../dist/gluetun-stack-cask.rb Casks/gluetun-stack.rb
+          ruby -c Formula/gluetun-stack.rb
+          ruby -c Casks/gluetun-stack.rb
+          if git diff --quiet -- Formula/gluetun-stack.rb Casks/gluetun-stack.rb \
+            && git ls-files --error-unmatch Formula/gluetun-stack.rb Casks/gluetun-stack.rb >/dev/null 2>&1; then
+            echo "Formula/gluetun-stack.rb and Casks/gluetun-stack.rb are already up to date."
+            exit 0
+          fi
+          branch="gluetun-stack-v${RELEASE_VERSION}"
+          gh auth setup-git
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin "refs/heads/${branch}:refs/remotes/origin/${branch}" 2>/dev/null || true
+          git checkout -B "$branch"
+          git add Formula/gluetun-stack.rb Casks/gluetun-stack.rb
+          git commit -m "gluetun-stack ${RELEASE_VERSION}"
+          git push --force-with-lease origin "$branch"
+          open_prs="$(gh pr list --repo NicolasSchuler/homebrew-tap --head "$branch" --state open --json number --jq 'length')"
+          if [ "$open_prs" = "0" ]; then
+            gh pr create \
+              --repo NicolasSchuler/homebrew-tap \
+              --head "$branch" \
+              --title "gluetun-stack ${RELEASE_VERSION}" \
+              --body "Automated Homebrew formula and cask update for gluetun-stack ${RELEASE_VERSION}."
+          fi

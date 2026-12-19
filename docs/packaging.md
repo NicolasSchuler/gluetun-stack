@@ -3,7 +3,7 @@
 `gluetun-stack` supports three first-class installation modes on macOS that all share the same underlying POSIX `sh` + stdlib Python 3.11+ verification engine:
 
 1. **macOS Desktop App (`Gluetun Stack.app`)** — Apple Silicon (`arm64`), macOS 14+, distributed as a `.dmg` on GitHub Releases and via Homebrew Cask.
-2. **Homebrew CLI (`gluetun-stack`)** — Apple Silicon & Intel macOS via a personal Homebrew tap (`depends_on "python@3.13"`).
+2. **Homebrew CLI (`gluetun-stack`)** — Apple Silicon & Intel macOS via a personal Homebrew tap (`depends_on "python3"`).
 3. **Direct Git Checkout (`./start-stack.sh`, etc.)** — Single-directory checkout for operators who prefer `git diff` auditing before updating.
 
 ---
@@ -51,7 +51,7 @@ CHECK_ONLY=1 gluetun-stack start
 
 ## macOS Desktop App (`Gluetun Stack.app`)
 
-`Gluetun Stack.app` is a thin native SwiftUI hybrid app (Dock window + Menu Bar icon) wrapping the bundled `gluetun-stack` CLI and an embedded standalone Python 3.13 runtime.
+`Gluetun Stack.app` is a thin native SwiftUI hybrid app (Dock window + Menu Bar icon) wrapping the bundled `gluetun-stack` CLI and an embedded standalone Python 3 runtime.
 
 - **Independent host monitor:** `monitor-stack.sh` stays detached on macOS outside the GUI process. Quitting the app prompts whether to keep the VPN + monitor running in the background or stop them first.
 - **Full 5-tab Settings window:** Manage **General** (downloads folder, IANA timezone, login items, update checks), **VPN** (mode + searchable Exit Countries picker with privacy tiers, live server counts, and Secure Core compatibility warnings), **Security** (WireGuard key rotation, qBittorrent `admin` password, read-only summary of enforced kill-switch protections), **Runtime** (pinned local Docker/Colima/Podman switching), and **Advanced** (split IP check URLs, unforwarded port, startup/monitor tuning, GeoIP refresh)—all delegating to the validated `gluetun-stack` CLI under `lifecycle.guard`.
@@ -67,6 +67,6 @@ CHECK_ONLY=1 gluetun-stack start
 ## Maintainer Release & Packaging Scripts
 
 - `packaging/build-release-tarball.sh --version X.Y.Z` — builds a clean runtime-only `.tar.gz` + `.sha256` (excluding `.git`, local `.env`, `secrets/`, `state/`, and `tests/`).
-- `packaging/build-macos-app.sh --version X.Y.Z [--python-url URL --python-sha256 SHA]` — builds the `arm64` release binary, bundles scripts and verified standalone Python 3.13, bottom-up ad-hoc signs all Mach-O binaries, and creates `Gluetun-Stack-X.Y.Z-arm64.dmg` + `.sha256`.
+- `packaging/build-macos-app.sh --version X.Y.Z [--python-url URL --python-sha256 SHA]` — builds the `arm64` release binary, bundles scripts and verified standalone Python 3, bottom-up ad-hoc signs all Mach-O binaries, and creates `Gluetun-Stack-X.Y.Z-arm64.dmg` + `.sha256`.
 - `packaging/render-homebrew.py formula|cask --version ... --url ... --sha256 ... --output ...` — renders `Formula/gluetun-stack.rb` and `Casks/gluetun-stack.rb` from `packaging/homebrew/*.tmpl`.
 - `.github/workflows/release.yml` — automated CI verification + artifact + GitHub Release pipeline on `v*` tags.

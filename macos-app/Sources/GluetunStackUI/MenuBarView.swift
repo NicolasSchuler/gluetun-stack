@@ -23,23 +23,30 @@ public struct MenuBarView: View {
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                Image(systemName: appearance.symbolName)
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(appearance.tint)
+                StatusIconBadge(
+                    symbol: appearance.symbolName,
+                    tint: appearance.tint,
+                    size: 34
+                )
                 VStack(alignment: .leading, spacing: 2) {
                     Text(appearance.title)
                         .font(.callout.weight(.semibold))
-                    Text(appearance.subtitle)
-                        .font(.caption)
+                    Text(appearance.menuBarPrimaryLine)
+                        .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
+                    if let secondary = appearance.menuBarSecondaryLine {
+                        Text(secondary)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(appearance.tint)
+                    }
                 }
                 Spacer(minLength: 0)
             }
 
             if let alert = controller.unacknowledgedAlert {
                 NoticeBanner(
-                    symbol: "xmark.shield.fill",
+                    symbol: alert.severity == "leak" ? "xmark.shield.fill" : "exclamationmark.triangle.fill",
                     tint: alert.severity == "leak" ? .red : .orange,
                     title: alert.severity == "leak" ? "Leak Alert" : "Monitor Alert",
                     message: alert.message
@@ -49,7 +56,24 @@ public struct MenuBarView: View {
             Divider()
 
             VStack(spacing: 6) {
-                if controller.status.state.isActiveOrTransitioning {
+                if let busy = controller.busyOperation {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(busy.label)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        if busy == .starting {
+                            Button("Cancel") {
+                                controller.cancelActiveOperation()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                } else if controller.status.state.isActiveOrTransitioning {
                     Button {
                         Task { await controller.stopStack() }
                     } label: {
@@ -73,7 +97,7 @@ public struct MenuBarView: View {
                 Button {
                     controller.openWebUI()
                 } label: {
-                    Label("Open qBittorrent (admin)", systemImage: "safari")
+                    Label("Open qBittorrent", systemImage: "safari")
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.bordered)
@@ -82,7 +106,7 @@ public struct MenuBarView: View {
                 Button {
                     Task { await controller.checkConnection() }
                 } label: {
-                    Label("Verify Connection", systemImage: "checkmark.seal")
+                    Label("Verify Now", systemImage: "checkmark.seal")
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.bordered)
@@ -92,17 +116,21 @@ public struct MenuBarView: View {
             Divider()
 
             HStack {
-                Button("Open Dashboard…", action: onOpenDashboard)
-                    .buttonStyle(.plain)
-                    .foregroundStyle(Color.accentColor)
+                Button(action: onOpenDashboard) {
+                    Label("Open Dashboard…", systemImage: "macwindow")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.accentColor)
                 Spacer()
-                Button("Quit", action: onQuit)
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
+                Button(action: onQuit) {
+                    Label("Quit", systemImage: "power")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
             }
             .font(.callout)
         }
         .padding(14)
-        .frame(width: 290)
+        .frame(width: 304)
     }
 }

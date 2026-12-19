@@ -40,8 +40,8 @@ contributor guide.
 - **Runtime isolation** · Keep engine differences in the overlays, require
   rootless Podman and set `restart: "no"` on both engines.
 - **Least privilege** · Drop all capabilities, add back only those needed
-  and set `no-new-privileges`. Pin images by release tag and multi-platform
-  digest. Mount the WireGuard key as a Compose secret.
+  and set `no-new-privileges`. Track `:latest` upstream images and verify
+  after pulls. Mount the WireGuard key as a Compose secret.
 
 ## Services and privileges
 

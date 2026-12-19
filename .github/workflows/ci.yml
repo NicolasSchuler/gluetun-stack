@@ -2,9 +2,11 @@
 # suite. No job here touches a live container runtime, a VPN, or the network
 # beyond installing the linters. The suite fakes container engines and requests.
 #
-# macOS runners, because the stack and its process tests are macOS-specific
-# (`stat -f`, `ps -o lstart`, `route -n get`). Actions are pinned to commit
-# SHAs; Dependabot proposes updates (.github/dependabot.yml).
+# Python/shell/workflow linters run on Ubuntu to reduce macOS runner spend;
+# Swift tests and the Python regression suite run on macOS because the stack
+# and its process tests are macOS-specific (`stat -f`, `ps -o lstart`,
+# `route -n get`). Actions are pinned to commit SHAs; Dependabot proposes
+# updates (.github/dependabot.yml).
 name: CI
 
 on:
@@ -21,25 +23,85 @@ concurrency:
 
 jobs:
   lint:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.13"
-      - name: Install linters
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-        run: |
-          python -m pip install --disable-pip-version-check ruff==0.16.10
-          brew install shellcheck
+          python-version: "3.x"
+      - name: Install ruff
+        run: python -m pip install --disable-pip-version-check ruff
+      - name: Install actionlint and hadolint
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: actionlint,hadolint
       - name: ruff
         run: ruff check .
       - name: shellcheck
         run: shellcheck -s sh ./*.sh gluetun-stack lib/*.sh qbittorrent/sync-trackers.sh packaging/*.sh
+      - name: actionlint
+        run: actionlint
+      - name: Audit GitHub Actions workflows with zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          advanced-security: false
+      - name: hadolint
+        run: |
+          if [ -f .devcontainer/Dockerfile ]; then
+            hadolint --ignore DL3008 --ignore DL3066 .devcontainer/Dockerfile
+          else
+            echo "No tracked .devcontainer/Dockerfile; skipping hadolint."
+          fi
+      - name: Scan for leaked secrets with betterleaks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          tag="$(gh api repos/betterleaks/betterleaks/releases/latest --jq .tag_name)"
+          ver="${tag#v}"
+          asset="betterleaks_${ver}_linux_x64.tar.gz"
+          archive="$RUNNER_TEMP/${asset}"
+          checksums="$RUNNER_TEMP/betterleaks-checksums.txt"
+          base_url="https://github.com/betterleaks/betterleaks/releases/download/${tag}"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" "${base_url}/${asset}"
+          curl --fail --silent --show-error --location --retry 3 --output "$checksums" "${base_url}/checksums.txt"
+          expected_sha="$(awk -v f="$asset" '$2 == f { print $1; exit }' "$checksums")"
+          if [ -z "$expected_sha" ]; then
+            echo "FAIL: could not find checksum for ${asset}" >&2
+            exit 1
+          fi
+          echo "${expected_sha}  ${archive}" | sha256sum --check --strict -
+          extract="$(mktemp -d)"
+          tar -xzf "$archive" -C "$extract" betterleaks
+          config_args=()
+          if [ -f .betterleaks.toml ]; then
+            config_args=(--config .betterleaks.toml)
+          fi
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
+            "$extract/betterleaks" git . --revision "${BASE_SHA}..${HEAD_SHA}" "${config_args[@]}" --no-banner --redact
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            "$extract/betterleaks" git . --revision "${BEFORE_SHA}..${GITHUB_SHA}" "${config_args[@]}" --no-banner --redact
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            "$extract/betterleaks" git . --revision "HEAD~1..HEAD" "${config_args[@]}" --no-banner --redact
+          else
+            "$extract/betterleaks" fs . "${config_args[@]}" --no-banner --redact
+          fi
+
+  swift-test:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Swift macOS app unit tests
         run: |
           cd macos-app
@@ -51,23 +113,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.11 is the floor (ruff.toml target, tomllib); the newest catches
-        # deprecations early.
-        python-version: ["3.11", "3.13"]
-        engine: [podman, docker]
+        # 3.11 is the floor (ruff.toml target, tomllib); 3.13 covers the prior
+        # minor line; 3.x tracks the latest stable Python 3 release.
+        python-version: ["3.11", "3.13", "3.x"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Regression suite
-        if: matrix.engine == 'podman'
+      - name: Regression suite (Podman fake engine)
         # The scripts call `python3` from PATH, which setup-python provides.
         run: python3 tests/run_tests.py -v
       - name: Docker safety regressions
-        if: matrix.engine == 'docker'
         env:
           PYTHONPATH: tests
           TEST_CONTAINER_ENGINE: docker

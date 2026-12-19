@@ -95,7 +95,7 @@ struct GluetunStackApp: App {
 
         Settings {
             SettingsView(controller: controller, model: settingsModel)
-                .frame(width: 650, height: 550)
+                .frame(width: 660, height: 580)
         }
     }
 }

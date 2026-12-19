@@ -28,6 +28,8 @@ public final class AppController: ObservableObject {
     @Published public var liveLogLines: [String] = []
     @Published public var lastErrorMessage: String?
     @Published public var availableUpdate: UpdateRelease?
+    @Published public var updateCheckStatus: String?
+    @Published public var isCheckingForUpdates: Bool = false
     @Published public var detectedRuntimes: [DetectedRuntime] = []
     @Published public var configSnapshot: ConfigSnapshot?
     @Published public var countryCatalog: CountryCatalogResponse?
@@ -64,6 +66,7 @@ public final class AppController: ObservableObject {
     private var refreshInFlight = false
     private var lastNotifiedAlertId: Int = 0
     private var updateTimer: Timer?
+    private var startCancelled = false
     private let previewMode: Bool
 
     private static let autoUpdateKey = "autoUpdateChecksEnabled"
@@ -411,7 +414,11 @@ public final class AppController: ObservableObject {
         busyOperation = .starting
         lastErrorMessage = nil
         liveLogLines = []
-        defer { busyOperation = nil }
+        startCancelled = false
+        defer {
+            startCancelled = false
+            busyOperation = nil
+        }
 
         var args = ["start"]
         if !status.configured.runtimeSaved, let initial = pendingInitialRuntime {
@@ -425,7 +432,16 @@ public final class AppController: ObservableObject {
                 }
             }
             if result.exitCode != 0 {
-                lastErrorMessage = firstActionableError(from: result)
+                let combined = result.stderr + "\n" + result.stdout
+                let cleanCancel = startCancelled
+                    && [129, 130, 143].contains(result.exitCode)
+                    && !combined.contains("LEAK:")
+                    && !combined.contains("FAIL:")
+                if cleanCancel {
+                    appendLog("Startup cancelled; stack rolled back cleanly.")
+                } else {
+                    lastErrorMessage = firstActionableError(from: result)
+                }
             } else {
                 pendingInitialRuntime = nil
                 pendingRestartToApply = false
@@ -494,6 +510,9 @@ public final class AppController: ObservableObject {
     }
 
     public func cancelActiveOperation() {
+        if busyOperation == .starting {
+            startCancelled = true
+        }
         appendLog("Sending SIGTERM for safe rollback…")
         runner.cancelActive()
     }
@@ -569,9 +588,34 @@ public final class AppController: ObservableObject {
         }
     }
 
-    public func checkForUpdates() async {
-        guard !previewMode else { return }
-        availableUpdate = await updateChecker.checkLatest(currentVersion: status.codeVersion)
+    public func checkForUpdates(userInitiated: Bool = false) async {
+        guard !previewMode, !isCheckingForUpdates else { return }
+        if userInitiated {
+            isCheckingForUpdates = true
+            updateCheckStatus = "Checking…"
+        }
+        defer {
+            if userInitiated {
+                isCheckingForUpdates = false
+            }
+        }
+        switch await updateChecker.checkLatestResult(currentVersion: status.codeVersion) {
+        case let .updateAvailable(release):
+            availableUpdate = release
+            if userInitiated {
+                updateCheckStatus = "Version \(release.version) is available."
+            }
+        case .upToDate:
+            availableUpdate = nil
+            if userInitiated {
+                updateCheckStatus = "You're up to date."
+            }
+        case let .unavailable(message):
+            availableUpdate = nil
+            if userInitiated {
+                updateCheckStatus = message
+            }
+        }
     }
 
     public func openWebUI() {

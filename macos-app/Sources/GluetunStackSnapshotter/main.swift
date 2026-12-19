@@ -152,7 +152,7 @@ func runAllSnapshots(outputDir: URL) throws {
     let env = StackEnvironment(
         codeDir: URL(fileURLWithPath: "/Applications/Gluetun Stack.app/Contents/Resources/stack"),
         stateDir: URL(fileURLWithPath: "/Users/alex/.local/share/gluetun-stack"),
-        pythonExecutable: "/Applications/Gluetun Stack.app/Contents/Resources/python/bin/python3.13",
+        pythonExecutable: "/Applications/Gluetun Stack.app/Contents/Resources/python/bin/python3",
         bundlePath: "/Applications/Gluetun Stack.app",
         runtimePath: StackEnvironment.defaultRuntimePath()
     )
@@ -195,7 +195,47 @@ func runAllSnapshots(outputDir: URL) throws {
         DetectedRuntime(engine: "podman", name: "podman-machine-default", label: "Rootless Podman", installed: true, running: false, saved: false),
     ]
 
-    // 2. Secure Core mismatch preview controller (VPN tab)
+    // 2. Dashboard Stopped
+    let stoppedController = AppController(
+        environment: env,
+        initialStatus: StackStatus(
+            codeVersion: "1.0.0",
+            state: .stopped,
+            configured: configured,
+            monitor: MonitorInfo(running: false),
+            runtime: RuntimeInfo(engine: "docker", name: "desktop-linux", available: true, runningContainerCount: 0),
+            config: configSummary,
+            vpn: VpnInfo(mode: "port-forwarding"),
+            webui: WebUIInfo(url: "http://127.0.0.1:8080", username: "admin", reachable: false, passwordConfigured: true)
+        ),
+        previewMode: true
+    )
+
+    // 3. Dashboard Starting / Busy with Activity Log
+    let startingController = AppController(
+        environment: env,
+        initialStatus: StackStatus(
+            codeVersion: "1.0.0",
+            state: .starting,
+            configured: configured,
+            monitor: MonitorInfo(running: false),
+            runtime: RuntimeInfo(engine: "docker", name: "desktop-linux", available: true, runningContainerCount: 3),
+            config: configSummary,
+            vpn: VpnInfo(mode: "port-forwarding"),
+            webui: WebUIInfo(url: "http://127.0.0.1:8080", username: "admin", reachable: false, passwordConfigured: true)
+        ),
+        previewMode: true
+    )
+    startingController.busyOperation = .starting
+    startingController.liveLogLines = [
+        "PASS: local secret permissions are restricted",
+        "PASS: qBittorrent privacy and port-sync prerequisites are present",
+        "Waiting for Gluetun to report healthy...",
+        "PASS: Gluetun reports healthy",
+        "Running the live connection check...",
+    ]
+
+    // 4. Secure Core mismatch preview controller (VPN tab)
     let scMismatchController = AppController(
         environment: env,
         initialStatus: connectedController.status,
@@ -204,7 +244,25 @@ func runAllSnapshots(outputDir: URL) throws {
     scMismatchController.configSnapshot = makeSampleConfigSnapshot(mode: "port-forwarding")
     scMismatchController.countryCatalog = makeSampleCountryCatalog(secureCore: true)
 
-    // 3. Dashboard Not Ready
+    // 5. Podman runtime controller (Runtime tab showing Podman Compose Provider)
+    let podmanController = AppController(
+        environment: env,
+        initialStatus: StackStatus(
+            codeVersion: "1.0.0",
+            state: .stopped,
+            configured: configured,
+            runtime: RuntimeInfo(engine: "podman", name: "podman-machine-default", available: true, runningContainerCount: 0),
+            config: configSummary
+        ),
+        previewMode: true
+    )
+    podmanController.configSnapshot = makeSampleConfigSnapshot()
+    podmanController.detectedRuntimes = [
+        DetectedRuntime(engine: "podman", name: "podman-machine-default", label: "Rootless Podman", installed: true, running: true, saved: true),
+        DetectedRuntime(engine: "docker", name: "desktop-linux", label: "Docker Desktop", installed: true, running: false, saved: false),
+    ]
+
+    // 6. Dashboard Not Ready
     let notReadyController = AppController(
         environment: env,
         initialStatus: StackStatus(
@@ -221,7 +279,7 @@ func runAllSnapshots(outputDir: URL) throws {
         previewMode: true
     )
 
-    // 4. Dashboard Leak Alert + Update Banner
+    // 7. Dashboard Leak Alert + Update Banner
     let leakController = AppController(
         environment: env,
         initialStatus: StackStatus(
@@ -248,12 +306,14 @@ func runAllSnapshots(outputDir: URL) throws {
         releaseURL: URL(string: "https://github.com/NicolasSchuler/gluetun-stack/releases/tag/v1.1.0")!
     )
 
-    // 5. Setup Wizard
+    // 8. Setup Wizard controllers
     let wizardController = AppController(environment: env, previewMode: true)
     wizardController.detectedRuntimes = [
         DetectedRuntime(engine: "docker", name: "desktop-linux", label: "Docker Desktop", installed: true, running: true),
         DetectedRuntime(engine: "podman", name: "podman-machine-default", label: "Rootless Podman", installed: true, running: false),
     ]
+    let wizardNoRuntimeController = AppController(environment: env, previewMode: true)
+    wizardNoRuntimeController.detectedRuntimes = []
 
     var count = 0
     for (dark, suffix) in [(false, "light"), (true, "dark")] {
@@ -263,51 +323,106 @@ func runAllSnapshots(outputDir: URL) throws {
             to: outputDir.appendingPathComponent("dashboard-connected-\(suffix).png")
         )
         try renderSnapshot(
+            DashboardView(controller: stoppedController),
+            width: 580, height: 390, dark: dark,
+            to: outputDir.appendingPathComponent("dashboard-stopped-\(suffix).png")
+        )
+        try renderSnapshot(
+            DashboardView(controller: startingController, initiallyShowLog: true),
+            width: 580, height: 540, dark: dark,
+            to: outputDir.appendingPathComponent("dashboard-starting-\(suffix).png")
+        )
+        try renderSnapshot(
             DashboardView(controller: notReadyController),
             width: 580, height: 390, dark: dark,
             to: outputDir.appendingPathComponent("dashboard-not-ready-\(suffix).png")
         )
         try renderSnapshot(
             DashboardView(controller: leakController),
-            width: 580, height: 520, dark: dark,
+            width: 580, height: 530, dark: dark,
             to: outputDir.appendingPathComponent("dashboard-leak-\(suffix).png")
         )
+
+        // All 5 Setup Wizard steps + No Runtime state
         try renderSnapshot(
             SetupWizardView(controller: wizardController, initialStep: 1),
-            width: 580, height: 440, dark: dark,
+            width: 580, height: 450, dark: dark,
             to: outputDir.appendingPathComponent("setup-wizard-step1-\(suffix).png")
+        )
+        try renderSnapshot(
+            SetupWizardView(controller: wizardNoRuntimeController, initialStep: 1),
+            width: 580, height: 450, dark: dark,
+            to: outputDir.appendingPathComponent("setup-wizard-step1-noruntime-\(suffix).png")
+        )
+        let step2Model = SetupWizardViewModel(initialStep: 2)
+        step2Model.downloadsPath = "/Users/alex/Torrents"
+        try renderSnapshot(
+            SetupWizardView(controller: wizardController, model: step2Model),
+            width: 580, height: 440, dark: dark,
+            to: outputDir.appendingPathComponent("setup-wizard-step2-\(suffix).png")
+        )
+        let step3Model = SetupWizardViewModel(initialStep: 3)
+        step3Model.downloadsPath = "/Users/alex/Torrents"
+        step3Model.wgConfPath = "/Users/alex/Downloads/wg-CH-42.conf"
+        try renderSnapshot(
+            SetupWizardView(controller: wizardController, model: step3Model),
+            width: 580, height: 440, dark: dark,
+            to: outputDir.appendingPathComponent("setup-wizard-step3-\(suffix).png")
         )
         try renderSnapshot(
             SetupWizardView(controller: wizardController, initialStep: 4),
             width: 580, height: 540, dark: dark,
             to: outputDir.appendingPathComponent("setup-wizard-step4-\(suffix).png")
         )
+        let step5Model = SetupWizardViewModel(initialStep: 5)
+        step5Model.downloadsPath = "/Users/alex/Torrents"
+        step5Model.wgConfPath = "/Users/alex/Downloads/wg-CH-42.conf"
+        step5Model.qbtPassword = "secret"
+        step5Model.qbtPasswordConfirm = "secret"
+        try renderSnapshot(
+            SetupWizardView(controller: wizardController, model: step5Model),
+            width: 580, height: 450, dark: dark,
+            to: outputDir.appendingPathComponent("setup-wizard-step5-\(suffix).png")
+        )
+
+        // Menu Bar states
         try renderSnapshot(
             MenuBarView(controller: connectedController, onOpenDashboard: {}, onQuit: {}),
-            width: 290, height: 220, dark: dark,
+            width: 304, height: 230, dark: dark,
             to: outputDir.appendingPathComponent("menubar-connected-\(suffix).png")
         )
+        try renderSnapshot(
+            MenuBarView(controller: stoppedController, onOpenDashboard: {}, onQuit: {}),
+            width: 304, height: 220, dark: dark,
+            to: outputDir.appendingPathComponent("menubar-stopped-\(suffix).png")
+        )
+        try renderSnapshot(
+            MenuBarView(controller: leakController, onOpenDashboard: {}, onQuit: {}),
+            width: 304, height: 305, dark: dark,
+            to: outputDir.appendingPathComponent("menubar-leak-\(suffix).png")
+        )
+
         try renderSnapshot(
             TranslocationAlertView(
                 bundlePath: "/Volumes/Gluetun Stack/Gluetun Stack.app",
                 onQuit: {}
             ),
-            width: 480, height: 245, dark: dark,
+            width: 480, height: 270, dark: dark,
             to: outputDir.appendingPathComponent("translocation-\(suffix).png")
         )
 
-        // All 5 Settings tabs
+        // All 5 Settings tabs (+ Podman Runtime + Secure Core mismatch)
         let generalModel = SettingsViewModel(selectedTab: .general, controller: connectedController)
         try renderSnapshot(
             SettingsView(controller: connectedController, model: generalModel, onDismiss: {}),
-            width: 650, height: 580, dark: dark,
+            width: 660, height: 620, dark: dark,
             to: outputDir.appendingPathComponent("settings-general-\(suffix).png")
         )
 
         let vpnModel = SettingsViewModel(selectedTab: .vpn, controller: connectedController)
         try renderSnapshot(
             SettingsView(controller: connectedController, model: vpnModel, onDismiss: {}),
-            width: 650, height: 610, dark: dark,
+            width: 660, height: 610, dark: dark,
             to: outputDir.appendingPathComponent("settings-vpn-\(suffix).png")
         )
 
@@ -315,7 +430,7 @@ func runAllSnapshots(outputDir: URL) throws {
         vpnScModel.selectedVpnMode = .secureCore
         try renderSnapshot(
             SettingsView(controller: scMismatchController, model: vpnScModel, onDismiss: {}),
-            width: 650, height: 650, dark: dark,
+            width: 660, height: 650, dark: dark,
             to: outputDir.appendingPathComponent("settings-vpn-securecore-\(suffix).png")
         )
 
@@ -323,24 +438,31 @@ func runAllSnapshots(outputDir: URL) throws {
         securityModel.showEnforcedProtections = true
         try renderSnapshot(
             SettingsView(controller: connectedController, model: securityModel, onDismiss: {}),
-            width: 650, height: 615, dark: dark,
+            width: 660, height: 615, dark: dark,
             to: outputDir.appendingPathComponent("settings-security-\(suffix).png")
         )
 
         let runtimeModel = SettingsViewModel(selectedTab: .runtime, controller: connectedController)
         try renderSnapshot(
             SettingsView(controller: connectedController, model: runtimeModel, onDismiss: {}),
-            width: 650, height: 500, dark: dark,
+            width: 660, height: 500, dark: dark,
             to: outputDir.appendingPathComponent("settings-runtime-\(suffix).png")
+        )
+
+        let podmanRuntimeModel = SettingsViewModel(selectedTab: .runtime, controller: podmanController)
+        try renderSnapshot(
+            SettingsView(controller: podmanController, model: podmanRuntimeModel, onDismiss: {}),
+            width: 660, height: 500, dark: dark,
+            to: outputDir.appendingPathComponent("settings-runtime-podman-\(suffix).png")
         )
 
         let advancedModel = SettingsViewModel(selectedTab: .advanced, controller: connectedController)
         try renderSnapshot(
             SettingsView(controller: connectedController, model: advancedModel, onDismiss: {}),
-            width: 650, height: 650, dark: dark,
+            width: 660, height: 650, dark: dark,
             to: outputDir.appendingPathComponent("settings-advanced-\(suffix).png")
         )
-        count += 13
+        count += 22
     }
     print("PASS: rendered \(count) snapshots to \(outputDir.path)")
 }

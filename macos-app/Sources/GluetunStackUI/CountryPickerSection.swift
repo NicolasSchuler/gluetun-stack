@@ -216,62 +216,65 @@ public struct CountryPickerSection: View {
 
     private func countryRow(_ entry: CountryEntry) -> some View {
         let isChecked = model.selectedCountries.contains(entry.name)
-        return HStack(spacing: 10) {
-            Image(systemName: isChecked ? "checkmark.square.fill" : "square")
-                .font(.system(size: 15))
-                .foregroundStyle(isChecked ? Color.accentColor : .secondary)
-
-            Text(entry.name)
-                .font(.callout.weight(isChecked ? .medium : .regular))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-
-            if entry.recommended {
-                Text("Default")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1.5)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(Color.secondary.opacity(0.14))
-                    )
-            }
-
-            Spacer(minLength: 8)
-
-            if let tier = entry.privacyTier {
-                let tierColor = colorForTier(tier)
-                let scorePart = entry.privacyScore.map { " · \($0)" } ?? ""
-                Text("Tier \(tier)\(scorePart)")
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(tierColor)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(tierColor.opacity(0.14))
-                    )
-            }
-
-            if let count = entry.serverCount {
-                Text("\(count) \(count == 1 ? "server" : "servers")")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(width: 72, alignment: .trailing)
-            }
-        }
-        .contentShape(Rectangle())
-        .onTapGesture {
+        return Button {
             if isChecked {
                 model.selectedCountries.remove(entry.name)
             } else {
                 model.selectedCountries.insert(entry.name)
             }
             model.vpnSavedMessage = nil
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: isChecked ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 15))
+                    .foregroundStyle(isChecked ? Color.accentColor : .secondary)
+
+                Text(entry.name)
+                    .font(.callout.weight(isChecked ? .medium : .regular))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                if entry.recommended {
+                    Text("Default")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(Color.secondary.opacity(0.14))
+                        )
+                }
+
+                Spacer(minLength: 8)
+
+                if let tier = entry.privacyTier {
+                    let tierColor = colorForTier(tier)
+                    let scorePart = entry.privacyScore.map { " · \($0)" } ?? ""
+                    Text("Tier \(tier)\(scorePart)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(tierColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(tierColor.opacity(0.14))
+                        )
+                }
+
+                if let count = entry.serverCount {
+                    Text("\(count) \(count == 1 ? "server" : "servers")")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 72, alignment: .trailing)
+                }
+            }
+            .contentShape(Rectangle())
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isChecked ? [.isSelected] : [])
     }
 
     private func colorForTier(_ tier: String) -> Color {
@@ -284,12 +287,4 @@ public struct CountryPickerSection: View {
     }
 }
 
-extension VpnModeOption {
-    public var shortTitle: String {
-        switch self {
-        case .portForwarding: return "Port Forwarding"
-        case .portForwardingOff: return "Standard"
-        case .secureCore: return "Secure Core"
-        }
-    }
-}
+
