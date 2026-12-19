@@ -25,6 +25,6 @@ secrets/*
 
 __pycache__/
 .ruff_cache/
-assets/
+/assets/
 dist/
 macos-app/.build/

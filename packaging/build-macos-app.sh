@@ -126,6 +126,15 @@ mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources/stack"
 cp -p "$binary" "$app_dir/Contents/MacOS/GluetunStack"
 chmod 0755 "$app_dir/Contents/MacOS/GluetunStack"
 
+ui_bundle="$bin_dir/GluetunStack_GluetunStackUI.bundle"
+[ -d "$ui_bundle" ] || { printf 'FAIL: SwiftPM UI resource bundle missing at %s\n' "$ui_bundle" >&2; exit 1; }
+cp -Rp "$ui_bundle" "$app_dir/Contents/Resources/"
+ui_icons_dir="$app_dir/Contents/Resources/GluetunStack_GluetunStackUI.bundle/Contents/Resources/MenuBarIcons"
+if [ ! -f "$ui_icons_dir/menubar-connected.png" ] || [ ! -f "$ui_icons_dir/menubar-color-connected.png" ]; then
+  printf 'FAIL: MenuBarIcons assets missing inside packaged SwiftPM UI bundle at %s\n' "$ui_icons_dir" >&2
+  exit 1
+fi
+
 cat >"$app_dir/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

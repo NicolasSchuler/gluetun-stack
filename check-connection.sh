@@ -6,8 +6,12 @@ CDPATH=
 code_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$code_dir
 
-# shellcheck source=lib/container-runtime.sh
-. "$code_dir/lib/container-runtime.sh"
+[ -r "$code_dir/stack-compose.sh" ] || {
+  printf 'UNKNOWN: %s/stack-compose.sh is missing or unreadable\n' "$code_dir" >&2
+  exit 2
+}
+# shellcheck source=stack-compose.sh
+. "$code_dir/stack-compose.sh"
 
 env_file=.env
 helpers="$code_dir/lib/stack_helpers.py"
@@ -208,9 +212,6 @@ fi
 [ -r "$code_dir/lib/vpn-mode.sh" ] || unknown "$code_dir/lib/vpn-mode.sh is missing or unreadable"
 # shellcheck source=lib/vpn-mode.sh
 . "$code_dir/lib/vpn-mode.sh"
-[ -r "$code_dir/stack-compose.sh" ] || unknown "$code_dir/stack-compose.sh is missing or unreadable"
-# shellcheck source=stack-compose.sh
-. "$code_dir/stack-compose.sh"
 
 observe_namespace() {
   namespace=$(stack_engine_bounded 10 64 exec "$1" readlink /proc/self/ns/net) ||

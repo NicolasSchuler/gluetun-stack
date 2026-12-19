@@ -1134,7 +1134,9 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
         )
         rt_env = {
             **env,
-            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            # Exclude Homebrew paths so Docker discovery relies on the faked
+            # `docker context ls` output rather than a host `colima` binary.
+            "PATH": f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin",
             "PODMAN_LOG": str(root / "engine.jsonl"),
             "FAKE_COMPOSE_CONFIG": json.dumps(EFFECTIVE_COMPOSE_CONFIG),
             "TEST_PRODUCTION_HELPERS": "1",

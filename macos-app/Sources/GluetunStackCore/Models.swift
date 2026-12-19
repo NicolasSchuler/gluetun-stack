@@ -589,6 +589,20 @@ public struct UpdateRelease: Equatable, Sendable {
     }
 }
 
+public enum MenuBarIconStyle: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case monochrome
+    case colorized
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .monochrome: return "Monochrome"
+        case .colorized: return "Colorized"
+        }
+    }
+}
+
 public enum VpnModeOption: String, CaseIterable, Identifiable, Sendable {
     case portForwarding = "port-forwarding"
     case portForwardingOff = "port-forwarding-off"

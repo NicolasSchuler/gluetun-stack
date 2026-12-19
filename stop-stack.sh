@@ -6,8 +6,12 @@ CDPATH=
 code_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 project_dir=$code_dir
 
-# shellcheck source=lib/container-runtime.sh
-. "$code_dir/lib/container-runtime.sh"
+[ -r "$code_dir/stack-compose.sh" ] || {
+  printf 'FAIL: %s/stack-compose.sh is missing or unreadable\n' "$code_dir" >&2
+  exit 1
+}
+# shellcheck source=stack-compose.sh
+. "$code_dir/stack-compose.sh"
 case "${1:-}" in
   -h|--help) ;;
   *)
@@ -312,9 +316,6 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-[ -r "$code_dir/stack-compose.sh" ] || fail "$code_dir/stack-compose.sh is missing or unreadable"
-# shellcheck source=stack-compose.sh
-. "$code_dir/stack-compose.sh"
 [ -r "$code_dir/lib/monitor-lock.sh" ] || fail "$code_dir/lib/monitor-lock.sh is missing or unreadable"
 # shellcheck source=lib/monitor-lock.sh
 . "$code_dir/lib/monitor-lock.sh"

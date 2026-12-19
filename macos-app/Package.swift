@@ -21,7 +21,10 @@ let package = Package(
         .target(
             name: "GluetunStackUI",
             dependencies: ["GluetunStackCore"],
-            path: "Sources/GluetunStackUI"
+            path: "Sources/GluetunStackUI",
+            resources: [
+                .copy("Resources/MenuBarIcons"),
+            ]
         ),
         .executableTarget(
             name: "GluetunStack",
@@ -37,6 +40,11 @@ let package = Package(
             name: "GluetunStackCoreTests",
             dependencies: ["GluetunStackCore"],
             path: "Tests/GluetunStackCoreTests"
+        ),
+        .testTarget(
+            name: "GluetunStackUITests",
+            dependencies: ["GluetunStackCore", "GluetunStackUI"],
+            path: "Tests/GluetunStackUITests"
         ),
     ]
 )

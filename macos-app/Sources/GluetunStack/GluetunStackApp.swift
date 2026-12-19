@@ -89,7 +89,11 @@ struct GluetunStackApp: App {
             let appearance = StatusAppearance.forStatus(
                 controller.status, busy: controller.busyOperation
             )
-            Image(systemName: appearance.menuBarSymbol)
+            let style = controller.menuBarIconStyle
+            let image = appearance.makeMenuBarImage(style: style)
+            Image(nsImage: image)
+                .renderingMode(image.isTemplate ? .template : .original)
+                .accessibilityLabel(appearance.menuBarAccessibilityLabel)
         }
         .menuBarExtraStyle(.window)
 

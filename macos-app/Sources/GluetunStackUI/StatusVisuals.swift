@@ -1,5 +1,137 @@
+import AppKit
 import GluetunStackCore
 import SwiftUI
+
+public enum MenuBarIcon: String, CaseIterable, Equatable, Sendable {
+    case connected
+    case transitioning
+    case stopped
+    case warning
+    case leak
+    case unknown
+
+    public var previewLabel: String {
+        switch self {
+        case .connected: return "Connected"
+        case .transitioning: return "Transitioning"
+        case .stopped: return "Stopped"
+        case .warning: return "Warning"
+        case .leak: return "Leak"
+        case .unknown: return "Unknown"
+        }
+    }
+
+    public var resourceName: String {
+        resourceName(for: .monochrome)
+    }
+
+    public func resourceName(for style: MenuBarIconStyle) -> String {
+        switch style {
+        case .monochrome:
+            return "menubar-\(rawValue)"
+        case .colorized:
+            return "menubar-color-\(rawValue)"
+        }
+    }
+
+    public var fallbackSymbolName: String {
+        switch self {
+        case .connected: return "checkmark.shield.fill"
+        case .transitioning: return "shield.lefthalf.filled"
+        case .stopped: return "shield.slash"
+        case .warning: return "exclamationmark.shield"
+        case .leak: return "xmark.shield.fill"
+        case .unknown: return "questionmark.diamond"
+        }
+    }
+}
+
+public enum MenuBarIconLoader {
+    public static let pointSize = NSSize(width: 18, height: 18)
+
+    private struct CacheKey: Hashable {
+        let icon: MenuBarIcon
+        let style: MenuBarIconStyle
+    }
+
+    private static let lock = NSLock()
+    private static var cache: [CacheKey: NSImage] = [:]
+
+    /// Loads the custom Tunnel Crab image for `icon` and `style` from bundled
+    /// multi-scale PNG assets (`@1x`, `@2x`, `@3x`). Returns `nil` only if the
+    /// bundled PNG resources cannot be read.
+    public static func loadBundledImage(
+        for icon: MenuBarIcon,
+        style: MenuBarIconStyle = .monochrome
+    ) -> NSImage? {
+        let image = NSImage(size: pointSize)
+        let baseName = icon.resourceName(for: style)
+        var loadedCount = 0
+        for suffix in ["", "@2x", "@3x"] {
+            guard let url = Bundle.module.url(
+                forResource: "\(baseName)\(suffix)",
+                withExtension: "png",
+                subdirectory: "MenuBarIcons"
+            ),
+                let data = try? Data(contentsOf: url),
+                let rep = NSBitmapImageRep(data: data) else {
+                continue
+            }
+            rep.size = pointSize
+            image.addRepresentation(rep)
+            loadedCount += 1
+        }
+        guard loadedCount > 0 else { return nil }
+        image.isTemplate = (style == .monochrome)
+        return image
+    }
+
+    /// Returns a cached `NSImage` for the macOS menu bar in the requested style,
+    /// falling back to the monochrome bundle or an SF Symbol only if bundled
+    /// artwork is unavailable.
+    public static func image(
+        for icon: MenuBarIcon,
+        style: MenuBarIconStyle = .monochrome,
+        accessibilityDescription: String? = nil
+    ) -> NSImage {
+        let key = CacheKey(icon: icon, style: style)
+        let base: NSImage
+        lock.lock()
+        if let cached = cache[key] {
+            base = cached
+            lock.unlock()
+        } else {
+            lock.unlock()
+            let resolved = loadBundledImage(for: icon, style: style)
+                ?? (style == .colorized ? loadBundledImage(for: icon, style: .monochrome) : nil)
+                ?? fallbackSymbolImage(for: icon)
+            lock.lock()
+            if let existing = cache[key] {
+                base = existing
+            } else {
+                cache[key] = resolved
+                base = resolved
+            }
+            lock.unlock()
+        }
+        guard let accessibilityDescription else { return base }
+        if let copied = base.copy() as? NSImage {
+            copied.isTemplate = base.isTemplate
+            copied.accessibilityDescription = accessibilityDescription
+            return copied
+        }
+        return base
+    }
+
+    private static func fallbackSymbolImage(for icon: MenuBarIcon) -> NSImage {
+        let img = NSImage(
+            systemSymbolName: icon.fallbackSymbolName,
+            accessibilityDescription: nil
+        ) ?? NSImage(size: pointSize)
+        img.isTemplate = true
+        return img
+    }
+}
 
 public struct StatusAppearance {
     public let title: String
@@ -8,7 +140,20 @@ public struct StatusAppearance {
     public let menuBarSecondaryLine: String?
     public let symbolName: String
     public let menuBarSymbol: String
+    public let menuBarIcon: MenuBarIcon
     public let tint: Color
+
+    public var menuBarAccessibilityLabel: String {
+        "Gluetun Stack: \(title)"
+    }
+
+    public func makeMenuBarImage(style: MenuBarIconStyle = .monochrome) -> NSImage {
+        MenuBarIconLoader.image(
+            for: menuBarIcon,
+            style: style,
+            accessibilityDescription: menuBarAccessibilityLabel
+        )
+    }
 
     public init(
         title: String,
@@ -17,6 +162,7 @@ public struct StatusAppearance {
         menuBarSecondaryLine: String? = nil,
         symbolName: String,
         menuBarSymbol: String,
+        menuBarIcon: MenuBarIcon = .stopped,
         tint: Color
     ) {
         self.title = title
@@ -25,6 +171,7 @@ public struct StatusAppearance {
         self.menuBarSecondaryLine = menuBarSecondaryLine
         self.symbolName = symbolName
         self.menuBarSymbol = menuBarSymbol
+        self.menuBarIcon = menuBarIcon
         self.tint = tint
     }
 
@@ -35,6 +182,7 @@ public struct StatusAppearance {
                 subtitle: busy.label,
                 symbolName: "arrow.triangle.2.circlepath.circle.fill",
                 menuBarSymbol: "shield.lefthalf.filled",
+                menuBarIcon: .transitioning,
                 tint: .accentColor
             )
         }
@@ -49,6 +197,7 @@ public struct StatusAppearance {
                 menuBarSecondaryLine: "Kill switch active",
                 symbolName: "checkmark.shield.fill",
                 menuBarSymbol: "checkmark.shield.fill",
+                menuBarIcon: .connected,
                 tint: .green
             )
         case .runningUnmonitored:
@@ -57,6 +206,7 @@ public struct StatusAppearance {
                 subtitle: "Containers are up, but the host safety monitor is not watching.",
                 symbolName: "exclamationmark.shield.fill",
                 menuBarSymbol: "exclamationmark.shield",
+                menuBarIcon: .warning,
                 tint: .orange
             )
         case .starting:
@@ -65,6 +215,7 @@ public struct StatusAppearance {
                 subtitle: "Waiting for WireGuard handshake and initial monitor check.",
                 symbolName: "shield.lefthalf.filled",
                 menuBarSymbol: "shield.lefthalf.filled",
+                menuBarIcon: .transitioning,
                 tint: .accentColor
             )
         case .notReady:
@@ -73,6 +224,7 @@ public struct StatusAppearance {
                 subtitle: "Kill switch active — traffic stays blocked while the tunnel recovers.",
                 symbolName: "clock.badge.checkmark",
                 menuBarSymbol: "shield.lefthalf.filled",
+                menuBarIcon: .transitioning,
                 tint: .orange
             )
         case .degraded:
@@ -81,6 +233,7 @@ public struct StatusAppearance {
                 subtitle: "Health check failed; monitor will stop the stack if it does not recover.",
                 symbolName: "exclamationmark.triangle.fill",
                 menuBarSymbol: "exclamationmark.shield",
+                menuBarIcon: .warning,
                 tint: .orange
             )
         case .stopping:
@@ -88,7 +241,8 @@ public struct StatusAppearance {
                 title: "Stopping…",
                 subtitle: "Shutting down qBittorrent and Gluetun in order.",
                 symbolName: "stop.circle.fill",
-                menuBarSymbol: "shield.slash",
+                menuBarSymbol: "shield.lefthalf.filled",
+                menuBarIcon: .transitioning,
                 tint: .secondary
             )
         case .leak:
@@ -97,6 +251,7 @@ public struct StatusAppearance {
                 subtitle: "Emergency shutdown triggered. Review logs before restarting.",
                 symbolName: "xmark.shield.fill",
                 menuBarSymbol: "xmark.shield.fill",
+                menuBarIcon: .leak,
                 tint: .red
             )
         case .unknown:
@@ -105,6 +260,7 @@ public struct StatusAppearance {
                 subtitle: "Could not complete the last external or engine check.",
                 symbolName: "questionmark.circle.fill",
                 menuBarSymbol: "questionmark.diamond",
+                menuBarIcon: .unknown,
                 tint: .orange
             )
         case .stopped:
@@ -113,6 +269,7 @@ public struct StatusAppearance {
                 subtitle: "No VPN or qBittorrent containers are running.",
                 symbolName: "shield.slash",
                 menuBarSymbol: "shield.slash",
+                menuBarIcon: .stopped,
                 tint: .secondary
             )
         }

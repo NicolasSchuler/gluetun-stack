@@ -437,6 +437,57 @@ public struct SettingsView: View {
                 .disabled(controller.busyOperation != nil)
             }
 
+            Section("Menu Bar") {
+                VStack(alignment: .leading, spacing: 8) {
+                    LabeledContent("Icon Style") {
+                        Picker("", selection: $controller.menuBarIconStyle) {
+                            ForEach(MenuBarIconStyle.allCases) { style in
+                                Text(style.title).tag(style)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 210)
+                    }
+                    Text(
+                        controller.menuBarIconStyle == .monochrome
+                            ? "Adapts automatically to light, dark, and wallpaper-tinted macOS menu bars."
+                            : "Highlights VPN status with semantic color accents (green connected, blue transitioning, amber warning, red leak)."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                    HStack(spacing: 0) {
+                        ForEach(MenuBarIcon.allCases, id: \.self) { icon in
+                            let img = MenuBarIconLoader.image(
+                                for: icon,
+                                style: controller.menuBarIconStyle
+                            )
+                            VStack(spacing: 4) {
+                                Image(nsImage: img)
+                                    .renderingMode(img.isTemplate ? .template : .original)
+                                    .foregroundStyle(.primary)
+                                    .accessibilityHidden(true)
+                                Text(icon.previewLabel)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color(nsColor: .windowBackgroundColor))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                    )
+                }
+            }
+
             Section("Updates") {
                 Toggle(isOn: $controller.autoUpdateChecksEnabled) {
                     VStack(alignment: .leading, spacing: 2) {

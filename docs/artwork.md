@@ -18,6 +18,24 @@ on both light and dark pages. For a solid background, choose cream or midnight b
   <a href="assets/tunnel-crab-midnight.webp">Midnight blue</a>
 </p>
 
+## macOS menu bar icons
+
+The macOS desktop app renders the Tunnel Crab as a 6-state glyph (`18×18 pt` at
+`@1x`/`@2x`/`@3x` in `macos-app/Sources/GluetunStackUI/Resources/MenuBarIcons/`).
+By default it uses monochrome template icons that adapt automatically to light,
+dark, and wallpaper-tinted menu bars. An optional **Colorized** style in
+**Settings → General → Menu Bar** enforces high-contrast semantic status accents
+(emerald green connected, sky blue transitioning, cool slate stopped, amber
+warning, crimson leak, slate + amber unknown) while keeping the exact same crab
+alignment across transitions.
+
+<p align="center">
+  <img src="assets/tunnel-crab-menubar-icons.png" width="600" alt="Six monochrome Tunnel Crab macOS menu bar template icons on light and dark menu bars: Connected, Transitioning, Stopped, Warning, Leak, and Unknown.">
+</p>
+<p align="center">
+  <img src="assets/tunnel-crab-menubar-icons-color.png" width="600" alt="Six colorized Tunnel Crab macOS menu bar icons with semantic status accents on light and dark menu bars: Connected (green), Transitioning (blue), Stopped (slate), Warning (amber), Leak (crimson), and Unknown (slate and amber).">
+</p>
+
 ## Watercolor
 
 <p align="center">

@@ -303,7 +303,16 @@ struct CoreTests {
             previewMode: true
         )
         #expect(!controller.autoUpdateChecksEnabled)
+        #expect(controller.menuBarIconStyle == .monochrome)
         #expect(env.childEnvironment()["SHOW_IPS"] == nil)
         #expect(env.childEnvironment(extra: ["SHOW_IPS": "1"])["SHOW_IPS"] == "1")
+
+        controller.menuBarIconStyle = .colorized
+        let reloaded = AppController(
+            environment: env,
+            defaults: defaults,
+            previewMode: true
+        )
+        #expect(reloaded.menuBarIconStyle == .colorized)
     }
 }

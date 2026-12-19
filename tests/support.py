@@ -447,7 +447,7 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
     }
     metadata = (
         args[:3] == ["system", "connection", "list"]
-        or args[:2] == ["context", "inspect"]
+        or args[:2] in (["context", "inspect"], ["context", "ls"])
         or args[:2] == ["compose", "version"]
         or args[:2] in (["machine", "list"], ["machine", "inspect"])
     )
@@ -483,6 +483,17 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                     "Identity": "/tmp/fake-podman-identity",
                 }]
             out_print(json.dumps(connections))
+        elif args[:2] == ["context", "ls"]:
+            if env.get("FAKE_CONTEXT_EXIT"):
+                return int(env["FAKE_CONTEXT_EXIT"])
+            contexts = json.loads(env.get("FAKE_DOCKER_CONTEXTS", "null"))
+            if contexts is None:
+                contexts = {
+                    cname: "unix:///tmp/" + cname + ".sock"
+                    for cname in ("colima", "desktop-linux")
+                }
+            for cname, ep in contexts.items():
+                out_print(json.dumps({"Name": cname, "DockerEndpoint": ep}))
         elif args[:2] == ["context", "inspect"]:
             if env.get("FAKE_CONTEXT_EXIT"):
                 return int(env["FAKE_CONTEXT_EXIT"])
@@ -1745,6 +1756,11 @@ def _ensure_cached_fake_engine() -> Path:
               ;;
             podman:machine:inspect:*)
               printf 'false\\n'
+              exit 0
+              ;;
+            docker:context:ls:*)
+              printf '{{"Name":"colima","DockerEndpoint":"unix:///tmp/colima.sock"}}\\n'
+              printf '{{"Name":"desktop-linux","DockerEndpoint":"unix:///tmp/desktop-linux.sock"}}\\n'
               exit 0
               ;;
             docker:context:inspect:*)

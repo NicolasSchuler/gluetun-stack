@@ -49,6 +49,11 @@ public final class AppController: ObservableObject {
             }
         }
     }
+    @Published public var menuBarIconStyle: MenuBarIconStyle {
+        didSet {
+            defaults.set(menuBarIconStyle.rawValue, forKey: Self.menuBarIconStyleKey)
+        }
+    }
     @Published public var acknowledgedAlertId: Int {
         didSet {
             defaults.set(acknowledgedAlertId, forKey: Self.ackAlertKey)
@@ -70,6 +75,7 @@ public final class AppController: ObservableObject {
     private let previewMode: Bool
 
     private static let autoUpdateKey = "autoUpdateChecksEnabled"
+    private static let menuBarIconStyleKey = "menuBarIconStyle"
     private static let ackAlertKey = "acknowledgedAlertId"
     private static let showIPsKey = "showHostIPsInManualChecks"
 
@@ -94,6 +100,12 @@ public final class AppController: ObservableObject {
             self.autoUpdateChecksEnabled = false
         } else {
             self.autoUpdateChecksEnabled = defaults.bool(forKey: Self.autoUpdateKey)
+        }
+        if let rawStyle = defaults.string(forKey: Self.menuBarIconStyleKey),
+           let parsedStyle = MenuBarIconStyle(rawValue: rawStyle) {
+            self.menuBarIconStyle = parsedStyle
+        } else {
+            self.menuBarIconStyle = .monochrome
         }
         self.acknowledgedAlertId = defaults.integer(forKey: Self.ackAlertKey)
         self.lastNotifiedAlertId = self.acknowledgedAlertId

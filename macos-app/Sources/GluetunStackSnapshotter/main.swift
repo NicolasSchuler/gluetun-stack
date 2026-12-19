@@ -142,6 +142,79 @@ func makeSampleCountryCatalog(secureCore: Bool = false) -> CountryCatalogRespons
     )
 }
 
+/// Renders a realistic macOS menu bar strip and zoomed gallery of all six
+/// custom Tunnel Crab menu bar icons in either monochrome or colorized style.
+struct MenuBarIconsPreviewView: View {
+    let dark: Bool
+    let style: MenuBarIconStyle
+
+    private static let sampleStates: [(String, StackState)] = [
+        ("Connected", .running),
+        ("Transitioning", .starting),
+        ("Stopped", .stopped),
+        ("Warning", .degraded),
+        ("Leak", .leak),
+        ("Unknown", .unknown),
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 14) {
+                Text("Gluetun Stack")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                ForEach(Self.sampleStates, id: \.0) { _, state in
+                    let appearance = StatusAppearance.forStatus(StackStatus(state: state), busy: nil)
+                    let image = appearance.makeMenuBarImage(style: style)
+                    Image(nsImage: image)
+                        .renderingMode(image.isTemplate ? .template : .original)
+                        .foregroundStyle(.primary)
+                }
+                Divider().frame(height: 12)
+                Image(systemName: "wifi")
+                    .font(.system(size: 13))
+                Text("18:35")
+                    .font(.system(size: 13, weight: .medium).monospacedDigit())
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 24)
+            .background(dark ? Color(white: 0.17) : Color(white: 0.96))
+            .overlay(
+                Rectangle()
+                    .frame(height: 0.5)
+                    .foregroundStyle(dark ? Color(white: 0.28) : Color(white: 0.82)),
+                alignment: .bottom
+            )
+
+            HStack(spacing: 0) {
+                ForEach(Self.sampleStates, id: \.0) { label, state in
+                    let appearance = StatusAppearance.forStatus(StackStatus(state: state), busy: nil)
+                    let image = appearance.makeMenuBarImage(style: style)
+                    let mode: Image.TemplateRenderingMode = image.isTemplate ? .template : .original
+                    VStack(spacing: 8) {
+                        HStack(spacing: 8) {
+                            Image(nsImage: image)
+                                .renderingMode(mode)
+                                .foregroundStyle(.primary)
+                            Image(nsImage: image)
+                                .renderingMode(mode)
+                                .resizable()
+                                .frame(width: 36, height: 36)
+                                .foregroundStyle(.primary)
+                        }
+                        Text(label)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .padding(.horizontal, 10)
+        }
+        .padding(.vertical, 14)
+    }
+}
+
 @MainActor
 func runAllSnapshots(outputDir: URL) throws {
     let app = NSApplication.shared
@@ -387,6 +460,16 @@ func runAllSnapshots(outputDir: URL) throws {
 
         // Menu Bar states
         try renderSnapshot(
+            MenuBarIconsPreviewView(dark: dark, style: .monochrome),
+            width: 580, height: 128, dark: dark,
+            to: outputDir.appendingPathComponent("menubar-icons-\(suffix).png")
+        )
+        try renderSnapshot(
+            MenuBarIconsPreviewView(dark: dark, style: .colorized),
+            width: 580, height: 128, dark: dark,
+            to: outputDir.appendingPathComponent("menubar-icons-color-\(suffix).png")
+        )
+        try renderSnapshot(
             MenuBarView(controller: connectedController, onOpenDashboard: {}, onQuit: {}),
             width: 304, height: 230, dark: dark,
             to: outputDir.appendingPathComponent("menubar-connected-\(suffix).png")
@@ -415,7 +498,7 @@ func runAllSnapshots(outputDir: URL) throws {
         let generalModel = SettingsViewModel(selectedTab: .general, controller: connectedController)
         try renderSnapshot(
             SettingsView(controller: connectedController, model: generalModel, onDismiss: {}),
-            width: 660, height: 620, dark: dark,
+            width: 660, height: 740, dark: dark,
             to: outputDir.appendingPathComponent("settings-general-\(suffix).png")
         )
 
@@ -462,7 +545,7 @@ func runAllSnapshots(outputDir: URL) throws {
             width: 660, height: 650, dark: dark,
             to: outputDir.appendingPathComponent("settings-advanced-\(suffix).png")
         )
-        count += 22
+        count += 24
     }
     print("PASS: rendered \(count) snapshots to \(outputDir.path)")
 }
