@@ -46,6 +46,11 @@ check_python_version()
 # Labels end up unquoted in .env and in Gluetun's SERVER_COUNTRIES, so the
 # grammar excludes everything dotenv or a comma-separated list would interpret.
 COUNTRY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .()'&-]{0,79}\Z")
+# Comma-containing ISO country labels (such as Gluetun's "Palestine, State of")
+# cannot be represented inside Gluetun's comma-separated SERVER_COUNTRIES list,
+# so catalog loading skips them instead of rejecting the entire catalog. Any
+# other character outside COUNTRY_NAME still fails closed.
+CATALOG_SKIPPABLE_COUNTRY = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .()'&,-]{0,79}\Z")
 VPN_MODES = ("port-forwarding", "secure-core", "port-forwarding-off")
 
 
@@ -466,6 +471,12 @@ def countries_from_catalog(catalog_path: Path, mode: str) -> list[str]:
         if not isinstance(country, str) or not country:
             continue
         if not is_safe_country_name(country):
+            if (
+                country == country.strip()
+                and "," in country
+                and CATALOG_SKIPPABLE_COUNTRY.fullmatch(country) is not None
+            ):
+                continue
             raise CatalogError(f"{catalog_path} contains an invalid country name")
         countries.add(country)
     if not countries:

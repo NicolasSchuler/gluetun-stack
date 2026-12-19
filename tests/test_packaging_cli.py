@@ -990,6 +990,24 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
                         "port_forward": True,
                         "secure_core": True,
                     },
+                    {
+                        "vpn": "wireguard",
+                        "country": "Argentina",
+                        "port_forward": True,
+                        "secure_core": True,
+                    },
+                    {
+                        "vpn": "wireguard",
+                        "country": "Costa Rica",
+                        "port_forward": True,
+                        "secure_core": True,
+                    },
+                    {
+                        "vpn": "wireguard",
+                        "country": "Palestine, State of",
+                        "port_forward": True,
+                        "secure_core": True,
+                    },
                 ],
             }
         }
@@ -1004,6 +1022,36 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
         self.assertEqual(by_name["Switzerland"]["server_count"], 2)
         self.assertEqual(by_name["Switzerland"]["privacy_tier"], "A")
         self.assertEqual(by_name["Switzerland"]["privacy_rank"], 1)
+        self.assertEqual(by_name["Switzerland"]["routing"], "physical")
+        self.assertIsNone(by_name["Switzerland"]["smart_routing_via"])
+        # Mixed countries stay selectable with Smart Routing metadata;
+        # Smart-Routing-only and comma-containing ISO entries are excluded.
+        self.assertEqual(by_name["Argentina"]["routing"], "mixed")
+        self.assertEqual(
+            by_name["Argentina"]["smart_routing_via"], "United States (Miami)"
+        )
+        self.assertNotIn("Costa Rica", by_name)
+        self.assertNotIn("Palestine, State of", by_name)
+        self.assertEqual(live_pf["smart_routing_selected"], [])
+        self.assertNotIn("Costa Rica", live_pf["defaults"])
+
+        # Selecting a Smart-Routing-only country via .env/config stays accepted
+        # by the catalog check, while countries --json flags it as excluded.
+        set_smart = self._run_cli(
+            code_dir,
+            env,
+            "config",
+            "set",
+            "--countries",
+            "Switzerland,Argentina,Costa Rica",
+            "--json",
+        )
+        self.assertEqual(set_smart.returncode, 0, set_smart.stderr)
+        live_smart = json.loads(
+            self._run_cli(code_dir, env, "countries", "--json").stdout
+        )
+        self.assertEqual(live_smart["smart_routing_selected"], ["Costa Rica"])
+        self.assertIn("Costa Rica", live_smart["incompatible_selected"])
 
         # Partial overlap warns; zero overlap is rejected.
         partial = self._run_cli(

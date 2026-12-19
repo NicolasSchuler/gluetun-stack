@@ -149,8 +149,9 @@ struct CoreTests {
           "mode": "secure-core",
           "catalog_available": true,
           "catalog_timestamp": 1765900000,
-          "selected": ["Switzerland", "Norway"],
-          "incompatible_selected": ["Switzerland"],
+          "selected": ["Switzerland", "Norway", "Costa Rica"],
+          "incompatible_selected": ["Switzerland", "Costa Rica"],
+          "smart_routing_selected": ["Costa Rica"],
           "defaults": ["Norway"],
           "countries": [
             {
@@ -162,7 +163,22 @@ struct CoreTests {
               "privacy_rank": 3,
               "privacy_score": 86,
               "privacy_tier": "B",
-              "intelligence_sharing": "9 Eyes"
+              "intelligence_sharing": "9 Eyes",
+              "routing": "physical",
+              "smart_routing_via": null
+            },
+            {
+              "name": "Argentina",
+              "compatible": true,
+              "selected": false,
+              "recommended": true,
+              "server_count": 6,
+              "privacy_rank": 8,
+              "privacy_score": 86,
+              "privacy_tier": "A",
+              "intelligence_sharing": null,
+              "routing": "mixed",
+              "smart_routing_via": "United States (Miami)"
             }
           ]
         }
@@ -171,9 +187,13 @@ struct CoreTests {
             CountryCatalogResponse.self, from: Data(countriesJSON.utf8)
         )
         #expect(catalog.catalogAvailable)
-        #expect(catalog.incompatibleSelected == ["Switzerland"])
+        #expect(catalog.incompatibleSelected == ["Switzerland", "Costa Rica"])
+        #expect(catalog.smartRoutingSelected == ["Costa Rica"])
         #expect(catalog.countries.first?.privacyTier == "B")
         #expect(catalog.countries.first?.serverCount == 9)
+        #expect(catalog.countries.first?.isMixedRouting == false)
+        #expect(catalog.countries.last?.isMixedRouting == true)
+        #expect(catalog.countries.last?.smartRoutingVia == "United States (Miami)")
 
         let runtimeJSON = """
         {

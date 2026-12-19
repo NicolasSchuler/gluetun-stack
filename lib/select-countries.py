@@ -11,6 +11,10 @@ import sys
 from contextlib import suppress
 from pathlib import Path
 
+from country_ranking import (
+    MIXED_ROUTING_COUNTRIES,
+    SMART_ROUTING_ONLY_COUNTRIES,
+)
 from stack_helpers import (
     CatalogError,
     countries_from_catalog,
@@ -106,14 +110,20 @@ def checklist(
             marker = "[x]" if choices[index] in selected else "[ ]"
             prefix = ">" if index == current else " "
             attribute = curses.A_REVERSE if index == current else curses.A_NORMAL
+            label = choices[index]
+            if label in MIXED_ROUTING_COUNTRIES:
+                label = f"{label} [mixed]"
             _draw_line(
                 screen,
                 row + 3,
-                f"{prefix} {marker} {choices[index]}",
+                f"{prefix} {marker} {label}",
                 attribute,
             )
 
-        footer = message or "Preselected countries are listed first."
+        footer = (
+            message
+            or "Preselected countries come first; [mixed] also uses Smart Routing."
+        )
         _draw_line(screen, height - 1, footer, curses.A_BOLD)
         screen.refresh()
         message = ""
@@ -181,6 +191,14 @@ def main() -> int:
     except CatalogError as exc:
         print(f"select-countries: {exc}", file=sys.stderr)
         return 1
+
+    non_virtual = [
+        country
+        for country in available
+        if country not in SMART_ROUTING_ONLY_COUNTRIES
+    ]
+    if non_virtual:
+        available = non_virtual
 
     choices = ordered_choices(available, configured)
     initial = set(configured) & set(available)

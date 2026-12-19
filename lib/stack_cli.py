@@ -2161,9 +2161,18 @@ def build_countries_response(
 
     if catalog_available:
         offered_set = set(offered)
-        defaults = [c for c in ranking.DEFAULT_COUNTRIES if c in offered_set]
-        incompatible_selected = [c for c in selected if c not in offered_set]
-        names_list = offered
+        selectable = [
+            c for c in offered if c not in ranking.SMART_ROUTING_ONLY_COUNTRIES
+        ]
+        selectable_set = set(selectable)
+        defaults = [c for c in ranking.DEFAULT_COUNTRIES if c in selectable_set]
+        smart_routing_selected = [
+            c
+            for c in selected
+            if c in offered_set and c in ranking.SMART_ROUTING_ONLY_COUNTRIES
+        ]
+        incompatible_selected = [c for c in selected if c not in selectable_set]
+        names_list = selectable
     else:
         base_defaults = (
             ranking.SECURE_CORE_DEFAULT_COUNTRIES
@@ -2172,12 +2181,14 @@ def build_countries_response(
         )
         defaults = list(base_defaults)
         offered_set = set(defaults)
+        smart_routing_selected = []
         incompatible_selected = [c for c in selected if c not in offered_set]
         names_list = defaults
 
     entries: list[dict[str, Any]] = []
     for name in names_list:
         info = ranking.RANKING_BY_COUNTRY.get(name)
+        routing, smart_routing_via = ranking.routing_info(name)
         entries.append(
             {
                 "name": name,
@@ -2189,6 +2200,8 @@ def build_countries_response(
                 "privacy_score": info.score if info else None,
                 "privacy_tier": info.tier if info else None,
                 "intelligence_sharing": info.intelligence_sharing if info else None,
+                "routing": routing,
+                "smart_routing_via": smart_routing_via,
             }
         )
     entries.sort(
@@ -2206,6 +2219,7 @@ def build_countries_response(
         "catalog_timestamp": catalog_timestamp,
         "selected": selected,
         "incompatible_selected": incompatible_selected,
+        "smart_routing_selected": smart_routing_selected,
         "defaults": defaults,
         "countries": entries,
     }

@@ -463,8 +463,11 @@ public struct CountryEntry: Codable, Identifiable, Equatable, Sendable {
     public let privacyScore: Int?
     public let privacyTier: String?
     public let intelligenceSharing: String?
+    public let routing: String?
+    public let smartRoutingVia: String?
 
     public var id: String { name }
+    public var isMixedRouting: Bool { routing == "mixed" }
 
     enum CodingKeys: String, CodingKey {
         case name
@@ -476,6 +479,8 @@ public struct CountryEntry: Codable, Identifiable, Equatable, Sendable {
         case privacyScore = "privacy_score"
         case privacyTier = "privacy_tier"
         case intelligenceSharing = "intelligence_sharing"
+        case routing
+        case smartRoutingVia = "smart_routing_via"
     }
 
     public init(
@@ -487,7 +492,9 @@ public struct CountryEntry: Codable, Identifiable, Equatable, Sendable {
         privacyRank: Int? = nil,
         privacyScore: Int? = nil,
         privacyTier: String? = nil,
-        intelligenceSharing: String? = nil
+        intelligenceSharing: String? = nil,
+        routing: String? = nil,
+        smartRoutingVia: String? = nil
     ) {
         self.name = name
         self.compatible = compatible
@@ -498,6 +505,8 @@ public struct CountryEntry: Codable, Identifiable, Equatable, Sendable {
         self.privacyScore = privacyScore
         self.privacyTier = privacyTier
         self.intelligenceSharing = intelligenceSharing
+        self.routing = routing
+        self.smartRoutingVia = smartRoutingVia
     }
 }
 
@@ -508,6 +517,7 @@ public struct CountryCatalogResponse: Codable, Equatable, Sendable {
     public let catalogTimestamp: Int?
     public let selected: [String]
     public let incompatibleSelected: [String]
+    public let smartRoutingSelected: [String]?
     public let defaults: [String]
     public let countries: [CountryEntry]
 
@@ -518,6 +528,7 @@ public struct CountryCatalogResponse: Codable, Equatable, Sendable {
         case catalogTimestamp = "catalog_timestamp"
         case selected
         case incompatibleSelected = "incompatible_selected"
+        case smartRoutingSelected = "smart_routing_selected"
         case defaults
         case countries
     }
@@ -529,6 +540,7 @@ public struct CountryCatalogResponse: Codable, Equatable, Sendable {
         catalogTimestamp: Int? = nil,
         selected: [String] = [],
         incompatibleSelected: [String] = [],
+        smartRoutingSelected: [String]? = nil,
         defaults: [String] = [],
         countries: [CountryEntry] = []
     ) {
@@ -538,6 +550,7 @@ public struct CountryCatalogResponse: Codable, Equatable, Sendable {
         self.catalogTimestamp = catalogTimestamp
         self.selected = selected
         self.incompatibleSelected = incompatibleSelected
+        self.smartRoutingSelected = smartRoutingSelected
         self.defaults = defaults
         self.countries = countries
     }

@@ -74,10 +74,14 @@ in the picker and saves what you confirm.
 
 ### The picker
 
-Use a real terminal. The picker reads `state/servers.json`, which Gluetun
+Use a real terminal. The picker reads Gluetun's Proton server catalog
+(`state/servers/protonvpn.json` or legacy `state/servers.json`), which Gluetun
 creates during startup. If the catalog is missing, [start without the
 menus first](getting-started.md#start-the-stack). Compatible selections
-appear first with a check mark.
+appear first with a check mark. The picker excludes Proton's
+Smart-Routing-only virtual locations (countries with no physical servers
+in-country) and marks mixed physical/Smart-Routing locations (`[mixed]` in
+the terminal picker, `Mixed` badge in the macOS app).
 
 | Key | Action |
 | --- | --- |

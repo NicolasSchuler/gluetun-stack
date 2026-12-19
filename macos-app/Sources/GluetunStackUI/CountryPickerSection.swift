@@ -52,6 +52,7 @@ public struct CountryPickerSection: View {
             if !query.isEmpty {
                 return entry.name.lowercased().contains(query)
                     || (entry.privacyTier?.lowercased().contains(query) ?? false)
+                    || (entry.routing?.lowercased().contains(query) ?? false)
             }
             return true
         }
@@ -94,12 +95,25 @@ public struct CountryPickerSection: View {
                 let overflow = incompatibleSelected.count > 5
                     ? " (+\(incompatibleSelected.count - 5) more)"
                     : ""
+                let smartSet = Set(catalog.smartRoutingSelected ?? [])
+                let smartCount = incompatibleSelected.filter { smartSet.contains($0) }.count
+                let allSmartOnly = smartCount == incompatibleSelected.count && smartCount > 0
+                let bannerTitle = allSmartOnly
+                    ? "\(incompatibleSelected.count) Smart-Routing-Only Countries Selected"
+                    : smartCount > 0
+                        ? "\(incompatibleSelected.count) Selected Countries Excluded"
+                        : "\(incompatibleSelected.count) Countries Unsupported in \(model.selectedVpnMode.shortTitle)"
+                let bannerMessage = allSmartOnly
+                    ? "Virtual-only locations with no physical in-country servers: \(preview)\(overflow)."
+                    : smartCount > 0
+                        ? "Smart-Routing-only or unsupported in \(model.selectedVpnMode.shortTitle): \(preview)\(overflow)."
+                        : "Not offered for this mode: \(preview)\(overflow)."
                 NoticeBanner(
                     symbol: "exclamationmark.triangle.fill",
                     tint: .orange,
-                    title: "\(incompatibleSelected.count) Countries Unsupported in \(model.selectedVpnMode.shortTitle)",
-                    message: "Not offered for this mode: \(preview)\(overflow).",
-                    actionTitle: "Keep Compatible",
+                    title: bannerTitle,
+                    message: bannerMessage,
+                    actionTitle: smartCount > 0 ? "Keep Physical & Mixed" : "Keep Compatible",
                     onAction: {
                         model.selectedCountries = model.selectedCountries.intersection(offeredNames)
                         model.vpnSavedMessage = nil
@@ -172,7 +186,7 @@ public struct CountryPickerSection: View {
 
                 Spacer()
 
-                Text("Tier A–D ranks privacy & jurisdiction")
+                Text("Mixed = physical + Smart Routing")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -243,6 +257,23 @@ public struct CountryPickerSection: View {
                         .background(
                             Capsule(style: .continuous)
                                 .fill(Color.secondary.opacity(0.14))
+                        )
+                }
+
+                if entry.isMixedRouting {
+                    Text("Mixed")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(Color.orange.opacity(0.14))
+                        )
+                        .help(
+                            entry.smartRoutingVia.map {
+                                "Includes both physical servers and Smart Routing servers hosted in \($0)."
+                            } ?? "Includes both physical and Smart Routing servers."
                         )
                 }
 

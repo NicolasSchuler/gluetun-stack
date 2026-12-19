@@ -108,6 +108,47 @@ class CountryGrammarTests(ScriptTestCase):
                         catalog, "port-forwarding-off"
                     )
 
+        # Comma-containing ISO labels (e.g. Gluetun's "Palestine, State of")
+        # are skipped instead of breaking the whole catalog, while real dotenv
+        # injection attempts still fail closed even alongside valid servers.
+        catalog.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "protonvpn": {
+                        "servers": [
+                            valid_server,
+                            {"vpn": "wireguard", "country": "Palestine, State of"},
+                        ]
+                    },
+                }
+            )
+        )
+        self.assertEqual(
+            HELPERS.countries_from_catalog(catalog, "port-forwarding-off"),
+            ["Switzerland"],
+        )
+        for injection in (
+            "Switzerland\nCOMPOSE_FILE=elsewhere.yaml",
+            "Switzerland=Chile",
+            "${COMPOSE_FILE}",
+        ):
+            catalog.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "protonvpn": {
+                            "servers": [
+                                valid_server,
+                                {"vpn": "wireguard", "country": injection},
+                            ]
+                        },
+                    }
+                )
+            )
+            with self.assertRaises(HELPERS.CatalogError):
+                HELPERS.countries_from_catalog(catalog, "port-forwarding-off")
+
 
 class DotenvTests(ScriptTestCase):
     """The checker's literal dotenv reader for script-only settings."""

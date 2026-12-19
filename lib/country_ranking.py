@@ -147,3 +147,143 @@ RANKING_BY_COUNTRY: dict[str, CountryPrivacyInfo] = {
     item.name: item for item in RANKED_COUNTRIES
 }
 DEFAULT_COUNTRY_SET: frozenset[str] = frozenset(DEFAULT_COUNTRIES)
+
+# Proton VPN Smart Routing classification, using Gluetun's exact country labels.
+# Source: https://protonvpn.com/support/how-smart-routing-works
+#
+# Smart-Routing-only countries have no physical servers inside the country; all
+# connections are routed through servers physically hosted elsewhere.
+SMART_ROUTING_ONLY_COUNTRIES: frozenset[str] = frozenset(
+    {
+        "Afghanistan",
+        "Algeria",
+        "Andorra",
+        "Angola",
+        "Armenia",
+        "Azerbaijan",
+        "Bahrain",
+        "Bangladesh",
+        "Belarus",
+        "Bhutan",
+        "Bolivia",
+        "Brunei Darussalam",
+        "Cambodia",
+        "Cameroon",
+        "Chad",
+        "China",
+        "Comoros",
+        "Congo",
+        "Costa Rica",
+        "Cote d'Ivoire",
+        "Cuba",
+        "Democratic Republic of the Congo",
+        "Dominican Republic",
+        "Ecuador",
+        "Egypt",
+        "El Salvador",
+        "Eritrea",
+        "Ethiopia",
+        "Gabon",
+        "Georgia",
+        "Ghana",
+        "Greenland",
+        "Guatemala",
+        "Guinea",
+        "Haiti",
+        "Honduras",
+        "India",
+        "Iraq",
+        "Jamaica",
+        "Jordan",
+        "Kazakhstan",
+        "Kenya",
+        "Kosovo",
+        "Kuwait",
+        "Kyrgyzstan",
+        "Lao People's Democratic Republic",
+        "Lebanon",
+        "Libya",
+        "Liechtenstein",
+        "Macao",
+        "Malta",
+        "Mauritania",
+        "Mauritius",
+        "Monaco",
+        "Mongolia",
+        "Montenegro",
+        "Morocco",
+        "Mozambique",
+        "Myanmar",
+        "Nepal",
+        "Nicaragua",
+        "Oman",
+        "Pakistan",
+        "Panama",
+        "Papua New Guinea",
+        "Paraguay",
+        "Philippines",
+        "Puerto Rico",
+        "Qatar",
+        "Russian Federation",
+        "Rwanda",
+        "Saudi Arabia",
+        "Senegal",
+        "Somalia",
+        "South Sudan",
+        "Sri Lanka",
+        "Sudan",
+        "Syrian Arab Republic",
+        "Tajikistan",
+        "Tanzania",
+        "Thailand",
+        "Togo",
+        "Tunisia",
+        "Turkmenistan",
+        "Uganda",
+        "Uruguay",
+        "Uzbekistan",
+        "Venezuela",
+        "Vietnam",
+        "Yemen",
+        "Zimbabwe",
+    }
+)
+
+# Mixed countries have both physical servers inside the country and Smart
+# Routing servers hosted elsewhere. Values record Proton's Smart Routing host
+# locations so pickers can warn operators cleanly.
+MIXED_ROUTING_COUNTRIES: dict[str, str] = {
+    "Albania": "France (Marseille), United Kingdom (London)",
+    "Argentina": "United States (Miami)",
+    "Bosnia and Herzegovina": "Croatia (Zagreb)",
+    "Brazil": "United States (Miami)",
+    "Chile": "United States (Miami)",
+    "Colombia": "United States (Miami)",
+    "Cyprus": "France (Marseille)",
+    "Greece": "Romania (Bucharest)",
+    "Indonesia": "Singapore",
+    "Korea": "Japan (Tokyo)",
+    "Lithuania": "Poland (Warsaw)",
+    "Luxembourg": "Belgium (Brussels)",
+    "Malaysia": "Singapore",
+    "Mexico": "United States (Miami)",
+    "Moldova": "Romania (Bucharest)",
+    "Nigeria": "Spain (Madrid)",
+    "Palestine, State of": "France (Marseille)",
+    "Peru": "United States (Miami)",
+    "Slovenia": "Austria (Vienna)",
+    "South Africa": "Singapore",
+    "Taiwan": "Singapore",
+    "Turkey": "Romania (Bucharest)",
+    "Ukraine": "Romania (Bucharest)",
+    "United Arab Emirates": "France (Marseille)",
+}
+
+
+def routing_info(country: str) -> tuple[str, str | None]:
+    """Return (routing_type, smart_routing_via) for a Proton country label."""
+    if country in SMART_ROUTING_ONLY_COUNTRIES:
+        return "smart_routing", None
+    if country in MIXED_ROUTING_COUNTRIES:
+        return "mixed", MIXED_ROUTING_COUNTRIES[country]
+    return "physical", None
