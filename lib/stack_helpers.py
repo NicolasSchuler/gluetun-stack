@@ -981,6 +981,14 @@ QBT_SETTINGS: tuple[tuple[str | None, str | None, object], ...] = (
 QBT_LEGACY_UPNP_REMOVED_VERSION = 9
 QBT_WEBUI_SECTION_MIGRATION_VERSION = 11
 
+# Settings whose upstream qBittorrent compiled-in defaults fail live
+# verification when omitted from an older profile. Startup backfills them
+# only when completely absent; explicit unsafe values are always rejected.
+QBT_UPGRADE_SAFE_DEFAULTS: tuple[tuple[str, str, str], ...] = (
+    ("BitTorrent", "Session\\BlockPeersOnPrivilegedPorts", "true"),
+    ("BitTorrent", "Session\\WebTorrentSTUNServer", ""),
+)
+
 
 def _qt_unescape_ini_key(raw: str) -> str:
     if "%" in raw:
@@ -1332,9 +1340,107 @@ def _read_qbt_config_fd(
         return raw
 
 
-def qbt_prepare_config(
-    root: Path, relative_path: Path, seed: Path
-) -> tuple[bool, list[str]]:
+def qbt_backfill_missing_defaults(config_text: str) -> tuple[str, list[str]]:
+    """Insert missing upgrade-required safety defaults without overwriting keys."""
+    normalized, error = _parse_qbt_config(config_text)
+    if error is not None or normalized is None:
+        return config_text, []
+
+    missing_by_section: dict[str, list[tuple[str, str]]] = {}
+    added: list[str] = []
+    for section, key, value in QBT_UPGRADE_SAFE_DEFAULTS:
+        if (section.lower(), key.lower()) not in normalized:
+            missing_by_section.setdefault(section, []).append((key, value))
+            added.append(f"[{section}] {key}={value}")
+    if not missing_by_section:
+        return config_text, []
+
+    lines = config_text.splitlines()
+    output: list[str] = []
+    pending_blanks: list[str] = []
+    current_section: str | None = None
+    inserted_sections: set[str] = set()
+
+    def _flush_section_additions(section_name: str | None) -> None:
+        if (
+            section_name is not None
+            and section_name in missing_by_section
+            and section_name not in inserted_sections
+        ):
+            for key, value in missing_by_section[section_name]:
+                output.append(f"{key}={value}")
+            inserted_sections.add(section_name)
+
+    for raw in lines:
+        stripped = raw.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            _flush_section_additions(current_section)
+            output.extend(pending_blanks)
+            pending_blanks.clear()
+            current_section = stripped[1:-1]
+            output.append(raw)
+            continue
+        if not stripped:
+            pending_blanks.append(raw)
+            continue
+        output.extend(pending_blanks)
+        pending_blanks.clear()
+        output.append(raw)
+
+    _flush_section_additions(current_section)
+    output.extend(pending_blanks)
+    pending_blanks.clear()
+
+    for section, items in missing_by_section.items():
+        if section in inserted_sections:
+            continue
+        if output and output[-1] != "":
+            output.append("")
+        output.append(f"[{section}]")
+        for key, value in items:
+            output.append(f"{key}={value}")
+
+    updated = "\n".join(output) + "\n"
+    post_problems = qbt_config_problems(updated)
+    if post_problems:
+        raise ValueError(
+            "backfilling hardened qBittorrent defaults failed validation: "
+            + "; ".join(post_problems)
+        )
+    return updated, added
+
+
+def _atomic_replace_qbt_config(directory: int, leaf: str, payload: bytes) -> None:
+    import secrets
+    from contextlib import suppress
+
+    temp_name = f".{leaf}.tmp-{secrets.token_hex(16)}"
+    write_fd = os.open(
+        temp_name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+        dir_fd=directory,
+    )
+    try:
+        with os.fdopen(write_fd, "wb") as out:
+            os.fchmod(out.fileno(), 0o600)
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temp_name, leaf, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temp_name, dir_fd=directory)
+
+
+def _qbt_prepare_config_impl(
+    root: Path,
+    relative_path: Path,
+    seed: Path,
+    *,
+    backfill_missing: bool = False,
+) -> tuple[str, list[str]]:
     """Safely install seed if missing, enforce 0600, and validate settings."""
     import secrets
     from contextlib import suppress
@@ -1394,7 +1500,7 @@ def qbt_prepare_config(
             seed_bytes = read_safe_code_bytes(seed, max_bytes=MAX_QBT_CONFIG_BYTES)
             seed_problems = qbt_config_problems(seed_bytes.decode("utf-8"))
             if seed_problems:
-                return False, seed_problems
+                return "", seed_problems
             temp_name = f".{leaf}.tmp-{secrets.token_hex(16)}"
             write_fd = os.open(
                 temp_name,
@@ -1422,9 +1528,11 @@ def qbt_prepare_config(
                 leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=current
             )
         raw = _read_qbt_config_fd(current, leaf, descriptor)
-        problems = qbt_config_problems(raw.decode("utf-8"))
+        config_text = raw.decode("utf-8")
+        problems = qbt_config_problems(config_text)
 
         new_leaf = f"{_Path(leaf).stem}_new{_Path(leaf).suffix}"
+        new_text: str | None = None
         try:
             new_fd = os.open(
                 new_leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=current
@@ -1443,9 +1551,39 @@ def qbt_prepare_config(
                 else:
                     for problem in qbt_config_problems(new_text):
                         problems.append(f"{new_leaf}: {problem}")
-        return installed, problems
+
+        migrated = False
+        if backfill_missing and not problems and not installed:
+            updated_text, added = qbt_backfill_missing_defaults(config_text)
+            if added:
+                _atomic_replace_qbt_config(current, leaf, updated_text.encode("utf-8"))
+                migrated = True
+            if new_text is not None:
+                updated_new, new_added = qbt_backfill_missing_defaults(new_text)
+                if new_added:
+                    _atomic_replace_qbt_config(
+                        current, new_leaf, updated_new.encode("utf-8")
+                    )
+                    migrated = True
+
+        action = "installed" if installed else ("migrated" if migrated else "")
+        return action, problems
     finally:
         os.close(current)
+
+
+def qbt_prepare_config(
+    root: Path,
+    relative_path: Path,
+    seed: Path,
+    *,
+    backfill_missing: bool = False,
+) -> tuple[bool, list[str]]:
+    """Safely install seed if missing, enforce 0600, and validate settings."""
+    action, problems = _qbt_prepare_config_impl(
+        root, relative_path, seed, backfill_missing=backfill_missing
+    )
+    return action == "installed", problems
 
 
 def same_value(actual: object, expected: object) -> bool:
@@ -3638,15 +3776,23 @@ def _dispatch(command: str, raw: list[str]) -> int:
     elif command == "qbt-prepare-config":
         from pathlib import Path as _Path
 
-        root_arg, rel_arg, seed_arg = _expect_args(command, raw, 3)
+        clean = list(raw)
+        backfill_missing = False
+        while clean and clean[0] == "--backfill-missing":
+            clean.pop(0)
+            backfill_missing = True
+        root_arg, rel_arg, seed_arg = _expect_args(command, clean, 3)
         try:
-            installed, problems = qbt_prepare_config(
-                _Path(root_arg), _Path(rel_arg), _Path(seed_arg)
+            action, problems = _qbt_prepare_config_impl(
+                _Path(root_arg),
+                _Path(rel_arg),
+                _Path(seed_arg),
+                backfill_missing=backfill_missing,
             )
         except UnicodeDecodeError as exc:
             return fail(f"qBittorrent configuration is not valid UTF-8: {exc}")
-        if installed:
-            print("installed")
+        if action:
+            print(action)
         for problem in problems:
             print(problem, file=sys.stderr)
         return 1 if problems else 0

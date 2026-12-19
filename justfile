@@ -4,23 +4,35 @@ set shell := ["sh", "-eu", "-c"]
 default:
   @just --list
 
-# Rebuild dist/Gluetun Stack.app (release binary, bundled scripts, ad-hoc signing)
+# Assemble dist/Gluetun Stack.app without installing (use 'just install' to avoid duplicate launcher entries)
 build *args:
   ./packaging/build-macos-app.sh --skip-dmg {{args}}
 
-# Build dist/Gluetun Stack.app and the release .dmg
+# Build the release .dmg and .sha256 in dist/ (without leaving an unpacked .app in dist/)
 dmg *args:
   ./packaging/build-macos-app.sh {{args}}
 
 # Rebuild and install Gluetun Stack.app into /Applications (stop VPN & quit app first)
-install: build
+install *args:
   @if pgrep -x GluetunStack >/dev/null 2>&1; then \
     printf 'FAIL: stop the VPN and quit Gluetun Stack before replacing /Applications/Gluetun Stack.app\n' >&2; \
     exit 1; \
-  fi
-  rm -rf "/Applications/Gluetun Stack.app"
-  cp -Rp "dist/Gluetun Stack.app" "/Applications/Gluetun Stack.app"
-  @printf 'PASS: installed /Applications/Gluetun Stack.app\n'
+  fi; \
+  lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"; \
+  stage_dir=$(mktemp -d "${TMPDIR:-/tmp}/gluetun-install.XXXXXX"); \
+  trap 'rm -rf -- "$stage_dir"' EXIT; \
+  ./packaging/build-macos-app.sh --skip-dmg --output-dir "$stage_dir" {{args}}; \
+  if [ -d "dist/Gluetun Stack.app" ]; then \
+    [ ! -x "$lsregister" ] || "$lsregister" -u "$PWD/dist/Gluetun Stack.app" >/dev/null 2>&1 || :; \
+    rm -rf -- "dist/Gluetun Stack.app"; \
+  fi; \
+  rm -rf -- "/Applications/Gluetun Stack.app"; \
+  cp -Rp "$stage_dir/Gluetun Stack.app" "/Applications/Gluetun Stack.app"; \
+  if [ -x "$lsregister" ]; then \
+    "$lsregister" -u "$stage_dir/Gluetun Stack.app" >/dev/null 2>&1 || :; \
+    "$lsregister" -f "/Applications/Gluetun Stack.app" >/dev/null 2>&1 || :; \
+  fi; \
+  printf 'PASS: installed /Applications/Gluetun Stack.app\n'
 
 # Run Python and shell linters
 lint:

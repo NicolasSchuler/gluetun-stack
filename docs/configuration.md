@@ -287,10 +287,11 @@ block startup or trigger [monitor teardown](verification.md#what-the-results-mea
   by qBittorrent while [parked on port zero](architecture.md#checker-design-notes).
 - Leave the explicit interface address and tracker announce IP blank.
   Set the BitTorrent proxy type to `None`.
-- Keep SSRF mitigation and HTTPS tracker certificate validation on. The seed
-  also blocks peers on privileged ports (`< 1024`), disables peer reverse-DNS
-  lookups and WebTorrent STUN pings, appends `.!qB` to incomplete files, and
-  sets a short tracker stop timeout (`2s`) for clean shutdowns.
+- Keep SSRF mitigation, HTTPS tracker certificate validation, and
+  privileged-port peer blocking (`< 1024`) on, and keep peer reverse-DNS
+  lookups and the WebTorrent STUN server (`webtorrent_stun_server`) disabled.
+  The seed also appends `.!qB` to incomplete files and sets a short tracker
+  stop timeout (`2s`) for clean shutdowns.
 
 ### Web UI and automation
 
@@ -309,7 +310,10 @@ block startup or trigger [monitor teardown](verification.md#what-the-results-mea
 
 If `qbittorrent/config/qBittorrent/config/qBittorrent.conf` is missing,
 startup installs the [sanitized seed](../qbittorrent/defaults/qBittorrent.conf).
-Existing profiles keep their contents. Startup reapplies mode `600`.
+Existing profiles keep their contents and mode `600`; when upgrading from an
+older profile that omits `Session\BlockPeersOnPrivilegedPorts` or
+`Session\WebTorrentSTUNServer`, startup backfills those two safe defaults
+right before starting containers while still rejecting explicit unsafe values.
 Match section names and capitalization when repairing the file.
 
 The saved-file checks include `Connection\NAT-PMP=false`,

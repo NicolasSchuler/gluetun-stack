@@ -585,12 +585,17 @@ qbt_config_rel=qBittorrent/config/qBittorrent.conf
 validate_qbt_config() {
   qbt_problems_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-qbt-config.XXXXXX")
   qbt_status=0
-  qbt_prepare_out=$(helper qbt-prepare-config -- "$qbt_config_root" "$qbt_config_rel" "$qbt_seed" 2>"$qbt_problems_file") || qbt_status=$?
+  if [ "${1:-}" = "--backfill-missing" ]; then
+    qbt_prepare_out=$(helper qbt-prepare-config --backfill-missing -- "$qbt_config_root" "$qbt_config_rel" "$qbt_seed" 2>"$qbt_problems_file") || qbt_status=$?
+  else
+    qbt_prepare_out=$(helper qbt-prepare-config -- "$qbt_config_root" "$qbt_config_rel" "$qbt_seed" 2>"$qbt_problems_file") || qbt_status=$?
+  fi
   qbt_problems=$(cat "$qbt_problems_file")
   rm -f "$qbt_problems_file"
-  if [ "$qbt_prepare_out" = "installed" ]; then
-    pass "installed sanitized qBittorrent seed configuration"
-  fi
+  case "$qbt_prepare_out" in
+    installed) pass "installed sanitized qBittorrent seed configuration" ;;
+    migrated) pass "applied missing hardened qBittorrent defaults to existing profile" ;;
+  esac
   if [ "$qbt_status" -ne 0 ]; then
     [ -z "$qbt_problems" ] || printf '%s\n' "$qbt_problems" | sed 's/^/FAIL: /' >&2
     fail "qBittorrent's configuration does not meet the stack's safety settings"
@@ -674,7 +679,7 @@ if [ -n "$existing_qbt" ]; then
   stack_compose "$state_dir/$env_file" stop qbittorrent >/dev/null ||
     fail "could not stop running qBittorrent before validating configuration"
 fi
-validate_qbt_config
+validate_qbt_config --backfill-missing
 
 mkdir -p state
 chmod 700 state

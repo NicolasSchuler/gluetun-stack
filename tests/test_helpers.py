@@ -1528,6 +1528,171 @@ class SmallHelperTests(ScriptTestCase):
             HELPERS.main(["validate-secret-file", "--", str(key_file)]), 0
         )
 
+    def test_qbt_backfill_missing_upgrade_defaults(self):
+        legacy_v12 = (
+            "[BitTorrent]\n"
+            "Session\\AnonymousModeEnabled=true\n"
+            "Session\\Encryption=1\n"
+            "Session\\Interface=tun0\n"
+            "Session\\LSDEnabled=false\n"
+            "Session\\Port=41637\n"
+            "\n"
+            "[Meta]\n"
+            "MigrationVersion=12\n"
+            "\n"
+            "[Network]\n"
+            "PortForwardingEnabled=false\n"
+            "\n"
+            "[Preferences]\n"
+            "Connection\\NAT-PMP=false\n"
+            "\n"
+            "[WebUI]\n"
+            "AuthSubnetWhitelistEnabled=false\n"
+            "CSRFProtection=true\n"
+            "ClickjackingProtection=true\n"
+            "HostHeaderValidation=true\n"
+            "LocalHostAuth=false\n"
+            'Password_PBKDF2="@ByteArray(c2FsdA==:aGFzaA==)"\n'
+            "Port=8080\n"
+            "UseUPnP=false\n"
+        )
+        updated, added = HELPERS.qbt_backfill_missing_defaults(legacy_v12)
+        self.assertEqual(
+            added,
+            [
+                "[BitTorrent] Session\\BlockPeersOnPrivilegedPorts=true",
+                "[BitTorrent] Session\\WebTorrentSTUNServer=",
+            ],
+        )
+        self.assertIn(
+            "Session\\Port=41637\n"
+            "Session\\BlockPeersOnPrivilegedPorts=true\n"
+            "Session\\WebTorrentSTUNServer=\n"
+            "\n"
+            "[Meta]\n",
+            updated,
+        )
+        self.assertEqual(HELPERS.qbt_config_problems(updated), [])
+        self.assertTrue(HELPERS.qbt_password_configured(updated))
+
+        # Idempotent when all defaults are already present, and partial when one is.
+        again, added_again = HELPERS.qbt_backfill_missing_defaults(updated)
+        self.assertEqual(added_again, [])
+        self.assertEqual(again, updated)
+
+        partial = legacy_v12.replace(
+            "Session\\Port=41637\n",
+            "Session\\Port=41637\nSession\\BlockPeersOnPrivilegedPorts=true\n",
+        )
+        partial_updated, partial_added = HELPERS.qbt_backfill_missing_defaults(partial)
+        self.assertEqual(partial_added, ["[BitTorrent] Session\\WebTorrentSTUNServer="])
+        self.assertEqual(
+            partial_updated.count("Session\\BlockPeersOnPrivilegedPorts="), 1
+        )
+        self.assertEqual(HELPERS.qbt_config_problems(partial_updated), [])
+
+        # CLI `qbt-prepare-config` leaves existing profiles untouched without
+        # `--backfill-missing`, backfills both qBittorrent.conf and non-empty
+        # qBittorrent_new.conf with `--backfill-missing`, and never overwrites
+        # explicitly unsafe values.
+        seed = REPO / "qbittorrent/defaults/qBittorrent.conf"
+        qbt_root = self.temporary_directory() / "qbt-root"
+        rel = Path("qBittorrent/config/qBittorrent.conf")
+        conf_path = qbt_root / rel
+        conf_path.parent.mkdir(parents=True, mode=0o700)
+        conf_path.write_text(legacy_v12)
+        conf_path.chmod(0o600)
+        new_conf_path = conf_path.with_name("qBittorrent_new.conf")
+        new_conf_path.write_text(legacy_v12)
+        new_conf_path.chmod(0o600)
+
+        res_check = subprocess.run(
+            [
+                sys.executable,
+                str(REPO / "lib/stack_helpers.py"),
+                "qbt-prepare-config",
+                "--",
+                str(qbt_root),
+                str(rel),
+                str(seed),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_check.returncode, 0, res_check.stderr)
+        self.assertEqual(res_check.stdout.strip(), "")
+        self.assertEqual(conf_path.read_text(), legacy_v12)
+
+        res_migrate = subprocess.run(
+            [
+                sys.executable,
+                str(REPO / "lib/stack_helpers.py"),
+                "qbt-prepare-config",
+                "--backfill-missing",
+                "--",
+                str(qbt_root),
+                str(rel),
+                str(seed),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_migrate.returncode, 0, res_migrate.stderr)
+        self.assertEqual(res_migrate.stdout.strip(), "migrated")
+        for target in (conf_path, new_conf_path):
+            text = target.read_text()
+            self.assertIn("Session\\BlockPeersOnPrivilegedPorts=true\n", text)
+            self.assertIn("Session\\WebTorrentSTUNServer=\n", text)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+
+        res_repeat = subprocess.run(
+            [
+                sys.executable,
+                str(REPO / "lib/stack_helpers.py"),
+                "qbt-prepare-config",
+                "--backfill-missing",
+                "--",
+                str(qbt_root),
+                str(rel),
+                str(seed),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_repeat.returncode, 0, res_repeat.stderr)
+        self.assertEqual(res_repeat.stdout.strip(), "")
+
+        for unsafe_line in (
+            "Session\\BlockPeersOnPrivilegedPorts=false\n",
+            "Session\\WebTorrentSTUNServer=stun.l.google.com:19302\n",
+        ):
+            unsafe_text = legacy_v12.replace(
+                "Session\\Port=41637\n", f"Session\\Port=41637\n{unsafe_line}"
+            )
+            conf_path.write_text(unsafe_text)
+            conf_path.chmod(0o600)
+            new_conf_path.unlink(missing_ok=True)
+            res_unsafe = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO / "lib/stack_helpers.py"),
+                    "qbt-prepare-config",
+                    "--backfill-missing",
+                    "--",
+                    str(qbt_root),
+                    str(rel),
+                    str(seed),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_unsafe.returncode, 1)
+            self.assertEqual(conf_path.read_text(), unsafe_text)
+
 
 if __name__ == "__main__":
     unittest.main()

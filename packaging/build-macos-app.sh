@@ -113,7 +113,13 @@ binary="$bin_dir/GluetunStack"
 [ -x "$binary" ] || { printf 'FAIL: built binary missing at %s\n' "$binary" >&2; exit 1; }
 
 mkdir -p "$output_dir"
-app_dir="$output_dir/Gluetun Stack.app"
+if [ "$skip_dmg" -eq 1 ]; then
+  app_dir="$output_dir/Gluetun Stack.app"
+else
+  # Keep the unpacked bundle inside the temporary workspace when packaging a
+  # .dmg so local builds do not leave a duplicate .app for Spotlight/LaunchServices.
+  app_dir="$tmp_dir/Gluetun Stack.app"
+fi
 rm -rf -- "$app_dir"
 mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources/stack"
 

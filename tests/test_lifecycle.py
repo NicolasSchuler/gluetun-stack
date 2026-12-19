@@ -1405,6 +1405,82 @@ class TeardownTests(MonitorFixture):
         self.assertEqual(len(self.lines(check_count)), 1)
         self.assertEqual(self.lines(order_log), ["rollback"])
 
+    def test_startup_backfills_missing_hardened_qbt_defaults(self) -> None:
+        root = self.temporary_directory()
+        project, env, _order_log = self.build_spawn_project(root, self.LIVE_MONITOR)
+        env["MONITOR_DISABLE"] = "1"
+        conf_path = (
+            project / "qbittorrent/config/qBittorrent/config/qBittorrent.conf"
+        )
+        conf_path.parent.mkdir(parents=True, exist_ok=True)
+        seed_lines = [
+            line
+            for line in (
+                REPO / "qbittorrent/defaults/qBittorrent.conf"
+            ).read_text().splitlines()
+            if not line.startswith(
+                (
+                    "Session\\BlockPeersOnPrivilegedPorts=",
+                    "Session\\WebTorrentSTUNServer=",
+                )
+            )
+        ]
+        legacy_conf = "\n".join(seed_lines) + "\n"
+        conf_path.write_text(legacy_conf)
+        conf_path.chmod(0o600)
+
+        # CHECK_ONLY validates without mutating an existing profile.
+        check_res = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env={**env, "CHECK_ONLY": "1"},
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(check_res.returncode, 0, check_res.stdout + check_res.stderr)
+        self.assertEqual(conf_path.read_text(), legacy_conf)
+
+        # Full start backfills the missing keys once qBittorrent is quiescent.
+        start_res = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(start_res.returncode, 0, start_res.stdout + start_res.stderr)
+        self.assertIn(
+            "applied missing hardened qBittorrent defaults to existing profile",
+            start_res.stdout,
+        )
+        migrated = conf_path.read_text()
+        self.assertIn("Session\\BlockPeersOnPrivilegedPorts=true\n", migrated)
+        self.assertIn("Session\\WebTorrentSTUNServer=\n", migrated)
+        self.assertEqual(conf_path.stat().st_mode & 0o777, 0o600)
+
+        # Explicitly disabling a hardened setting is rejected rather than overwritten.
+        unsafe_conf = migrated.replace(
+            "Session\\BlockPeersOnPrivilegedPorts=true",
+            "Session\\BlockPeersOnPrivilegedPorts=false",
+        )
+        conf_path.write_text(unsafe_conf)
+        conf_path.chmod(0o600)
+        fail_res = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(fail_res.returncode, 1)
+        self.assertEqual(conf_path.read_text(), unsafe_conf)
+
 
 if __name__ == "__main__":
     unittest.main()
