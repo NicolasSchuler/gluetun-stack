@@ -186,11 +186,12 @@ The location is an estimate. Neither label determines whether you pass.
 The only published port is the local Web UI. Proton’s forwarded port
 exists on the VPN side. The Gluetun control API has a deny-all policy.
 
-Images are pinned by tag and digest. Each service has a limited set of
-Linux capabilities and `no-new-privileges`. qBittorrent and tracker sync
-have read-only root filesystems. Tracker sync runs unprivileged with no
-capabilities. Gluetun reads the key from a mounted secret file, keeping
-the value out of the container environment.
+Compose tracks `:latest` for both images, and every pull or start is
+gated by live firewall, DNS, control-API and preference checks. Each
+service has a limited set of Linux capabilities and `no-new-privileges`.
+qBittorrent and tracker sync have read-only root filesystems. Tracker
+sync runs unprivileged with no capabilities. Gluetun reads the key from
+a mounted secret file, keeping the value out of the container environment.
 
 [Service privileges](architecture.md#services-and-privileges) · [Security model](architecture.md#security-model)
 
@@ -243,11 +244,25 @@ as root to prepare its profile, then runs as an unprivileged user.
 
 ### What else leaves the Mac?
 
-- **DNS resolvers** can see the names that Gluetun asks them to resolve.
-  This may include `example.org.` during the local DNS check.
+- **DNS resolvers** (`cloudflare` and `quad9` over DNS-over-TLS inside
+  the tunnel) can see the names that Gluetun asks them to resolve. This
+  may include `example.org.` during the local DNS check.
+- **In-tunnel service traffic** leaves through the Proton VPN exit IP:
+  Gluetun's built-in public-IP lookups (`ipinfo`, `ifconfig.co`,
+  `ip2location`, `cloudflare`), tunnel health targets
+  (`cloudflare.com:443`, `github.com:443`, `1.1.1.1`, `8.8.8.8`), and
+  `BLOCK_MALICIOUS` blocklist refreshes (`raw.githubusercontent.com`),
+  plus qBittorrent's `ResolvePeerCountries` GeoIP database fetch and
+  `trackers-sync`'s HTTPS tracker-list fetch.
 - **DB-IP** sees database downloads from the Mac outside the tunnel.
   [Location lookups](maintenance.md#refresh-the-geoip-database) use the
   downloaded file locally. The checker sends no lookup requests to DB-IP.
+- **GitHub Releases API (opt-in, desktop app only)** · `Gluetun Stack.app`
+  keeps automatic update checks disabled by default. When enabled or
+  triggered manually in **Settings → Updates**, it queries
+  `api.github.com` directly from the Mac outside the VPN without
+  following redirects or proxies. The CLI and `monitor-stack.sh` never
+  make update requests.
 
 ## Check it yourself
 

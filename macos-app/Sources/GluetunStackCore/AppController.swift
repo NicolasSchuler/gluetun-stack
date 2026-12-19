@@ -91,7 +91,7 @@ public final class AppController: ObservableObject {
         )
         self.showHostIPsInManualChecks = defaults.bool(forKey: Self.showIPsKey)
         if defaults.object(forKey: Self.autoUpdateKey) == nil {
-            self.autoUpdateChecksEnabled = true
+            self.autoUpdateChecksEnabled = false
         } else {
             self.autoUpdateChecksEnabled = defaults.bool(forKey: Self.autoUpdateKey)
         }
@@ -139,15 +139,16 @@ public final class AppController: ObservableObject {
             await refreshConfig()
             await loadCountries(forMode: nil)
             await refreshLaunchdStatus()
-            if autoUpdateChecksEnabled {
+            if autoUpdateChecksEnabled && !shouldShowSetupWizard {
                 await checkForUpdates()
             }
         }
 
-        // Periodic update check every 12 hours while the app stays open.
-        updateTimer = Timer.scheduledTimer(withTimeInterval: 12 * 3600, repeats: true) { [weak self] _ in
+        // Periodic update check (~12h plus random jitter) while the app stays open.
+        let jitteredInterval = 12 * 3600 + Double.random(in: 0...1800)
+        updateTimer = Timer.scheduledTimer(withTimeInterval: jitteredInterval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.autoUpdateChecksEnabled else { return }
+                guard let self, self.autoUpdateChecksEnabled, !self.shouldShowSetupWizard else { return }
                 await self.checkForUpdates()
             }
         }

@@ -475,7 +475,7 @@ stack stopped during the edit. The command below removes the stored
 password hash from the active profile.
 
 ```sh
-sed -i '' '/^WebUI\\Password_PBKDF2=/d' \
+sed -i '' -E '/^(WebUI\\)?Password_PBKDF2=/d' \
   qbittorrent/config/qBittorrent/config/qBittorrent.conf
 ```
 

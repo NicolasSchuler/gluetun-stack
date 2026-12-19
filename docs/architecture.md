@@ -87,7 +87,7 @@ handling. The peer process itself runs as `qbtUser`.
 | `CHOWN` | The entrypoint runs `chown -R qbtUser /config`. Without it, access depends on macOS bind-mount behavior. |
 
 Tracker sync has no capabilities. Recheck privileges whenever you
-[change a pinned image](../CONTRIBUTING.md#bump-a-pinned-image).
+[update a container image](../CONTRIBUTING.md#bump-a-pinned-image).
 
 ## Security model
 
@@ -324,7 +324,7 @@ hook missed it. Other modes set `tun0` and `QBT_UNFORWARDED_PORT` directly.
 
 **Verify.** Retry the live check until it passes or the deadline expires.
 Exit `5` in forwarding mode triggers another port reconciliation.
-A leak (`3` or `4`) ends retries immediately.
+An observed safety failure (`1`) or leak (`3` or `4`) ends retries immediately.
 
 **Roll back on failure.** An incomplete start, a failed or inconclusive
 final check, or a handled interruption runs `./stop-stack.sh --timeout 0`
@@ -367,8 +367,8 @@ labels. A failed launch or rate-limited service can leave the comparison
 
 A leak triggers an [immediate stop](#immediate-stops) with zero grace.
 When possible the checker prints up to 20 lines of Gluetun’s log, limited
-to five seconds and 16 KiB, then attempts Compose removal. If that fails,
-it checks both project labels for running containers. Exit `3` confirms
+to five seconds and 16 KiB, then attempts Compose removal and checks
+both project labels for running containers. Exit `3` confirms
 the stop. Exit `4` means a failure or an unverified stop, even if an earlier
 line said `STOPPED:`. [Respond to a leak](troubleshooting.md#exit-3-4-leak)
 
@@ -382,12 +382,14 @@ separate worker group. `SIGHUP`, `SIGINT` or `SIGTERM` stops the active
 group and exits `129`, `130` or `143`.
 
 Preparation includes stopped containers and compares namespaces via
-`readlink /proc/self/ns/net`. A failed preparation ends the check.
-Otherwise, the checker combines results in priority order.
+`readlink /proc/self/ns/net`. When Gluetun is running, a missing or
+stopped dependent container or an unhealthy Gluetun defers its not-ready
+status until containment and leak probes run. Otherwise, the checker
+combines results in priority order.
 
 1. A confirmed leak (`3` or `4`).
-2. An observed Web UI or Gluetun authentication failure (`1`).
-3. A qBittorrent failure (`1`) or not-ready state (`5`).
+2. An observed Web UI, Gluetun authentication, firewall or qBittorrent safety failure (`1`).
+3. A deferred preparation or qBittorrent not-ready state (`5`).
 4. Any remaining inconclusive check (`2`).
 5. All required checks passed (`0`).
 

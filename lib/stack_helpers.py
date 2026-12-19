@@ -663,10 +663,13 @@ def validate_host_paths(
         ".monitor",
         "assets",
         "contrib",
+        "dist",
         "docs",
         "geoip",
         "gluetun",
         "lib",
+        "macos-app",
+        "packaging",
         "qbittorrent",
         "secrets",
         "state",
@@ -975,6 +978,10 @@ QBT_SETTINGS: tuple[tuple[str | None, str | None, object], ...] = (
 )
 
 
+QBT_LEGACY_UPNP_REMOVED_VERSION = 9
+QBT_WEBUI_SECTION_MIGRATION_VERSION = 11
+
+
 def _qt_unescape_ini_key(raw: str) -> str:
     if "%" in raw:
         if re.search(r"%(?![0-9A-Fa-f]{2})", raw):
@@ -984,71 +991,192 @@ def _qt_unescape_ini_key(raw: str) -> str:
             lambda m: bytes.fromhex(m.group(0).replace("%", "")).decode("utf-8"),
             raw,
         )
-    return re.sub(r"/+", r"\\", raw)
+    return re.sub(r"[\\/]+", r"\\", raw).strip("\\")
 
 
-def qbt_config_problems(config_text: str) -> list[str]:
+def _parse_qbt_config(
+    config_text: str,
+) -> tuple[dict[tuple[str, str], tuple[str, str]] | None, str | None]:
     import configparser
 
+    for raw_line in config_text.splitlines():
+        if (
+            raw_line[:1] in (" ", "\t")
+            and raw_line.strip()
+            and not raw_line.lstrip().startswith((";", "#"))
+        ):
+            return (
+                None,
+                "qBittorrent configuration contains malformed or duplicate settings",
+            )
+
     config = configparser.ConfigParser(
-        interpolation=None, delimiters=("=",), default_section=""
+        interpolation=None,
+        delimiters=("=",),
+        default_section="",
+        empty_lines_in_values=False,
     )
     config.optionxform = lambda optionstr: optionstr
     try:
         config.read_string(config_text)
     except configparser.Error:
-        return ["qBittorrent configuration contains malformed or duplicate settings"]
+        return (
+            None,
+            "qBittorrent configuration contains malformed or duplicate settings",
+        )
 
     protected_sections = {
         name.lower(): name
-        for name in ("BitTorrent", "Preferences", "Network", "AutoRun")
+        for name in (
+            "BitTorrent",
+            "Preferences",
+            "Network",
+            "AutoRun",
+            "WebUI",
+            "Meta",
+        )
     }
     normalized: dict[tuple[str, str], tuple[str, str]] = {}
     for section in config.sections():
         try:
             sec_unescaped = _qt_unescape_ini_key(section).strip()
         except ValueError:
-            return [
-                "qBittorrent configuration contains malformed or duplicate settings"
-            ]
+            return (
+                None,
+                "qBittorrent configuration contains malformed or duplicate settings",
+            )
         sec_norm = sec_unescaped.lower()
+        if not sec_norm:
+            return (
+                None,
+                "qBittorrent configuration contains malformed or duplicate settings",
+            )
         sec_root = sec_norm.split("\\", 1)[0]
         if sec_root in protected_sections and section != protected_sections[sec_root]:
-            return [f"expected qBittorrent section [{protected_sections[sec_root]}]"]
+            expected_sec = protected_sections[sec_root]
+            return None, f"expected qBittorrent section [{expected_sec}]"
         for option, value in config.items(section):
             try:
                 opt_norm = _qt_unescape_ini_key(option).strip().lower()
             except ValueError:
                 if sec_norm in protected_sections or sec_norm == "general":
-                    return [
+                    return (
+                        None,
                         "qBittorrent configuration contains "
-                        "malformed or duplicate settings"
-                    ]
+                        "malformed or duplicate settings",
+                    )
                 continue
+            if not opt_norm:
+                return (
+                    None,
+                    "qBittorrent configuration contains "
+                    "malformed or duplicate settings",
+                )
             if sec_norm == "general":
                 opt_root = opt_norm.split("\\", 1)[0]
                 if opt_root in protected_sections:
-                    return [
-                        f"expected qBittorrent section [{protected_sections[opt_root]}]"
-                    ]
+                    expected_sec = protected_sections[opt_root]
+                    return None, f"expected qBittorrent section [{expected_sec}]"
             key_pair = (sec_norm, opt_norm)
             if key_pair in normalized:
-                return [
-                    "qBittorrent configuration contains malformed or duplicate settings"
-                ]
+                return (
+                    None,
+                    "qBittorrent configuration contains "
+                    "malformed or duplicate settings",
+                )
             normalized[key_pair] = (option, value)
+    return normalized, None
+
+
+def _extract_migration_version(
+    normalized: dict[tuple[str, str], tuple[str, str]],
+) -> int | None:
+    meta_entry = normalized.get(("meta", "migrationversion"))
+    if meta_entry is None:
+        return 0
+    raw_version = meta_entry[1].strip()
+    if meta_entry[0] != "MigrationVersion" or not re.fullmatch(r"[0-9]+", raw_version):
+        return None
+    return int(raw_version)
+
+
+def qbt_migration_version(config_text: str) -> int | None:
+    """Return [Meta] MigrationVersion (0 when absent), or None if malformed."""
+    normalized, error = _parse_qbt_config(config_text)
+    if error is not None or normalized is None:
+        return None
+    return _extract_migration_version(normalized)
+
+
+def qbt_password_configured(config_text: str) -> bool:
+    """Return True when the effective WebUI PBKDF2 password hash is configured."""
+    normalized, error = _parse_qbt_config(config_text)
+    if error is not None or normalized is None:
+        return False
+    migration_version = _extract_migration_version(normalized)
+    if migration_version is None:
+        return False
+    if migration_version >= QBT_WEBUI_SECTION_MIGRATION_VERSION:
+        entry = normalized.get(("webui", "password_pbkdf2"))
+        expected_key = "Password_PBKDF2"
+    else:
+        entry = normalized.get(("preferences", "webui\\password_pbkdf2"))
+        expected_key = "WebUI\\Password_PBKDF2"
+    if entry is None or entry[0] != expected_key:
+        return False
+    value = entry[1].strip().strip('"')
+    return value.startswith("@ByteArray(") and value.endswith(")")
+
+
+def qbt_config_problems(config_text: str) -> list[str]:
+    normalized, error = _parse_qbt_config(config_text)
+    if error is not None or normalized is None:
+        return [error or "qBittorrent configuration contains malformed settings"]
+
+    migration_version = _extract_migration_version(normalized)
+    if migration_version is None:
+        return ["qBittorrent configuration contains malformed or duplicate settings"]
+    legacy_upnp_removed = migration_version >= QBT_LEGACY_UPNP_REMOVED_VERSION
+    webui_section_migrated = migration_version >= QBT_WEBUI_SECTION_MIGRATION_VERSION
 
     problems = []
     for line, _, _ in QBT_SETTINGS:
         if line is None:
             continue
         key, expected = line.split("=", 1)
-        section = "BitTorrent" if key.startswith("Session\\") else "Preferences"
-        entry = normalized.get((section.lower(), key.lower()))
-        if entry is None or entry[0] != key or entry[1] != expected:
+        if key == "Connection\\UPnP" and legacy_upnp_removed:
+            # qBittorrent 5.3+ (MigrationVersion >= 9) deletes the legacy
+            # Preferences/Connection/UPnP key and relies on
+            # [Network] PortForwardingEnabled=false, checked below.
+            continue
+        if key.startswith("Session\\"):
+            section, expected_key = "BitTorrent", key
+        elif key.startswith("WebUI\\") and webui_section_migrated:
+            # qBittorrent 5.3+ (MigrationVersion >= 11) moves WebUI/* keys out
+            # of [Preferences] into a top-level [WebUI] section.
+            section, expected_key = "WebUI", key.split("\\", 1)[1]
+        else:
+            section, expected_key = "Preferences", key
+        entry = normalized.get((section.lower(), expected_key.lower()))
+        if entry is None or entry[0] != expected_key or entry[1] != expected:
             problems.append(
-                f"required qBittorrent setting is missing: [{section}] {line}"
+                f"required qBittorrent setting is missing: "
+                f"[{section}] {expected_key}={expected}"
             )
+        if key.startswith("WebUI\\"):
+            alt_section, alt_key = (
+                ("Preferences", key)
+                if webui_section_migrated
+                else ("WebUI", key.split("\\", 1)[1])
+            )
+            alt_entry = normalized.get((alt_section.lower(), alt_key.lower()))
+            if alt_entry is not None and (
+                alt_entry[0] != alt_key or alt_entry[1] != expected
+            ):
+                problems.append(
+                    f"unsafe qBittorrent setting must be {expected}: "
+                    f"[{alt_section}] {alt_key}"
+                )
     pf_entry = normalized.get(("network", "portforwardingenabled"))
     if (
         pf_entry is None
@@ -1067,48 +1195,93 @@ def qbt_config_problems(config_text: str) -> list[str]:
     )
     if interface not in ("lo", "tun0"):
         problems.append("qBittorrent must be bound to lo or tun0 before startup")
-    for section, key in (
+    for alt_sec, alt_iface_key, allowed_ifaces in (
+        ("BitTorrent", "Session\\InterfaceName", ("", "lo", "tun0")),
+        ("Preferences", "Connection\\Interface", ("lo", "tun0")),
+    ):
+        alt_iface = normalized.get((alt_sec.lower(), alt_iface_key.lower()))
+        if alt_iface is not None and (
+            alt_iface[0] != alt_iface_key or alt_iface[1] not in allowed_ifaces
+        ):
+            problems.append(
+                f"unsafe qBittorrent interface setting: [{alt_sec}] {alt_iface_key}"
+            )
+    port_entry = normalized.get(("bittorrent", "session\\port"))
+    if port_entry is not None:
+        raw_port_val = port_entry[1].strip()
+        if (
+            port_entry[0] != "Session\\Port"
+            or not re.fullmatch(r"0|[1-9][0-9]{0,4}", raw_port_val)
+            or int(raw_port_val) > 65535
+            or int(raw_port_val) in (8000, 8080)
+        ):
+            problems.append(
+                "unsafe qBittorrent listen port setting: [BitTorrent] Session\\Port"
+            )
+    legacy_enc = normalized.get(("preferences", "bittorrent\\encryption"))
+    if legacy_enc is not None and (
+        legacy_enc[0] != "Bittorrent\\Encryption" or legacy_enc[1].strip() != "1"
+    ):
+        problems.append(
+            "unsafe qBittorrent setting must be 1: [Preferences] Bittorrent\\Encryption"
+        )
+    unsafe_false_keys: list[tuple[str, str]] = [
+        ("WebUI", "UseUPnP"),
+        ("WebUI", "ReverseProxySupportEnabled"),
         ("Preferences", "WebUI\\UseUPnP"),
         ("Preferences", "WebUI\\ReverseProxySupportEnabled"),
         ("Preferences", "AutoRun\\enabled"),
         ("Preferences", "AutoRun\\OnTorrentAdded\\Enabled"),
+        ("Preferences", "AutoRun\\OnTorrentFinished\\Enabled"),
         ("AutoRun", "enabled"),
         ("AutoRun", "OnTorrentAdded\\Enabled"),
-    ):
+        ("AutoRun", "OnTorrentFinished\\Enabled"),
+        ("Preferences", "Connection\\ResolvePeerHostNames"),
+        ("Preferences", "Bittorrent\\LSD"),
+    ]
+    if legacy_upnp_removed:
+        unsafe_false_keys.append(("Preferences", "Connection\\UPnP"))
+    for section, key in unsafe_false_keys:
         entry = normalized.get((section.lower(), key.lower()))
-        if entry is not None and entry[1].strip().lower() != "false":
+        if entry is not None and (
+            entry[0] != key or entry[1].strip().lower() != "false"
+        ):
             problems.append(
                 f"unsafe qBittorrent setting must be false: [{section}] {key}"
             )
     for section, key in (
         ("BitTorrent", "Session\\AnnounceIP"),
         ("BitTorrent", "Session\\InterfaceAddress"),
+        ("BitTorrent", "Session\\WebTorrentSTUNServer"),
         ("Preferences", "Connection\\InterfaceAddress"),
     ):
         entry = normalized.get((section.lower(), key.lower()))
-        if entry is not None and entry[1].strip() != "":
+        if entry is not None and (entry[0] != key or entry[1].strip() != ""):
             problems.append(
                 f"unsafe qBittorrent setting must be empty: [{section}] {key}"
             )
     for section, key in (
         ("BitTorrent", "Session\\SSRFMitigation"),
         ("BitTorrent", "Session\\ValidateHTTPSTrackerCertificate"),
+        ("BitTorrent", "Session\\BlockPeersOnPrivilegedPorts"),
+        ("Preferences", "Advanced\\AnonymousMode"),
     ):
         entry = normalized.get((section.lower(), key.lower()))
-        if entry is not None and entry[1].strip().lower() != "true":
+        if entry is not None and (
+            entry[0] != key or entry[1].strip().lower() != "true"
+        ):
             problems.append(
                 f"unsafe qBittorrent setting must be true: [{section}] {key}"
             )
     for section, key in (
         ("Network", "Proxy\\Type"),
         ("Preferences", "Proxy\\Type"),
+        ("Preferences", "Connection\\ProxyType"),
     ):
         entry = normalized.get((section.lower(), key.lower()))
-        if entry is not None and entry[1].strip().lower() not in (
-            "",
-            "none",
-            "0",
-            "-1",
+        if entry is not None and (
+            entry[0] != key
+            or entry[1].strip().lower() not in ("", "none", "0", "-1")
         ):
             problems.append(
                 f"unsafe qBittorrent setting must be None: [{section}] {key}"
@@ -1183,6 +1356,7 @@ def qbt_prepare_config(
     if rel_root is None:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         current = open_runtime_directory(root)
+        os.fchmod(current, 0o700)
     else:
         if ".." in rel_root:
             raise ValueError("parent traversal is not allowed")
@@ -1194,6 +1368,7 @@ def qbt_prepare_config(
                 with suppress(FileExistsError):
                     os.mkdir(part, 0o700, dir_fd=current)
                 nxt = _open_dir_fd(part, parent=current)
+                os.fchmod(nxt, 0o700)
                 os.close(current)
                 current = nxt
         except BaseException:
@@ -1206,6 +1381,7 @@ def qbt_prepare_config(
             with suppress(FileExistsError):
                 os.mkdir(part, 0o700, dir_fd=current)
             nxt = _open_dir_fd(part, parent=current)
+            os.fchmod(nxt, 0o700)
             os.close(current)
             current = nxt
         installed = False
@@ -1329,6 +1505,7 @@ def evaluate_preferences(preferences: object) -> tuple[list[str], list[str]]:
     for optional_true_key in (
         "ssrf_mitigation",
         "validate_https_tracker_certificate",
+        "block_peers_on_privileged_ports",
     ):
         if optional_true_key in preferences and not same_value(
             preferences[optional_true_key], True
@@ -1337,6 +1514,24 @@ def evaluate_preferences(preferences: object) -> tuple[list[str], list[str]]:
                 f"qBittorrent preference {optional_true_key} has an unsafe value, "
                 "expected true"
             )
+    for optional_false_key in (
+        "resolve_peer_hostnames",
+        "autorun_on_torrent_finished_enabled",
+    ):
+        if optional_false_key in preferences and not same_value(
+            preferences[optional_false_key], False
+        ):
+            violations.append(
+                f"qBittorrent preference {optional_false_key} has an unsafe value, "
+                "expected false"
+            )
+    if "webtorrent_stun_server" in preferences and not same_value(
+        preferences["webtorrent_stun_server"], ""
+    ):
+        violations.append(
+            "qBittorrent preference webtorrent_stun_server has an unsafe value, "
+            'expected ""'
+        )
     if has_iface and raw_iface not in ("tun0", "lo"):
         violations.append(
             "qBittorrent preference current_network_interface has an unsafe value, "
@@ -1345,11 +1540,15 @@ def evaluate_preferences(preferences: object) -> tuple[list[str], list[str]]:
     if (
         has_port
         and not (definitely_parked or (not has_iface and same_value(raw_port, 0)))
-        and (type(raw_port) is not int or not 1 <= raw_port <= 65535)
+        and (
+            type(raw_port) is not int
+            or not 1 <= raw_port <= 65535
+            or raw_port in (8000, 8080)
+        )
     ):
         violations.append(
             "qBittorrent preference listen_port has an invalid port, "
-            "expected integer 1..65535 or 0 while parked"
+            "expected non-reserved integer 1..65535 or 0 while parked"
         )
     if missing and not violations:
         raise PreferencesError(f"preference {missing[0]!r} is missing")
@@ -1367,25 +1566,117 @@ def evaluate_preferences(preferences: object) -> tuple[list[str], list[str]]:
 # Addresses, routes, and sockets observed in the namespace
 # --------------------------------------------------------------------------
 
+def _is_public_echo_ipv4(address: Any) -> bool:
+    import ipaddress
+
+    if (
+        address.is_loopback
+        or address.is_unspecified
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_reserved
+        or address.packed[0] == 0
+    ):
+        return False
+    blocked = (
+        ipaddress.IPv4Network("10.0.0.0/8"),
+        ipaddress.IPv4Network("100.64.0.0/10"),
+        ipaddress.IPv4Network("172.16.0.0/12"),
+        ipaddress.IPv4Network("192.168.0.0/16"),
+        ipaddress.IPv4Network("198.18.0.0/15"),
+    )
+    return not any(address in net for net in blocked)
+
+
+def _is_public_echo_ipv6(address: Any) -> bool:
+    import ipaddress
+
+    if (
+        address.scope_id is not None
+        or address.is_loopback
+        or address.is_unspecified
+        or address.is_link_local
+        or address.is_site_local
+        or address.is_multicast
+        or address.ipv4_mapped is not None
+        or (address.packed[0] & 0xFE) == 0xFC
+    ):
+        return False
+    allowed = (
+        ipaddress.IPv6Network("2000::/3"),
+        ipaddress.IPv6Network("64:ff9b::/96"),
+        ipaddress.IPv6Network("64:ff9b:1::/48"),
+    )
+    return any(address in net for net in allowed)
+
+
 def canonical_ipv4(text: str) -> str | None:
-    """Python rejects ambiguous leading-zero forms, so equal strings are equal
-    addresses rather than two potentially misleading spellings."""
+    """Return canonical public IPv4 string, rejecting non-public and octal forms."""
     import ipaddress
 
     try:
-        return str(ipaddress.IPv4Address(text.strip()))
+        address = ipaddress.IPv4Address(text.strip())
     except ipaddress.AddressValueError:
         return None
+    return str(address) if _is_public_echo_ipv4(address) else None
 
 
 def canonical_ipv6(text: str) -> str | None:
+    """Return canonical global/NAT64 IPv6 string, rejecting local/mapped forms."""
     import ipaddress
 
     try:
         address = ipaddress.IPv6Address(text.strip())
     except ipaddress.AddressValueError:
         return None
-    return str(address) if address.scope_id is None else None
+    return str(address) if _is_public_echo_ipv6(address) else None
+
+
+def is_safe_https_echo_url(value: str) -> bool:
+    """Validate an HTTPS echo URL against userinfo, non-public IPs, and local names."""
+    import unicodedata
+    from urllib.parse import urlsplit
+
+    if not value or any(
+        ch.isspace()
+        or ch in ("$", "'", '"', "\\")
+        or unicodedata.category(ch).startswith("C")
+        for ch in value
+    ):
+        return False
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return False
+    if (
+        parsed.scheme != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or not parsed.hostname
+        or (port is not None and not 1 <= port <= 65535)
+    ):
+        return False
+    host = parsed.hostname.rstrip(".").lower()
+    if not host or host == "localhost" or host.endswith(
+        (".localhost", ".local", ".localdomain", ".internal", ".home.arpa")
+    ):
+        return False
+    if ":" in host:
+        return canonical_ipv6(host) is not None
+    if re.fullmatch(
+        r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){0,3}", host
+    ):
+        return canonical_ipv4(host) is not None
+    if len(host) > 253:
+        return False
+    labels = host.split(".")
+    if len(labels) < 2 or labels[-1].isdigit():
+        return False
+    return all(
+        re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+        for label in labels
+    )
 
 
 def ipv6_global_routes(table: str) -> list[str]:
@@ -1568,6 +1859,14 @@ def gluetun_env_settings(env_text: str) -> tuple[list[str], list[str]]:
     firewall_key = "FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT"
     if env.get(firewall_key) != "on":
         violations.append(f"Gluetun {firewall_key} must be 'on'")
+    if env.get("FIREWALL", "on") != "on":
+        violations.append("Gluetun FIREWALL must be 'on'")
+    if env.get("VPN_SERVICE_PROVIDER", "protonvpn") != "protonvpn":
+        violations.append("Gluetun VPN_SERVICE_PROVIDER must be 'protonvpn'")
+    if env.get("VPN_TYPE", "wireguard") != "wireguard":
+        violations.append("Gluetun VPN_TYPE must be 'wireguard'")
+    if env.get("VPN_INTERFACE", "tun0") != "tun0":
+        violations.append("Gluetun VPN_INTERFACE must be 'tun0'")
     if env.get("HTTP_CONTROL_SERVER_ADDRESS") != "127.0.0.1:8000":
         violations.append("Gluetun control server must bind to 127.0.0.1:8000")
     if (
@@ -1580,6 +1879,8 @@ def gluetun_env_settings(env_text: str) -> tuple[list[str], list[str]]:
         "FIREWALL_OUTBOUND_SUBNETS",
         "FIREWALL_INPUT_PORTS",
         "FIREWALL_VPN_INPUT_PORTS",
+        "EXTRA_SUBNETS",
+        "DNS_UPSTREAM_PLAIN_ADDRESSES",
     ):
         if env.get(empty_key, "").strip():
             violations.append(f"Gluetun {empty_key} must be empty")
@@ -1593,17 +1894,32 @@ def gluetun_env_settings(env_text: str) -> tuple[list[str], list[str]]:
             violations.append(f"Gluetun {addr_key} must be '127.0.0.1'")
     if env.get("DNS_UPSTREAM_RESOLVER_TYPE", "dot") != "dot":
         violations.append("Gluetun DNS_UPSTREAM_RESOLVER_TYPE must be 'dot'")
+    if "DNS_UPSTREAM_RESOLVERS" in env:
+        resolvers = [item.strip() for item in env["DNS_UPSTREAM_RESOLVERS"].split(",")]
+        if (
+            not resolvers
+            or any(not item for item in resolvers)
+            or not set(resolvers) <= {"cloudflare", "quad9"}
+        ):
+            violations.append(
+                "Gluetun DNS_UPSTREAM_RESOLVERS must use only cloudflare and/or quad9"
+            )
     for ipv6_key in ("DNS_UPSTREAM_IPV6", "DOT_IPV6"):
         if env.get(ipv6_key, "off") != "off":
             violations.append(f"Gluetun {ipv6_key} must be 'off'")
-    # The pinned image leaves HTTPPROXY empty, which defaults to disabled.
-    proxy = env.get("HTTPPROXY") or env.get("PROXY") or env.get("TINYPROXY") or "off"
-    if proxy != "off":
-        violations.append("Gluetun HTTPPROXY must be 'off'")
+    # The image leaves HTTPPROXY empty when disabled; check every alias
+    # independently so HTTPPROXY=off cannot mask PROXY=on or TINYPROXY=on.
+    for proxy_key in ("HTTPPROXY", "PROXY", "TINYPROXY"):
+        if (env.get(proxy_key) or "off") != "off":
+            violations.append(f"Gluetun {proxy_key} must be 'off'")
     if env.get("SHADOWSOCKS", "off") != "off":
         violations.append("Gluetun SHADOWSOCKS must be 'off'")
     if env.get("SOCKS5_ENABLED", "off") != "off":
         violations.append("Gluetun SOCKS5_ENABLED must be 'off'")
+    if env.get("VERSION_INFORMATION", "off") != "off":
+        violations.append("Gluetun VERSION_INFORMATION must be 'off'")
+    if env.get("UPDATER_PERIOD", "0") not in ("", "0", "0s"):
+        violations.append("Gluetun UPDATER_PERIOD must be '0'")
 
     fields = [
         printable(env.get("VPN_PORT_FORWARDING", "")),
@@ -1632,6 +1948,154 @@ def _has_dns_drop_rules(lines: list[str]) -> bool:
     return True
 
 
+def _rule_flag_value(tokens: list[str], flag: str) -> tuple[bool, bool, str | None]:
+    for idx in range(2, len(tokens) - 1):
+        if tokens[idx] == flag:
+            negated = idx > 2 and tokens[idx - 1] == "!"
+            return True, negated, tokens[idx + 1]
+    return False, False, None
+
+
+def _is_established_conntrack(tokens: list[str]) -> bool:
+    for flag in ("--ctstate", "--state"):
+        present, negated, raw_states = _rule_flag_value(tokens, flag)
+        if present:
+            if negated or not raw_states:
+                return False
+            states = {
+                item.strip().upper()
+                for item in raw_states.split(",")
+                if item.strip()
+            }
+            return bool(states) and states <= {"ESTABLISHED", "RELATED"}
+    return False
+
+
+def _is_local_subnet(cidr: str, *, ipv6: bool) -> bool:
+    import ipaddress
+
+    try:
+        if ipv6:
+            v6_net = ipaddress.IPv6Network(cidr, strict=False)
+            if v6_net.prefixlen == 0:
+                return False
+            local_v6 = (
+                ipaddress.IPv6Network("::1/128"),
+                ipaddress.IPv6Network("fc00::/7"),
+                ipaddress.IPv6Network("fe80::/10"),
+            )
+            return any(v6_net.subnet_of(prefix) for prefix in local_v6)
+        v4_net = ipaddress.IPv4Network(cidr, strict=False)
+    except ValueError:
+        return False
+    if v4_net.prefixlen == 0:
+        return False
+    local_v4 = (
+        ipaddress.IPv4Network("10.0.0.0/8"),
+        ipaddress.IPv4Network("100.64.0.0/10"),
+        ipaddress.IPv4Network("127.0.0.0/8"),
+        ipaddress.IPv4Network("169.254.0.0/16"),
+        ipaddress.IPv4Network("172.16.0.0/12"),
+        ipaddress.IPv4Network("192.168.0.0/16"),
+    )
+    return any(v4_net.subnet_of(prefix) for prefix in local_v4)
+
+
+def _is_ipv6_link_local_multicast(cidr: str) -> bool:
+    import ipaddress
+
+    try:
+        v6_net = ipaddress.IPv6Network(cidr, strict=False)
+    except ValueError:
+        return False
+    return v6_net.prefixlen > 0 and v6_net.subnet_of(
+        ipaddress.IPv6Network("ff02::/16")
+    )
+
+
+def _is_valid_port_spec(dport: str, *, forbidden: tuple[int, ...]) -> bool:
+    lo_str, sep, hi_str = dport.partition(":")
+    if not lo_str.isdigit() or (sep and not hi_str.isdigit()):
+        return False
+    lo_port = int(lo_str)
+    hi_port = int(hi_str) if sep else lo_port
+    if not (1 <= lo_port <= hi_port <= 65535):
+        return False
+    return not any(lo_port <= reserved <= hi_port for reserved in forbidden)
+
+
+def _is_safe_output_accept(tokens: list[str], *, ipv6: bool) -> bool:
+    import ipaddress
+
+    has_o, neg_o, out_iface = _rule_flag_value(tokens, "-o")
+    if has_o and not neg_o and out_iface in ("lo", "tun0"):
+        return True
+    if _is_established_conntrack(tokens):
+        return True
+    has_d, neg_d, raw_dst = _rule_flag_value(tokens, "-d")
+    if not has_d or neg_d or not raw_dst:
+        return False
+    if _is_local_subnet(raw_dst, ipv6=ipv6):
+        return True
+    if ipv6:
+        return _is_ipv6_link_local_multicast(raw_dst)
+    try:
+        v4_net = ipaddress.IPv4Network(raw_dst, strict=False)
+    except ValueError:
+        return False
+    if v4_net.prefixlen != 32:
+        return False
+    has_p, neg_p, proto = _rule_flag_value(tokens, "-p")
+    has_dp, neg_dp, dport = _rule_flag_value(tokens, "--dport")
+    if (
+        not has_p
+        or neg_p
+        or proto not in ("tcp", "udp")
+        or not has_dp
+        or neg_dp
+        or not dport
+    ):
+        return False
+    return _is_valid_port_spec(dport, forbidden=(53,))
+
+
+def _is_safe_input_accept(tokens: list[str], *, ipv6: bool) -> bool:
+    has_i, neg_i, in_iface = _rule_flag_value(tokens, "-i")
+    if has_i and not neg_i and in_iface == "lo":
+        return True
+    if _is_established_conntrack(tokens):
+        return True
+    if not has_i or neg_i or not in_iface:
+        return False
+    if in_iface == "tun0":
+        has_p, neg_p, proto = _rule_flag_value(tokens, "-p")
+        has_dp, neg_dp, dport = _rule_flag_value(tokens, "--dport")
+        if (
+            not has_p
+            or neg_p
+            or proto not in ("tcp", "udp")
+            or not has_dp
+            or neg_dp
+            or not dport
+        ):
+            return False
+        return _is_valid_port_spec(dport, forbidden=(53, 8000, 8080))
+    has_d, neg_d, raw_dst = _rule_flag_value(tokens, "-d")
+    if has_d and not neg_d and raw_dst:
+        if _is_local_subnet(raw_dst, ipv6=ipv6):
+            return True
+        if ipv6 and _is_ipv6_link_local_multicast(raw_dst):
+            return True
+    has_s, neg_s, raw_src = _rule_flag_value(tokens, "-s")
+    if has_s and not neg_s and raw_src and _is_local_subnet(raw_src, ipv6=ipv6):
+        return True
+    if ipv6:
+        has_p, neg_p, proto = _rule_flag_value(tokens, "-p")
+        if has_p and not neg_p and proto in ("ipv6-icmp", "icmpv6"):
+            return True
+    return False
+
+
 def _firewall_rule_problem(rules_text: str, *, ipv6: bool) -> str | None:
     family = "IPv6" if ipv6 else "IPv4"
     lines = [line.strip() for line in rules_text.splitlines() if line.strip()]
@@ -1645,6 +2109,42 @@ def _firewall_rule_problem(rules_text: str, *, ipv6: bool) -> str | None:
             f"Gluetun's {family} firewall must start OUTPUT with loopback ACCEPT "
             "and the non-tunnel TCP and UDP port-53 drop rules"
         )
+    parsed_rules = [line.split() for line in lines]
+    output_rules = [rule for rule in parsed_rules if rule[:2] == ["-A", "OUTPUT"]]
+    for rule in output_rules[3:]:
+        if "-g" in rule[2:]:
+            return f"Gluetun's {family} OUTPUT chain contains an unexpected goto rule"
+        has_j, neg_j, target = _rule_flag_value(rule, "-j")
+        if not has_j or neg_j or target not in ("ACCEPT", "DROP", "REJECT", "RETURN"):
+            return (
+                f"Gluetun's {family} OUTPUT chain contains an unverified jump target"
+            )
+        if target == "ACCEPT" and not _is_safe_output_accept(rule, ipv6=ipv6):
+            return (
+                f"Gluetun's {family} OUTPUT chain permits non-tunnel egress outside "
+                "loopback, local subnets, and VPN endpoints"
+            )
+    for rule in parsed_rules:
+        if len(rule) < 2 or rule[0] != "-A" or rule[1] not in ("INPUT", "FORWARD"):
+            continue
+        chain = rule[1]
+        if "-g" in rule[2:]:
+            return (
+                f"Gluetun's {family} {chain} chain contains an unexpected goto rule"
+            )
+        has_j, neg_j, target = _rule_flag_value(rule, "-j")
+        if not has_j or neg_j or target not in ("ACCEPT", "DROP", "REJECT", "RETURN"):
+            return (
+                f"Gluetun's {family} {chain} chain contains an unverified jump target"
+            )
+        if target == "ACCEPT":
+            if chain == "FORWARD":
+                return f"Gluetun's {family} FORWARD chain must not accept traffic"
+            if not _is_safe_input_accept(rule, ipv6=ipv6):
+                return (
+                    f"Gluetun's {family} INPUT chain contains an overly broad or "
+                    "reserved-port ACCEPT rule"
+                )
     return None
 
 
@@ -1673,6 +2173,26 @@ def _dns_listener(sockets: str, *, udp: bool) -> str:
     return result
 
 
+def _control_listener_problem(tcp_sockets: str) -> str | None:
+    lines = tcp_sockets.splitlines()
+    if not _has_proc_socket_header(lines):
+        raise ValueError("missing /proc/net socket header")
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 4 or not fields[0].endswith(":") or fields[3] != "0A":
+            continue
+        local, _, hex_port = fields[1].rpartition(":")
+        _, _, remote_port = fields[2].rpartition(":")
+        if int(hex_port, 16) != 8000 or int(remote_port, 16) != 0:
+            continue
+        address = _decode_proc_socket_address(local)
+        if not address.is_loopback:
+            return (
+                "Gluetun control server is listening outside loopback on port 8000"
+            )
+    return None
+
+
 def namespace_containment(
     resolv_conf: str,
     tcp_sockets: str,
@@ -1693,6 +2213,9 @@ def namespace_containment(
         v6_problem = _firewall_rule_problem(ip6tables_rules, ipv6=True)
         if v6_problem is not None:
             return f"fail {v6_problem}"
+    ctrl_problem = _control_listener_problem(tcp_sockets)
+    if ctrl_problem is not None:
+        return f"fail {ctrl_problem}"
 
     nameservers: list[str] = []
     for raw_line in resolv_conf.splitlines():
@@ -2366,12 +2889,33 @@ def _cmd_runtime_init(
     return 0
 
 
+def _apply_dotenv_podman_provider(
+    env: dict[str, str], env_path: Path | None = None
+) -> None:
+    from contextlib import suppress
+    from pathlib import Path as _Path
+
+    if "PODMAN_COMPOSE_PROVIDER" in os.environ:
+        return
+    candidate = (
+        env_path
+        if env_path is not None
+        else _Path(os.environ.get("GLUETUN_STACK_HOME") or ".") / ".env"
+    )
+    with suppress(OSError, ValueError):
+        if candidate.exists() and not candidate.is_symlink():
+            provider_val = dotenv_value(candidate, "PODMAN_COMPOSE_PROVIDER")
+            if provider_val:
+                env["PODMAN_COMPOSE_PROVIDER"] = provider_val
+
+
 def _cmd_compose_ready(engine: str, name: str, expected_endpoint: str) -> int:
     import shutil
     import subprocess
 
     clean_env = _clean_routing_env()
     if engine == "podman":
+        _apply_dotenv_podman_provider(clean_env)
         podman_machine = ""
         if expected_endpoint.startswith("ssh://"):
             try:
@@ -2530,6 +3074,10 @@ def _cmd_verified_compose(
         return _runtime_error("unsupported Compose provider")
 
     env = _clean_routing_env()
+    if provider == "podman" and env_file:
+        from pathlib import Path as _Path
+
+        _apply_dotenv_podman_provider(env, _Path(env_file))
     for var in COMPOSE_SCRUB_VARS:
         env.pop(var, None)
     env["COMPOSE_PROJECT_NAME"] = "gluetun-stack"
@@ -2620,9 +3168,18 @@ def lifecycle_exec(
     if inherited_valid and inherited_lifecycle_guard(guard):
         os.close(guard)
     else:
-        try:
-            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+        import time
+
+        acquired = False
+        for attempt in range(5):
+            try:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if attempt < 4:
+                    time.sleep(0.01)
+        if not acquired:
             os.close(guard)
             raise ValueError("another stack lifecycle operation is running") from None
         if guard != LIFECYCLE_DESCRIPTOR:
@@ -3045,15 +3602,35 @@ def _dispatch(command: str, raw: list[str]) -> int:
             auth_file=auth_opt,
         )
     elif command == "qbt-config":
+        import errno
         from pathlib import Path as _Path
 
-        (file_arg,) = _expect_args(command, raw, 1)
+        clean = list(raw)
+        optional = False
+        allow_empty = False
+        while clean and clean[0] in ("--optional", "--allow-empty"):
+            opt = clean.pop(0)
+            if opt == "--optional":
+                optional = True
+            else:
+                allow_empty = True
+        (file_arg,) = _expect_args(command, clean, 1)
         try:
             config_text = read_safe_text(
                 _Path(file_arg), max_bytes=MAX_QBT_CONFIG_BYTES
             )
+        except FileNotFoundError:
+            if optional:
+                return 0
+            raise
         except UnicodeDecodeError as exc:
             return fail(f"qBittorrent configuration is not valid UTF-8: {exc}")
+        except OSError as exc:
+            if optional and exc.errno not in (errno.ELOOP, errno.ENOTDIR):
+                return fail(f"could not read qBittorrent configuration: {exc}", 2)
+            raise
+        if allow_empty and not config_text.strip():
+            return 0
         problems = qbt_config_problems(config_text)
         for problem in problems:
             print(problem, file=sys.stderr)
@@ -3092,6 +3669,47 @@ def _dispatch(command: str, raw: list[str]) -> int:
         if address is None:
             return 1
         print(address)
+    elif command == "validate-https-url":
+        (url_arg,) = _expect_args(command, raw, 1)
+        return 0 if is_safe_https_echo_url(url_arg) else 1
+    elif command == "validate-secret-file":
+        import stat
+        from pathlib import Path as _Path
+
+        clean = _strip_separator(raw)
+        if not clean:
+            raise ValueError("validate-secret-file requires at least one path")
+        for file_arg in clean:
+            target = _Path(file_arg)
+            directory, leaf = open_parent_directory(target)
+            try:
+                if target.parent.name == "secrets":
+                    dir_info = os.fstat(directory)
+                    if stat.S_IMODE(dir_info.st_mode) != 0o700:
+                        raise ValueError("secrets must have mode 700")
+                descriptor = os.open(
+                    leaf,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=directory,
+                )
+                with os.fdopen(descriptor, "rb") as handle:
+                    info = os.fstat(handle.fileno())
+                    check_private_owner(info, regular=True)
+                    if stat.S_IMODE(info.st_mode) != 0o600:
+                        raise ValueError(f"{file_arg} must have mode 600")
+                    if not handle.read(4096).strip():
+                        raise ValueError(f"{file_arg} is missing or empty")
+            finally:
+                os.close(directory)
+    elif command == "sanitize-lines":
+        _expect_args(command, raw, 0)
+        raw_lines = (
+            sys.stdin.buffer.read().decode("utf-8", errors="replace")
+            if hasattr(sys.stdin, "buffer")
+            else sys.stdin.read()
+        )
+        for line in raw_lines.splitlines():
+            print(printable(line))
     elif command == "ipv6-global-routes":
         _expect_args(command, raw, 0)
         routes = ipv6_global_routes(sys.stdin.read())

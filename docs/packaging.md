@@ -59,7 +59,7 @@ CHECK_ONLY=1 gluetun-stack start
   ```sh
   xattr -dr com.apple.quarantine "/Applications/Gluetun Stack.app"
   ```
-- **App-only update checks (trust boundary):** The desktop app periodically checks `https://api.github.com/repos/NicolasSchuler/gluetun-stack/releases/latest` (bounded timeout, no telemetry, never auto-installs) and displays a banner when a newer release exists. This can be disabled in **Settings → Updates**. The CLI and `monitor-stack.sh` never make update-check requests.
+- **App-only opt-in update checks (trust boundary):** Automatic GitHub release checks are disabled by default. When enabled or triggered manually in **Settings → Updates**, the desktop app queries `https://api.github.com/repos/NicolasSchuler/gluetun-stack/releases/latest` (bounded timeout, no redirects or proxies, no telemetry, never auto-installs) and displays a banner when a newer release exists. The CLI and `monitor-stack.sh` never make update-check requests.
 - **Upgrading while running:** Always stop the VPN (`Stop VPN` or `gluetun-stack stop`) and quit the app before replacing `/Applications/Gluetun Stack.app` or running `brew upgrade gluetun-stack`.
 
 ---

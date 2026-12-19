@@ -1318,6 +1318,71 @@ class MonitorTests(MonitorFixture):
         self.assertEqual(c_res.returncode, 0, c_res.stderr)
         self.assertEqual(len(self.lines(c_root / "check.log")), 2)
 
+    def test_monitor_writes_degraded_status_and_scrubs_show_ips(self) -> None:
+        # 1. Entering degraded state immediately updates status.json to degraded.
+        d_root = self.temporary_directory()
+        d_proj = self.build_monitor_project(d_root)
+        install_fake_podman(d_root / "bin")
+        d_seq = self.monitor_sequence(
+            d_root,
+            [
+                {},
+                {"gluetun-id": {"health": "unhealthy"}},
+            ],
+        )
+        d_res = self.run_monitor(
+            d_proj,
+            d_root / "bin",
+            d_root,
+            **d_seq,
+            MONITOR_UNHEALTHY_GRACE_SECONDS="180",
+            MONITOR_MAX_TICKS="2",
+        )
+        self.assertEqual(d_res.returncode, 0, d_res.stderr)
+        status_data = json.loads((d_proj / ".monitor/status.json").read_text())
+        self.assertEqual(status_data["state"], "degraded")
+        self.assertFalse(status_data["webui"]["reachable"])
+
+        # 2. SHOW_IPS=1 in the parent environment is scrubbed by monitor-files.py.
+        s_root = self.temporary_directory()
+        s_proj = self.build_monitor_project(s_root)
+        install_fake_podman(s_root / "bin")
+        write_executable(
+            s_proj / "check-connection.sh",
+            "#!/bin/sh\n"
+            'printf "SHOW_IPS=%s\\n" "${SHOW_IPS:-unset}" >>"$CHECK_LOG"\n'
+            "exit 0\n",
+        )
+        s_res = self.run_monitor(
+            s_proj,
+            s_root / "bin",
+            s_root,
+            SHOW_IPS="1",
+            MONITOR_MAX_TICKS="1",
+        )
+        self.assertEqual(s_res.returncode, 0, s_res.stderr)
+        self.assertEqual(self.lines(s_root / "check.log"), ["SHOW_IPS=unset"])
+
+        # 3. Recovering from a transient unreadable tick re-verifies and restores
+        # status.json from unknown back to running.
+        u_root = self.temporary_directory()
+        u_proj = self.build_monitor_project(u_root)
+        install_fake_podman(u_root / "bin")
+        u_seq = self.monitor_sequence(u_root, [{}, {"inspect_exit": 1}, {}])
+        u_res = self.run_monitor(
+            u_proj,
+            u_root / "bin",
+            u_root,
+            **u_seq,
+            MONITOR_MIN_CHECK_INTERVAL_SECONDS="0",
+            MONITOR_BACKSTOP_SECONDS="0",
+            MONITOR_MAX_TICKS="3",
+        )
+        self.assertEqual(u_res.returncode, 0, u_res.stderr)
+        self.assertEqual(len(self.lines(u_root / "check.log")), 2)
+        recovered = json.loads((u_proj / ".monitor/status.json").read_text())
+        self.assertEqual(recovered["state"], "running")
+
 
 if __name__ == "__main__":
     unittest.main()

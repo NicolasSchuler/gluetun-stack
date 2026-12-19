@@ -5,14 +5,12 @@
 # Event-driven watch over a *verified* stack. start-stack.sh spawns this after
 # the startup transaction commits and stop-stack.sh stops it before the first
 # container goes down, so it never observes — or reacts to — a half-torn-down
-# stack. In steady state it sends no packets at all: everything that can flip
-# egress (a container restart, a health transition, a published-port change, a
-# change of the Mac's default route) is observable locally, and each event is
-# answered by running ./check-connection.sh, which stays the single source of
-# verification truth. A jittered backstop check covers anything the events
-# cannot see, so a steady stack makes one set of public-IP lookups (the Mac,
-# the container VM, the tunnel) a day at most instead of a metronomic
-# third-party-visible cadence.
+# stack. In steady state the monitor itself sends no network probes: local
+# triggers (container restarts, health transitions, published-port changes,
+# namespace firewall/DNS/route mutations, qBittorrent config flushes, or host
+# route/IP changes) run ./check-connection.sh immediately, and a jittered
+# backstop check covers anything local state cannot see (while Gluetun's own
+# in-tunnel health and public-IP checks continue inside the VPN).
 
 set -eu
 
@@ -93,6 +91,10 @@ if [ -z "${PODMAN_COMPOSE_PROVIDER+x}" ]; then
   dotenv_podman_provider=$(stack_dotenv_default PODMAN_COMPOSE_PROVIDER '')
   [ -z "$dotenv_podman_provider" ] || export PODMAN_COMPOSE_PROVIDER="$dotenv_podman_provider"
 fi
+if [ -z "${VPN_MODE+x}" ]; then
+  dotenv_vpn_mode=$(stack_dotenv_default VPN_MODE '')
+  [ -z "$dotenv_vpn_mode" ] || export VPN_MODE="$dotenv_vpn_mode"
+fi
 
 tick_seconds="${MONITOR_TICK_SECONDS-$(stack_dotenv_default MONITOR_TICK_SECONDS 20)}"
 [ -n "$tick_seconds" ] || tick_seconds=20
@@ -153,6 +155,7 @@ monitor_cleanup() {
     kill "$checker_pid" 2>/dev/null || :
     wait "$checker_pid" 2>/dev/null || :
   fi
+  [ -z "${checker_report_file:-}" ] || rm -f "$checker_report_file" || :
   # Never remove records owned by another process (including a legacy monitor).
   if [ "${monitor_lock_owned:-0}" -eq 1 ] &&
     { [ ! -e "$monitor_pid_file" ] || [ "$(cat "$monitor_pid_file" 2>/dev/null)" = "$$" ]; }; then
@@ -281,11 +284,11 @@ host_network_signature() {
     return 0
   fi
   v4_low=$("$route_path" -n get 1.1.1.1 2>/dev/null | tr -d ' ' |
-    grep -E '^(interface|gateway):' || printf 'no-default-route')
+    grep -E '^(interface|gateway|ifaddress):' || printf 'no-default-route')
   v4_high=$("$route_path" -n get 128.0.0.1 2>/dev/null | tr -d ' ' |
-    grep -E '^(interface|gateway):' || printf 'no-default-route-high')
+    grep -E '^(interface|gateway|ifaddress):' || printf 'no-default-route-high')
   v6_route=$("$route_path" -n get -inet6 2001:4860:4860::8888 2>/dev/null | tr -d ' ' |
-    grep -E '^(interface|gateway):' || printf 'no-default-route6')
+    grep -E '^(interface|gateway|ifaddress):' || printf 'no-default-route6')
   printf 'v4:%s,%s|v6:%s' "$v4_low" "$v4_high" "$v6_route"
 }
 
@@ -305,8 +308,8 @@ stack_signature() {
     '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}' \
     "$sync_id" 2>/dev/null) || stack_trackers='inspect-failed'
   stack_ports=$(stack_engine_bounded 10 65536 port "$gluetun_id" 2>/dev/null || :)
-  stack_tunnel=$(stack_engine_bounded 10 4096 exec "$gluetun_id" sh -c \
-    'cat /sys/class/net/tun0/ifindex 2>/dev/null; printf "|"; cat /tmp/gluetun/ip 2>/dev/null; printf "|"; cat /tmp/gluetun/forwarded_port 2>/dev/null; printf "|"' \
+  stack_tunnel=$(stack_engine_bounded 10 65536 exec "$gluetun_id" sh -c \
+    'cat /sys/class/net/tun0/ifindex 2>/dev/null; printf "|"; cat /tmp/gluetun/ip 2>/dev/null; printf "|"; cat /tmp/gluetun/forwarded_port 2>/dev/null; printf "|"; ip -o addr show dev tun0 2>/dev/null; printf "|"; cat /etc/resolv.conf 2>/dev/null; printf "|"; ip -6 route show table all 2>/dev/null; printf "|"; iptables -S 2>/dev/null; printf "|"; [ ! -e /proc/net/if_inet6 ] || ip6tables -S 2>/dev/null' \
     2>/dev/null) || stack_tunnel='tunnel-unreadable'
   printf 'gluetun=%s\nqbittorrent=%s\ntrackers=%s\nports=%s\ntunnel=%s\nqbtconf=%s\nhost=%s\n' \
     "$stack_gluetun" "$stack_qbittorrent" "$stack_trackers" \
@@ -410,8 +413,13 @@ run_check() {
   run_check_reason=$1
   last_check_epoch=$(date +%s)
   log "running the live check ($run_check_reason)"
-  checker_report_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-monitor-report.XXXXXX" 2>/dev/null) ||
-    checker_report_file=''
+  monitor_report_dir=$(cd -- "$monitor_state_dir" && pwd -P 2>/dev/null) ||
+    monitor_report_dir=''
+  checker_report_file=''
+  if [ -n "$monitor_report_dir" ]; then
+    checker_report_file=$(mktemp "$monitor_report_dir/.checker-report.XXXXXX" 2>/dev/null) ||
+      checker_report_file=''
+  fi
   check_status=0
   STACK_CHECKER_REPORT_FILE="$checker_report_file" "$code_dir/check-connection.sh" 8>&- &
   checker_pid=$!
@@ -582,6 +590,10 @@ while :; do
   fi
 
   if [ "$unreadable" -eq 0 ]; then
+    if [ "$consecutive_unreadable" -gt 0 ] && [ -n "$baseline_signature" ] &&
+      [ -z "$pending_check_reason" ]; then
+      pending_check_reason='the containers became readable again'
+    fi
     consecutive_unreadable=0
     unreadable_alerted=0
   fi
@@ -608,6 +620,10 @@ while :; do
     # destroys something. The degraded clock is left untouched, so a stack that
     # was already degraded keeps counting once it can be read again.
     consecutive_unreadable=$((consecutive_unreadable + 1))
+    if [ "$current_monitor_state" != "unknown" ]; then
+      current_monitor_state=unknown
+      write_monitor_status unknown "${last_check_exit_code:-}" ""
+    fi
     log "UNKNOWN: the containers' state could not be read ($consecutive_unreadable consecutive)"
     if [ "$consecutive_unreadable" -ge "$max_consecutive_unknown" ] &&
       [ "$unreadable_alerted" -eq 0 ]; then
@@ -619,6 +635,10 @@ while :; do
     # assertions would fail and read as a verdict about the stack, tearing down
     # a restart that might have recovered seconds later. Give it the grace
     # window instead, and only act when it holds.
+    if [ "$current_monitor_state" != "degraded" ]; then
+      current_monitor_state=degraded
+      write_monitor_status degraded "${last_check_exit_code:-}" ""
+    fi
     if [ "$down_since_epoch" -eq 0 ]; then
       down_since_epoch=$now
       log "degraded state (all running: $all_running, health: ${gluetun_health:-unknown}); allowing ${unhealthy_grace_seconds}s to recover"

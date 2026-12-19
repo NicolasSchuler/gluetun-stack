@@ -18,10 +18,13 @@ import os
 import plistlib
 import re
 import secrets
+import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
+import time
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -173,6 +176,18 @@ def _load_existing_status(state_dir: Path) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _acquire_lifecycle_flock(guard: int) -> None:
+    for attempt in range(5):
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if attempt < 4:
+                time.sleep(0.01)
+        else:
+            return
+    raise ValueError("another stack lifecycle operation is running")
+
+
 def _probe_lifecycle_lock(state_dir: Path) -> bool:
     guard_path = state_dir / ".monitor/lifecycle.guard"
     if not guard_path.exists():
@@ -183,7 +198,7 @@ def _probe_lifecycle_lock(state_dir: Path) -> bool:
         return False
     try:
         try:
-            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             return True
         else:
@@ -191,6 +206,23 @@ def _probe_lifecycle_lock(state_dir: Path) -> bool:
             return False
     finally:
         os.close(guard)
+
+
+def _query_posix_write_lock(fd: int) -> tuple[bool, int | None]:
+    if sys.platform == "darwin":
+        query = struct.pack("qqihh", 0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+        res = fcntl.fcntl(fd, fcntl.F_GETLK, query)
+        _, _, holder_pid, ltype, _ = struct.unpack("qqihh", res)
+        if ltype != fcntl.F_UNLCK:
+            return True, (holder_pid if holder_pid > 0 else None)
+        return False, None
+    try:
+        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True, None
+    else:
+        fcntl.lockf(fd, fcntl.LOCK_UN)
+        return False, None
 
 
 def _probe_monitor_live(state_dir: Path) -> tuple[bool, int | None, bool]:
@@ -221,14 +253,12 @@ def _probe_monitor_live(state_dir: Path) -> tuple[bool, int | None, bool]:
             return False, None, False
         try:
             helpers.check_private_owner(os.fstat(fd), regular=True)
-            try:
-                fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True, pid, ready
-            else:
-                fcntl.lockf(fd, fcntl.LOCK_UN)
-                return False, None, False
+            locked, kernel_pid = _query_posix_write_lock(fd)
         except (OSError, ValueError):
+            return False, None, False
+        else:
+            if locked:
+                return True, (pid if pid is not None else kernel_pid), ready
             return False, None, False
         finally:
             os.close(fd)
@@ -244,13 +274,19 @@ def _qbt_password_configured(state_dir: Path) -> bool:
         text = helpers.read_safe_text(conf_path, max_bytes=helpers.MAX_QBT_CONFIG_BYTES)
     except (OSError, ValueError):
         return False
-    for raw in text.splitlines():
-        line = raw.strip()
-        if line.startswith("WebUI\\Password_PBKDF2="):
-            value = line.split("=", 1)[1].strip().strip('"')
-            if value.startswith("@ByteArray(") and value.endswith(")"):
-                return True
-    return False
+    if not helpers.qbt_password_configured(text):
+        return False
+    new_conf_path = conf_path.with_name("qBittorrent_new.conf")
+    if new_conf_path.exists() or new_conf_path.is_symlink():
+        try:
+            new_text = helpers.read_safe_text(
+                new_conf_path, max_bytes=helpers.MAX_QBT_CONFIG_BYTES
+            )
+        except (OSError, ValueError):
+            return False
+        if new_text.strip() and not helpers.qbt_password_configured(new_text):
+            return False
+    return True
 
 
 def _read_allowlisted_env(state_dir: Path) -> dict[str, str | None]:
@@ -298,7 +334,7 @@ def build_monitor_status(
     )
     report = _read_fragment(checker_report_path)
 
-    if state in ("starting", "stopped"):
+    if state in ("starting", "stopped", "leak"):
         country = None
         city = None
         exit_ip = None
@@ -312,7 +348,7 @@ def build_monitor_status(
         forwarded_port = report.get("forwarded_port")
         effective_mode = report.get("vpn_mode") or vpn_mode or prev_vpn.get("mode")
         webui_reachable = (
-            False if state == "leak" else report.get("webui_reachable")
+            bool(report.get("webui_reachable")) if state == "running" else False
         )
     else:
         country = prev_vpn.get("country")
@@ -320,7 +356,9 @@ def build_monitor_status(
         exit_ip = prev_vpn.get("exit_ip")
         forwarded_port = prev_vpn.get("forwarded_port")
         effective_mode = vpn_mode or prev_vpn.get("mode")
-        webui_reachable = False if state == "leak" else prev_webui.get("reachable")
+        webui_reachable = (
+            bool(prev_webui.get("reachable")) if state == "running" else False
+        )
 
     last_alert = prev_alert
     if alert_message:
@@ -407,9 +445,11 @@ def _probe_engine_running_containers(
         if engine == "docker"
         else ["podman", "--connection", name]
     )
+    info_fmt = "{{.OSType}}" if engine == "docker" else "{{.Host.Security.Rootless}}"
+    expected_info = "linux" if engine == "docker" else "true"
     try:
-        rc, _ = helpers._run_bounded(
-            [*cmd, "info", "--format", "{{.OSType}}"], 5.0, 65536, env=clean_env
+        rc, info_raw = helpers._run_bounded(
+            [*cmd, "info", "--format", info_fmt], 5.0, 65536, env=clean_env
         )
     except (OSError, ValueError, helpers._CommandTimeout) as exc:
         if fail_on_error:
@@ -417,10 +457,16 @@ def _probe_engine_running_containers(
                 f"could not inspect {engine} target {name}: {exc}"
             ) from None
         return False, []
-    if rc != 0:
+    info_txt = info_raw.decode("utf-8", errors="replace").strip()
+    if rc != 0 or info_txt != expected_info:
         if fail_on_error:
+            if rc != 0:
+                raise ValueError(
+                    f"could not inspect {engine} target {name}; "
+                    "start it before switching"
+                )
             raise ValueError(
-                f"could not inspect {engine} target {name}; start it before switching"
+                f"saved {engine} target {name} failed runtime security preflight"
             )
         return False, []
     found: set[str] = set()
@@ -465,17 +511,17 @@ def _assert_monitor_and_checker_inactive(code_dir: Path, state_dir: Path) -> Non
         raise ValueError(
             "a monitor is still active; stop the stack before switching"
         )
-    lock_dir = state_dir / ".monitor/lock"
+    monitor_dir = state_dir / ".monitor"
+    lock_dir = monitor_dir / "lock"
     monitor_files = code_dir / "lib/monitor-files.py"
-    if lock_dir.exists() and monitor_files.is_file():
+    if monitor_dir.exists() and monitor_files.is_file():
         rc, _ = helpers._run_bounded(
             [
                 sys.executable,
                 str(monitor_files),
+                str(monitor_dir),
                 "inspect-lock",
                 "--require-unlocked",
-                str(lock_dir),
-                str(state_dir / ".monitor/monitor.guard"),
             ],
             5.0,
             65536,
@@ -483,6 +529,22 @@ def _assert_monitor_and_checker_inactive(code_dir: Path, state_dir: Path) -> Non
         if rc != 0:
             raise ValueError(
                 "monitor lock metadata indicates an active monitor or checker; "
+                "stop the stack before switching"
+            )
+    monitor_lock_sh = code_dir / "lib/monitor-lock.sh"
+    if lock_dir.exists() and monitor_lock_sh.is_file():
+        probe_sh = (
+            f"cd -- {shlex.quote(str(state_dir))} && "
+            f". {shlex.quote(str(monitor_lock_sh))} && "
+            "! monitor_lock_holder >/dev/null && "
+            "! monitor_checker_holder >/dev/null"
+        )
+        holder_rc, _ = helpers._run_bounded(
+            ["/bin/sh", "-eu", "-c", probe_sh], 5.0, 65536
+        )
+        if holder_rc != 0:
+            raise ValueError(
+                "a monitor or checker is still active; "
                 "stop the stack before switching"
             )
 
@@ -656,46 +718,68 @@ def generate_qbt_pbkdf2_value(password: str) -> str:
 
 
 def update_qbt_password_text(config_text: str, pbkdf2_value: str) -> str:
+    migration_version = helpers.qbt_migration_version(config_text)
+    use_webui_section = (
+        migration_version is not None
+        and migration_version >= helpers.QBT_WEBUI_SECTION_MIGRATION_VERSION
+    )
+    if use_webui_section:
+        target_section = "[WebUI]"
+        target_prefix = "Password_PBKDF2="
+        stale_section = "[Preferences]"
+        stale_prefix = "WebUI\\Password_PBKDF2="
+    else:
+        target_section = "[Preferences]"
+        target_prefix = "WebUI\\Password_PBKDF2="
+        stale_section = "[WebUI]"
+        stale_prefix = "Password_PBKDF2="
+
     lines = config_text.splitlines()
-    target_line = f"WebUI\\Password_PBKDF2={pbkdf2_value}"
+    target_line = f"{target_prefix}{pbkdf2_value}"
     output: list[str] = []
-    in_preferences = False
+    current_section = ""
     inserted = False
-    found_preferences = False
+    found_target_section = False
     for raw in lines:
         stripped = raw.strip()
         if stripped.startswith("[") and stripped.endswith("]"):
-            if in_preferences and not inserted:
+            if current_section == target_section and not inserted:
                 output.append(target_line)
                 inserted = True
-            in_preferences = stripped == "[Preferences]"
-            if in_preferences:
-                found_preferences = True
+            current_section = stripped
+            if current_section == target_section:
+                found_target_section = True
             output.append(raw)
             continue
-        if in_preferences and stripped.startswith("WebUI\\Password_PBKDF2="):
+        if current_section == target_section and stripped.startswith(target_prefix):
             if not inserted:
                 output.append(target_line)
                 inserted = True
             continue
+        if current_section == stale_section and stripped.startswith(stale_prefix):
+            continue
         output.append(raw)
-    if in_preferences and not inserted:
+    if current_section == target_section and not inserted:
         output.append(target_line)
         inserted = True
-    if not found_preferences:
+    if not found_target_section:
         if output and output[-1] != "":
             output.append("")
-        output.extend(["[Preferences]", target_line])
+        output.extend([target_section, target_line])
     return "\n".join(output) + "\n"
 
 
-def _ensure_qbt_not_running(state_dir: Path) -> None:
+def _ensure_qbt_not_running(
+    state_dir: Path, *, code_dir: Path | None = None
+) -> None:
     mon_live, _, _ = _probe_monitor_live(state_dir)
     if mon_live:
         raise ValueError(
             "cannot modify this setting while the stack monitor is running; "
             "stop the stack first"
         )
+    if code_dir is not None:
+        _assert_monitor_and_checker_inactive(code_dir, state_dir)
     record = helpers.runtime_load(state_dir / ".runtime.json")
     if record is None:
         return
@@ -706,21 +790,35 @@ def _ensure_qbt_not_running(state_dir: Path) -> None:
         raise ValueError(
             "saved runtime target endpoint changed; stop or repair the runtime first"
         )
+    if status == 3:
+        raise ValueError(
+            f"saved {record['engine']} target {record['name']} was removed; "
+            "restore it or re-select a runtime first"
+        )
     if status != 0:
         return
     # If the VM/daemon itself is stopped, no containers can be running; if it IS
-    # reachable, fail closed on any container-listing error.
+    # reachable (or times out), fail closed.
     clean_env = helpers._clean_routing_env()
     cmd = (
         ["docker", "--context", record["name"]]
         if record["engine"] == "docker"
         else ["podman", "--connection", record["name"]]
     )
+    info_fmt = (
+        "{{.OSType}}"
+        if record["engine"] == "docker"
+        else "{{.Host.Security.Rootless}}"
+    )
     try:
         info_rc, _ = helpers._run_bounded(
-            [*cmd, "info", "--format", "{{.OSType}}"], 5.0, 65536, env=clean_env
+            [*cmd, "info", "--format", info_fmt], 5.0, 65536, env=clean_env
         )
-    except (OSError, ValueError, helpers._CommandTimeout):
+    except helpers._CommandTimeout as exc:
+        raise ValueError(
+            f"container runtime timed out while checking running containers: {exc}"
+        ) from None
+    except (OSError, ValueError):
         return
     if info_rc != 0:
         return
@@ -750,13 +848,10 @@ def set_qbt_password(
     state_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
     guard = helpers.lifecycle_guard(state_dir, create=True)
     try:
-        try:
-            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError("another stack lifecycle operation is running") from None
+        _acquire_lifecycle_flock(guard)
         try:
             if check_running:
-                _ensure_qbt_not_running(state_dir)
+                _ensure_qbt_not_running(state_dir, code_dir=code_dir)
             seed = code_dir / "qbittorrent/defaults/qBittorrent.conf"
             prev_cwd = Path.cwd()
             os.chdir(state_dir)
@@ -775,6 +870,22 @@ def set_qbt_password(
                 if post_problems:
                     raise ValueError("; ".join(post_problems))
                 _atomic_write_private(conf_path, updated.encode("utf-8"), mode=0o600)
+
+                new_conf_path = conf_path.with_name("qBittorrent_new.conf")
+                if new_conf_path.exists() or new_conf_path.is_symlink():
+                    new_current = helpers.read_safe_text(
+                        new_conf_path, max_bytes=helpers.MAX_QBT_CONFIG_BYTES
+                    )
+                    if new_current.strip():
+                        new_updated = update_qbt_password_text(
+                            new_current, pbkdf2_value
+                        )
+                        new_problems = helpers.qbt_config_problems(new_updated)
+                        if new_problems:
+                            raise ValueError("; ".join(new_problems))
+                        _atomic_write_private(
+                            new_conf_path, new_updated.encode("utf-8"), mode=0o600
+                        )
             finally:
                 os.chdir(prev_cwd)
         finally:
@@ -801,6 +912,10 @@ def extract_wireguard_private_key(conf_path: Path) -> str:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("WireGuard configuration must be a regular file")
+        if info.st_uid != os.getuid():
+            raise ValueError("WireGuard configuration must belong to the current user")
+        if info.st_nlink != 1:
+            raise ValueError("WireGuard configuration must not be hard-linked")
         with os.fdopen(fd, "rb") as handle:
             fd = -1
             raw = handle.read(MAX_WG_CONF_BYTES + 1)
@@ -1184,6 +1299,35 @@ def run_init(code_dir: Path, state_dir: Path, python_exe: str, argv: list[str]) 
 # --------------------------------------------------------------------------
 
 
+def is_untrusted_code_location(code_dir: Path) -> bool:
+    if code_dir.is_symlink():
+        return True
+    home = Path.home()
+    candidates = [Path(os.path.normpath(str(code_dir)))]
+    if code_dir.exists():
+        try:
+            info = os.lstat(code_dir)
+        except OSError:
+            return True
+        if info.st_uid not in (0, os.getuid()) or (info.st_mode & 0o022) != 0:
+            return True
+        with suppress(OSError):
+            candidates.append(code_dir.resolve())
+    for candidate in candidates:
+        cand_str = str(candidate)
+        if cand_str.startswith("/Volumes/") or "/AppTranslocation/" in cand_str:
+            return True
+        if cand_str.startswith("/Users/") and (
+            "/Downloads/" in cand_str or "/.Trash/" in cand_str
+        ):
+            return True
+        for folder in ("Downloads", ".Trash"):
+            untrusted_root = home / folder
+            if candidate == untrusted_root or untrusted_root in candidate.parents:
+                return True
+    return False
+
+
 def build_launchd_plist(
     code_dir: Path,
     state_dir: Path,
@@ -1191,11 +1335,10 @@ def build_launchd_plist(
     *,
     podman_compose_provider: str = "",
 ) -> dict[str, Any]:
-    code_str = str(code_dir)
-    if code_str.startswith("/Volumes/") or "/AppTranslocation/" in code_str:
+    if is_untrusted_code_location(code_dir):
         raise ValueError(
-            "cannot install LaunchAgent from a mounted disk image or "
-            "App Translocation; move the app to /Applications first"
+            "cannot install LaunchAgent from an untrusted, writable, or "
+            "translocated location; move the app to /Applications first"
         )
     env_vars: dict[str, str] = {
         "PATH": default_runtime_path(),
@@ -1204,6 +1347,12 @@ def build_launchd_plist(
     if code_dir.resolve() != state_dir.resolve():
         env_vars["GLUETUN_STACK_HOME"] = str(state_dir)
     provider = podman_compose_provider or os.environ.get("PODMAN_COMPOSE_PROVIDER", "")
+    if not provider and (state_dir / ".env").is_file():
+        with suppress(OSError, ValueError):
+            provider = (
+                helpers.dotenv_value(state_dir / ".env", "PODMAN_COMPOSE_PROVIDER")
+                or ""
+            )
     if provider:
         env_vars["PODMAN_COMPOSE_PROVIDER"] = provider
     return {
@@ -1374,10 +1523,7 @@ def migrate_checkout(
         raise ValueError("source and target state directories are identical")
     guard = helpers.lifecycle_guard(target_root, create=True)
     try:
-        try:
-            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError("another stack lifecycle operation is running") from None
+        _acquire_lifecycle_flock(guard)
         try:
             return _migrate_checkout_locked(
                 old_root, code_dir, target_root, force=force
@@ -1400,7 +1546,7 @@ def _migrate_checkout_locked(
             "a lifecycle operation is active in the source checkout; "
             "wait for it to finish"
         )
-    _ensure_qbt_not_running(old_root)
+    _ensure_qbt_not_running(old_root, code_dir=code_dir)
     if not force and (
         (target_root / ".env").exists()
         or (target_root / "secrets/wireguard_private_key").exists()
@@ -1649,10 +1795,18 @@ def _validate_config_value(
             raise ValueError(f"{key} must start with https://")
         if any(ch.isspace() or ch in ("$", "'", '"', "\\") for ch in val):
             raise ValueError(f"{key} contains unsupported characters")
+        if not helpers.is_safe_https_echo_url(val):
+            raise ValueError(
+                f"{key} must be an https:// URL pointing to a public host"
+            )
         return val
     if kind == "port":
         if not re.fullmatch(r"[1-9][0-9]{0,4}", raw) or int(raw) > 65535:
             raise ValueError(f"{key} must be an integer from 1 to 65535")
+        if int(raw) in (8000, 8080):
+            raise ValueError(
+                f"{key} must not use reserved control or Web UI ports (8000, 8080)"
+            )
         return raw
     if kind == "pos_int":
         if not re.fullmatch(r"[1-9][0-9]*", raw):
@@ -1827,10 +1981,7 @@ def manage_config(code_dir: Path, state_dir: Path, argv: list[str]) -> int:
     state_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
     guard = helpers.lifecycle_guard(state_dir, create=True)
     try:
-        try:
-            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError("another stack lifecycle operation is running") from None
+        _acquire_lifecycle_flock(guard)
         try:
             return _apply_config_mutation(
                 code_dir, state_dir, subcmd, rest, as_json=as_json
@@ -1864,7 +2015,7 @@ def _apply_config_mutation(
             if key == "DOWNLOADS_PATH":
                 raise ValueError("DOWNLOADS_PATH cannot be reset to empty")
             if CONFIG_SPECS[key]["requires_stop"]:
-                _ensure_qbt_not_running(state_dir)
+                _ensure_qbt_not_running(state_dir, code_dir=code_dir)
             if key == "VPN_MODE":
                 updates["VPN_MODE"] = "port-forwarding"
             elif key == "SERVER_COUNTRIES":
@@ -1908,7 +2059,7 @@ def _apply_config_mutation(
                 val = rest[idx]
             key = CONFIG_FLAG_MAP[flag]
             if CONFIG_SPECS[key]["requires_stop"]:
-                _ensure_qbt_not_running(state_dir)
+                _ensure_qbt_not_running(state_dir, code_dir=code_dir)
             validated = _validate_config_value(
                 key, val, code_dir=code_dir, state_dir=state_dir
             )
@@ -2105,7 +2256,9 @@ def manage_countries(state_dir: Path, argv: list[str]) -> int:
     return 0
 
 
-def manage_wireguard_key(state_dir: Path, argv: list[str]) -> int:
+def manage_wireguard_key(
+    state_dir: Path, argv: list[str], *, code_dir: Path | None = None
+) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         print(
             "Usage: gluetun-stack wireguard-key "
@@ -2120,9 +2273,15 @@ def manage_wireguard_key(state_dir: Path, argv: list[str]) -> int:
         mode_ok = False
         if installed:
             with suppress(OSError):
+                key_stat = key_path.lstat()
+                dir_stat = key_path.parent.lstat()
                 mode_ok = (
-                    stat.S_IMODE(key_path.stat().st_mode) == 0o600
-                    and stat.S_IMODE(key_path.parent.stat().st_mode) == 0o700
+                    stat.S_ISREG(key_stat.st_mode)
+                    and key_stat.st_uid == os.getuid()
+                    and key_stat.st_nlink == 1
+                    and stat.S_IMODE(key_stat.st_mode) == 0o600
+                    and dir_stat.st_uid == os.getuid()
+                    and stat.S_IMODE(dir_stat.st_mode) == 0o700
                 )
         payload = {
             "installed": installed,
@@ -2161,16 +2320,16 @@ def manage_wireguard_key(state_dir: Path, argv: list[str]) -> int:
     if not wg_conf:
         raise ValueError("--wg-conf PATH is required")
 
+    effective_code_dir = (
+        code_dir if code_dir is not None else Path(__file__).resolve().parents[1]
+    )
     wg_key = extract_wireguard_private_key(Path(wg_conf).expanduser())
     state_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
     guard = helpers.lifecycle_guard(state_dir, create=True)
     try:
+        _acquire_lifecycle_flock(guard)
         try:
-            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError("another stack lifecycle operation is running") from None
-        try:
-            _ensure_qbt_not_running(state_dir)
+            _ensure_qbt_not_running(state_dir, code_dir=effective_code_dir)
             installed_path = _install_wireguard_key(state_dir, wg_key, force=force)
         finally:
             fcntl.flock(guard, fcntl.LOCK_UN)
@@ -2236,14 +2395,19 @@ def _discover_local_runtimes(state_dir: Path) -> dict[str, Any]:
                 ]
             )
             try:
-                rc, _ = helpers._run_bounded(
+                rc, info_raw = helpers._run_bounded(
                     cmd,
                     4.0,
                     65536,
                     env=clean_env,
                     stderr=subprocess.DEVNULL,
                 )
-                running = rc == 0
+                expected_info = "linux" if engine == "docker" else "true"
+                running = (
+                    rc == 0
+                    and info_raw.decode("utf-8", errors="replace").strip()
+                    == expected_info
+                )
             except (OSError, ValueError, helpers._CommandTimeout):
                 running = False
         entries.append(
@@ -2428,19 +2592,49 @@ def manage_runtime(code_dir: Path, state_dir: Path, argv: list[str]) -> int:
     state_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
     guard = helpers.lifecycle_guard(state_dir, create=True)
     try:
-        try:
-            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ValueError("another stack lifecycle operation is running") from None
+        _acquire_lifecycle_flock(guard)
         try:
             _assert_monitor_and_checker_inactive(code_dir, state_dir)
             previous = helpers.runtime_load(state_dir / ".runtime.json")
             status, endpoint, _ = helpers._resolve_live_endpoint(
-            engine, name, stderr=subprocess.DEVNULL
-        )
+                engine, name, stderr=subprocess.DEVNULL
+            )
             if status != 0:
                 raise ValueError(f"could not resolve {engine} target {name}")
             selected = helpers.runtime_record(engine, name, endpoint)
+            if (
+                previous is None
+                and (engine, name) != ("podman", "podman-machine-default")
+                and shutil.which("podman")
+            ):
+                leg_st, leg_ep, _ = helpers._resolve_live_endpoint(
+                    "podman", "podman-machine-default", stderr=subprocess.DEVNULL
+                )
+                if leg_st == 0 and leg_ep:
+                    clean_leg = helpers._clean_routing_env()
+                    with suppress(OSError, ValueError, helpers._CommandTimeout):
+                        leg_rc, leg_raw = helpers._run_bounded(
+                            [
+                                "podman",
+                                "--connection",
+                                "podman-machine-default",
+                                "info",
+                                "--format",
+                                "{{.Host.Security.Rootless}}",
+                            ],
+                            5.0,
+                            65536,
+                            env=clean_leg,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        if (
+                            leg_rc == 0
+                            and leg_raw.decode("utf-8", errors="replace").strip()
+                            == "true"
+                        ):
+                            previous = helpers.runtime_record(
+                                "podman", "podman-machine-default", leg_ep
+                            )
             if previous is not None and previous != selected:
                 prev_avail, prev_containers = _probe_engine_running_containers(
                     previous["engine"],
@@ -2509,8 +2703,16 @@ def manage_runtime(code_dir: Path, state_dir: Path, argv: list[str]) -> int:
                         "Docker Engine 28.0.0 or newer is required for "
                         "loopback-only publication"
                     )
-            with contextlib.redirect_stdout(io.StringIO()):
-                compose_rc = helpers._cmd_compose_ready(engine, name, endpoint)
+            prev_home = os.environ.get("GLUETUN_STACK_HOME")
+            os.environ["GLUETUN_STACK_HOME"] = str(state_dir)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    compose_rc = helpers._cmd_compose_ready(engine, name, endpoint)
+            finally:
+                if prev_home is None:
+                    os.environ.pop("GLUETUN_STACK_HOME", None)
+                else:
+                    os.environ["GLUETUN_STACK_HOME"] = prev_home
             if compose_rc != 0:
                 raise ValueError("a supported Compose provider (2.20+) is required")
             helpers.runtime_save(state_dir / ".runtime.json", selected)

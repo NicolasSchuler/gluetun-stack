@@ -1170,5 +1170,364 @@ class SmallHelperTests(ScriptTestCase):
             _, violations = HELPERS.evaluate_preferences({**base_prefs, bad_key: False})
             self.assertTrue(any(bad_key in v for v in violations), bad_key)
 
+    def test_qbittorrent_53_migrated_webui_and_upnp_schema(self):
+        migrated = (
+            "[BitTorrent]\n"
+            "Session\\AnonymousModeEnabled=true\n"
+            "Session\\Encryption=1\n"
+            "Session\\Interface=tun0\n"
+            "Session\\LSDEnabled=false\n"
+            "\n"
+            "[Meta]\n"
+            "MigrationVersion=12\n"
+            "\n"
+            "[Network]\n"
+            "PortForwardingEnabled=false\n"
+            "\n"
+            "[Preferences]\n"
+            "Connection\\NAT-PMP=false\n"
+            "General\\Locale=en\n"
+            "\n"
+            "[WebUI]\n"
+            "AuthSubnetWhitelistEnabled=false\n"
+            "CSRFProtection=true\n"
+            "ClickjackingProtection=true\n"
+            "HostHeaderValidation=true\n"
+            "LocalHostAuth=false\n"
+            'Password_PBKDF2="@ByteArray(c2FsdA==:aGFzaA==)"\n'
+            "Port=8080\n"
+            "UseUPnP=false\n"
+        )
+        self.assertEqual(HELPERS.qbt_migration_version(migrated), 12)
+        self.assertEqual(HELPERS.qbt_config_problems(migrated), [])
+        self.assertTrue(HELPERS.qbt_password_configured(migrated))
+
+        # Missing/unsafe settings in [WebUI] or [Network] must be rejected.
+        for bad_variant, expected in (
+            (
+                migrated.replace("CSRFProtection=true", "CSRFProtection=false"),
+                "[WebUI] CSRFProtection=true",
+            ),
+            (
+                migrated.replace("UseUPnP=false", "UseUPnP=true"),
+                "[WebUI] UseUPnP",
+            ),
+            (
+                migrated + "ReverseProxySupportEnabled=true\n",
+                "[WebUI] ReverseProxySupportEnabled",
+            ),
+            (
+                migrated.replace("PortForwardingEnabled=false", ""),
+                "[Network] PortForwardingEnabled=false",
+            ),
+            (
+                migrated.replace(
+                    "Connection\\NAT-PMP=false",
+                    "Connection\\NAT-PMP=false\nConnection\\UPnP=true",
+                ),
+                "[Preferences] Connection\\UPnP",
+            ),
+            (
+                migrated.replace(
+                    "Connection\\NAT-PMP=false",
+                    "Connection\\NAT-PMP=false\nWebUI\\AuthSubnetWhitelistEnabled=true",
+                ),
+                "[Preferences] WebUI\\AuthSubnetWhitelistEnabled",
+            ),
+            (
+                migrated.replace("[WebUI]", "[webui]"),
+                "[WebUI]",
+            ),
+            (
+                migrated.replace("[Meta]", "[meta]"),
+                "[Meta]",
+            ),
+            (
+                migrated.replace("MigrationVersion=12", "MigrationVersion=abc"),
+                "malformed or duplicate",
+            ),
+            (
+                migrated.replace("MigrationVersion=12", "MigrationVersion=8"),
+                "[Preferences] Connection\\UPnP=false",
+            ),
+        ):
+            with self.subTest(expected=expected):
+                problems = HELPERS.qbt_config_problems(bad_variant)
+                self.assertTrue(
+                    any(expected in problem for problem in problems), problems
+                )
+
+        # MigrationVersion=12 with WebUI keys left only in [Preferences] is
+        # rejected because qBittorrent 5.3+ will not re-run migrateWebUISettings.
+        seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
+        seed_marked_v12 = seed.replace("MigrationVersion=8", "MigrationVersion=12")
+        problems_v12 = HELPERS.qbt_config_problems(seed_marked_v12)
+        self.assertTrue(
+            any("[WebUI] CSRFProtection=true" in p for p in problems_v12),
+            problems_v12,
+        )
+
+        # Pre-5.3 config with an unsafe [WebUI] override is also rejected.
+        self.assertTrue(
+            HELPERS.qbt_config_problems(seed + "\n[WebUI]\nCSRFProtection=false\n")
+        )
+        self.assertTrue(
+            HELPERS.qbt_config_problems(
+                seed + "\n[WebUI]\nReverseProxySupportEnabled=true\n"
+            )
+        )
+
+        # On MigrationVersion=12, a password only under [Preferences] is ignored
+        # by qBittorrent 5.3+ and must not count as configured.
+        stale_pw_only = migrated.replace(
+            'Password_PBKDF2="@ByteArray(c2FsdA==:aGFzaA==)"\n', ""
+        ).replace(
+            "General\\Locale=en\n",
+            'General\\Locale=en\nWebUI\\Password_PBKDF2="@ByteArray(c2FsdA==:aGFzaA==)"\n',
+        )
+        self.assertFalse(HELPERS.qbt_password_configured(stale_pw_only))
+
+    def test_qt_ini_differentials_firewall_chains_echo_urls_and_secret_links(
+        self,
+    ) -> None:
+        seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
+        for smuggled in (
+            seed + "\n[General]\nSafe=1\n  Session\\AnnounceIP=198.51.100.1\n",
+            seed.replace(
+                "[BitTorrent]\n",
+                "[BitTorrent]\nSession\\\\AnnounceIP=198.51.100.1\n",
+            ),
+            seed + "\n[\\AutoRun]\nenabled=true\n",
+            seed + "\n[General]\n\\AutoRun\\enabled=true\n",
+            seed.replace(
+                "Session\\SSRFMitigation=true", "Session\\ssrfmitigation=true"
+            ),
+            seed.replace("Connection\\Interface=lo", "Connection\\Interface=eth0"),
+            seed.replace("Session\\InterfaceName=lo", "Session\\InterfaceName=eth0"),
+            seed.replace("Session\\Port=0", "Session\\Port=8080"),
+            seed.replace(
+                "OnTorrentFinished\\Enabled=false", "OnTorrentFinished\\Enabled=true"
+            ),
+            seed.replace(
+                "Connection\\ResolvePeerHostNames=false",
+                "Connection\\ResolvePeerHostNames=true",
+            ),
+            seed.replace(
+                "Session\\BlockPeersOnPrivilegedPorts=true",
+                "Session\\BlockPeersOnPrivilegedPorts=false",
+            ),
+            seed.replace(
+                "Session\\WebTorrentSTUNServer=",
+                "Session\\WebTorrentSTUNServer=stun.example:3478",
+            ),
+            seed + "\nConnection\\ProxyType=SOCKS5\n",
+            seed + "\nBittorrent\\Encryption=0\n",
+            seed + "\nBittorrent\\LSD=true\n",
+            seed + "\nAdvanced\\AnonymousMode=false\n",
+        ):
+            self.assertTrue(HELPERS.qbt_config_problems(smuggled), smuggled[-80:])
+
+        base_prefs = {
+            "current_network_interface": "tun0",
+            "listen_port": 51820,
+            **{key: expected for _, key, expected in HELPERS.QBT_SETTINGS if key},
+        }
+        for bad_key, bad_val in (
+            ("autorun_on_torrent_finished_enabled", True),
+            ("resolve_peer_hostnames", True),
+            ("block_peers_on_privileged_ports", False),
+            ("webtorrent_stun_server", "stun.example:3478"),
+            ("listen_port", 8000),
+            ("listen_port", 8080),
+        ):
+            _, violations = HELPERS.evaluate_preferences(
+                {**base_prefs, bad_key: bad_val}
+            )
+            self.assertTrue(violations, (bad_key, bad_val))
+
+        # Non-public IPs and unsafe echo URLs are rejected.
+        for non_public_v4 in (
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.5.4",
+            "192.168.1.1",
+            "100.64.0.1",
+            "169.254.169.254",
+            "0.0.0.1",
+            "255.255.255.255",
+        ):
+            self.assertIsNone(HELPERS.canonical_ipv4(non_public_v4), non_public_v4)
+        for non_public_v6 in (
+            "::1",
+            "::",
+            "fe80::1",
+            "fd00::1",
+            "fc00::1",
+            "ff02::1",
+            "::ffff:203.0.113.1",
+            "100::1",
+        ):
+            self.assertIsNone(HELPERS.canonical_ipv6(non_public_v6), non_public_v6)
+        self.assertEqual(HELPERS.canonical_ipv6("2001:db8::1"), "2001:db8::1")
+        self.assertEqual(HELPERS.canonical_ipv6("64:ff9b::1.1.1.1"), "64:ff9b::101:101")
+        for bad_url in (
+            "@".join(("https://user:pass", "api.ipify.org/")),
+            "https://127.0.0.1:8443/ip",
+            "https://169.254.169.254/latest/meta-data",
+            "https://localhost/ip",
+            "https://echo.local/ip",
+            "https://intranet/ip",
+            "https://api..ipify.org/ip",
+            "https://host.123/ip",
+            "https://2130706433/ip",
+            "https://[::1]/ip",
+        ):
+            self.assertFalse(HELPERS.is_safe_https_echo_url(bad_url), bad_url)
+        self.assertTrue(HELPERS.is_safe_https_echo_url("https://api.ipify.org"))
+
+        # HTTPPROXY=off no longer masks PROXY=on or TINYPROXY=on; drift vars checked.
+        valid_env = "\n".join(
+            f"{k}={v}" for k, v in gluetun_environment().items()
+        )
+        for extra_bad in (
+            "PROXY=on",
+            "TINYPROXY=on",
+            "VERSION_INFORMATION=on",
+            "UPDATER_PERIOD=24h",
+            "VPN_SERVICE_PROVIDER=pia",
+            "VPN_TYPE=openvpn",
+            "VPN_INTERFACE=wg0",
+            "EXTRA_SUBNETS=10.0.0.0/8",
+            "DNS_UPSTREAM_PLAIN_ADDRESSES=1.1.1.1:53",
+            "DNS_UPSTREAM_RESOLVERS=google",
+        ):
+            _, env_v = HELPERS.gluetun_env_settings(valid_env + "\n" + extra_bad)
+            self.assertTrue(env_v, extra_bad)
+
+        # Complete firewall chain & port-8000 listener checks (matching Gluetun's
+        # live AcceptInputToSubnet and AcceptIpv6MulticastInput/Output rules).
+        base_fw = (
+            "-P INPUT DROP\n-P FORWARD DROP\n-P OUTPUT DROP\n"
+            "-A OUTPUT -o lo -j ACCEPT\n"
+            "-A OUTPUT ! -o tun0 -p tcp -m tcp --dport 53 -j DROP\n"
+            "-A OUTPUT ! -o tun0 -p udp -m udp --dport 53 -j DROP\n"
+            "-A OUTPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n"
+            "-A OUTPUT -d 185.159.157.10/32 -o eth0 -p udp --dport 51820 -j ACCEPT\n"
+            "-A OUTPUT -s 172.18.0.2/32 -d 172.18.0.0/16 -o eth0 -j ACCEPT\n"
+            "-A OUTPUT -o tun0 -j ACCEPT\n"
+            "-A INPUT -i lo -j ACCEPT\n"
+            "-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n"
+            "-A INPUT -d 172.18.0.0/16 -i eth0 -j ACCEPT\n"
+            "-A INPUT -d 10.89.0.0/24 -i eth0 -j ACCEPT\n"
+            "-A INPUT -i tun0 -p tcp -m tcp --dport 49152 -j ACCEPT"
+        )
+        self.assertIsNone(HELPERS._firewall_rule_problem(base_fw, ipv6=False))
+        for bad_rule in (
+            "-A OUTPUT -o eth0 -j ACCEPT",
+            "-A OUTPUT -d 1.1.1.1/32 -o eth0 -j ACCEPT",
+            "-A OUTPUT -d 1.1.1.1/32 -o eth0 -p udp --dport 53 -j ACCEPT",
+            "-A OUTPUT -j CUSTOM_CHAIN",
+            "-A INPUT -j ACCEPT",
+            "-A INPUT -i eth0 -j ACCEPT",
+            "-A INPUT -i eth0 -p tcp --dport 8080 -j ACCEPT",
+            "-A INPUT -i tun0 -j ACCEPT",
+            "-A INPUT -i tun0 -d 10.2.0.2/32 -j ACCEPT",
+            "-A INPUT -i tun0 -p tcp --dport 8080 -j ACCEPT",
+            "-A INPUT -i tun0 -p tcp --dport 8000 -j ACCEPT",
+            "-A FORWARD -j ACCEPT",
+        ):
+            self.assertIsNotNone(
+                HELPERS._firewall_rule_problem(base_fw + "\n" + bad_rule, ipv6=False),
+                bad_rule,
+            )
+
+        base_fw6 = (
+            "-P INPUT DROP\n-P FORWARD DROP\n-P OUTPUT DROP\n"
+            "-A OUTPUT -o lo -j ACCEPT\n"
+            "-A OUTPUT ! -o tun0 -p tcp -m tcp --dport 53 -j DROP\n"
+            "-A OUTPUT ! -o tun0 -p udp -m udp --dport 53 -j DROP\n"
+            "-A OUTPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n"
+            "-A OUTPUT -d ff02::1:ff00:0/104 -o eth0 -j ACCEPT\n"
+            "-A INPUT -i lo -j ACCEPT\n"
+            "-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n"
+            "-A INPUT -d ff02::1:ff00:0/104 -i eth0 -j ACCEPT\n"
+            "-A INPUT -d fe80::/64 -i eth0 -j ACCEPT"
+        )
+        self.assertIsNone(HELPERS._firewall_rule_problem(base_fw6, ipv6=True))
+        for bad_v6_rule in (
+            "-A OUTPUT -d ff0e::/16 -o eth0 -j ACCEPT",
+            "-A OUTPUT -d ::ffff:1.1.1.1/128 -o eth0 -j ACCEPT",
+            "-A INPUT -d ff0e::/16 -i eth0 -j ACCEPT",
+            "-A INPUT -d 2001:db8::/32 -i eth0 -j ACCEPT",
+        ):
+            self.assertIsNotNone(
+                HELPERS._firewall_rule_problem(
+                    base_fw6 + "\n" + bad_v6_rule, ipv6=True
+                ),
+                bad_v6_rule,
+            )
+
+        # qbt-config --optional handles vanished files cleanly while failing symlinks.
+        opt_root = self.temporary_directory()
+        missing_conf = opt_root / "qBittorrent_new.conf"
+        self.assertEqual(
+            HELPERS.main(["qbt-config", "--optional", "--", str(missing_conf)]), 0
+        )
+        empty_conf = opt_root / "empty_new.conf"
+        empty_conf.write_text("")
+        empty_conf.chmod(0o600)
+        self.assertEqual(
+            HELPERS.main(
+                ["qbt-config", "--optional", "--allow-empty", "--", str(empty_conf)]
+            ),
+            0,
+        )
+        dangling = opt_root / "dangling.conf"
+        dangling.symlink_to(opt_root / "does-not-exist")
+        self.assertEqual(
+            HELPERS.main(["qbt-config", "--optional", "--", str(dangling)]), 1
+        )
+
+        # sanitize-lines tolerates invalid UTF-8 bytes without failing.
+        san_res = subprocess.run(
+            [sys.executable, str(REPO / "lib/stack_helpers.py"), "sanitize-lines"],
+            input=b"ok\x1b[31mred\xffline\n",
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(san_res.returncode, 0, san_res.stderr)
+        self.assertIn(b"ok[31mred", san_res.stdout)
+
+        hdr = "  sl  local_address rem_address   st"
+        tcp_wild_8000 = (
+            f"{hdr}\n"
+            "   0: 0100007F:0035 00000000:0000 0A 0\n"
+            "   1: 00000000:1F40 00000000:0000 0A 0"
+        )
+        udp_53 = f"{hdr}\n   0: 0100007F:0035 00000000:0000 07 0"
+        self.assertIn(
+            "port 8000",
+            HELPERS.namespace_containment(
+                "nameserver 127.0.0.1\n", tcp_wild_8000, udp_53, base_fw
+            ),
+        )
+
+        # Hard-linked secret file rejected by validate-secret-file.
+        sec_root = self.temporary_directory()
+        secrets_dir = sec_root / "secrets"
+        secrets_dir.mkdir(mode=0o700)
+        key_file = secrets_dir / "wireguard_private_key"
+        key_file.write_text("test-wg-key\n")
+        key_file.chmod(0o600)
+        self.assertEqual(
+            HELPERS.main(["validate-secret-file", "--", str(key_file)]), 0
+        )
+        hardlink = sec_root / "leaked-link"
+        hardlink.hardlink_to(key_file)
+        self.assertNotEqual(
+            HELPERS.main(["validate-secret-file", "--", str(key_file)]), 0
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

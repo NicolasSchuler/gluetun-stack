@@ -211,6 +211,10 @@ if [ -n "$python_url" ] || [ -n "$python_tarball" ]; then
   }
 fi
 
+# Ensure the assembled bundle is never group- or world-writable even under
+# permissive umasks so runtime bundle-trust checks pass cleanly.
+chmod -R go-w "$app_dir"
+
 # Bottom-up ad-hoc code signing for all nested Mach-O libraries/binaries and bundle
 if command -v codesign >/dev/null 2>&1; then
   printf 'Ad-hoc signing nested binaries and app bundle...\n'

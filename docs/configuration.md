@@ -297,8 +297,11 @@ block startup or trigger [monitor teardown](verification.md#what-the-results-mea
 - Keep CSRF protection, clickjacking protection and Host header validation on.
 - Leave Web UI UPnP, subnet authentication bypass and reverse-proxy support off.
 - Leave **Run external program** off for both added and finished torrents.
-- The namespace-local bypass (`WebUI\LocalHostAuth=false`) lets Gluetun
-  and tracker sync use the API. Your Mac still needs a password.
+- The namespace-local bypass (`WebUI\LocalHostAuth=false` under
+  `[Preferences]` on qBittorrent 5.2 and earlier, or `LocalHostAuth=false`
+  under `[WebUI]` once qBittorrent 5.3+ migrates the file to
+  `MigrationVersion >= 11`) lets Gluetun and tracker sync use the API. Your
+  Mac still needs a password.
   [Never join another service to that network.](architecture.md#security-model)
 
 <details>
@@ -310,9 +313,12 @@ Existing profiles keep their contents. Startup reapplies mode `600`.
 Match section names and capitalization when repairing the file.
 
 The saved-file checks include `Connection\NAT-PMP=false`,
-`[Network] PortForwardingEnabled=false` and the required localhost
-bypass. They also reject unsafe optional values when present, including
-autorun and reverse-proxy settings. Random port selection is checked live.
+`[Network] PortForwardingEnabled=false` (and legacy
+`[Preferences] Connection\UPnP=false` before qBittorrent 5.3's
+`MigrationVersion=9` cleanup) and the required Web UI settings in
+`[Preferences]` or `[WebUI]` according to `[Meta] MigrationVersion`. They
+also reject unsafe optional values when present, including autorun and
+reverse-proxy settings. Random port selection is checked live.
 The shared rules and file checks are in [`lib/stack_helpers.py`](../lib/stack_helpers.py).
 
 </details>

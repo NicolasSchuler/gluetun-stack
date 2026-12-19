@@ -103,6 +103,138 @@ for required_command in awk cat date grep head mkfifo mktemp rm sleep timeout tr
     fail "required command is unavailable: $required_command"
 done
 
+tracker_url_awk='
+  function hex_to_int(s,    i, c, v, pos) {
+    v = 0
+    for (i = 1; i <= length(s); i++) {
+      c = substr(s, i, 1)
+      pos = index("0123456789abcdef", c)
+      if (pos == 0) return -1
+      v = v * 16 + (pos - 1)
+    }
+    return v
+  }
+  function is_safe_ipv6(h,    dbl, left_str, right_str, left_parts, right_parts, nl, nr, i, g, total, v4, nv, k, oct, fill, out, idx) {
+    if (h !~ /^[0-9a-f:.]+$/) return 0
+    if (index(h, ":::") != 0) return 0
+    if (h ~ /^:[^:]/ || h ~ /[^:]:$/) return 0
+    dbl = index(h, "::")
+    if (dbl > 0) {
+      left_str = substr(h, 1, dbl - 1)
+      right_str = substr(h, dbl + 2)
+      if (index(right_str, "::") != 0) return 0
+      nl = (left_str == "" ? 0 : split(left_str, left_parts, ":"))
+      nr = (right_str == "" ? 0 : split(right_str, right_parts, ":"))
+    } else {
+      nl = 0
+      nr = split(h, right_parts, ":")
+    }
+    total = 0
+    for (i = 1; i <= nl; i++) {
+      if (left_parts[i] !~ /^[0-9a-f]+$/ || length(left_parts[i]) < 1 || length(left_parts[i]) > 4) return 0
+      total++
+      g[total] = hex_to_int(left_parts[i])
+      if (g[total] < 0) return 0
+    }
+    for (i = 1; i <= nr; i++) {
+      if (i == nr && index(right_parts[i], ".") != 0) {
+        nv = split(right_parts[i], v4, ".")
+        if (nv != 4) return 0
+        for (k = 1; k <= 4; k++) {
+          if (v4[k] !~ /^(0|[1-9][0-9]*)$/) return 0
+          oct = v4[k] + 0
+          if (oct < 0 || oct > 255) return 0
+        }
+        total++
+        g[total] = (v4[1] + 0) * 256 + (v4[2] + 0)
+        total++
+        g[total] = (v4[3] + 0) * 256 + (v4[4] + 0)
+      } else {
+        if (right_parts[i] !~ /^[0-9a-f]+$/ || length(right_parts[i]) < 1 || length(right_parts[i]) > 4) return 0
+        total++
+        g[total] = hex_to_int(right_parts[i])
+        if (g[total] < 0) return 0
+      }
+    }
+    if (dbl > 0) {
+      if (total >= 8) return 0
+      fill = 8 - total
+      idx = 0
+      for (i = 1; i <= nl; i++) out[++idx] = g[i]
+      for (i = 1; i <= fill; i++) out[++idx] = 0
+      for (i = nl + 1; i <= total; i++) out[++idx] = g[i]
+    } else {
+      if (total != 8) return 0
+      for (i = 1; i <= 8; i++) out[i] = g[i]
+    }
+    if (out[1] < 8192 || out[1] > 16383) return 0
+    if (out[1] == 8194) return 0
+    return 1
+  }
+  function is_safe_tracker_url(url,    rest, auth, host, port, h, had_dot, n, parts, i, a, b, all_num) {
+    if (url !~ /^[!-~]+$/) return 0
+    if (url !~ /^(udp|http|https|ws|wss):\/\/[^[:space:]]+$/) return 0
+    if (index(url, "\"") != 0 || index(url, "\\") != 0 || length(url) > 2048) return 0
+    rest = url
+    sub(/^(udp|http|https|ws|wss):\/\//, "", rest)
+    auth = rest
+    sub(/[\/?#].*$/, "", auth)
+    if (auth == "" || index(auth, "@") != 0) return 0
+    if (auth ~ /^\[/) {
+      if (auth !~ /^\[[^]]+\](:[0-9]+)?$/) return 0
+      host = auth
+      sub(/^\[/, "", host)
+      sub(/\](:[0-9]+)?$/, "", host)
+      if (auth ~ /\]:/) {
+        port = auth
+        sub(/^.*\]:/, "", port)
+        if (port ~ /^0/ || (port + 0) < 1 || (port + 0) > 65535) return 0
+      }
+      return is_safe_ipv6(tolower(host))
+    }
+    host = auth
+    if (index(auth, ":") != 0) {
+      host = auth
+      sub(/:.*$/, "", host)
+      port = auth
+      sub(/^[^:]*:/, "", port)
+      if (port !~ /^[0-9]+$/ || port ~ /^0/ || (port + 0) < 1 || (port + 0) > 65535) return 0
+    }
+    h = tolower(host)
+    if (h == "" || length(h) > 253) return 0
+    had_dot = (substr(h, length(h), 1) == ".")
+    if (had_dot) h = substr(h, 1, length(h) - 1)
+    if (h == "" || h !~ /^[a-z0-9.-]+$/) return 0
+    if (h == "localhost" || h ~ /\.(localhost|local|localdomain|internal|home\.arpa)$/) return 0
+    if (h ~ /^\./ || h ~ /\.$/ || h ~ /\.\./) return 0
+    n = split(h, parts, ".")
+    if (n < 2) return 0
+    all_num = 1
+    for (i = 1; i <= n; i++) {
+      if (length(parts[i]) < 1 || length(parts[i]) > 63) return 0
+      if (parts[i] ~ /^-/ || parts[i] ~ /-$/) return 0
+      if (parts[i] !~ /^(0x[0-9a-f]+|[0-9]+)$/) all_num = 0
+    }
+    if (!all_num) {
+      if (parts[n] ~ /^[0-9]+$/) return 0
+      return 1
+    }
+    if (had_dot || n != 4) return 0
+    for (i = 1; i <= 4; i++) {
+      if (parts[i] !~ /^(0|[1-9][0-9]*)$/ || (parts[i] + 0) > 255) return 0
+    }
+    a = parts[1] + 0
+    b = parts[2] + 0
+    if (a == 0 || a == 10 || a == 127 || a >= 224) return 0
+    if (a == 100 && b >= 64 && b <= 127) return 0
+    if (a == 169 && b == 254) return 0
+    if (a == 172 && b >= 16 && b <= 31) return 0
+    if (a == 192 && b == 168) return 0
+    if (a == 198 && (b == 18 || b == 19)) return 0
+    return 1
+  }
+'
+
 case "$TRACKERS_URL" in
   https://?*) ;;
   *) fail "TRACKERS_URL must be an https:// URL" ;;
@@ -110,13 +242,28 @@ esac
 case "$TRACKERS_URL" in
   *[[:space:]]*) fail "TRACKERS_URL must not contain whitespace" ;;
 esac
+if ! printf '%s\n' "$TRACKERS_URL" | awk "$tracker_url_awk"'
+  { exit(is_safe_tracker_url($0) ? 0 : 1) }
+'; then
+  fail "TRACKERS_URL must point to an external HTTPS host"
+fi
+
+qbt_port=''
 case "$QBITTORRENT_URL" in
-  http://?*|https://?*) ;;
-  *) fail "QBITTORRENT_URL must be an http:// or https:// URL" ;;
+  http://127.0.0.1|https://127.0.0.1|http://\[::1\]|https://\[::1\]) ;;
+  http://127.0.0.1:?*) qbt_port=${QBITTORRENT_URL#http://127.0.0.1:} ;;
+  https://127.0.0.1:?*) qbt_port=${QBITTORRENT_URL#https://127.0.0.1:} ;;
+  http://\[::1\]:?*) qbt_port=${QBITTORRENT_URL#http://\[::1\]:} ;;
+  https://\[::1\]:?*) qbt_port=${QBITTORRENT_URL#https://\[::1\]:} ;;
+  *) fail "QBITTORRENT_URL must be a loopback http:// or https:// URL" ;;
 esac
-case "$QBITTORRENT_URL" in
-  *[[:space:]]*) fail "QBITTORRENT_URL must not contain whitespace" ;;
-esac
+if [ -n "$qbt_port" ]; then
+  case "$qbt_port" in
+    *[!0-9]*|0*) fail "QBITTORRENT_URL must have a valid loopback port (1-65535)" ;;
+  esac
+  [ "$qbt_port" -le 65535 ] ||
+    fail "QBITTORRENT_URL must have a valid loopback port (1-65535)"
+fi
 
 require_positive_integer SYNC_INTERVAL_SECONDS "$SYNC_INTERVAL_SECONDS"
 require_positive_integer RETRY_INTERVAL_SECONDS "$RETRY_INTERVAL_SECONDS"
@@ -228,135 +375,7 @@ sync_trackers() {
     return 1
   fi
 
-  if ! awk '
-    function hex_to_int(s,    i, c, v, pos) {
-      v = 0
-      for (i = 1; i <= length(s); i++) {
-        c = substr(s, i, 1)
-        pos = index("0123456789abcdef", c)
-        if (pos == 0) return -1
-        v = v * 16 + (pos - 1)
-      }
-      return v
-    }
-    function is_safe_ipv6(h,    dbl, left_str, right_str, left_parts, right_parts, nl, nr, i, g, total, v4, nv, k, oct, fill, out, idx) {
-      if (h !~ /^[0-9a-f:.]+$/) return 0
-      if (index(h, ":::") != 0) return 0
-      if (h ~ /^:[^:]/ || h ~ /[^:]:$/) return 0
-      dbl = index(h, "::")
-      if (dbl > 0) {
-        left_str = substr(h, 1, dbl - 1)
-        right_str = substr(h, dbl + 2)
-        if (index(right_str, "::") != 0) return 0
-        nl = (left_str == "" ? 0 : split(left_str, left_parts, ":"))
-        nr = (right_str == "" ? 0 : split(right_str, right_parts, ":"))
-      } else {
-        nl = 0
-        nr = split(h, right_parts, ":")
-      }
-      total = 0
-      for (i = 1; i <= nl; i++) {
-        if (left_parts[i] !~ /^[0-9a-f]+$/ || length(left_parts[i]) < 1 || length(left_parts[i]) > 4) return 0
-        total++
-        g[total] = hex_to_int(left_parts[i])
-        if (g[total] < 0) return 0
-      }
-      for (i = 1; i <= nr; i++) {
-        if (i == nr && index(right_parts[i], ".") != 0) {
-          nv = split(right_parts[i], v4, ".")
-          if (nv != 4) return 0
-          for (k = 1; k <= 4; k++) {
-            if (v4[k] !~ /^(0|[1-9][0-9]*)$/) return 0
-            oct = v4[k] + 0
-            if (oct < 0 || oct > 255) return 0
-          }
-          total++
-          g[total] = (v4[1] + 0) * 256 + (v4[2] + 0)
-          total++
-          g[total] = (v4[3] + 0) * 256 + (v4[4] + 0)
-        } else {
-          if (right_parts[i] !~ /^[0-9a-f]+$/ || length(right_parts[i]) < 1 || length(right_parts[i]) > 4) return 0
-          total++
-          g[total] = hex_to_int(right_parts[i])
-          if (g[total] < 0) return 0
-        }
-      }
-      if (dbl > 0) {
-        if (total >= 8) return 0
-        fill = 8 - total
-        idx = 0
-        for (i = 1; i <= nl; i++) out[++idx] = g[i]
-        for (i = 1; i <= fill; i++) out[++idx] = 0
-        for (i = nl + 1; i <= total; i++) out[++idx] = g[i]
-      } else {
-        if (total != 8) return 0
-        for (i = 1; i <= 8; i++) out[i] = g[i]
-      }
-      if (out[1] < 8192 || out[1] > 16383) return 0
-      if (out[1] == 8194) return 0
-      return 1
-    }
-    function is_safe_tracker_url(url,    rest, auth, host, port, h, had_dot, n, parts, i, a, b, all_num) {
-      if (url !~ /^[!-~]+$/) return 0
-      if (url !~ /^(udp|http|https|ws|wss):\/\/[^[:space:]]+$/) return 0
-      if (index(url, "\"") != 0 || index(url, "\\") != 0 || length(url) > 2048) return 0
-      rest = url
-      sub(/^(udp|http|https|ws|wss):\/\//, "", rest)
-      auth = rest
-      sub(/[\/?#].*$/, "", auth)
-      if (auth == "" || index(auth, "@") != 0) return 0
-      if (auth ~ /^\[/) {
-        if (auth !~ /^\[[^]]+\](:[0-9]+)?$/) return 0
-        host = auth
-        sub(/^\[/, "", host)
-        sub(/\](:[0-9]+)?$/, "", host)
-        if (auth ~ /\]:/) {
-          port = auth
-          sub(/^.*\]:/, "", port)
-          if (port ~ /^0/ || (port + 0) < 1 || (port + 0) > 65535) return 0
-        }
-        return is_safe_ipv6(tolower(host))
-      }
-      host = auth
-      if (index(auth, ":") != 0) {
-        host = auth
-        sub(/:.*$/, "", host)
-        port = auth
-        sub(/^[^:]*:/, "", port)
-        if (port !~ /^[0-9]+$/ || port ~ /^0/ || (port + 0) < 1 || (port + 0) > 65535) return 0
-      }
-      h = tolower(host)
-      if (h == "" || length(h) > 253) return 0
-      had_dot = (substr(h, length(h), 1) == ".")
-      if (had_dot) h = substr(h, 1, length(h) - 1)
-      if (h == "" || h !~ /^[a-z0-9.-]+$/) return 0
-      if (h == "localhost" || h ~ /\.localhost$/) return 0
-      if (h ~ /^\./ || h ~ /\.$/ || h ~ /\.\./) return 0
-      n = split(h, parts, ".")
-      if (n < 2) return 0
-      all_num = 1
-      for (i = 1; i <= n; i++) {
-        if (length(parts[i]) < 1 || length(parts[i]) > 63) return 0
-        if (parts[i] ~ /^-/ || parts[i] ~ /-$/) return 0
-        if (parts[i] !~ /^(0x[0-9a-f]+|[0-9]+)$/) all_num = 0
-      }
-      if (!all_num) {
-        if (parts[n] ~ /^[0-9]+$/) return 0
-        return 1
-      }
-      if (had_dot || n != 4) return 0
-      for (i = 1; i <= 4; i++) {
-        if (parts[i] !~ /^(0|[1-9][0-9]*)$/ || (parts[i] + 0) > 255) return 0
-      }
-      a = parts[1] + 0
-      b = parts[2] + 0
-      if (a == 0 || a == 10 || a == 127 || a >= 224) return 0
-      if (a == 100 && b >= 64 && b <= 127) return 0
-      if (a == 169 && b == 254) return 0
-      if (a == 172 && b >= 16 && b <= 31) return 0
-      if (a == 192 && b == 168) return 0
-      return 1
-    }
+  if ! awk "$tracker_url_awk"'
     {
       sub(/\r$/, "")
       if ($0 ~ /^[[:space:]]*$/) next

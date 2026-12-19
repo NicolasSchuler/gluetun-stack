@@ -7,7 +7,9 @@ from __future__ import annotations
 import fcntl
 import os
 import stat
+import struct
 import sys
+import time
 from contextlib import suppress
 
 if sys.version_info < (3, 11):  # noqa: UP036 - guards macOS /usr/bin/python3 3.9
@@ -153,6 +155,33 @@ def write_status_json(directory: int, payload: bytes) -> None:
             os.unlink(temp_name, dir_fd=directory)
 
 
+def _is_posix_write_locked(descriptor: int) -> bool:
+    if sys.platform == "darwin":
+        query = struct.pack("qqihh", 0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+        res = fcntl.fcntl(descriptor, fcntl.F_GETLK, query)
+        _, _, _, ltype, _ = struct.unpack("qqihh", res)
+        return ltype != fcntl.F_UNLCK
+    try:
+        fcntl.lockf(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    else:
+        fcntl.lockf(descriptor, fcntl.LOCK_UN)
+        return False
+
+
+def _acquire_posix_write_lock(descriptor: int) -> bool:
+    for attempt in range(5):
+        try:
+            fcntl.lockf(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if attempt < 4:
+                time.sleep(0.01)
+        else:
+            return True
+    return False
+
+
 def _parse_monitor_args(argv: list[str]) -> tuple[str, str, bool, bool]:
     require_unlocked = False
     detach = False
@@ -212,9 +241,7 @@ def main() -> int:
                     os.dup2(guard, MONITOR_GUARD_FD)
                     os.close(guard)
                     guard = MONITOR_GUARD_FD
-                try:
-                    fcntl.lockf(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
+                if not _acquire_posix_write_lock(guard):
                     os.close(guard)
                     if action == "clear-lock":
                         raise ValueError(
@@ -237,13 +264,8 @@ def main() -> int:
                     guard = None
                 if guard is not None:
                     try:
-                        if require_unlocked:
-                            try:
-                                fcntl.lockf(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            except BlockingIOError:
-                                raise ValueError(
-                                    "a monitor still owns the process lock"
-                                ) from None
+                        if require_unlocked and _is_posix_write_locked(guard):
+                            raise ValueError("a monitor still owns the process lock")
                     finally:
                         os.close(guard)
                 check_lock(directory)
@@ -288,6 +310,7 @@ def main() -> int:
                         os.setsid()
                     environment = os.environ.copy()
                     environment.pop("STACK_LIFECYCLE_PID", None)
+                    environment.pop("SHOW_IPS", None)
                     environment["STACK_MONITOR_LOGGED_PID"] = str(os.getpid())
                     code_dir = Path(__file__).resolve().parents[1]
                     if state_dir != code_dir:

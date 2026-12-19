@@ -313,7 +313,7 @@ set -e
 ' 2>/dev/null) || return 1
   forwarded_port=$(printf '%s' "$forwarded_port" | tr -d '[:space:]')
   case "$forwarded_port" in
-    ''|*[!0-9]*|0*) return 1 ;;
+    ''|*[!0-9]*|0*|8000|8080) return 1 ;;
   esac
   [ "$forwarded_port" -le 65535 ] || return 1
 
@@ -419,6 +419,10 @@ run_connection_check() {
     # the leak but could not, so the still-active startup transaction rolls it
     # back through stop-stack.sh rather than claiming the stack is already down.
     case "$check_status" in
+      1)
+        cat "$check_output" >&2
+        fail "the live connection check detected an unsafe stack configuration"
+        ;;
       3)
         cat "$check_output" >&2
         fail "the live connection check detected a public-IP leak and stopped the stack"
@@ -545,6 +549,8 @@ stack_compose_ready || fail 'a supported Compose provider is required'
 [ "$(file_mode secrets)" = "700" ] || fail "secrets must have mode 700"
 [ "$(file_mode secrets/wireguard_private_key)" = "600" ] ||
   fail "secrets/wireguard_private_key must have mode 600"
+helper validate-secret-file -- "$env_file" secrets/wireguard_private_key ||
+  fail "local secret files must be regular, unshared files owned by the current user"
 pass "local secret permissions are restricted"
 
 stack_stage_assets || fail "could not stage read-only container assets"
@@ -561,6 +567,10 @@ helper validate-host-paths --code-dir "$code_dir" --state-dir "$state_dir" \
   fail "check DOWNLOADS_PATH and gluetun/control-server-auth.toml"
 # Keep the validated source even if a later mode change affects interpolation.
 export DOWNLOADS_PATH="$downloads_path"
+[ ! -L state ] || fail "state must not be a symbolic link"
+if [ -d state ]; then
+  chmod 700 state || fail "could not restrict permissions on state"
+fi
 pass "downloads are separate from protected paths and the control policy denies access"
 
 tracker_sync_script="$stack_assets_dir/qbittorrent/sync-trackers.sh"
@@ -594,6 +604,7 @@ torrent_port="${QBT_UNFORWARDED_PORT-$(stack_dotenv_default QBT_UNFORWARDED_PORT
 [ -n "$torrent_port" ] || torrent_port=6881
 case "$torrent_port" in
   ''|*[!0-9]*|0*) fail "QBT_UNFORWARDED_PORT must be an integer from 1 to 65535" ;;
+  8000|8080) fail "QBT_UNFORWARDED_PORT must not use reserved control or Web UI ports (8000, 8080)" ;;
 esac
 [ "$torrent_port" -le 65535 ] ||
   fail "QBT_UNFORWARDED_PORT must be an integer from 1 to 65535"
@@ -665,6 +676,8 @@ if [ -n "$existing_qbt" ]; then
 fi
 validate_qbt_config
 
+mkdir -p state
+chmod 700 state
 stack_compose "$state_dir/$env_file" up -d
 stack_compose "$state_dir/$env_file" ps
 

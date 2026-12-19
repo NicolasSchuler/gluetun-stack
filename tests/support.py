@@ -178,14 +178,22 @@ GLUETUN_IMAGE_DEFAULTS = {
     "FIREWALL_OUTBOUND_SUBNETS": "",
     "FIREWALL_INPUT_PORTS": "",
     "FIREWALL_VPN_INPUT_PORTS": "",
+    "EXTRA_SUBNETS": "",
+    "VPN_SERVICE_PROVIDER": "pia",
+    "VPN_TYPE": "openvpn",
+    "VPN_INTERFACE": "tun0",
     "DNS_SERVER": "on",
     "DNS_KEEP_NAMESERVER": "off",
     "DNS_ADDRESS": "127.0.0.1",
     "DNS_UPSTREAM_RESOLVER_TYPE": "DoT",
+    "DNS_UPSTREAM_RESOLVERS": "cloudflare",
+    "DNS_UPSTREAM_PLAIN_ADDRESSES": "",
     "DNS_UPSTREAM_IPV6": "off",
     "HTTPPROXY": "",
     "SHADOWSOCKS": "off",
     "SOCKS5_ENABLED": "off",
+    "VERSION_INFORMATION": "on",
+    "UPDATER_PERIOD": "0",
     "HTTP_CONTROL_SERVER_ADDRESS": ":8000",
     "HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH": "/gluetun/auth/config.toml",
     "HTTP_CONTROL_SERVER_AUTH_DEFAULT_ROLE": "{}",
@@ -249,9 +257,15 @@ DEFAULT_IPTABLES_RULES = (
     "-P INPUT DROP\n"
     "-P FORWARD DROP\n"
     "-P OUTPUT DROP\n"
+    "-A INPUT -i lo -j ACCEPT\n"
+    "-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n"
+    "-A INPUT -d 172.18.0.0/16 -i eth0 -j ACCEPT\n"
     "-A OUTPUT -o lo -j ACCEPT\n"
     "-A OUTPUT ! -o tun0 -p tcp -m tcp --dport 53 -j DROP\n"
     "-A OUTPUT ! -o tun0 -p udp -m udp --dport 53 -j DROP\n"
+    "-A OUTPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n"
+    "-A OUTPUT -s 172.18.0.2/32 -d 172.18.0.0/16 -o eth0 -j ACCEPT\n"
+    "-A OUTPUT -d 185.159.157.10/32 -o eth0 -p udp -m udp --dport 51820 -j ACCEPT\n"
     "-A OUTPUT -o tun0 -j ACCEPT"
 )
 
@@ -259,9 +273,15 @@ DEFAULT_IP6TABLES_RULES = (
     "-P INPUT DROP\n"
     "-P FORWARD DROP\n"
     "-P OUTPUT DROP\n"
+    "-A INPUT -i lo -j ACCEPT\n"
+    "-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n"
+    "-A INPUT -d ff02::1:ff00:0/104 -i eth0 -j ACCEPT\n"
+    "-A INPUT -d fe80::/64 -i eth0 -j ACCEPT\n"
     "-A OUTPUT -o lo -j ACCEPT\n"
     "-A OUTPUT ! -o tun0 -p tcp -m tcp --dport 53 -j DROP\n"
-    "-A OUTPUT ! -o tun0 -p udp -m udp --dport 53 -j DROP"
+    "-A OUTPUT ! -o tun0 -p udp -m udp --dport 53 -j DROP\n"
+    "-A OUTPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n"
+    "-A OUTPUT -d ff02::1:ff00:0/104 -o eth0 -j ACCEPT"
 )
 
 
@@ -337,7 +357,14 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
 
     def socket_rows(family, tun0_address, listen_address, *, udp=False):
         state_hex = "07" if udp else "0A"
-        sockets = [] if udp else [("0.0.0.0", 8080), ("127.0.0.1", 8000)]
+        sockets = (
+            []
+            if udp
+            else [
+                ("0.0.0.0", 8080),
+                (env.get("FAKE_CONTROL_LISTEN_ADDRESS", "127.0.0.1"), 8000),
+            ]
+        )
         if not env.get("FAKE_NO_DNS_PORT_53"):
             key = "FAKE_DNS_UDP_ADDRESS" if udp else "FAKE_DNS_TCP_ADDRESS"
             sockets.append((env.get(key, "127.0.0.1"), 53))
@@ -749,6 +776,8 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
     elif command == "inspect":
         if env.get("FAKE_INSPECT_EXIT"):
             return int(env["FAKE_INSPECT_EXIT"])
+        if tick_state.get("inspect_exit"):
+            return int(tick_state["inspect_exit"])
         if args[-1] in removed_containers:
             out_print(f"Error: no such container: {args[-1]}", file=stderr)
             return 1
@@ -1015,6 +1044,19 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                 return int(env["FAKE_CONTROL_EXIT"])
             out_print("  HTTP/1.1 " + env.get("FAKE_CONTROL_STATUS", "401")
                       + " Response\r\n  X-Test: secret-header")
+        elif "http://127.0.0.1:8000/v1/publicip/ip" in joined:
+            ctrl_exit = env.get(
+                "FAKE_CONTROL_PUBLICIP_EXIT", env.get("FAKE_CONTROL_EXIT")
+            )
+            if ctrl_exit:
+                return int(ctrl_exit)
+            ctrl_status = env.get(
+                "FAKE_CONTROL_PUBLICIP_STATUS",
+                env.get("FAKE_CONTROL_STATUS", "401"),
+            )
+            out_print(
+                "  HTTP/1.1 " + ctrl_status + " Response\r\n  X-Test: secret-header"
+            )
         elif "/api/v2/app/setPreferences" in joined:
             if env.get("FAKE_SET_PREFERENCES_EXIT"):
                 return int(env["FAKE_SET_PREFERENCES_EXIT"])
@@ -1596,11 +1638,11 @@ def _ensure_cached_fake_engine() -> Path:
     piped_cmds = (
         "gluetun-settings|qbt-preferences|namespace-snapshot|listen-binding|"
         "ipv6-global-routes|compose-needs-labels|compose-settings|"
-        "compose-countries|runtime-fields"
+        "compose-countries|runtime-fields|control-status|sanitize-lines"
     )
     arg_only_cmds = (
-        "canonical-ipv4|canonical-ipv6|validate-countries|runtime-record|"
-        "docker-loopback-version|env-value"
+        "canonical-ipv4|canonical-ipv6|validate-https-url|validate-countries|"
+        "runtime-record|docker-loopback-version|env-value"
     )
     skip_fast = (
         "${TEST_PRODUCTION_HELPERS:-}"

@@ -474,6 +474,26 @@ class PreflightTests(PreflightFixture):
                 self.assertIn(f"{env_var} must be 0 or 1", result.stderr)
                 self.assertFalse((project.parent / "podman.jsonl").exists())
 
+    def test_hardlinked_secret_and_reserved_ports_are_refused_before_startup(
+        self,
+    ) -> None:
+        project, fake_bin = self.prepared_project()
+        key = project / "secrets/wireguard_private_key"
+        hardlink = project / "shared-wg-link"
+        hardlink.hardlink_to(key)
+        linked_res = self.run_preflight(project, fake_bin)
+        self.assertEqual(linked_res.returncode, 1)
+        self.assertIn("unshared", linked_res.stderr)
+        hardlink.unlink()
+
+        for reserved_port in ("8000", "8080"):
+            port_res = self.run_preflight(
+                project, fake_bin, QBT_UNFORWARDED_PORT=reserved_port
+            )
+            self.assertEqual(port_res.returncode, 1)
+            self.assertIn("reserved", port_res.stderr)
+
+
 class TeardownTests(MonitorFixture):
     def test_stop_stack_keeps_the_log_that_records_the_teardown(self) -> None:
         root = self.temporary_directory()
@@ -1360,6 +1380,30 @@ class TeardownTests(MonitorFixture):
             check=False,
         ).stdout.strip()
         self.assertTrue(state and not state.startswith("Z"), state)
+
+    def test_immediate_exit1_rollback_does_not_retry_until_deadline(
+        self,
+    ) -> None:
+        r_root = self.temporary_directory()
+        r_proj, r_env, order_log = self.build_spawn_project(r_root, self.LIVE_MONITOR)
+        check_count = r_root / "check.count"
+        write_executable(
+            r_proj / "check-connection.sh",
+            f"#!/bin/sh\nprintf 'x\\n' >> {str(check_count)!r}\nexit 1\n",
+        )
+        r_env["STARTUP_TIMEOUT_SECONDS"] = "30"
+        res = subprocess.run(
+            [str(r_proj / "start-stack.sh")],
+            cwd=r_proj,
+            env=r_env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(len(self.lines(check_count)), 1)
+        self.assertEqual(self.lines(order_log), ["rollback"])
 
 
 if __name__ == "__main__":

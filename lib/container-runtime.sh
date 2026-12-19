@@ -318,6 +318,12 @@ stack_stop_immediately() {
 
 stack_compose_ready() {
   [ -z "${stack_compose_provider:-}" ] || return 0
+  if [ -z "${PODMAN_COMPOSE_PROVIDER+x}" ] && [ -n "${state_dir:-}" ] &&
+    [ -f "$state_dir/.env" ] && [ ! -L "$state_dir/.env" ]; then
+    stack_dotenv_provider=$(stack_runtime_helper env-value -- "$state_dir/.env" PODMAN_COMPOSE_PROVIDER 2>/dev/null) ||
+      stack_dotenv_provider=''
+    [ -z "$stack_dotenv_provider" ] || export PODMAN_COMPOSE_PROVIDER="$stack_dotenv_provider"
+  fi
   stack_ready_status=0
   stack_ready_out=$(stack_runtime_helper compose-ready -- \
     "$stack_runtime_engine" "$stack_runtime_name" "$stack_runtime_endpoint_value") ||

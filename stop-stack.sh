@@ -120,8 +120,11 @@ $label_result"
 show_final_logs() {
   logs=$(stack_engine_bounded 5 16384 logs --tail 20 "$2" 2>&1) || logs=''
   [ -n "$logs" ] || return 0
+  sanitized_logs=$(printf '%s\n' "$logs" | stack_runtime_helper sanitize-lines 2>/dev/null) ||
+    sanitized_logs=''
+  [ -n "$sanitized_logs" ] || return 0
   printf 'Last log lines from %s:\n' "$1" >&2
-  printf '%s\n' "$logs" | sed 's/^/  /' >&2
+  printf '%s\n' "$sanitized_logs" | sed 's/^/  /' >&2
 }
 
 stop_service() {

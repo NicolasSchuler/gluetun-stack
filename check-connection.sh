@@ -80,15 +80,27 @@ if [ "${STACK_CHECKER_EXEC_PID:-}" != "$$" ]; then
 fi
 
 active_check_pid=''
+checker_tmp_dir=''
 checker_state_file=''
 checker_qbt_report_file=''
 checker_ipv4_report_file=''
+checker_vm_cid_file=''
 
 # shellcheck disable=SC2329  # invoked from the traps below
 cleanup_checker_tmp() {
-  [ -z "${checker_state_file:-}" ] || rm -f "$checker_state_file" || :
-  [ -z "${checker_qbt_report_file:-}" ] || rm -f "$checker_qbt_report_file" || :
-  [ -z "${checker_ipv4_report_file:-}" ] || rm -f "$checker_ipv4_report_file" || :
+  if [ -n "${checker_vm_cid_file:-}" ] && [ -s "$checker_vm_cid_file" ] &&
+    [ -n "${stack_runtime_engine:-}" ]; then
+    cleanup_vm_cid=$(cat "$checker_vm_cid_file" 2>/dev/null || :)
+    case "$cleanup_vm_cid" in
+      ''|-*|*[!A-Za-z0-9_.-]*) ;;
+      *)
+        if [ "${#cleanup_vm_cid}" -le 128 ]; then
+          stack_emergency_engine rm -f "$cleanup_vm_cid" >/dev/null 2>&1 || :
+        fi
+        ;;
+    esac
+  fi
+  [ -z "${checker_tmp_dir:-}" ] || rm -rf -- "$checker_tmp_dir" || :
 }
 
 # shellcheck disable=SC2329  # invoked from the traps below
@@ -123,7 +135,11 @@ trap 'cleanup_checker_signal 143' TERM
 emergency_shutdown() {
   printf 'LEAK: %s\n' "$*" >&2
   printf 'Stopping every service in this Compose project...\n' >&2
-  if ! stack_stop_immediately "$qbt_id" "$sync_id" "$gluetun_id" >/dev/null 2>&1; then
+  set --
+  for stop_id in "${qbt_id:-}" "${sync_id:-}" "${gluetun_id:-}"; do
+    [ -z "$stop_id" ] || set -- "$@" "$stop_id"
+  done
+  if [ "$#" -gt 0 ] && ! stack_stop_immediately "$@" >/dev/null 2>&1; then
     printf 'FAIL: could not stop every container; run ./stop-stack.sh --timeout 0 now\n' >&2
     exit 4
   fi
@@ -132,23 +148,27 @@ emergency_shutdown() {
     gluetun_leak_logs=$(stack_engine_bounded 5 16384 logs --tail 20 "$gluetun_id" 2>/dev/null) ||
       gluetun_leak_logs=''
     if [ -n "$gluetun_leak_logs" ]; then
-      printf 'Last Gluetun logs before removal:\n%s\n' "$gluetun_leak_logs" >&2
+      sanitized_leak_logs=$(printf '%s\n' "$gluetun_leak_logs" | helper sanitize-lines 2>/dev/null) ||
+        sanitized_leak_logs=''
+      if [ -n "$sanitized_leak_logs" ]; then
+        printf 'Last Gluetun logs before removal:\n%s\n' "$sanitized_leak_logs" >&2
+      fi
     fi
   fi
   if ! stack_compose_bounded 15 65536 "$state_dir/.env" down --timeout 0 --remove-orphans >/dev/null 2>&1; then
     printf 'WARN: the containers are stopped but Compose removal did not complete\n' >&2
-    for label in com.docker.compose.project io.podman.compose.project; do
-      running_project=$(stack_emergency_engine ps -q --filter "label=$label=$stack_project_name" \
-        --filter "status=running" 2>/dev/null) || {
-        printf 'FAIL: could not verify whether project containers are still running; run ./stop-stack.sh --timeout 0 now\n' >&2
-        exit 4
-      }
-      if [ -n "$running_project" ]; then
-        printf 'FAIL: running project containers remain after emergency stop; run ./stop-stack.sh --timeout 0 now\n' >&2
-        exit 4
-      fi
-    done
   fi
+  for label in com.docker.compose.project io.podman.compose.project; do
+    running_project=$(stack_emergency_engine ps -q --filter "label=$label=$stack_project_name" \
+      --filter "status=running" 2>/dev/null) || {
+      printf 'FAIL: could not verify whether project containers are still running; run ./stop-stack.sh --timeout 0 now\n' >&2
+      exit 4
+    }
+    if [ -n "$running_project" ]; then
+      printf 'FAIL: running project containers remain after emergency stop; run ./stop-stack.sh --timeout 0 now\n' >&2
+      exit 4
+    fi
+  done
   exit 3
 }
 
@@ -164,10 +184,9 @@ country_is_configured() {
 # HTTP anyone on the path could answer each leg with a different address and
 # hide a real leak behind a passing comparison.
 require_https_url() {
-  case "$2" in
-    https://?*) ;;
-    *) unknown "$1 must be an https:// URL; the public-IP comparison was not made" ;;
-  esac
+  if ! helper validate-https-url -- "$2" >/dev/null 2>&1; then
+    unknown "$1 must be an https:// URL pointing to a public host; the public-IP comparison was not made"
+  fi
 }
 
 geoip_db_path="${GEOIP_DB_PATH:-geoip/dbip-city-lite.mmdb}"
@@ -227,8 +246,12 @@ check_prepare() {
   stack_compose_ready || unknown "could not select a supported Compose provider"
   stack_read_service_ids || unknown "could not read the project's service inventory"
   [ -n "$gluetun_id" ] || not_ready "Gluetun has no container in this Compose project"
-  [ -n "$qbt_id" ] || not_ready "qBittorrent has no container in this Compose project"
-  [ -n "$sync_id" ] || not_ready "tracker synchronizer has no container in this Compose project"
+  prepare_not_ready=''
+  if [ -z "$qbt_id" ]; then
+    prepare_not_ready="qBittorrent has no container in this Compose project"
+  elif [ -z "$sync_id" ]; then
+    prepare_not_ready="tracker synchronizer has no container in this Compose project"
+  fi
 
   # Docker's embedded 127.0.0.11 resolver forwards inherited host DNS from the
   # daemon's network namespace outside Gluetun's firewall, and inherited search
@@ -275,27 +298,57 @@ EOF
   fi
   pass "Gluetun is configured for $detected_vpn_mode mode with firewall and DNS-over-TLS containment"
   # A container that exists but is not running, or a Gluetun that is not healthy
-  # yet, is a restart in progress. The namespace has no path out without a
-  # running, connected Gluetun, so neither is a verdict.
-  for container_id in "$gluetun_id" "$qbt_id" "$sync_id"; do
-    running=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Running}}' "$container_id" 2>/dev/null) ||
-      unknown "could not inspect container $container_id"
-    [ "$running" = "true" ] || not_ready "container $container_id is not running"
-  done
-  pass "Gluetun, qBittorrent, and tracker synchronizer are running"
+  # yet, is a restart in progress. When Gluetun itself is running, defer the
+  # not-ready status until firewall, DNS, and egress leak probes have executed
+  # so an active leak or weakened kill switch cannot hide behind NOT READY.
+  gluetun_running=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Running}}' "$gluetun_id" 2>/dev/null) ||
+    unknown "could not inspect container $gluetun_id"
+  [ "$gluetun_running" = "true" ] || not_ready "container $gluetun_id is not running"
+
+  qbt_running=false
+  if [ -n "$qbt_id" ]; then
+    qbt_running=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Running}}' "$qbt_id" 2>/dev/null) ||
+      unknown "could not inspect container $qbt_id"
+    if [ "$qbt_running" != "true" ] && [ -z "$prepare_not_ready" ]; then
+      prepare_not_ready="container $qbt_id is not running"
+    fi
+  fi
+  sync_running=false
+  if [ -n "$sync_id" ]; then
+    sync_running=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Running}}' "$sync_id" 2>/dev/null) ||
+      unknown "could not inspect container $sync_id"
+    if [ "$sync_running" != "true" ] && [ -z "$prepare_not_ready" ]; then
+      prepare_not_ready="container $sync_id is not running"
+    fi
+  fi
+  if [ "$qbt_running" = "true" ] && [ "$sync_running" = "true" ]; then
+    pass "Gluetun, qBittorrent, and tracker synchronizer are running"
+  fi
 
   gluetun_namespace=$(observe_namespace "$gluetun_id") || exit "$?"
   for container_id in "$qbt_id" "$sync_id"; do
+    [ -n "$container_id" ] || continue
+    if [ "$container_id" = "$qbt_id" ] && [ "$qbt_running" != "true" ]; then
+      continue
+    fi
+    if [ "$container_id" = "$sync_id" ] && [ "$sync_running" != "true" ]; then
+      continue
+    fi
     service_namespace=$(observe_namespace "$container_id") || exit "$?"
     [ "$service_namespace" = "$gluetun_namespace" ] ||
       fail "container $container_id does not share Gluetun's network namespace"
   done
-  pass "qBittorrent and the tracker synchronizer share Gluetun's network namespace"
+  if [ "$qbt_running" = "true" ] && [ "$sync_running" = "true" ]; then
+    pass "qBittorrent and the tracker synchronizer share Gluetun's network namespace"
+  fi
 
   health=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Health.Status}}' "$gluetun_id" 2>/dev/null) ||
     unknown "could not read Gluetun's health status"
-  [ "$health" = "healthy" ] || not_ready "Gluetun health is '$health', expected 'healthy'"
-  pass "Gluetun reports healthy"
+  if [ "$health" = "healthy" ]; then
+    pass "Gluetun reports healthy"
+  elif [ -z "$prepare_not_ready" ]; then
+    prepare_not_ready="Gluetun health is '$health', expected 'healthy'"
+  fi
 
   published_ports=$(stack_engine_bounded 10 65536 port "$gluetun_id" 2>/dev/null) ||
     unknown "could not inspect the project's published ports"
@@ -319,55 +372,68 @@ EOF
   # it is asserted here instead of assumed.
   http_unknown=0
   http_failed=0
-  if [ "$curl_available" -eq 0 ]; then
-    printf 'UNKNOWN: curl is not installed; the Web UI authentication probe from the Mac was not made\n' >&2
-    http_unknown=1
-  else
-    webui_status=$(helper bounded-output 22 64 curl --disable --noproxy '*' -s -o /dev/null -w '%{http_code}' \
-      --connect-timeout 10 --max-time 20 -g -- \
-      "http://127.0.0.1:8080/api/v2/app/version") || webui_status=000
-    case "$webui_status" in
-      403) pass "the Web UI refuses unauthenticated requests from the host" ;;
-      # curl reports 000 when it never got a response, which leaves the question
-      # open rather than answering it.
-      000)
-        printf 'UNKNOWN: the Web UI did not answer a probe from the Mac; its authentication was not checked\n' >&2
-        http_unknown=1
-        ;;
-      *)
-        printf 'FAIL: an unauthenticated host request to the Web UI returned HTTP %s, expected 403\n' \
-          "$webui_status" >&2
-        http_failed=1
-        ;;
-    esac
+  if [ "$qbt_running" = "true" ]; then
+    if [ "$curl_available" -eq 0 ]; then
+      printf 'UNKNOWN: curl is not installed; the Web UI authentication probe from the Mac was not made\n' >&2
+      http_unknown=1
+    else
+      webui_status=$(helper bounded-output 22 64 curl --disable --noproxy '*' -s -o /dev/null -w '%{http_code}' \
+        --connect-timeout 10 --max-time 20 -g -- \
+        "http://127.0.0.1:8080/api/v2/app/version") || webui_status=000
+      case "$webui_status" in
+        403) pass "the Web UI refuses unauthenticated requests from the host" ;;
+        # curl reports 000 when it never got a response, which leaves the question
+        # open rather than answering it.
+        000)
+          printf 'UNKNOWN: the Web UI did not answer a probe from the Mac; its authentication was not checked\n' >&2
+          http_unknown=1
+          ;;
+        *)
+          printf 'FAIL: an unauthenticated host request to the Web UI returned HTTP %s, expected 403\n' \
+            "$webui_status" >&2
+          http_failed=1
+          ;;
+      esac
+    fi
   fi
 
-  # GNU wget returns a nonzero status on 401. Capture just the headers,
-  # including error responses, without ever printing a response body.
-  control_status=''
-  if control_headers=$(stack_engine_bounded 10 16384 exec "$gluetun_id" sh -c '
-    timeout -k 2 5 wget --no-config --no-proxy --no-hsts -t 1 --max-redirect=0 \
-      -T 4 -qS -O /dev/null http://127.0.0.1:8000/v1/vpn/status 2>&1 || [ "$?" -eq 6 ]
-  ' 2>/dev/null); then
-    control_status=$(printf '%s\n' "$control_headers" | helper control-status) || control_status=''
+  # GNU wget returns a nonzero status on 401. Capture just the headers on both
+  # sensitive routes without ever printing a response body.
+  control_all_401=1
+  for control_route in /v1/vpn/status /v1/publicip/ip; do
+    control_status=''
+    if control_headers=$(stack_engine_bounded 10 16384 exec "$gluetun_id" sh -c "
+      timeout -k 2 5 wget --no-config --no-proxy --no-hsts -t 1 --max-redirect=0 \
+        -T 4 -qS -O /dev/null http://127.0.0.1:8000${control_route} 2>&1 || [ \"\$?\" -eq 6 ]
+    " 2>/dev/null); then
+      control_status=$(printf '%s\n' "$control_headers" | helper control-status) || control_status=''
+    fi
+    case "$control_status" in
+      401) ;;
+      2??)
+        control_all_401=0
+        printf 'FAIL: Gluetun allowed an unauthenticated control request to %s (HTTP %s)\n' \
+          "$control_route" "$control_status" >&2
+        http_failed=1
+        ;;
+      *)
+        control_all_401=0
+        printf 'UNKNOWN: could not verify Gluetun control authentication for %s (expected HTTP 401)\n' \
+          "$control_route" >&2
+        http_unknown=1
+        ;;
+    esac
+  done
+  if [ "$control_all_401" -eq 1 ]; then
+    pass "Gluetun refused the unauthenticated control request"
   fi
-  case "$control_status" in
-    401) pass "Gluetun refused the unauthenticated control request" ;;
-    2??)
-      printf 'FAIL: Gluetun allowed an unauthenticated control request (HTTP %s)\n' "$control_status" >&2
-      http_failed=1
-      ;;
-    *)
-      printf 'UNKNOWN: could not verify Gluetun control authentication (expected HTTP 401)\n' >&2
-      http_unknown=1
-      ;;
-  esac
 
   printf '%s\n' \
     "$gluetun_id" "$qbt_id" "$sync_id" "$detected_vpn_mode" \
     "$http_unknown" "$http_failed" "$configured_countries" \
     "$stack_runtime_engine" "$stack_runtime_name" \
     "$stack_runtime_endpoint_value" "$stack_runtime_json" "$stack_runtime_identity" \
+    "$qbt_running" "$prepare_not_ready" \
     >"$STACK_CHECKER_STATE_FILE" ||
     unknown "could not write the checker state file"
 }
@@ -429,15 +495,63 @@ EOF
   if [ "$interface" = "tun0" ]; then
     case "$listen_port" in
       ''|*[!0-9]*|0*) fail "qBittorrent listen port is not a positive integer" ;;
+      8000|8080) fail "qBittorrent listen port collides with a reserved control or Web UI port" ;;
     esac
     [ "$listen_port" -le 65535 ] ||
       fail "qBittorrent listen port is out of range (1-65535)"
     snapshot_port=$listen_port
+  elif [ "$interface" = "lo" ]; then
+    case "$listen_port" in
+      0) ;;
+      ''|*[!0-9]*|0*) fail "qBittorrent listen port is not a non-negative integer" ;;
+      8000|8080) fail "qBittorrent listen port collides with a reserved control or Web UI port" ;;
+      *)
+        [ "$listen_port" -le 65535 ] ||
+          fail "qBittorrent listen port is out of range (1-65535)"
+        snapshot_port=$listen_port
+        ;;
+    esac
   fi
 }
 
+check_saved_qbittorrent_configs() {
+  for saved_qbt_conf in \
+    qbittorrent/config/qBittorrent/config/qBittorrent.conf \
+    qbittorrent/config/qBittorrent/config/qBittorrent_new.conf
+  do
+    if [ ! -e "$saved_qbt_conf" ] && [ ! -L "$saved_qbt_conf" ]; then
+      continue
+    fi
+    if [ -L "$saved_qbt_conf" ]; then
+      fail "qBittorrent configuration $saved_qbt_conf must not be a symbolic link"
+    fi
+    saved_qbt_status=0
+    case "$saved_qbt_conf" in
+      *_new.conf)
+        saved_qbt_err=$(helper qbt-config --optional --allow-empty -- "$saved_qbt_conf" 2>&1 >/dev/null) ||
+          saved_qbt_status=$?
+        ;;
+      *)
+        saved_qbt_err=$(helper qbt-config --optional -- "$saved_qbt_conf" 2>&1 >/dev/null) ||
+          saved_qbt_status=$?
+        ;;
+    esac
+    case "$saved_qbt_status" in
+      0) ;;
+      2)
+        [ -z "$saved_qbt_err" ] || printf '%s\n' "$saved_qbt_err" | sed 's/^/UNKNOWN: /' >&2
+        unknown "could not read qBittorrent's saved configuration ($saved_qbt_conf)"
+        ;;
+      *)
+        [ -z "$saved_qbt_err" ] || printf '%s\n' "$saved_qbt_err" | sed 's/^/FAIL: /' >&2
+        fail "qBittorrent's saved configuration ($saved_qbt_conf) violates the stack's safety settings"
+        ;;
+    esac
+  done
+}
+
 check_qbittorrent() {
-  if ! read_qbittorrent_settings; then
+  if [ "${STACK_CHECKER_QBT_RUNNING:-true}" != "true" ] || ! read_qbittorrent_settings; then
     # Without the preferences we cannot identify the peer port. Firewall and
     # DNS containment are independent and still need to be inspected.
     interface=''
@@ -497,7 +611,17 @@ EOF
     esac
     case "$listen_binding" in
       'elsewhere '*)
-        fail "qBittorrent's listen port $listen_port is bound on ${listen_binding#elsewhere }, not tun0, despite a 'tun0' preference"
+        elsewhere_addrs=${listen_binding#elsewhere }
+        if [ "$interface" = "lo" ]; then
+          case "$elsewhere_addrs" in
+            127.0.0.1|::1|'127.0.0.1, ::1'|'::1, 127.0.0.1') ;;
+            *)
+              fail "qBittorrent's listen port $listen_port is bound outside lo and tun0 ($elsewhere_addrs)"
+              ;;
+          esac
+        else
+          fail "qBittorrent's listen port $listen_port is bound on $elsewhere_addrs, not tun0, despite a 'tun0' preference"
+        fi
         ;;
     esac
     [ "$interface" = "tun0" ] || break
@@ -513,6 +637,11 @@ EOF
     sleep "$listen_recheck_seconds"
   done
 
+  check_saved_qbittorrent_configs
+
+  if [ "${STACK_CHECKER_QBT_RUNNING:-true}" != "true" ]; then
+    return 0
+  fi
   if [ -z "$interface" ]; then
     unknown "could not read qBittorrent's preferences from the namespace-local Web API"
   fi
@@ -588,6 +717,7 @@ set -e
     # reachability rather than open anything, so they are not ready, not wrong.
     case "$forwarded_port" in
       ''|*[!0-9]*|0*) not_ready "Gluetun has not been assigned a forwarded port yet" ;;
+      8000|8080) not_ready "Gluetun has not been assigned a valid forwarded port yet" ;;
     esac
     [ "$forwarded_port" -le 65535 ] ||
       not_ready "Gluetun has not been assigned a valid forwarded port yet"
@@ -644,7 +774,11 @@ check_ipv6_egress() {
       unknown "could not reach $ipv6_check_url despite an IPv6 route to the global internet; IPv6 egress was not checked"
     fi
     if ipv6_exit=$(helper canonical-ipv6 -- "$ipv6_body"); then
-      emergency_shutdown "the namespace reached the IPv6 internet outside the tunnel ($ipv6_exit)"
+      if [ "$show_ips" = "1" ]; then
+        emergency_shutdown "the namespace reached the IPv6 internet outside the tunnel ($ipv6_exit)"
+      else
+        emergency_shutdown "the namespace reached the IPv6 internet outside the tunnel"
+      fi
     else
       # A body containing ':' is not necessarily an IPv6 address: HTML and
       # error text must remain an unmade check, never a leak verdict.
@@ -716,8 +850,13 @@ check_ipv4_egress() {
   vpn_ip=$(helper canonical-ipv4 -- "$vpn_body") ||
     unknown "$ip_check_url answered Gluetun with an ambiguous or non-IPv4 address; the public-IP comparison was not made"
   if [ "$host_unknown" -eq 0 ]; then
-    [ "$host_ip" != "$vpn_ip" ] ||
-      emergency_shutdown "the VPN exit address equals the Mac's public address ($vpn_ip)"
+    if [ "$host_ip" = "$vpn_ip" ]; then
+      if [ "$show_ips" = "1" ]; then
+        emergency_shutdown "the VPN exit address equals the Mac's public address ($vpn_ip)"
+      else
+        emergency_shutdown "the VPN exit address equals the Mac's public address"
+      fi
+    fi
     pass "DNS and HTTPS work through Gluetun and the VPN exit differs from the host"
   fi
 
@@ -744,16 +883,28 @@ check_ipv4_egress() {
     esac
   fi
   if [ "$engine_unknown" -eq 0 ]; then
-    vm_cidfile=$(mktemp "${TMPDIR:-/tmp}/gluetun-vm-cid.XXXXXX") ||
-      unknown "could not create the VM probe ID file"
-    rm -f "$vm_cidfile" || unknown "could not prepare the VM probe ID file"
+    if [ -n "${STACK_CHECKER_VM_CIDFILE:-}" ]; then
+      vm_cidfile=$STACK_CHECKER_VM_CIDFILE
+      rm -f "$vm_cidfile" || unknown "could not prepare the VM probe ID file"
+    else
+      vm_probe_dir=$(mktemp -d "${TMPDIR:-/tmp}/gluetun-vm-cid.XXXXXX") ||
+        unknown "could not create the VM probe ID directory"
+      vm_cidfile="$vm_probe_dir/vm.cid"
+    fi
     if ! engine_body=$(stack_engine_bounded 30 64 run --rm --init --cidfile "$vm_cidfile" --pull=never --cap-drop ALL \
       --security-opt no-new-privileges --read-only --user 65534:65534 \
       --entrypoint timeout "$gluetun_image" -k 2 25 wget --no-config --no-proxy \
       -4 -t 1 --max-redirect=0 --no-hsts -T 20 -qO- "$host_ip_check_url" 2>/dev/null); then
       if [ -s "$vm_cidfile" ]; then
         vm_cid=$(cat "$vm_cidfile" 2>/dev/null || :)
-        [ -z "$vm_cid" ] || stack_emergency_engine rm -f "$vm_cid" >/dev/null 2>&1 || :
+        case "$vm_cid" in
+          ''|-*|*[!A-Za-z0-9_.-]*) ;;
+          *)
+            if [ "${#vm_cid}" -le 128 ]; then
+              stack_emergency_engine rm -f "$vm_cid" >/dev/null 2>&1 || :
+            fi
+            ;;
+        esac
       fi
       printf "UNKNOWN: could not complete the IPv4 request from the container VM outside the tunnel; its own public address was not compared\n" >&2
       engine_unknown=1
@@ -763,10 +914,16 @@ check_ipv4_egress() {
       engine_unknown=1
     fi
     rm -f "$vm_cidfile" || :
+    [ -z "${vm_probe_dir:-}" ] || rm -rf -- "$vm_probe_dir" || :
   fi
   if [ "$engine_unknown" -eq 0 ]; then
-    [ "$engine_ip" != "$vpn_ip" ] ||
-      emergency_shutdown "the VPN exit address equals the container VM's own public address ($vpn_ip)"
+    if [ "$engine_ip" = "$vpn_ip" ]; then
+      if [ "$show_ips" = "1" ]; then
+        emergency_shutdown "the VPN exit address equals the container VM's own public address ($vpn_ip)"
+      else
+        emergency_shutdown "the VPN exit address equals the container VM's own public address"
+      fi
+    fi
     pass "the VPN exit also differs from the container VM's own public address"
   fi
   if [ "$host_unknown" -ne 0 ] || [ "$engine_unknown" -ne 0 ]; then
@@ -877,17 +1034,38 @@ run_checker_worker() {
   fi
 }
 
+finish_checker() {
+  finish_code=$1
+  if [ -n "${STACK_CHECKER_REPORT_FILE:-}" ]; then
+    helper write-checker-report -- "$STACK_CHECKER_REPORT_FILE" "$finish_code" \
+      "${detected_vpn_mode:-}" "${checker_qbt_report_file:-}" \
+      "${checker_ipv4_report_file:-}" "${http_failed:-0}" "${http_unknown:-0}" || :
+  fi
+  exit "$finish_code"
+}
+
 # Run all four phases in private worker process groups so signals abort stalled
 # foreground engine/network calls at once without touching pipeline peers.
-checker_state_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-checker-state.XXXXXX") ||
+raw_checker_tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/gluetun-checker.XXXXXX") ||
   unknown "could not create a temporary checker state file"
+checker_tmp_dir=$(cd -- "$raw_checker_tmp_dir" && pwd -P) || {
+  rm -rf -- "$raw_checker_tmp_dir" || :
+  unknown "could not create a temporary checker state file"
+}
+checker_state_file="$checker_tmp_dir/state"
+checker_vm_cid_file="$checker_tmp_dir/vm.cid"
+if [ -n "${STACK_CHECKER_REPORT_FILE:-}" ]; then
+  checker_qbt_report_file="$checker_tmp_dir/qbt.json"
+  checker_ipv4_report_file="$checker_tmp_dir/ipv4.json"
+fi
+
 prepare_status=0
 STACK_CHECKER_STATE_FILE="$checker_state_file" run_checker_worker prepare &
 active_check_pid=$!
 wait "$active_check_pid" || prepare_status=$?
 active_check_pid=''
 if [ "$prepare_status" -ne 0 ]; then
-  exit "$prepare_status"
+  finish_checker "$prepare_status"
 fi
 
 read_checker_state() {
@@ -903,6 +1081,8 @@ read_checker_state() {
   IFS= read -r stack_runtime_endpoint_value || return 2
   IFS= read -r stack_runtime_json || return 2
   IFS= read -r stack_runtime_identity || return 2
+  IFS= read -r STACK_CHECKER_QBT_RUNNING || return 2
+  IFS= read -r prepare_not_ready || prepare_not_ready=''
 }
 read_checker_state <"$checker_state_file" || unknown "could not read the checker state file"
 STACK_RUNTIME_TARGET=$stack_runtime_json
@@ -912,24 +1092,8 @@ checker_state_file=''
 export gluetun_id qbt_id sync_id detected_vpn_mode configured_countries curl_available \
   stack_runtime_engine stack_runtime_name stack_runtime_endpoint_value stack_runtime_json \
   stack_runtime_identity \
-  STACK_RUNTIME_TARGET STACK_RUNTIME_PROJECT
-
-finish_checker() {
-  finish_code=$1
-  if [ -n "${STACK_CHECKER_REPORT_FILE:-}" ]; then
-    helper write-checker-report -- "$STACK_CHECKER_REPORT_FILE" "$finish_code" \
-      "${detected_vpn_mode:-}" "${checker_qbt_report_file:-}" \
-      "${checker_ipv4_report_file:-}" "${http_failed:-0}" "${http_unknown:-0}" || :
-  fi
-  exit "$finish_code"
-}
-
-if [ -n "${STACK_CHECKER_REPORT_FILE:-}" ]; then
-  checker_qbt_report_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-checker-qbt.XXXXXX") ||
-    checker_qbt_report_file=''
-  checker_ipv4_report_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-checker-ipv4.XXXXXX") ||
-    checker_ipv4_report_file=''
-fi
+  STACK_RUNTIME_TARGET STACK_RUNTIME_PROJECT STACK_CHECKER_QBT_RUNNING \
+  STACK_CHECKER_VM_CIDFILE="$checker_vm_cid_file"
 
 qbt_status=0
 STACK_CHECKER_QBT_REPORT="$checker_qbt_report_file" run_checker_worker qbittorrent &
@@ -950,10 +1114,16 @@ active_check_pid=$!
 wait "$active_check_pid" || ipv4_status=$?
 active_check_pid=''
 case "$ipv4_status" in 3|4) finish_checker "$ipv4_status" ;; esac
-if [ "$http_failed" -ne 0 ]; then
+if [ "$http_failed" -ne 0 ] || [ "$qbt_status" -eq 1 ]; then
   finish_checker 1
 fi
-case "$qbt_status" in 1|5) finish_checker "$qbt_status" ;; esac
+if [ -n "$prepare_not_ready" ]; then
+  printf 'NOT READY: %s\n' "$prepare_not_ready" >&2
+  finish_checker 5
+fi
+if [ "$qbt_status" -eq 5 ]; then
+  finish_checker 5
+fi
 if [ "$qbt_status" -ne 0 ] || [ "$http_unknown" -ne 0 ] ||
   [ "$ipv6_status" -ne 0 ] || [ "$ipv4_status" -ne 0 ]; then
   finish_checker 2

@@ -531,6 +531,68 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
             fcntl.flock(guard, fcntl.LOCK_UN)
             os.close(guard)
 
+    def test_qbt_password_updates_webui_section_on_migrated_v53_config(self) -> None:
+        root = self.temporary_directory()
+        code_dir = root / "code"
+        state_dir = root / "state"
+        _install_code_bundle(code_dir)
+        conf_path = state_dir / "qbittorrent/config/qBittorrent/config/qBittorrent.conf"
+        conf_path.parent.mkdir(parents=True, mode=0o700)
+        conf_path.write_text(
+            "[BitTorrent]\n"
+            "Session\\AnonymousModeEnabled=true\n"
+            "Session\\Encryption=1\n"
+            "Session\\Interface=lo\n"
+            "Session\\LSDEnabled=false\n"
+            "\n"
+            "[Meta]\n"
+            "MigrationVersion=12\n"
+            "\n"
+            "[Network]\n"
+            "PortForwardingEnabled=false\n"
+            "\n"
+            "[Preferences]\n"
+            "Connection\\NAT-PMP=false\n"
+            'WebUI\\Password_PBKDF2="@ByteArray(b2xk:c3RhbGU=)"\n'
+            "\n"
+            "[WebUI]\n"
+            "AuthSubnetWhitelistEnabled=false\n"
+            "CSRFProtection=true\n"
+            "ClickjackingProtection=true\n"
+            "HostHeaderValidation=true\n"
+            "LocalHostAuth=false\n"
+            "Port=8080\n"
+            "UseUPnP=false\n"
+        )
+        conf_path.chmod(0o600)
+
+        # Stale [Preferences] password does not count on MigrationVersion=12.
+        before = CLI.collect_stack_status(code_dir, state_dir, probe=False)
+        self.assertFalse(before["configured"]["qbt_password_set"])
+        self.assertFalse(before["webui"]["password_configured"])
+
+        CLI.set_qbt_password(code_dir, state_dir, "migrated-pw-1", check_running=False)
+        text = conf_path.read_text()
+        self.assertEqual(HELPERS.qbt_config_problems(text), [])
+        self.assertNotIn("WebUI\\Password_PBKDF2=", text)
+        pw_lines = [
+            line for line in text.splitlines() if line.startswith("Password_PBKDF2=")
+        ]
+        self.assertEqual(len(pw_lines), 1)
+        after = CLI.collect_stack_status(code_dir, state_dir, probe=False)
+        self.assertTrue(after["configured"]["qbt_password_set"])
+        self.assertTrue(after["webui"]["password_configured"])
+
+        # Updating again replaces the [WebUI] entry without duplicating it.
+        CLI.set_qbt_password(code_dir, state_dir, "migrated-pw-2", check_running=False)
+        text2 = conf_path.read_text()
+        self.assertEqual(HELPERS.qbt_config_problems(text2), [])
+        pw_lines2 = [
+            line for line in text2.splitlines() if line.startswith("Password_PBKDF2=")
+        ]
+        self.assertEqual(len(pw_lines2), 1)
+        self.assertNotEqual(pw_lines[0], pw_lines2[0])
+
     def test_launchd_plist_generation_and_translocation_guard(self) -> None:
         root = self.temporary_directory()
         code_dir = root / "Gluetun Stack.app/Contents/Resources/stack"
@@ -1218,6 +1280,177 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
         self.assertEqual(fresh["vpn"]["country"], "Japan")
         self.assertIsNone(fresh["vpn"]["city"])
         self.assertIsNone(fresh["vpn"]["forwarded_port"])
+
+    def test_qbt_new_conf_password_sync_leak_status_and_untrusted_launchd(
+        self,
+    ) -> None:
+        root = self.temporary_directory()
+        code_dir = root / "code"
+        state_dir = root / "state"
+        _install_code_bundle(code_dir)
+
+        # 1. qBittorrent_new.conf (MigrationVersion=12) alongside MigrationVersion=8
+        # main config must also be rotated and checked for password presence.
+        CLI.set_qbt_password(code_dir, state_dir, "first-password", check_running=False)
+        conf_path = state_dir / "qbittorrent/config/qBittorrent/config/qBittorrent.conf"
+        new_conf = conf_path.with_name("qBittorrent_new.conf")
+        new_conf.write_text(
+            "[BitTorrent]\n"
+            "Session\\AnonymousModeEnabled=true\n"
+            "Session\\Encryption=1\n"
+            "Session\\Interface=lo\n"
+            "Session\\LSDEnabled=false\n\n"
+            "[Meta]\nMigrationVersion=12\n\n"
+            "[Network]\nPortForwardingEnabled=false\n\n"
+            "[Preferences]\nConnection\\NAT-PMP=false\n\n"
+            "[WebUI]\n"
+            "AuthSubnetWhitelistEnabled=false\n"
+            "CSRFProtection=true\n"
+            "ClickjackingProtection=true\n"
+            "HostHeaderValidation=true\n"
+            "LocalHostAuth=false\n"
+            "Port=8080\n"
+            "UseUPnP=false\n"
+        )
+        new_conf.chmod(0o600)
+        # Missing password in pending qBittorrent_new.conf marks password unconfigured.
+        before = CLI.collect_stack_status(code_dir, state_dir, probe=False)
+        self.assertFalse(before["configured"]["qbt_password_set"])
+
+        CLI.set_qbt_password(code_dir, state_dir, "rotated-both", check_running=False)
+        after = CLI.collect_stack_status(code_dir, state_dir, probe=False)
+        self.assertTrue(after["configured"]["qbt_password_set"])
+        self.assertTrue(HELPERS.qbt_password_configured(conf_path.read_text()))
+        self.assertTrue(HELPERS.qbt_password_configured(new_conf.read_text()))
+        self.assertEqual(HELPERS.qbt_config_problems(new_conf.read_text()), [])
+
+        # 2. Leak state never retains leaked exit_ip; degraded sets reachable=False.
+        report_file = root / "leak-report.json"
+        report_file.write_text(
+            json.dumps({"exit_ip": "198.51.100.10", "webui_reachable": True}) + "\n"
+        )
+        report_file.chmod(0o600)
+        leak_st = CLI.build_monitor_status(
+            code_dir,
+            state_dir,
+            state="leak",
+            pid=1234,
+            ready=True,
+            last_exit_code=3,
+            runtime_engine="docker",
+            runtime_name="colima",
+            vpn_mode="port-forwarding",
+            checker_report_path=str(report_file),
+        )
+        self.assertIsNone(leak_st["vpn"]["exit_ip"])
+        self.assertFalse(leak_st["webui"]["reachable"])
+
+        degraded_st = CLI.build_monitor_status(
+            code_dir,
+            state_dir,
+            state="degraded",
+            pid=1234,
+            ready=True,
+            last_exit_code=1,
+            runtime_engine="docker",
+            runtime_name="colima",
+            vpn_mode="port-forwarding",
+            checker_report_path=str(report_file),
+        )
+        self.assertFalse(degraded_st["webui"]["reachable"])
+
+        # 3. LaunchAgent refuses ~/Downloads and reads PODMAN_COMPOSE_PROVIDER.
+        downloads_bundle = (
+            Path.home() / "Downloads/Gluetun Stack.app/Contents/Resources/stack"
+        )
+        with self.assertRaises(ValueError):
+            CLI.build_launchd_plist(downloads_bundle, state_dir, "/usr/bin/python3")
+
+        (state_dir / ".env").write_text(
+            "DOWNLOADS_PATH=/tmp\nPODMAN_COMPOSE_PROVIDER=/opt/homebrew/bin/docker-compose\n"
+        )
+        (state_dir / ".env").chmod(0o600)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PODMAN_COMPOSE_PROVIDER", None)
+            plist_obj = CLI.build_launchd_plist(code_dir, state_dir, "/usr/bin/python3")
+        self.assertEqual(
+            plist_obj["EnvironmentVariables"].get("PODMAN_COMPOSE_PROVIDER"),
+            "/opt/homebrew/bin/docker-compose",
+        )
+
+        # 4. Reserved ports and non-public HTTPS echo URLs are rejected by config.
+        for bad_key, bad_val in (
+            ("QBT_UNFORWARDED_PORT", "8080"),
+            ("IP_CHECK_URL", "https://127.0.0.1/ip"),
+            ("HOST_IP_CHECK_URL", "@".join(("https://user:pass", "api.ipify.org/"))),
+        ):
+            with self.assertRaises(ValueError):
+                CLI._validate_config_value(
+                    bad_key, bad_val, code_dir=code_dir, state_dir=state_dir
+                )
+
+        # 5. Non-normalized /Volumes traversal and active-monitor key replacement fail.
+        self.assertTrue(
+            CLI.is_untrusted_code_location(
+                Path("/Applications/../Volumes/Gluetun Stack/Gluetun Stack.app")
+            )
+        )
+        wg_conf = root / "rotate.conf"
+        wg_conf.write_text(f"[Interface]\nPrivateKey = {VALID_WG_KEY}\n")
+        wg_conf.chmod(0o600)
+        with (
+            patch.object(
+                CLI,
+                "_assert_monitor_and_checker_inactive",
+                side_effect=ValueError("a monitor or checker is still active"),
+            ),
+            self.assertRaises(ValueError),
+        ):
+            CLI.manage_wireguard_key(
+                state_dir,
+                ["--wg-conf", str(wg_conf), "--force"],
+                code_dir=code_dir,
+            )
+
+        # 6. Unconfigured rootful Podman default does not block Docker selection.
+        docker_state = root / "docker-select-state"
+        docker_state.mkdir()
+
+        def fake_resolve(engine, name, **_kwargs):
+            if engine == "docker" and name == "desktop-linux":
+                return 0, "unix:///tmp/desktop-linux.sock", ""
+            if engine == "podman" and name == "podman-machine-default":
+                return 0, "ssh://root@127.0.0.1:5555/run/podman/podman.sock", ""
+            return 3, "", ""
+
+        real_run_bounded = HELPERS._run_bounded
+
+        def fake_bounded(cmd, *args, **kwargs):
+            if cmd[0] == "podman" and "info" in cmd:
+                return 0, b"false\n"
+            if cmd[0] == "docker" and "info" in cmd:
+                return 0, b"linux\n"
+            if cmd[0] == "docker" and "version" in cmd:
+                return 0, b"28.1.0\n"
+            return real_run_bounded(cmd, *args, **kwargs)
+
+        with (
+            patch.object(CLI.shutil, "which", return_value="/usr/bin/podman"),
+            patch.object(HELPERS, "_resolve_live_endpoint", side_effect=fake_resolve),
+            patch.object(HELPERS, "_run_bounded", side_effect=fake_bounded),
+            patch.object(HELPERS, "_cmd_compose_ready", return_value=0),
+        ):
+            rc = CLI.manage_runtime(
+                code_dir,
+                docker_state,
+                ["select", "--runtime", "docker", "--context", "desktop-linux"],
+            )
+        self.assertEqual(rc, 0)
+        saved_rt = HELPERS.runtime_load(docker_state / ".runtime.json")
+        self.assertIsNotNone(saved_rt)
+        assert saved_rt is not None
+        self.assertEqual(saved_rt["engine"], "docker")
+        self.assertEqual(saved_rt["name"], "desktop-linux")
 
 
 if __name__ == "__main__":

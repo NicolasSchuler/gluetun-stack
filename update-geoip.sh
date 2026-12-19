@@ -105,7 +105,7 @@ for release in $releases; do
   candidate="$tmp_dir/dbip-city-lite-${release}.mmdb"
   url="https://download.db-ip.com/free/dbip-city-lite-${release}.mmdb.gz"
   printf 'Downloading DB-IP City Lite %s...\n' "$release"
-  if curl --disable -fL --tlsv1.2 --proto '=https' --proto-redir '=https' \
+  if curl --disable --noproxy '*' -fL --tlsv1.2 --proto '=https' --proto-redir '=https' \
     --max-redirs 5 --retry 1 --connect-timeout 15 --max-time 60 --retry-max-time 90 \
     --max-filesize "$archive_max_bytes" -o "$archive" -- "$url" &&
     decompress_bounded "$archive" "$candidate" &&

@@ -11,6 +11,7 @@ import unittest
 from typing import ClassVar
 
 from support import (
+    REPO,
     CheckerFixture,
     CheckerRun,
     copy_project_files,
@@ -1560,6 +1561,117 @@ class CheckerTests(CheckerFixture):
             FAKE_VPN_IPV6="2001:db8::99",
         )
         self.assert_emergency_shutdown(nat64_leak)
+
+    def test_publicip_control_route_unhealthy_leak_saved_qbt_and_orphan_sweep(
+        self,
+    ) -> None:
+        # 1. /v1/vpn/status 401 + /v1/publicip/ip 200 fails (1).
+        publicip_open = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_CONTROL_STATUS="401",
+            FAKE_CONTROL_PUBLICIP_STATUS="200",
+        )
+        self.assertEqual(
+            publicip_open.result.returncode, 1, publicip_open.result.stderr
+        )
+        self.assertIn("/v1/publicip/ip", publicip_open.result.stderr)
+
+        # 2. Wildcard port-8000 listener fails (1).
+        wildcard_ctrl = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_CONTROL_LISTEN_ADDRESS="0.0.0.0",
+        )
+        self.assertEqual(
+            wildcard_ctrl.result.returncode, 1, wildcard_ctrl.result.stderr
+        )
+        self.assertIn("port 8000", wildcard_ctrl.result.stderr)
+
+        # 3. Unhealthy Gluetun with an active IP leak triggers emergency shutdown (3)
+        # rather than masking the leak behind NOT READY (5), and omits host IP when
+        # SHOW_IPS=0.
+        state = self.temporary_directory() / "unhealthy.json"
+        state.write_text(json.dumps({"gluetun-id": {"health": "unhealthy"}}))
+        unhealthy_leak = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_INSPECT_STATE_FILE=str(state),
+            FAKE_HOST_IP="198.51.100.10",
+            FAKE_VPN_IP="198.51.100.10",
+        )
+        self.assert_emergency_shutdown(unhealthy_leak)
+        self.assertNotIn("198.51.100.10", unhealthy_leak.result.stderr)
+
+        # 4. Successful `compose down` that still leaves a running project container
+        # fails closed with exit 4 instead of claiming exit 3.
+        orphan_after_ok_down = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_HOST_IP="198.51.100.10",
+            FAKE_VPN_IP="198.51.100.10",
+            FAKE_RUNNING_ORPHANS="stray-running-orphan",
+        )
+        self.assertEqual(
+            orphan_after_ok_down.result.returncode,
+            4,
+            orphan_after_ok_down.result.stderr,
+        )
+
+        # 5. Internal echo URL and private echo IP response become UNKNOWN (2).
+        internal_url = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            IP_CHECK_URL="https://127.0.0.1:8443/ip",
+        )
+        self.assertEqual(internal_url.result.returncode, 2, internal_url.result.stderr)
+
+        private_ip_body = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_VPN_IP="10.0.0.1",
+        )
+        self.assertEqual(
+            private_ip_body.result.returncode, 2, private_ip_body.result.stderr
+        )
+
+        # 6. Tampered host-side qBittorrent.conf fails (1) even if Web API is 403/500.
+        proj = self.temporary_directory() / "tampered-proj"
+        proj.mkdir()
+        copy_project_files(proj, "check-connection.sh", "stack-compose.sh")
+        (proj / ".env").write_text("TZ=Europe/Berlin\n")
+        qbt_conf = proj / "qbittorrent/config/qBittorrent/config/qBittorrent.conf"
+        qbt_conf.parent.mkdir(parents=True, mode=0o700)
+        seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
+        qbt_conf.write_text(
+            seed.replace("WebUI\\LocalHostAuth=false", "WebUI\\LocalHostAuth=true")
+        )
+        qbt_conf.chmod(0o600)
+        tampered_run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            project=proj,
+            FAKE_PREFERENCES_EXIT="8",
+        )
+        self.assertEqual(tampered_run.result.returncode, 1, tampered_run.result.stderr)
+        self.assertIn("LocalHostAuth", tampered_run.result.stderr)
+
+        # 7. Valid saved config + empty pending qBittorrent_new.conf still passes.
+        qbt_conf.write_text(seed)
+        qbt_new = qbt_conf.with_name("qBittorrent_new.conf")
+        qbt_new.write_text("")
+        qbt_new.chmod(0o600)
+        clean_run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            project=proj,
+        )
+        self.assertEqual(clean_run.result.returncode, 0, clean_run.result.stderr)
+
+        # 8. Missing tracker-sync + stopped qBittorrent reports NOT READY (5) without
+        # probing qBittorrent's stopped Web API.
+        both_state = self.temporary_directory() / "stopped-qbt.json"
+        both_state.write_text(json.dumps({"qbt-id": {"running": False}}))
+        both_down = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_MISSING_SERVICES="trackers-sync",
+            FAKE_INSPECT_STATE_FILE=str(both_state),
+            FAKE_PREFERENCES_EXIT="8",
+        )
+        self.assertEqual(both_down.result.returncode, 5, both_down.result.stderr)
+        self.assertNotIn("qBittorrent's preferences", both_down.result.stderr)
 
 
 if __name__ == "__main__":

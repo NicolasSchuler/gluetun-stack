@@ -441,7 +441,7 @@ public struct SettingsView: View {
                 Toggle(isOn: $controller.autoUpdateChecksEnabled) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Check GitHub Releases Automatically")
-                        Text("Desktop app only (never auto-installs). The CLI and safety monitor never make update requests.")
+                        Text("Opt-in; desktop app only (never auto-installs). Queries GitHub directly outside the VPN when enabled or when you click Check Now.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -893,7 +893,7 @@ public struct SettingsView: View {
                     Toggle(isOn: $controller.showHostIPsInManualChecks) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Show Full IP Addresses in Manual Checks")
-                            Text("Passes SHOW_IPS=1 only when you click Verify Now in this app. Background monitor logs always redact IPs.")
+                            Text("Passes SHOW_IPS=1 only when you click Verify Now in this app. Background monitor checks hide host and VM IPs and record only the VPN exit IP.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

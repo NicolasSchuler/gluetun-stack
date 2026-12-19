@@ -198,4 +198,92 @@ struct CoreTests {
         #expect(rtList.runtimes.first?.saved == true)
         #expect(rtList.runtimes.first?.cliFlags == ["--runtime", "docker", "--context", "desktop-linux"])
     }
+
+    @Test("Rejects Downloads, Trash, and group-writable bundle locations")
+    func untrustedDownloadsAndWritableBundleLocations() throws {
+        let fakeHome = URL(fileURLWithPath: "/Users/alice")
+        #expect(
+            StackEnvironment.isUntrustedBundlePath(
+                "/Users/alice/Downloads/Gluetun Stack.app",
+                home: fakeHome
+            )
+        )
+        #expect(
+            StackEnvironment.isUntrustedBundlePath(
+                "/Users/alice/.Trash/Gluetun Stack.app",
+                home: fakeHome
+            )
+        )
+        #expect(
+            StackEnvironment.isUntrustedBundlePath(
+                "/tmp/../Volumes/Gluetun Stack/Gluetun Stack.app",
+                home: fakeHome
+            )
+        )
+
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent(
+            "gluetun-test-bundle-\(UUID().uuidString)"
+        )
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tempDir.path)
+        #expect(!StackEnvironment.isUntrustedBundlePath(tempDir.path, home: fakeHome))
+
+        try fm.setAttributes([.posixPermissions: 0o777], ofItemAtPath: tempDir.path)
+        #expect(StackEnvironment.isUntrustedBundlePath(tempDir.path, home: fakeHome))
+    }
+
+    @Test("Validates GitHub release URLs against path traversal and userinfo")
+    func validatesReleaseURLsAgainstTraversal() {
+        #expect(
+            UpdateChecker.isValidReleaseURL(
+                "https://github.com/NicolasSchuler/gluetun-stack/releases/tag/v1.2.0"
+            ) != nil
+        )
+        #expect(
+            UpdateChecker.isValidReleaseURL(
+                "https://github.com/NicolasSchuler/gluetun-stack/releases/../../evil/repo"
+            ) == nil
+        )
+        #expect(
+            UpdateChecker.isValidReleaseURL(
+                "https://user@github.com/NicolasSchuler/gluetun-stack/releases/tag/v1.2.0"
+            ) == nil
+        )
+        #expect(
+            UpdateChecker.isValidReleaseURL(
+                "https://github.com:8443/NicolasSchuler/gluetun-stack/releases/tag/v1.2.0"
+            ) == nil
+        )
+        #expect(
+            UpdateChecker.isValidReleaseURL(
+                "http://github.com/NicolasSchuler/gluetun-stack/releases/tag/v1.2.0"
+            ) == nil
+        )
+    }
+
+    @MainActor
+    @Test("Auto-update checks default to opt-in (false) and child env scrubs SHOW_IPS")
+    func optInAutoUpdatesAndEnvScrubbing() throws {
+        let suiteName = "local.gluetun-stack.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let env = StackEnvironment(
+            codeDir: URL(fileURLWithPath: "/Applications/Gluetun Stack.app/Contents/Resources/stack"),
+            stateDir: URL(fileURLWithPath: "/Users/test/.local/share/gluetun-stack"),
+            pythonExecutable: "/usr/bin/python3",
+            bundlePath: "/Applications/Gluetun Stack.app",
+            runtimePath: "/usr/bin:/bin"
+        )
+        let controller = AppController(
+            environment: env,
+            defaults: defaults,
+            previewMode: true
+        )
+        #expect(!controller.autoUpdateChecksEnabled)
+        #expect(env.childEnvironment()["SHOW_IPS"] == nil)
+        #expect(env.childEnvironment(extra: ["SHOW_IPS": "1"])["SHOW_IPS"] == "1")
+    }
 }

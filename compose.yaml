@@ -48,6 +48,7 @@ services:
       start_period: 60s
       retries: 3
     environment:
+      FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT: "on"
       VPN_SERVICE_PROVIDER: protonvpn
       VPN_TYPE: wireguard
       VPN_INTERFACE: tun0
@@ -60,7 +61,7 @@ services:
       # qBittorrent's Web API is listening, and this is the call that keeps the
       # two agreeing on the port.
       VPN_PORT_FORWARDING_UP_COMMAND: >-
-        /bin/sh -c 'wget --no-config --no-proxy --max-redirect=0 --timeout=5 --tries=10 --waitretry=3 -O- -nv --retry-connrefused --post-data "json={\"listen_port\":{{PORT}},\"current_network_interface\":\"{{VPN_INTERFACE}}\",\"current_interface_address\":\"\",\"random_port\":false,\"upnp\":false}" http://127.0.0.1:8080/api/v2/app/setPreferences'
+        /bin/sh -c 'wget --no-config --no-proxy --no-hsts --max-redirect=0 --timeout=5 --tries=10 --waitretry=3 -O- -nv --retry-connrefused --post-data "json={\"listen_port\":{{PORT}},\"current_network_interface\":\"{{VPN_INTERFACE}}\",\"current_interface_address\":\"\",\"random_port\":false,\"upnp\":false}" http://127.0.0.1:8080/api/v2/app/setPreferences'
       # The reverse call must not retry a refused connection. A teardown stops
       # qBittorrent before Gluetun, so at shutdown this command's target is
       # always already gone and every retry is spent on a connection that
@@ -74,7 +75,7 @@ services:
       # qBittorrent is up but its Web API briefly hangs — two attempts of at
       # most two seconds each.
       VPN_PORT_FORWARDING_DOWN_COMMAND: >-
-        /bin/sh -c 'wget --no-config --no-proxy --max-redirect=0 -O- -nv --tries=2 --timeout=2 --post-data "json={\"listen_port\":0,\"current_network_interface\":\"lo\",\"current_interface_address\":\"\"}" http://127.0.0.1:8080/api/v2/app/setPreferences'
+        /bin/sh -c 'wget --no-config --no-proxy --no-hsts --max-redirect=0 -O- -nv --tries=2 --timeout=2 --post-data "json={\"listen_port\":0,\"current_network_interface\":\"lo\",\"current_interface_address\":\"\"}" http://127.0.0.1:8080/api/v2/app/setPreferences'
       PORT_FORWARD_ONLY: "${PORT_FORWARD_ONLY:-on}"
       SECURE_CORE_ONLY: "${SECURE_CORE_ONLY:-off}"
       SERVER_COUNTRIES: "${SERVER_COUNTRIES:-Switzerland,Chile,Japan,Costa Rica,Mauritius,Argentina,Mongolia,Taiwan,Panama,South Africa,Korea,Brazil,Ghana}"

@@ -6,7 +6,19 @@ public enum UpdateCheckOutcome: Equatable, Sendable {
     case unavailable(String)
 }
 
-/// App-only periodic check against the GitHub Releases API.
+private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+/// App-only opt-in periodic check against the GitHub Releases API.
 /// Never auto-installs unsigned binaries; only surfaces an in-app banner.
 public struct UpdateChecker: Sendable {
     public static let defaultEndpoint = URL(
@@ -61,6 +73,20 @@ public struct UpdateChecker: Sendable {
         }
     }
 
+    public static func isValidReleaseURL(_ raw: String) -> URL? {
+        guard let url = URL(string: raw),
+              url.scheme?.lowercased() == "https",
+              url.user == nil,
+              url.password == nil,
+              url.host?.lowercased() == "github.com",
+              url.port == nil,
+              !url.path.contains(".."),
+              url.standardized.path.hasPrefix("/NicolasSchuler/gluetun-stack/releases/") else {
+            return nil
+        }
+        return url.standardized
+    }
+
     public func checkLatest(currentVersion: String) async -> UpdateRelease? {
         if case let .updateAvailable(release) = await checkLatestResult(currentVersion: currentVersion) {
             return release
@@ -77,7 +103,9 @@ public struct UpdateChecker: Sendable {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 8
         config.timeoutIntervalForResource = 10
-        let session = URLSession(configuration: config)
+        config.connectionProxyDictionary = [:]
+        let delegate = NoRedirectSessionDelegate()
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
 
         guard let (data, response) = try? await session.data(for: request),
@@ -90,10 +118,7 @@ public struct UpdateChecker: Sendable {
         guard http.statusCode == 200,
               data.count <= 262_144,
               let payload = try? JSONDecoder().decode(GitHubReleasePayload.self, from: data),
-              let url = URL(string: payload.htmlUrl),
-              url.scheme == "https",
-              url.host == "github.com",
-              url.path.hasPrefix("/NicolasSchuler/gluetun-stack/releases/") else {
+              let url = Self.isValidReleaseURL(payload.htmlUrl) else {
             return .unavailable("Could not check for updates.")
         }
         guard Self.isNewer(payload.tagName, than: currentVersion) else {

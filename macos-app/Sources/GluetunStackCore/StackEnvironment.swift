@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct StackEnvironment: Equatable, Sendable {
@@ -40,8 +41,38 @@ public struct StackEnvironment: Equatable, Sendable {
         Self.isUntrustedBundlePath(bundlePath)
     }
 
-    public static func isUntrustedBundlePath(_ path: String) -> Bool {
-        path.hasPrefix("/Volumes/") || path.contains("/AppTranslocation/")
+    public static func isUntrustedBundlePath(
+        _ path: String,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        let standardized = URL(fileURLWithPath: path).standardized.path
+        if path.hasPrefix("/Volumes/") || path.contains("/AppTranslocation/")
+            || standardized.hasPrefix("/Volumes/") || standardized.contains("/AppTranslocation/") {
+            return true
+        }
+        for folder in ["Downloads", ".Trash"] {
+            let candidate = home.appendingPathComponent(folder).standardized.path
+            if standardized == candidate || standardized.hasPrefix(candidate + "/") {
+                return true
+            }
+        }
+        if standardized.hasPrefix("/Users/")
+            && (standardized.contains("/Downloads/") || standardized.contains("/.Trash/")) {
+            return true
+        }
+        var info = stat()
+        if lstat(path, &info) == 0 {
+            if (info.st_mode & S_IFMT) == S_IFLNK {
+                return true
+            }
+            if info.st_uid != 0 && info.st_uid != getuid() {
+                return true
+            }
+            if (info.st_mode & 0o022) != 0 {
+                return true
+            }
+        }
+        return false
     }
 
     public static func defaultRuntimePath(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String {
@@ -150,6 +181,13 @@ public struct StackEnvironment: Equatable, Sendable {
 
     public func childEnvironment(extra: [String: String] = [:]) -> [String: String] {
         var env = ProcessInfo.processInfo.environment
+        for scrubbed in [
+            "SHOW_IPS",
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+            "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        ] {
+            env.removeValue(forKey: scrubbed)
+        }
         env["PATH"] = runtimePath
         env["GLUETUN_STACK_HOME"] = stateDir.path
         env["GLUETUN_STACK_PYTHON"] = pythonExecutable

@@ -178,6 +178,51 @@ class TrackerSyncTests(TrackerSyncFixture):
         self.assertEqual(over_one.returncode, 1)
         self.assertIn("exceeds 128 bytes", over_one.stdout)
 
+        # Special-use local suffixes, benchmark IPs, and remote QBITTORRENT_URL fail.
+        for special_bad in (
+            "http://tracker.local:8080/announce\n",
+            "http://localhost.localdomain:8080/announce\n",
+            "http://service.internal/announce\n",
+            "http://router.home.arpa/announce\n",
+            "http://198.18.0.1:6969/announce\n",
+        ):
+            res_bad, bad_calls = self.run_sync(special_bad)
+            self.assertEqual(res_bad.returncode, 1, special_bad)
+            self.assertEqual(self.posted_preferences(bad_calls), [])
+
+        remote_qbt, qbt_calls = self.run_sync(
+            "udp://tracker-one.example:1337/announce\n",
+            QBITTORRENT_URL="http://198.51.100.10:8080",
+        )
+        self.assertEqual(remote_qbt.returncode, 1)
+        self.assertEqual(qbt_calls, [])
+
+        for bad_qbt_url in (
+            "http://127.0.0.1:",
+            "http://127.0.0.1:8080/extra",
+            "http://127.0.0.1:70000",
+            "@".join(("http://127.0.0.1:8080", "evil:80")),
+        ):
+            res_qbt, calls_qbt = self.run_sync(
+                "udp://tracker-one.example:1337/announce\n",
+                QBITTORRENT_URL=bad_qbt_url,
+            )
+            self.assertEqual(res_qbt.returncode, 1, bad_qbt_url)
+            self.assertEqual(calls_qbt, [], bad_qbt_url)
+
+        for bad_trackers_url in (
+            "https://LOCALHOST/list.txt",
+            "https://10.89.0.1/list.txt",
+            "https://169.254.169.254/latest/meta-data",
+            "https://tracker.internal/list.txt",
+        ):
+            res_trk, calls_trk = self.run_sync(
+                "udp://tracker-one.example:1337/announce\n",
+                TRACKERS_URL=bad_trackers_url,
+            )
+            self.assertEqual(res_trk.returncode, 1, bad_trackers_url)
+            self.assertEqual(calls_trk, [], bad_trackers_url)
+
 
 if __name__ == "__main__":
     unittest.main()

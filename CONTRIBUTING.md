@@ -68,7 +68,7 @@ The fast fixtures can emulate engine and Compose verification. CI also runs
 `ProductionHelperTests` on both runtimes with those shortcuts disabled. These
 tests exercise the production subprocesses against fake external commands,
 including a full startup, endpoint changes during shutdown and timeouts.
-When updating Gluetun, compare the pinned image environment on both Mac CPU
+When updating Gluetun, compare the image environment on both Mac CPU
 architectures with `GLUETUN_IMAGE_DEFAULTS` in `tests/support.py`. The fixture
 applies service overrides from `compose.yaml` before the checker reads it.
 

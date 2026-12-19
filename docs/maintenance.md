@@ -198,7 +198,8 @@ symbolic link, resolve that before proceeding.
 
 ## Update to a new version
 
-Images are [pinned in Compose](../CONTRIBUTING.md#bump-a-pinned-image).
+Images track `:latest` in Compose; follow the
+[image update procedure](../CONTRIBUTING.md#bump-a-pinned-image).
 Check for local edits before pulling changes.
 
 ```sh
@@ -216,7 +217,7 @@ git diff ORIG_HEAD HEAD -- .env.example qbittorrent/defaults/qBittorrent.conf co
 
 Apply any new settings you want to `.env`. If the plist changed and you use
 the agent, [remove](#remove) and [reinstall](#install) it. Then validate,
-pull the pinned images and start. Each step must succeed before the next.
+pull the latest images and start. Each step must succeed before the next.
 
 ```sh
 ./stack-compose.sh config --quiet &&
