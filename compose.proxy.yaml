@@ -12,8 +12,10 @@
 services:
   gluetun:
     networks:
-      - default
-      - proxy-upstream
+      default: {}
+      proxy-upstream:
+        aliases:
+          - gluetun-proxy-upstream
     secrets:
       - proxy_upstream_user
       - proxy_upstream_password
@@ -68,19 +70,14 @@ services:
       - proxy_upstream_password
     environment:
       PROXY_LISTEN_ADDRESS: "0.0.0.0:8888"
-      PROXY_UPSTREAM_HOST: gluetun
+      PROXY_UPSTREAM_HOST: gluetun-proxy-upstream
       PROXY_UPSTREAM_PORT: "8889"
       PROXY_DROP_UID: "65534"
       PROXY_DROP_GID: "65534"
       TZ: "${TZ:-Europe/Berlin}"
     healthcheck:
-      test:
-        - CMD
-        - python3
-        - -I
-        - -c
-        - "import socket; socket.create_connection(('127.0.0.1', 8888), 2).close()"
-      interval: 5s
+      test: ["CMD", "nc", "-z", "-w", "2", "127.0.0.1", "8888"]
+      interval: 15s
       timeout: 5s
       start_period: 15s
       retries: 3

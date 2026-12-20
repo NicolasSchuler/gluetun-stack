@@ -100,6 +100,9 @@ stack_resolve_topology "$state_dir/.env" ||
 export STACK_PROFILE="$stack_profile" \
   VPN_PROXY_ENABLED="$stack_proxy_enabled" \
   VPN_PROXY_PORT="$stack_proxy_port" \
+  VPN_SOCKS5_ENABLED="$stack_socks5_enabled" \
+  VPN_SOCKS5_PORT="$stack_socks5_port" \
+  WIREGUARD_MTU="$stack_wireguard_mtu" \
   TRACKER_MODE="$stack_tracker_mode"
 
 tick_seconds="${MONITOR_TICK_SECONDS-$(stack_dotenv_default MONITOR_TICK_SECONDS 20)}"
@@ -189,12 +192,16 @@ monitor_lock_record "$$"
 # Called every tick rather than once at startup — this process is designed to
 # live for days, and a flapping stack writes several lines a tick plus a full
 # checker transcript per triggered check.
+log_dirty=1
+
 bound_log() {
   "$stack_python" "$code_dir/lib/monitor-files.py" "$monitor_state_dir" rotate
 }
 bound_log
+log_dirty=0
 
 log() {
+  log_dirty=1
   printf '%s monitor: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"
 }
 
@@ -211,7 +218,7 @@ write_monitor_status() {
     status_pid=''
     status_ready=0
   fi
-  stack_runtime_helper build-monitor-status \
+  stack_runtime_helper write-monitor-status \
     --state "$status_state" \
     --pid "$status_pid" \
     --ready "$status_ready" \
@@ -222,12 +229,13 @@ write_monitor_status() {
     --stack-profile "${stack_profile:-full}" \
     --proxy-enabled "${stack_proxy_enabled:-0}" \
     --proxy-port "${stack_proxy_port:-8888}" \
+    --socks5-enabled "${stack_socks5_enabled:-0}" \
+    --socks5-port "${stack_socks5_port:-1080}" \
     --tracker-mode "${stack_tracker_mode:-public}" \
     --checker-report "$status_report" \
     --alert-severity "$status_alert_severity" \
     --alert-message "$status_alert_message" \
-    -- "$code_dir" "$state_dir" 2>/dev/null |
-    "$stack_python" "$code_dir/lib/monitor-files.py" "$monitor_state_dir" write-status >/dev/null 2>&1 || :
+    -- "$code_dir" "$state_dir" >/dev/null 2>&1 || :
 }
 
 alert() {
@@ -302,48 +310,114 @@ host_network_signature() {
   printf 'v4:%s,%s|v6:%s' "$v4_low" "$v4_high" "$v6_route"
 }
 
+batch_gluetun=''
+batch_qbittorrent=''
+batch_trackers=''
+batch_proxy=''
+batch_ports=''
+batch_proxy_ports=''
+
+# One batched `inspect` call covering running state, health, restart counts,
+# start timestamps, and published port mappings for all active stack services.
+inspect_stack_batch() {
+  all_running=true
+  gluetun_health=missing
+  proxy_health=healthy
+  batch_gluetun='inspect-failed'
+  batch_qbittorrent='disabled'
+  batch_trackers='disabled'
+  batch_proxy='disabled'
+  batch_ports=''
+  batch_proxy_ports=''
+
+  set --
+  if [ -n "$gluetun_id" ]; then
+    set -- "$@" "$gluetun_id"
+  else
+    all_running=false
+  fi
+  if [ "$stack_profile" = "full" ]; then
+    batch_qbittorrent='inspect-failed'
+    if [ -n "$qbt_id" ]; then
+      set -- "$@" "$qbt_id"
+    else
+      all_running=false
+    fi
+    if [ "$stack_trackers_sync_enabled" = "1" ]; then
+      batch_trackers='inspect-failed'
+      if [ -n "$sync_id" ]; then
+        set -- "$@" "$sync_id"
+      else
+        all_running=false
+      fi
+    fi
+  fi
+  if [ "$stack_proxy_enabled" = "1" ]; then
+    proxy_health=missing
+    batch_proxy='inspect-failed'
+    if [ -n "${proxy_id:-}" ]; then
+      set -- "$@" "$proxy_id"
+    else
+      all_running=false
+    fi
+  fi
+
+  [ "$#" -gt 0 ] || return 0
+  batch_json=$(stack_engine_bounded 10 262144 inspect "$@" 2>/dev/null) || return 1
+  batch_lines=$(printf '%s' "$batch_json" |
+    stack_runtime_helper monitor-inspect-batch -- "$@" 2>/dev/null) || return 1
+
+  tab_char=$(printf '\t')
+  batch_idx=0
+  for target_cid in "$@"; do
+    batch_idx=$((batch_idx + 1))
+    row_line=$(printf '%s\n' "$batch_lines" | sed -n "${batch_idx}p")
+    IFS=$tab_char read -r row_run row_health row_restarts row_started row_ports <<EOF
+$row_line
+EOF
+    if [ "$row_run" = "missing" ] || [ -z "$row_run" ]; then
+      all_running=false
+      continue
+    fi
+    [ "$row_run" = "true" ] || all_running=false
+    if [ "$target_cid" = "$gluetun_id" ]; then
+      gluetun_health=${row_health:-unknown}
+      batch_gluetun="${row_restarts}|${row_started}|${row_run}|${gluetun_health}"
+      batch_ports=$row_ports
+    elif [ "$stack_profile" = "full" ] && [ "$target_cid" = "$qbt_id" ]; then
+      batch_qbittorrent="${row_restarts}|${row_started}|${row_run}"
+    elif [ "$stack_profile" = "full" ] && [ "$stack_trackers_sync_enabled" = "1" ] &&
+      [ "$target_cid" = "$sync_id" ]; then
+      batch_trackers="${row_restarts}|${row_started}|${row_run}"
+    elif [ "$stack_proxy_enabled" = "1" ] && [ "$target_cid" = "${proxy_id:-}" ]; then
+      proxy_health=${row_health:-unknown}
+      batch_proxy="${row_restarts}|${row_started}|${row_run}|${proxy_health}"
+      batch_proxy_ports=$row_ports
+    fi
+  done
+  return 0
+}
+
 stack_signature() {
   # RestartCount and StartedAt move on every restart; Running and health catch
   # a wedge; the port set catches a recreation with drifted configuration; the
-  # tunnel snapshot catches in-process Gluetun WireGuard reconnects and port
-  # rotations that leave container timestamps intact; the host-side qBittorrent
-  # config metadata catches Web UI preference changes flushed to disk.
-  stack_gluetun=$(stack_engine_bounded 10 65536 inspect --format \
-    '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}|{{.State.Health.Status}}' \
-    "$gluetun_id" 2>/dev/null) || stack_gluetun='inspect-failed'
+  # tunnel snapshot catches in-process Gluetun WireGuard reconnects, MTU drift,
+  # and port rotations that leave container timestamps intact; the host-side
+  # qBittorrent config metadata catches Web UI preference changes flushed to disk.
+  if [ "${1:-}" = "fresh" ]; then
+    inspect_stack_batch || :
+  fi
   if [ "$stack_profile" = "full" ]; then
-    stack_qbittorrent=$(stack_engine_bounded 10 65536 inspect --format \
-      '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}' \
-      "$qbt_id" 2>/dev/null) || stack_qbittorrent='inspect-failed'
-    if [ "$stack_trackers_sync_enabled" = "1" ]; then
-      stack_trackers=$(stack_engine_bounded 10 65536 inspect --format \
-        '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}' \
-        "$sync_id" 2>/dev/null) || stack_trackers='inspect-failed'
-    else
-      stack_trackers='disabled'
-    fi
     stack_qbtconf=$(qbt_config_signature)
   else
-    stack_qbittorrent='disabled'
-    stack_trackers='disabled'
     stack_qbtconf='disabled'
   fi
-  if [ "$stack_proxy_enabled" = "1" ]; then
-    stack_proxy=$(stack_engine_bounded 10 65536 inspect --format \
-      '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}|{{.State.Health.Status}}' \
-      "$proxy_id" 2>/dev/null) || stack_proxy='inspect-failed'
-    stack_proxy_ports=$(stack_engine_bounded 10 65536 port "$proxy_id" 2>/dev/null || :)
-  else
-    stack_proxy='disabled'
-    stack_proxy_ports=''
-  fi
-  stack_ports=$(stack_engine_bounded 10 65536 port "$gluetun_id" 2>/dev/null || :)
   stack_tunnel=$(stack_engine_bounded 10 65536 exec "$gluetun_id" sh -c \
-    'cat /sys/class/net/tun0/ifindex 2>/dev/null; printf "|"; cat /tmp/gluetun/ip 2>/dev/null; printf "|"; cat /tmp/gluetun/forwarded_port 2>/dev/null; printf "|"; ip -o addr show dev tun0 2>/dev/null; printf "|"; cat /etc/resolv.conf 2>/dev/null; printf "|"; ip -6 route show table all 2>/dev/null; printf "|"; iptables -S 2>/dev/null; printf "|"; [ ! -e /proc/net/if_inet6 ] || ip6tables -S 2>/dev/null' \
+    'cat /sys/class/net/tun0/ifindex 2>/dev/null; printf "|"; cat /tmp/gluetun/ip 2>/dev/null; printf "|"; cat /tmp/gluetun/forwarded_port 2>/dev/null; printf "|"; ip -o link show dev tun0 2>/dev/null; printf "|"; ip -o addr show dev tun0 2>/dev/null; printf "|"; cat /etc/resolv.conf 2>/dev/null; printf "|"; ip -6 route show table all 2>/dev/null; printf "|"; iptables -S 2>/dev/null; printf "|"; [ ! -e /proc/net/if_inet6 ] || ip6tables -S 2>/dev/null' \
     2>/dev/null) || stack_tunnel='tunnel-unreadable'
   printf 'gluetun=%s\nqbittorrent=%s\ntrackers=%s\nproxy=%s\nports=%s\nproxyports=%s\ntunnel=%s\nqbtconf=%s\nhost=%s\n' \
-    "$stack_gluetun" "$stack_qbittorrent" "$stack_trackers" "$stack_proxy" \
-    "$stack_ports" "$stack_proxy_ports" "$stack_tunnel" "$stack_qbtconf" \
+    "$batch_gluetun" "$batch_qbittorrent" "$batch_trackers" "$batch_proxy" \
+    "$batch_ports" "$batch_proxy_ports" "$stack_tunnel" "$stack_qbtconf" \
     "$(host_network_signature)"
 }
 
@@ -568,7 +642,13 @@ log "watching the verified stack (tick=${tick_seconds}s, backstop=${backstop_sec
 
 while :; do
   tick_count=$((tick_count + 1))
-  bound_log || log "WARN: could not rotate monitor log"
+  if [ "$log_dirty" -eq 1 ] || [ $((tick_count % 15)) -eq 0 ]; then
+    if bound_log; then
+      log_dirty=0
+    else
+      log "WARN: could not rotate monitor log"
+    fi
+  fi
 
   # A listing that failed and a listing that came back empty are different
   # answers, and only one of them is about the project. Every service below is
@@ -605,46 +685,7 @@ while :; do
     fi
   fi
   if [ "$unreadable" -eq 0 ] && [ -z "$pending_teardown_reason" ]; then
-    all_running=true
-    set -- "$gluetun_id"
-    if [ "$stack_profile" = "full" ]; then
-      set -- "$@" "$qbt_id"
-      [ "$stack_trackers_sync_enabled" != "1" ] || set -- "$@" "$sync_id"
-    fi
-    if [ "$stack_proxy_enabled" = "1" ]; then
-      set -- "$@" "${proxy_id:-}"
-    fi
-    for container_id in "$@"; do
-      if [ -z "$container_id" ]; then
-        all_running=false
-        continue
-      fi
-      container_running=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Running}}' \
-        "$container_id" 2>/dev/null) || {
-        unreadable=1
-        container_running=''
-      }
-      [ "$container_running" = "true" ] || all_running=false
-    done
-    gluetun_health=missing
-    if [ -n "$gluetun_id" ]; then
-      gluetun_health=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Health.Status}}' \
-        "$gluetun_id" 2>/dev/null) || {
-        unreadable=1
-        gluetun_health=''
-      }
-    fi
-    proxy_health=healthy
-    if [ "$stack_proxy_enabled" = "1" ]; then
-      proxy_health=missing
-      if [ -n "${proxy_id:-}" ]; then
-        proxy_health=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Health.Status}}' \
-          "$proxy_id" 2>/dev/null) || {
-          unreadable=1
-          proxy_health=''
-        }
-      fi
-    fi
+    inspect_stack_batch || unreadable=1
   fi
 
   if [ "$unreadable" -eq 0 ]; then
@@ -742,7 +783,7 @@ while :; do
       # first state becomes a baseline or start-stack.sh reports us ready.
       if [ $((now - last_check_epoch)) -ge "$min_check_interval_seconds" ]; then
         if run_check "initial verification"; then
-          verified_signature=$(stack_signature)
+          verified_signature=$(stack_signature fresh)
           if [ "$current_signature" = "$verified_signature" ]; then
             baseline_signature=$verified_signature
             pending_check_reason=''
@@ -777,7 +818,7 @@ while :; do
         if run_check "$trigger_reason"; then
           # Only a completed check can verify a new baseline. Unknown, crashed,
           # and failed-teardown results keep the old value so the event retries.
-          verified_signature=$(stack_signature)
+          verified_signature=$(stack_signature fresh)
           if [ "$current_signature" = "$verified_signature" ]; then
             check_done_epoch=$(date +%s)
             next_backstop_epoch=$((check_done_epoch + backstop_seconds + $(random_jitter)))

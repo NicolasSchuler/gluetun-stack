@@ -134,14 +134,19 @@ stop_service() {
   service=$1
   id=$2
 
-  state=$(stack_engine_bounded 10 262144 inspect --format '{{.State.Status}}' "$id" 2>/dev/null) || state=unknown
+  inspect_line=$(stack_engine_bounded 10 262144 inspect --format \
+    '{{.State.Status}}|{{.State.ExitCode}}|{{.Config.StopTimeout}}' "$id" 2>/dev/null) ||
+    inspect_line='unknown||'
+  IFS='|' read -r state initial_exit detected_grace <<EOF
+$inspect_line
+EOF
+  [ -n "$state" ] || state=unknown
   case "$state" in
     exited|stopped|created|dead)
       pass "$service was already stopped"
       # Whatever stopped it — a crash, or the monitor's immediate stop before
       # this teardown — Compose down below still takes the logs with it.
-      status=$(stack_engine_bounded 10 262144 inspect --format '{{.State.ExitCode}}' "$id" 2>/dev/null) || status=''
-      case "$status" in
+      case "$initial_exit" in
         ''|0|143) ;;
         *) show_final_logs "$service" "$id" ;;
       esac
@@ -153,7 +158,7 @@ stop_service() {
   if [ -z "$grace" ]; then
     # Compose writes each service's stop_grace_period onto its container, so
     # asking the container keeps that window defined in compose.yaml alone.
-    grace=$(stack_engine_bounded 10 262144 inspect --format '{{.Config.StopTimeout}}' "$id" 2>/dev/null) || grace=''
+    grace=$detected_grace
     case "$grace" in
       ''|*[!0-9]*|0*) grace=10 ;;
     esac
@@ -275,6 +280,9 @@ verify_published_ports_released() {
   fi
   if [ "$stack_proxy_enabled" = "1" ]; then
     verify_port_released "127.0.0.1:$stack_proxy_port"
+    if [ "$stack_socks5_enabled" = "1" ]; then
+      verify_port_released "127.0.0.1:$stack_socks5_port"
+    fi
   fi
 }
 

@@ -17,9 +17,6 @@ class GluetunStack < Formula
     libexec.install %w[
       VERSION
       .env.example
-      compose.yaml
-      compose.docker.yaml
-      compose.podman.yaml
       gluetun-stack
       start-stack.sh
       stop-stack.sh
@@ -31,6 +28,7 @@ class GluetunStack < Formula
       gluetun
       qbittorrent
     ]
+    libexec.install Dir["compose*.yaml"]
 
     python3 = Formula["python3"].opt_bin/"python3"
     (bin/"gluetun-stack").write <<~SH

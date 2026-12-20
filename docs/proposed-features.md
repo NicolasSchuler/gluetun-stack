@@ -23,21 +23,21 @@ A working backlog of proposed enhancements for `gluetun-stack` (CLI, container s
 | [CLI Torrent Controls, Watch Folder & Third-Party Client Guide](#cli-torrent-controls-watch-folder--third-party-client-guide) | CLI & Integrations | `/grill-me` (shared with native UX) | [x] Implemented |
 | [Quick Menu Bar VPN Controls](#quick-menu-bar-vpn-controls) | macOS App UX | `/grill-me` + visual draft | [x] Implemented |
 | [Private Tracker Support](#private-tracker-support) | Torrenting & Privacy | Research first, then `/grill-me` | [x] Implemented |
-| [Smart Sleep Prevention, Auto-Stop When Done & Battery Guard](#smart-sleep-prevention-auto-stop-when-done--battery-guard) | Reliability & macOS UX | Short spec + verification plan | Proposed |
-| [macOS Shortcuts, App Intents & Focus Mode Triggers](#macos-shortcuts-app-intents--focus-mode-triggers) | macOS Automation | Short spec + verification plan | Proposed |
-| [Safe Host-Side Completion Hooks & Notification Channels](#safe-host-side-completion-hooks--notification-channels) | Automation & Security | Short spec + verification plan | Proposed |
-| [Proton WireGuard Config Preflight, City Selection & WireGuard MTU Tuning](#proton-wireguard-config-preflight-city-selection--wireguard-mtu-tuning) | VPN & Networking | Short spec + verification plan | Proposed |
-| [Opt-In Gluetun DNS Content Blocking & DoT Upstream Presets](#opt-in-gluetun-dns-content-blocking--dot-upstream-presets) | Networking & Privacy | Short spec + verification plan | Proposed |
-| [Guarded SOCKS5h Listener, Zero-URL Proxy Telemetry & External Client Audit](#guarded-socks5h-listener-zero-url-proxy-telemetry--external-client-audit) | Networking & XDCC | Short spec + security verification plan | Proposed |
+| [Smart Sleep Prevention, Auto-Stop When Done & Battery Guard](#smart-sleep-prevention-auto-stop-when-done--battery-guard) | Reliability & macOS UX | Short spec + verification plan | [x] Implemented |
+| [macOS Shortcuts, App Intents & Focus Mode Triggers](#macos-shortcuts-app-intents--focus-mode-triggers) | macOS Automation | Short spec + verification plan | [x] Implemented |
+| [Safe Host-Side Completion Hooks & Notification Channels](#safe-host-side-completion-hooks--notification-channels) | Automation & Security | Short spec + verification plan | [x] Implemented |
+| [Proton WireGuard Config Preflight, City Selection & WireGuard MTU Tuning](#proton-wireguard-config-preflight-city-selection--wireguard-mtu-tuning) | VPN & Networking | Short spec + verification plan | [x] Implemented |
+| [Opt-In Gluetun DNS Content Blocking & DoT Upstream Presets](#opt-in-gluetun-dns-content-blocking--dot-upstream-presets) | Networking & Privacy | Short spec + verification plan | [x] Implemented |
+| [Guarded SOCKS5h Listener, Zero-URL Proxy Telemetry & External Client Audit](#guarded-socks5h-listener-zero-url-proxy-telemetry--external-client-audit) | Networking & XDCC | Short spec + security verification plan | [x] Implemented |
 | [Secret-Safe Backup/Restore, Image Pruning & Media-Stack Operations](#secret-safe-backuprestore-image-pruning--media-stack-operations) | Operations & Media | Short spec + verification plan | Proposed |
-| [Global Bandwidth Controls, Turtle Mode & Speed Scheduler](#global-bandwidth-controls-turtle-mode--speed-scheduler) | Torrenting & UX | `/grill-me` + visual draft | Proposed |
+| [Global Bandwidth Controls, Turtle Mode & Speed Scheduler](#global-bandwidth-controls-turtle-mode--speed-scheduler) | Torrenting & UX | `/grill-me` + visual draft | [x] Implemented |
 | [Categories, Tags, Auto-TMM & Safe Relocate](#categories-tags-auto-tmm--safe-relocate) | Torrenting & UX | `/grill-me` + visual draft | Proposed |
-| [Seeding Governance (Share Ratio & Seeding-Time Limits)](#seeding-governance-share-ratio--seeding-time-limits) | Torrenting & Privacy | `/grill-me` (pairs with Private Trackers) | Proposed |
-| [Swarm & Tracker Health Inspector, Incremental Sync & Disk Guardrails](#swarm--tracker-health-inspector-incremental-sync--disk-guardrails) | Torrenting & Observability | `/grill-me` + visual draft | Proposed |
+| [Seeding Governance (Share Ratio & Seeding-Time Limits)](#seeding-governance-share-ratio--seeding-time-limits) | Torrenting & Privacy | `/grill-me` (pairs with Private Trackers) | [x] Implemented |
+| [Swarm & Tracker Health Inspector, Incremental Sync & Disk Guardrails](#swarm--tracker-health-inspector-incremental-sync--disk-guardrails) | Torrenting & Observability | `/grill-me` + visual draft | [x] Implemented |
 | [Batch & Season-Pack File Tree, Partial Streaming, Play in IINA & CRC32 Check](#batch--season-pack-file-tree-partial-streaming-play-in-iina--crc32-check) | Anime & Torrenting UX | `/grill-me` + visual draft | Proposed |
 | [VPN-Contained RSS Auto-Downloader & Nyaa.si Seasonal Builder](#vpn-contained-rss-auto-downloader--nyaasi-seasonal-builder) | Anime & Automation | `/grill-me` + visual draft | Proposed |
 | [Safe VPN-Proxied Nyaa.si XML Search](#safe-vpn-proxied-nyaasi-xml-search) | Anime & Proxy | Short spec + `/grill-me` | Proposed |
-| [Native macOS Dashboard & Transfer HUD UX Polish](#native-macos-dashboard--transfer-hud-ux-polish) | macOS App UX | `/grill-me` + visual draft | Proposed |
+| [Native macOS Dashboard & Transfer HUD UX Polish](#native-macos-dashboard--transfer-hud-ux-polish) | macOS App UX | `/grill-me` + visual draft | [x] Implemented |
 | [Built-In Fail-Closed XDCC Downloader (`gluetun-stack xdcc`)](#built-in-fail-closed-xdcc-downloader-gluetun-stack-xdcc) | XDCC & Anime | Research first, then security spec & `/grill-me` | Proposed |
 
 ---
@@ -73,7 +73,7 @@ A working backlog of proposed enhancements for `gluetun-stack` (CLI, container s
 - **Safe container-to-container reuse:**
   - Attaches `vpn-proxy` (and never `gluetun`) to an `internal: true` network named `gluetun-vpn-clients`, giving external containers a container-level kill switch via `http://<client_user>:<client_pass>@vpn-proxy:8888`.
 - **Optional VPN-only profile (`STACK_PROFILE=vpn-only`):**
-  - Added [`compose.vpn-only.yaml`](../compose.vpn-only.yaml) (security parity with `compose.yaml` enforced by `tests/test_compose.py`), omitting `qbittorrent`, `trackers-sync`, `DOWNLOADS_PATH`, and port `8080` while keeping full Gluetun firewall, DoT, proxy, and egress verification.
+  - Refactored to service-atomic Compose files (`compose.yaml` for `gluetun` + `compose.qbittorrent.yaml` for `full` only, omitting `qbittorrent`, `trackers-sync`, `DOWNLOADS_PATH`, and port `8080` in `vpn-only` while keeping full Gluetun firewall, DoT, proxy, and egress verification).
 
 **Verification & Regression Coverage:**
 - [`check-connection.sh`](../check-connection.sh) verifies isolated `vpn-proxy` namespace, loopback-only port publication, `internal: true` networks, Gluetun exclusion from `gluetun-vpn-clients`, `HTTPPROXY_STEALTH=on` / `HTTPPROXY_LOG=off` / DNS-rebinding guards, unauthenticated `407`, authenticated HTTP & `CONNECT` SSRF `403` probes (credentials passed via `curl --config -` stdin), and HTTPS proxy egress matching the VPN exit IP (leaks trigger emergency shutdown stopping `vpn-proxy` first).
@@ -137,95 +137,83 @@ A working backlog of proposed enhancements for `gluetun-stack` (CLI, container s
 
 ---
 
-### Smart Sleep Prevention, Auto-Stop When Done & Battery Guard
+### [x] Smart Sleep Prevention, Auto-Stop When Done & Battery Guard
+
+**Status:** Implemented (offline verified with Swift unit tests for sleep assertions, IOKit battery guard, auto-stop grace countdown, and background polling, plus full Python/shell validation; live `pmset -g assertions` and MacBook unplugged battery-threshold checks remain manual checks).
 
 **Goal:** Prevent MacBook idle sleep from stalling overnight downloads while automatically releasing sleep assertions—and optionally stopping the VPN—as soon as downloads finish.
 
-**Rationale:**
-- MacBooks enter idle sleep after 10–15 minutes of inactivity, suspending Colima, Docker Desktop, or Podman VM networking and stalling large transfers.
-- Leaving sleep disabled or the VPN running indefinitely after transfers finish drains battery and wastes resources.
-
-**Proposed Design:**
-- Hold a native macOS `ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled, reason: ...)` assertion in `Gluetun Stack.app` strictly while `activeDownloadingCount > 0` (optionally configurable to also cover seeding), releasing it immediately once downloads finish, pause, or the VPN stops.
-- Add a battery-source guard (e.g., release the sleep assertion or warn when running on battery below a configurable threshold such as 20%).
-- Add a one-shot **"Stop VPN When Downloads Finish"** toggle in the Menu Bar popover and Dashboard that triggers standard verified `stopStack()` teardown (with a brief grace window so final tracker stop announces complete cleanly) and cancels automatically if another torrent is queued or the toggle is turned off.
+**Implemented Design:**
+- Added [`PowerGuardManager.swift`](../macos-app/Sources/GluetunStackCore/PowerGuardManager.swift) in `GluetunStackCore` holding an opt-in native `ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: ...)` assertion strictly while active downloads exist (and optionally while actively uploading in `.uploading`/`.forcedUP` states), releasing immediately on completion, pause, VPN stop, or leak.
+- Added IOKit battery monitoring (`IOPSCopyPowerSourcesInfo` + `IOPSNotificationCreateRunLoopSource`) behind a testable `PowerSourceProvider` protocol with Battery Guard (enabled by default at 20%, selectable `10%`–`30%`, no-op on desktop Macs) that releases sleep assertions and notifies once with 5% hysteresis.
+- Added a session-only **"Stop VPN when done"** toggle in `MenuBarView` and `DashboardView` with a cancellable 15-second grace countdown (auto-cancelling on new/queued/draft torrents, user cancel, or leak) that triggers standard verified `stopStack()`, keeps `TorrentManager` background polling alive while armed or holding a sleep assertion, and warns in the Quit confirmation dialog if armed.
 
 ---
 
-### macOS Shortcuts, App Intents & Focus Mode Triggers
+### [x] macOS Shortcuts, App Intents & Focus Mode Triggers
+
+**Status:** Implemented (offline verified with Swift unit tests for `IntentRuntimeBridge`, Turtle Mode loopback HTTP client, and release packaging check on CLT-only macOS; live `Shortcuts.app` and `System Settings → Focus` discovery requires building `.app` with Xcode so `appintentsmetadataprocessor` generates `Contents/Resources/Metadata.appintents`, enforced in `.github/workflows/release.yml`).
 
 **Goal:** Expose core VPN and torrent controls as first-class macOS Shortcuts actions so users can automate workflows without shell scripts.
 
-**Rationale:**
-- Today automation requires invoking `gluetun-stack` from Terminal, Raycast, or custom shell wrappers.
-- Native `AppIntents` unlock Spotlight actions, Apple Shortcuts, and **Focus Mode** automations (for example, automatically enabling Turtle Mode when entering a "Work" or "Meeting" Focus, or stopping the VPN when joining a specific network).
-
-**Proposed Design:**
-- Expose `AppIntents` backed by the same fail-closed controller/CLI operations: `Start VPN`, `Stop VPN`, `Rotate VPN Exit IP`, `Switch VPN Country`, `Toggle Turtle Mode`, `Add Magnet/Torrent`, and `Get VPN Status & Exit IP`.
-- Preserve all fail-closed boundaries (never bypass verification or silently auto-delete files).
+**Implemented Design:**
+- Added [`IntentRuntimeBridge.swift`](../macos-app/Sources/GluetunStackCore/IntentRuntimeBridge.swift) registered via `AppDependencyManager.shared` in [`GluetunStackApp.swift`](../macos-app/Sources/GluetunStack/GluetunStackApp.swift), bootstrapping cold launches and preserving all fail-closed boundaries (never bypassing verification or auto-deleting files).
+- Added [`AppIntents.swift`](../macos-app/Sources/GluetunStack/AppIntents.swift) exposing `StartVPNIntent`, `StopVPNIntent`, `RotateVPNExitIPIntent`, `SwitchVPNCountryIntent` (with dynamic `VPNCountryEntityQuery`), `ToggleTurtleModeIntent` (backed by qBittorrent `speedLimitsMode`/`toggleSpeedLimitsMode`), `AddTorrentOrMagnetIntent`, `GetVPNStatusIntent`, `GluetunFocusFilterIntent` (`SetFocusFilterIntent` supporting Turtle Mode + Pause Active Torrents / Stop VPN), and `GluetunAppShortcutsProvider`.
+- Updated [`packaging/build-macos-app.sh`](../packaging/build-macos-app.sh) and [`.github/workflows/release.yml`](../.github/workflows/release.yml) to extract `Contents/Resources/Metadata.appintents` via `appintentsmetadataprocessor` when Xcode is available (strictly required via `--require-appintents-metadata` in release CI; graceful warning on local CLT-only builds).
 
 ---
 
-### Safe Host-Side Completion Hooks & Notification Channels
+### [x] Safe Host-Side Completion Hooks & Notification Channels
+
+**Status:** Implemented (offline verified on Podman + Docker fake engines, `ruff`, `shellcheck`, and Swift unit tests; live verified on macOS for `xattr` Finder tagging, loopback `ntfy` webhook delivery + redaction, env-only host command execution, and shared deduplication; external third-party webhook endpoint delivery remains a user-endpoint check).
 
 **Goal:** Let users trigger post-download actions (push notifications, Finder tags, or custom scripts) without weakening qBittorrent's container security boundary.
 
-**Rationale:**
-- `QBT_SETTINGS` intentionally forbids qBittorrent's `AutoRun\enabled` and `AutoRun\OnTorrentAdded\Enabled` because enabling them turns Web API access into code execution inside the container sharing Gluetun's network namespace.
-- Users still legitimately want push notifications (e.g., ntfy, Pushover, Discord webhook), Finder tagging, or local post-processing scripts when a download finishes.
-
-**Proposed Design:**
-- Mirror the existing host-side `MONITOR_ALERT_COMMAND` design: run completion hooks strictly on the **macOS host outside containers**, driven by `Gluetun Stack.app` or a host CLI watcher (`gluetun-stack torrent watch-events`).
-- Store hook configuration exclusively in host-owned `.env` / app preferences so neither qBittorrent nor any Web API client can arm or alter executed commands.
-- Enforce bounded timeouts/output limits, pass sanitized metadata (hash, name, category, verified host path inside `DOWNLOADS_PATH`), and offer built-in zero-shell options (Finder tags and redacted webhook notifications).
+**Implemented Design:**
+- Added stdlib-only [`lib/completion_hooks.py`](../lib/completion_hooks.py) running strictly on the macOS host from host-owned `.env` (`TORRENT_COMPLETE_FINDER_TAG`, `TORRENT_COMPLETE_WEBHOOK_ENABLED`, `TORRENT_COMPLETE_WEBHOOK_FORMAT`, `TORRENT_COMPLETE_COMMAND`, `TORRENT_COMPLETE_TIMEOUT_SECONDS`) and mode-`0600` `secrets/completion_webhook_url` (redacted in `diagnose`), while `QBT_SETTINGS` continues forbidding container-side `AutoRun`.
+- Zero-shell Finder tagging (`plistlib` + `/usr/bin/xattr -wx ... -- <path>`), redacted HTTPS push webhooks (`generic`, `ntfy`, `discord`, `pushover`, no redirects, no tracker URLs/peer IPs/local paths), and bounded env-only host command execution (`GLUETUN_TORRENT_*`, process-group `SIGKILL` on timeout, stripped `STACK_*`/proxy env vars), backed by shared atomic `flock` deduplication in `.monitor/completion-hooks.json`.
+- Wired `gluetun-stack torrent watch-events|dispatch-completion|test-hooks`, `gluetun-stack config set --complete-*`, and `Gluetun Stack.app` (`TorrentManager.onTorrentCompleted`, `AppController`, and **Settings → General**).
 
 ---
 
-### Proton WireGuard Config Preflight, City Selection & WireGuard MTU Tuning
+### [x] Proton WireGuard Config Preflight, City Selection & WireGuard MTU Tuning
+
+**Status:** Implemented (offline verified on Podman + Docker fake engines, `ruff`, `shellcheck`, and Swift unit tests; live verified on Colima Docker with `SERVER_CITIES=Zurich`, `WIREGUARD_MTU=1320`, verified `tun0` MTU `1320`, Proton `CH#4` port-forwarding handshake, monitor handoff, and clean teardown; Docker Desktop and Podman live runs remain unrun).
 
 **Goal:** Eliminate common Proton WireGuard setup pitfalls and give power users finer control over exit latency and VM tunnel reliability.
 
-**Rationale:**
-- Proton ties features like **NAT-PMP (Port Forwarding)**, **NetShield**, and **Moderate NAT** to the generated WireGuard key pair and records them in `.conf` comment headers. Today `gluetun-stack wireguard-key` extracts only `PrivateKey`, so importing a key generated without NAT-PMP only surfaces 60–180 seconds later as a startup timeout.
-- Gluetun's Proton catalog (`state/servers/protonvpn.json`) already includes cities and server hostnames (`SERVER_CITIES`, `SERVER_HOSTNAMES`), but selection currently stops at `SERVER_COUNTRIES`.
-- On macOS Linux VMs (Colima/VZ/Podman `gvproxy`) over PPPoE, cellular hotspots, or hotel Wi-Fi, default WireGuard MTU can cause stalled TLS handshakes or sluggish peer transfers.
-
-**Proposed Design:**
-- **`.conf` metadata preflight:** Parse Proton comment headers during `gluetun-stack wireguard-key` and Setup Wizard import (without persisting secret metadata) and warn immediately if `NAT-PMP` is absent while `port-forwarding` mode is selected.
-- **City / hostname controls:** Add optional city drill-down (`SERVER_CITIES`) and per-server exclusion/pinning in CLI (`--cities`) and the country picker so users can target nearby low-latency cities or skip a congested exit when rotating IP.
-- **Validated `WIREGUARD_MTU`:** Expose an opt-in, range-validated `WIREGUARD_MTU` setting (e.g., `1280`–`1420`) in `.env`, `gluetun-stack config`, and **Settings → VPN**, verified by `check-connection.sh` when set.
+**Implemented Design:**
+- **`.conf` metadata preflight:** Added `parse_wireguard_conf_metadata()` and `preflight_wireguard_warnings()` in [`lib/stack_helpers.py`](../lib/stack_helpers.py) plus read-only `gluetun-stack wireguard-key inspect --wg-conf PATH [--vpn-mode MODE] [--json]`, warning immediately on `NAT-PMP = off` or `Moderate NAT = on` conflicts during `init`, `wireguard-key`, Setup Wizard, and **Settings → Security** without persisting secret metadata.
+- **City / hostname controls:** Added `SERVER_CITIES` (supporting accented Proton city labels) and `SERVER_HOSTNAMES` in `compose.yaml`, `start-stack.sh` catalog intersection preflight, `lib/select-countries.py` (`C` city drill-down), `gluetun-stack config set` / `countries --json` / `reconnect --cities|--hostnames|--exclude-current`, and **Settings → VPN**.
+- **Validated `WIREGUARD_MTU`:** Added opt-in [`compose.mtu.yaml`](../compose.mtu.yaml) (`1280`–`1420`) layered by `stack-compose.sh` in both `full` and `vpn-only` profiles and verified against both container env and live `tun0` link MTU in [`check-connection.sh`](../check-connection.sh).
 
 ---
 
-### Opt-In Gluetun DNS Content Blocking & DoT Upstream Presets
+### [x] Opt-In Gluetun DNS Content Blocking & DoT Upstream Presets
+
+**Status:** Implemented (offline verified on Podman + Docker fake engines, `ruff`, `shellcheck`, and Swift unit tests; live verified on Colima Docker with `DNS_UPSTREAM_RESOLVERS=quad9,libredns`, `DNS_BLOCK_ADS=on`, `DNS_BLOCK_SURVEILLANCE=on`, verified DoT + 20 synced trackers + `IP_CHECK_URL`; Docker Desktop and Podman live runs remain unrun).
 
 **Goal:** Let users enable ad/tracker/surveillance DNS filtering and choose preferred DoT resolvers—especially valuable when sharing the tunnel via `VPN_PROXY_ENABLED=1` or `STACK_PROFILE=vpn-only`.
 
-**Rationale:**
-- [`compose.yaml`](../compose.yaml) currently hardcodes `DNS_UPSTREAM_RESOLVERS: cloudflare,quad9` and `BLOCK_MALICIOUS: "on"`, leaving Gluetun's built-in `BLOCK_ADS` and `BLOCK_SURVEILLANCE` lists and alternative DoT upstreams (`mullvad`, `quad9`, `adguard`, `libredns`, etc.) unused.
-- With the shared VPN proxy and `vpn-only` profile now supporting general web/CLI traffic, DNS-level ad and tracker blocking improves privacy across every proxied host app and container.
-
-**Proposed Design:**
-- Expose opt-in `DNS_BLOCK_ADS`, `DNS_BLOCK_SURVEILLANCE`, and allowlisted `DNS_UPSTREAM_RESOLVERS` presets via `.env`, `gluetun-stack config`, and **Settings → Security / VPN**.
-- Keep `DNS_UPSTREAM_RESOLVER_TYPE=dot`, `DNS_UPSTREAM_IPV6=off`, `BLOCK_MALICIOUS=on`, and DNS-rebinding protection strictly mandatory in [`check-connection.sh`](../check-connection.sh).
-- Verify in offline and live tests that optional blocklists do not break `IP_CHECK_URL` or public tracker sync.
+**Implemented Design:**
+- Parameterized `DNS_UPSTREAM_RESOLVERS` and added opt-in `BLOCK_ADS` (`DNS_BLOCK_ADS`) and `BLOCK_SURVEILLANCE` (`DNS_BLOCK_SURVEILLANCE`) in [`compose.yaml`](../compose.yaml) (shared across both `full` and `vpn-only` profiles).
+- Added allowlisted Gluetun DoT provider validation (`ALLOWED_DOT_RESOLVERS`) and named presets (`default`, `quad9`, `privacy`, `cloudflare`, `cloudflare-security`, `family`) in [`lib/stack_helpers.py`](../lib/stack_helpers.py), explicitly excluding `quad9 unsecured`.
+- Kept `DNS_UPSTREAM_RESOLVER_TYPE=dot`, `DNS_UPSTREAM_IPV6=off`, `BLOCK_MALICIOUS=on`, and DNS-rebinding protection strictly mandatory in [`check-connection.sh`](../check-connection.sh).
+- Wired `gluetun-stack config set --dns-resolvers|--dns-block-ads|--dns-block-surveillance`, `diagnose` allowlist, and **Settings → DNS Privacy & Content Blocking** in `Gluetun Stack.app`.
 
 ---
 
-### Guarded SOCKS5h Listener, Zero-URL Proxy Telemetry & External Client Audit
+### [x] Guarded SOCKS5h Listener, Zero-URL Proxy Telemetry & External Client Audit
+
+**Status:** Implemented (offline verified on Podman + Docker fake engines, `ruff`, `shellcheck`, and Swift unit tests; live verified on Colima Docker for loopback HTTP `:8888` + SOCKS5h `:1080`, RFC 1929 auth/SSRF/UDP probes, `gluetun-stack run --socks5` egress, zero-URL telemetry counters in `proxy status`, `proxy clients` isolated vs. `bridge` leak-risk detection, and full teardown releasing `:8080`, `:8888`, and `:1080`; Docker Desktop and Podman live runs remain unrun).
 
 **Goal:** Extend `vpn-proxy` to safely serve SOCKS5h clients (including IRC/XDCC clients and SSH), expose privacy-preserving activity telemetry, and audit external containers on `gluetun-vpn-clients`.
 
-**Rationale:**
-- Many macOS tools—especially IRC/XDCC clients (**WeeChat**, **Irssi**, **Halloy**, **Textual**, **xdcc-dl**), `ssh -o ProxyCommand`, Telegram, and certain browser extensions—natively expect **SOCKS5 with remote DNS (`socks5h`)** rather than authenticated HTTP `CONNECT`.
-- Today `vpn-proxy` runs silently (`HTTPPROXY_LOG=off`), so users have no visibility into whether host apps or containers are actively tunneling traffic before rotating the exit IP or stopping the stack.
-- External containers attached to `gluetun-vpn-clients` could accidentally remain attached to a second, non-internal Docker/Podman bridge network that leaks traffic outside the VPN.
-
-**Proposed Design:**
-- **Guarded SOCKS5h inside isolated `vpn-proxy`:** Add an opt-in RFC 1929 username/password-authenticated SOCKS5h listener in [`gluetun/proxy-guard.py`](../gluetun/proxy-guard.py) (published loopback-only) that enforces the exact same loopback/RFC1918/CGNAT/link-local/ULA/single-label SSRF blocklist and tunnels upstream over `CONNECT` to Gluetun's internal `:8889` HTTP proxy—keeping Gluetun's own `SOCKS5_ENABLED=off` and DNS-rebinding protection untouched.
-- **Zero-URL metadata telemetry:** Expose aggregate counters only (active connections, bytes relayed, blocked SSRF attempts—never logging destination hostnames, URLs, or credentials) for `gluetun-stack proxy status` and the Dashboard/Menu Bar.
-- **External container audit (`gluetun-stack proxy clients`):** List containers attached to `gluetun-vpn-clients` and flag any that also attach to Gluetun's namespace or a non-internal network with an internet route.
-- **Leak-proof IRC/XDCC client guide:** Document fail-closed SOCKS5h configuration in [`docs/clients.md`](clients.md) (TLS `6697`, proxying both IRC and Active DCC sockets, disabling Passive DCC to prevent LAN IP leaks, and keeping IRC `PING` intervals below `RELAY_IDLE_TIMEOUT_SECONDS`).
+**Implemented Design:**
+- **Guarded SOCKS5h inside isolated `vpn-proxy`:** Added opt-in [`compose.socks5.yaml`](../compose.socks5.yaml) (`VPN_SOCKS5_ENABLED=1`, `VPN_SOCKS5_PORT=1080`, loopback-only) and `Socks5GuardServer` in [`gluetun/proxy-guard.py`](../gluetun/proxy-guard.py) enforcing RFC 1929 username/password auth, the exact same SSRF blocklist, `BIND`/`UDP ASSOCIATE` rejection (`0x07`), and upstream `CONNECT` tunneling to Gluetun's `:8889` HTTP proxy (keeping Gluetun's `SOCKS5_ENABLED=off` and DNS-rebinding protection untouched).
+- **Zero-URL metadata telemetry:** Added thread-safe `ProxyTelemetry` atomically flushing strictly aggregate numeric counters to `/tmp/proxy-stats.json` (never logging hostnames, IPs, URLs, or credentials), surfaced in `gluetun-stack proxy status`, `status --json`, `DashboardView`, and `MenuBarView`.
+- **External container audit (`gluetun-stack proxy clients [--json]`):** Inspects `gluetun-vpn-clients` and attached containers on the pinned runtime, flagging any non-internal network leak path or Gluetun namespace sharing (exiting `1` on findings).
+- **Leak-proof IRC/XDCC client guide:** Added SOCKS5h recipes for WeeChat, Irssi, Halloy, Textual, `xdcc-dl`, and `ssh`/`ncat` in [`docs/clients.md`](clients.md).
 
 ---
 
@@ -300,18 +288,16 @@ A working backlog of proposed enhancements for `gluetun-stack` (CLI, container s
 
 ---
 
-### Global Bandwidth Controls, Turtle Mode & Speed Scheduler
+### [x] Global Bandwidth Controls, Turtle Mode & Speed Scheduler
+
+**Status:** Implemented (offline verified with Swift tests, Podman + Docker fake-engine tests, `ruff`, `shellcheck`, and Light/Dark SwiftUI snapshots; live verified on Colima Docker against qBittorrent `v5.3.1` / Web API `2.16.2` for `204`+`QBT_SID_8080` auth, `throttle`, normal/alt `limit`, container-`TZ` `Europe/Berlin` scheduler auto-activation, and post-mutation `check-connection.sh` pass).
 
 **Goal:** Give users instant, one-click global throttling and scheduled quiet hours from the Menu Bar, Dashboard, and CLI.
 
-**Rationale:**
-- Today users can only cap *individual* torrents inside `TorrentDetailsSheetView`. There is no global speed cap and no fast way to stop qBittorrent from saturating home Wi-Fi or a hotspot during a video call.
-- qBittorrent natively exposes `transfer/speedLimitsMode`, `transfer/toggleSpeedLimitsMode`, `transfer/setDownloadLimit`, `transfer/setUploadLimit`, and scheduler preferences (`alt_dl_limit`, `alt_up_limit`, `scheduler_enabled`, schedule hours/days).
-
-**Proposed Design:**
-- Add a one-click **Turtle Mode (Alternative Speed Limits)** toggle in the Menu Bar popover, Dashboard Transfers header, and keyboard shortcut (`⇧⌘T`), with a clear visual indicator when throttled.
-- Add normal + alternative global speed caps and an optional schedule ("Full speed overnight, throttled during work hours") in Settings.
-- Add `gluetun-stack torrent throttle on|off|status` and `gluetun-stack torrent limit --down KiB --up KiB`.
+**Implemented Design:**
+- **One-click Turtle Mode (`⇧⌘T`):** Interactive Turtle Mode pill in the Dashboard Transfers header, Menu Bar popover, Settings → Transfers, and app-wide `VPN & Transfers` menu (`⇧⌘T`), synced cleanly via `sync/maindata` (`use_alt_speed_limits`) and `transfer/speedLimitsMode`.
+- **Global normal & alternative speed caps + quiet-hours scheduler:** Dedicated **Settings → Transfers** tab edits `dl_limit`, `up_limit`, `alt_dl_limit`, `alt_up_limit`, `scheduler_enabled`, paired `schedule_from_hour`/`schedule_from_min`, `schedule_to_hour`/`schedule_to_min`, and `scheduler_days` strictly via live allowlisted `app/setPreferences` patches (never mutating `qBittorrent.conf` offline or touching `QBT_SETTINGS`), displaying the container's active `TZ` and warning when both Turtle caps are `0` (unlimited).
+- **CLI parity (`lib/stack_cli.py`):** Added fail-closed `gluetun-stack torrent throttle [on|off|toggle|status]`, `gluetun-stack torrent limit [--down KIB] [--up KIB] [--alt] [--hash PREFIX...]`, and `gluetun-stack torrent schedule [on|off|status] [--from HH:MM] [--to HH:MM] [--days ...]`.
 
 ---
 
@@ -330,34 +316,30 @@ A working backlog of proposed enhancements for `gluetun-stack` (CLI, container s
 
 ---
 
-### Seeding Governance (Share Ratio & Seeding-Time Limits)
+### [x] Seeding Governance (Share Ratio & Seeding-Time Limits)
+
+**Status:** Implemented (offline verified with Swift tests, Podman + Docker fake-engine tests, `ruff`, `shellcheck`, and Light/Dark SwiftUI snapshots; live verified on Colima Docker against qBittorrent `v5.3.1` / Web API `2.16.2` for global `max_ratio_act` 0/2/3 + `share_limits_mode` `MatchAny`/`MatchAll`, `--confirm-delete` refusal, and 6-param per-torrent `setShareLimits` persistence).
 
 **Goal:** Automate seeding etiquette and SSD/upload hygiene via global defaults and per-torrent share limits.
 
-**Rationale:**
-- On MacBooks with finite SSD capacity and upload bandwidth, torrents otherwise seed indefinitely until manually removed—or get stopped too early on trackers with minimum seed-time expectations.
-- Pairs directly with [Private Tracker Support](#private-tracker-support), where minimum seed-time policies prevent hit-and-run penalties while public torrents benefit from automatic stop-at-ratio caps.
-
-**Proposed Design:**
-- Expose qBittorrent's global seeding defaults (`max_ratio`, `max_seeding_time`, `max_inactive_seeding_time`, `max_ratio_act` — pause, remove keeping files, remove + delete files, or super-seeding) in Settings.
-- Add per-torrent ratio and seeding-time overrides (`POST /api/v2/torrents/setShareLimits`) in the Torrent inspector and CLI (`gluetun-stack torrent share-limits <hash> --ratio R --time MIN`).
+**Implemented Design:**
+- **Global seeding defaults (`Settings → Transfers` & `gluetun-stack torrent seeding-defaults`):** Manages `max_ratio_enabled`/`max_ratio`, `max_seeding_time_enabled`/`max_seeding_time` (with `24h`/`72h`/`7d`/`14d`/`30d` presets), `max_inactive_seeding_time_enabled`/`max_inactive_seeding_time`, `share_limits_mode` (`MatchAny`/`MatchAll`), and exact upstream `max_ratio_act` mapping (`0=Stop`, `1=Remove`, `2=EnableSuperSeeding`, `3=RemoveWithContent`).
+- **Per-torrent & bulk overrides (Inspector & `gluetun-stack torrent share-limits`):** Always transmits all six parameters required by qBittorrent v5.2+ (`hashes`, `ratioLimit`, `seedingTimeLimit`, `inactiveSeedingTimeLimit`, `shareLimitAction`, `shareLimitsMode`) while preserving untouched fields on partial CLI updates and supporting bulk multi-select application in the macOS Inspector.
+- **Safety & private-tracker guardrails:** Selecting `RemoveWithContent` requires explicit confirmation in both the UI confirmation dialog and CLI (`--confirm-delete`), and non-blocking Hit-and-Run warnings surface whenever `TRACKER_MODE=private` is active with early stop limits.
 
 ---
 
-### Swarm & Tracker Health Inspector, Incremental Sync & Disk Guardrails
+### [x] Swarm & Tracker Health Inspector, Incremental Sync & Disk Guardrails
+
+**Status:** Implemented (offline verified with Swift tests, Podman + Docker fake-engine tests, `ruff`, `shellcheck`, and Light/Dark SwiftUI snapshots; live verified on Colima Docker against qBittorrent `v5.3.1` / Web API `2.16.2` with official Debian netinst torrent for `sync/maindata`, `torrents/trackers`, `sync/torrentPeers` with `μTP`/country flags, `reannounce`, `recheck`, `setForceStart`, `topPrio` `200`/`409`, and `0600` private-passkey-warned `export`; physical external-drive unmount/remount remains a manual check).
 
 **Goal:** Diagnose stalled torrents, verify end-to-end NAT-PMP peer reachability, and guard against low disk space or unplugged external drives—without ever opening the browser Web UI.
 
-**Rationale:**
-- When a torrent stalls (`stalledDL`, `metaDL`, `missingFiles`, `error`), the current HUD cannot show *why* (dead trackers, 0 seeders, port-forwarding unreachable, or corrupt pieces).
-- [`TorrentModels.swift`](../macos-app/Sources/GluetunStackCore/TorrentModels.swift) (`GlobalTransferInfo`) already decodes `connectionStatus` (`connected` / `firewalled` / `disconnected`), `dlInfoData`, and `upInfoData`, yet none of them are rendered in the UI. Surfacing `connectionStatus` provides live, end-to-end proof that Proton's NAT-PMP forwarded port is accepting incoming peer connections.
-- Replacing separate `transfer/info` + `torrents/info` polls with incremental `GET /api/v2/sync/maindata?rid=N` cuts polling overhead and adds `free_space_on_disk`, `dht_nodes`, `use_alt_speed_limits`, `alltime_dl`/`alltime_ul`, and `global_ratio`.
-
-**Proposed Design:**
-- **Incremental `sync/maindata` & live health pills:** Display `Incoming OK` vs. `Firewalled` (`connectionStatus`), session + all-time totals, DHT node count, and live free disk space on the downloads volume.
-- **Swarm, tracker & repair controls:** Decode `num_seeds`, `num_complete`, `num_leechs`, `num_incomplete`, `availability`, `magnet_uri`, and `priority`; add `Trackers & Swarm` inspector tabs (`torrents/trackers`, `torrents/peers` showing `E` encrypted / `I` incoming flags and country), plus actions for `Force Reannounce`, `Force Recheck`, `Add Trackers`, `Copy Magnet Link`, `Export .torrent` (`torrents/export`), queue ordering (`topPrio`/`increasePrio`/`decreasePrio`/`bottomPrio`), and `Force Start`.
-- **HUD search, sort & bulk actions:** Add a search bar (`⌘F`), sort selector (Added, Name, Progress, Speed, Ratio, Size, ETA), an **Errored / Stalled** filter pill, and multi-select bulk pause/resume/category/remove.
-- **Disk & drive guardrails:** Add an opt-in **Low-Disk Safety Pause** (warn at e.g. 10 GiB, pause active downloads below 5 GiB), detect detached external volumes at `DOWNLOADS_PATH` with an explicit recovery banner, and expose basic queueing/concurrency presets (`max_active_downloads`, `max_active_uploads`, `preallocate_all`) in Settings.
+**Implemented Design:**
+- **Incremental `sync/maindata` & live health strip:** `MaindataSyncReducer` replaces separate `transfer/info` + `torrents/info` polling with `GET /api/v2/sync/maindata?rid=N`, decoding `connection_status`, `free_space_on_disk`, `dht_nodes`, `use_alt_speed_limits`, `alltime_dl`/`alltime_ul`, `global_ratio`, `queueing`, and full swarm/share-limit fields. Surfaces a mode-aware `Incoming OK` / `Firewalled` / `No Port Forward` pill inline in the Dashboard **VPN Port** cell and a compact Transfers footer strip (`Free space · DHT · Session ↓/↑ · All-time ↓/↑ · Ratio`).
+- **4-tab Inspector (`General`, `Files`, `Trackers`, `Swarm`) + repair/queue/export:** Parses v5.2+ tracker statuses (`0..6`), adds `Add Trackers` (validated URL schemes + private-torrent/private-mode warnings), polls `sync/torrentPeers` strictly while the **Swarm** tab is active (flagging `E` encrypted / `I` incoming / `uTP` with country flags), and adds `Force Reannounce`, `Force Recheck`, `Force Start`, queue ordering (`topPrio`/`increasePrio`/`decreasePrio`/`bottomPrio` with friendly `409` feedback when queueing is off), `Copy Magnet Link`, and safe `Export .torrent` (20 MiB cap, `0600` atomic write, private-passkey warning) in both UI and CLI (`reannounce`, `recheck`, `export`).
+- **HUD search, sort, `Issues` filter & multi-select:** Adds Search (`⌘F`), Sort menu (Added, Name, Progress, Speed, Ratio, Size, ETA, Queue #), `Issues` filter pill (UI + `torrent list --filter issues`), and first-class multi-select (`Click`, `⌘`-click, `⇧`-click, `⌘A`, `↑`/`↓`/`⇧↑`/`⇧↓`, `Esc`) with an inline Bulk Action Bar and Multi-Selection Bulk Inspector mode.
+- **Disk, queueing & external drive guardrails (`DiskGuardManager`):** Tracks `min(host, container)` free space, offers opt-in **Low-Disk Safety Pause** (default warn `< 10 GiB`, pause active downloads `< 5 GiB`, `+2 GiB` recovery hysteresis, manual *Resume Paused*), detects detached external volumes via `NSWorkspace` mount/unmount + `st_dev`/volume UUID (pausing downloads and guiding `Reconnect → Restart VPN → Recheck`), and exposes live queueing presets + `preallocate_all` in **Settings → Transfers**.
 
 ---
 
@@ -407,23 +389,18 @@ A working backlog of proposed enhancements for `gluetun-stack` (CLI, container s
 
 ---
 
-### Native macOS Dashboard & Transfer HUD UX Polish
+### [x] Native macOS Dashboard & Transfer HUD UX Polish
+
+**Status:** Implemented (offline verified with Swift tests, Light/Dark SwiftUI snapshots across Dashboard, 4-tab/Multi-Select Inspector, Transfers Settings, 4-step Stepper, and Frosted Drop Overlay; interactive Dock progress bar and macOS notification button click-through in a packaged `.app` remain manual live checks).
 
 **Goal:** Elevate `Gluetun Stack.app` from a fixed-size control panel into a crisp, keyboard-friendly native macOS client.
 
-**Rationale:**
-- Direct inspection of [`GluetunStackApp.swift`](../macos-app/Sources/GluetunStack/GluetunStackApp.swift), [`DashboardView.swift`](../macos-app/Sources/GluetunStackUI/DashboardView.swift), [`MenuBarView.swift`](../macos-app/Sources/GluetunStackUI/MenuBarView.swift), and [`TorrentHUDComponents.swift`](../macos-app/Sources/GluetunStackUI/TorrentHUDComponents.swift) highlights concrete daily friction points:
-  - `.windowResizability(.contentSize)` locks the Dashboard size and forces modal sheets (`TorrentDetailsSheetView`) for inspecting every torrent.
-  - `GluetunStackApp` and `DashboardViewModel` maintain two separate `SettingsViewModel` instances.
-  - Every `TorrentRowView` permanently displays 4 action buttons on the right, crowding long filenames (such as fansub releases), while adjacent `⏸ All` and `▶ All` toolbar buttons invite misclicks.
-  - Long startup/reconnect/upgrade waits (15–60s) show only a generic busy spinner unless raw `Activity Output` is expanded.
-
-**Proposed Design:**
-- **Resizable Dashboard + native `.inspector` side panel:** Allow free window resizing with sensible min bounds, replace the modal torrent-details sheet with a collapsible right-hand macOS `.inspector` pane for rapid clicking across transfers, and unify `Settings` onto one shared `SettingsViewModel` / window.
-- **Decluttered rows, context menus & keyboard shortcuts:** Reveal secondary row actions on hover, add rich right-click `.contextMenu` (`Play`, `Reveal in Finder`, `Copy Magnet`, `Inspect…`, `Force Reannounce`, `Force Recheck`, `Change Category ▸`, `Queue to Top`, `Remove…`), support double-click, collapse `Pause All` / `Resume All` into a context-aware control or overflow menu, and add standard shortcuts (`⌘F`, `Space`, `⌘I`, `⌘O`, `⌘⌫`, `⇧⌘T`, `⇧⌘R`).
-- **Live visual telemetry (in-memory only):** Add a subtle 5-minute download/upload speed sparkline in the Transfers header, make the Dashboard's **VPN Exit** and **Mode** detail cells clickable to open the quick country/mode popover directly, and optionally show country flags beside exit locations.
-- **Inline 4-step operation stepper:** Show live stage progress (`Wake VM` → `WireGuard Tunnel` → `Port Forward` → `Leak Verification`) with elapsed time and stage-specific failure hints during start, reconnect, and image upgrade.
-- **Native macOS delight details:** Attach `Reveal in Finder` and `Play` action buttons directly to `postDownloadCompleteNotification` (`UNNotificationCategory`), render an aggregate progress bar on the app's Dock icon while downloading, and replace the thin `isDropTargeted` border with a centered frosted drag-and-drop overlay clearly stating whether drops will add immediately or queue fail-closed until VPN verification passes.
+**Implemented Design:**
+- **Resizable Dashboard + native `.inspector` + unified `Settings`:** Switched the Dashboard to `.defaultSize(width: 780, height: 660)` with `.windowResizability(.contentMinSize)`, replaced modal torrent-detail sheets with a collapsible native `.inspector` side panel (supporting single-select and multi-select bulk mode), and unified `Settings` onto a single `SettingsViewModel` in macOS's native `Settings` window (`openSettings`, with a new 6th **Transfers** tab).
+- **Decluttered rows, multi-aware context menus & shortcuts:** Secondary row actions reveal cleanly on hover/selection; double-click plays/reveals completed torrents or inspects incomplete ones; right-click `.contextMenu` adapts to single vs. multi-selection; `Pause All`/`Resume All` collapses into one context-aware button plus a `⋯` overflow menu; added collision-free shortcuts (`⌘O`, `⇧⌘O`, `⌘F`, `Space`, `⌘V`, `⌘I`, `⌘A`, `⌘⌫`, `⇧⌘T`, `⌘R`, `⇧⌘R`, `⌘L`, `⌘,`).
+- **Live visual telemetry (in-memory only):** Added `SpeedSparklineView` (150-sample 5-minute in-memory download/upload ring buffer with dashed cap indicator), made the Dashboard **VPN Exit** and **Port / Mode** cells directly interactive (country picker popover & mode switch menu), and added toggleable country flags (`CountryFlagLookup`, enabled by default).
+- **Inline 4-step operation stepper (`OperationProgressTracker`):** Displays live stage progress (`Prepare/Wake VM` → `WireGuard Tunnel` → `Port Forward`/`Tunnel Binding`/`Proxy Guard` → `Leak Verification`) with elapsed timer and stage-specific failure hints during Start, Reconnect, and Image Upgrade while keeping raw Activity Log collapsed unless an error occurs (`⌘L`).
+- **Native macOS delight details:** Attached `Reveal in Finder` and `Play` actions (`UNNotificationCategory` + `UNUserNotificationCenterDelegate` with `DownloadPathMapper.validateContainedHostURL` containment re-check) to download-complete notifications, added a throttled aggregate **Dock Progress Bar** (`DockProgressController`, enabled by default and toggleable in Settings → Transfers), and added `FrostedDropOverlayView` on both Dashboard and Menu Bar drag-and-drop targets.
 
 ---
 

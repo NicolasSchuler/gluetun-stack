@@ -1,118 +1,354 @@
 import AppKit
 import Foundation
+import Observation
 import UniformTypeIdentifiers
-import UserNotifications
 
 @MainActor
-public final class TorrentManager: ObservableObject {
-    @Published public var torrents: [TorrentItem] = []
-    @Published public var transferInfo: GlobalTransferInfo = GlobalTransferInfo()
-    @Published public var authState: TorrentAuthState = .unknown
-    @Published public var queuedTorrents: [QueuedTorrentItem] = []
-    @Published public var pendingAddDraft: IncomingTorrentSource?
-    @Published public var inspectingTorrentHash: String?
-    @Published public var removeConfirmationTarget: TorrentItem?
-    @Published public var clipboardMagnet: IncomingTorrentSource?
-    @Published public var noticeMessage: String?
-    @Published public var errorMessage: String?
-    @Published public var isLoading: Bool = false
-    @Published public var defaultHandlerStatus: DefaultHandlerStatus = DefaultHandlerStatus()
-    @Published public var isSigningIn: Bool = false
+@Observable
+public final class TorrentManager {
+    public nonisolated static let downloadCompleteCategoryID = "GLUETUN_DOWNLOAD_COMPLETE"
+    public nonisolated static let revealActionID = "GLUETUN_REVEAL_IN_FINDER"
+    public nonisolated static let playActionID = "GLUETUN_PLAY_MEDIA"
+    public nonisolated static let notificationHostPathKey = "hostPath"
+    public nonisolated static let notificationHashKey = "torrentHash"
 
-    @Published public var skipAddConfirmation: Bool {
+    public private(set) var torrents: [TorrentItem] = [] {
         didSet {
+            torrentsRevision &+= 1
+            summaryCounts = TransferSummaryCounts(torrents: torrents)
+            filteredCache.removeAll(keepingCapacity: true)
+        }
+    }
+    public private(set) var summaryCounts: TransferSummaryCounts = TransferSummaryCounts()
+    public private(set) var transferInfo: GlobalTransferInfo = GlobalTransferInfo()
+    public private(set) var speedHistory: SpeedHistoryBuffer = SpeedHistoryBuffer()
+    public private(set) var authState: TorrentAuthState = .unknown
+    public private(set) var queuedTorrents: [QueuedTorrentItem] = []
+    public var pendingAddDraft: IncomingTorrentSource?
+    public var selectedTorrentHashes: Set<String> = []
+    public private(set) var primarySelectedHash: String?
+    public var removeConfirmationTargets: [TorrentItem] = []
+    public var clipboardMagnet: IncomingTorrentSource?
+    public var noticeMessage: String?
+    public var errorMessage: String?
+    public private(set) var isLoading: Bool = false
+    public private(set) var defaultHandlerStatus: DefaultHandlerStatus = DefaultHandlerStatus()
+    public private(set) var isSigningIn: Bool = false
+    public private(set) var isTurtleModeEnabled: Bool = false
+    public private(set) var qbtPreferences: QbtPreferencesSnapshot?
+    public private(set) var isLoadingPreferences: Bool = false
+    public var searchQuery: String = "" {
+        didSet {
+            if searchQuery != oldValue {
+                filteredCache.removeAll(keepingCapacity: true)
+            }
+        }
+    }
+
+    public var sortOption: TorrentSortOption {
+        didSet {
+            guard sortOption != oldValue else { return }
+            defaults.set(sortOption.rawValue, forKey: Self.sortOptionKey)
+            filteredCache.removeAll(keepingCapacity: true)
+        }
+    }
+    public var sortAscending: Bool {
+        didSet {
+            guard sortAscending != oldValue else { return }
+            defaults.set(sortAscending, forKey: Self.sortAscendingKey)
+            filteredCache.removeAll(keepingCapacity: true)
+        }
+    }
+    public var skipAddConfirmation: Bool {
+        didSet {
+            guard skipAddConfirmation != oldValue else { return }
             defaults.set(skipAddConfirmation, forKey: Self.skipAddConfirmationKey)
         }
     }
-    @Published public var showSpeedInMenuBar: Bool {
+    public var showSpeedInMenuBar: Bool {
         didSet {
+            guard showSpeedInMenuBar != oldValue else { return }
             defaults.set(showSpeedInMenuBar, forKey: Self.showSpeedInMenuBarKey)
             reschedulePolling()
         }
     }
-    @Published public var notifyOnDownloadComplete: Bool {
+    public var showDockProgressBar: Bool {
         didSet {
+            guard showDockProgressBar != oldValue else { return }
+            defaults.set(showDockProgressBar, forKey: Self.showDockProgressKey)
+            onTransferStateChanged?()
+            reschedulePolling()
+        }
+    }
+    public var notifyOnDownloadComplete: Bool {
+        didSet {
+            guard notifyOnDownloadComplete != oldValue else { return }
             defaults.set(notifyOnDownloadComplete, forKey: Self.notifyOnCompleteKey)
             reschedulePolling()
         }
     }
 
-    public var onRequestStartVPN: (() -> Void)?
-    public var onOpenDashboard: (() -> Void)?
+    @ObservationIgnored public var onRequestStartVPN: (() -> Void)?
+    @ObservationIgnored public var onOpenDashboard: (() -> Void)?
+    @ObservationIgnored public var onOpenInspector: (() -> Void)?
+    @ObservationIgnored public var onTransferStateChanged: (() -> Void)?
+    @ObservationIgnored public var onTorrentCompleted: ((TorrentItem) -> Void)?
+    @ObservationIgnored public var externalBackgroundPollingRequired: (() -> Bool)?
 
-    private let stateDir: URL
-    private let defaults: UserDefaults
-    private let client: QbtWebAPIClient?
-    private let previewMode: Bool
-    private let activePollIntervalNanoseconds: UInt64
-    private let backgroundPollIntervalNanoseconds: UInt64
+    @ObservationIgnored internal let stateDir: URL
+    @ObservationIgnored internal let defaults: UserDefaults
+    @ObservationIgnored internal let services: PlatformServices
+    @ObservationIgnored internal let injectedClient: QbtWebAPIClient?
+    @ObservationIgnored internal var dynamicClient: QbtWebAPIClient?
+    @ObservationIgnored internal var dynamicClientURL: URL?
+    @ObservationIgnored private let activePollIntervalNanoseconds: UInt64
+    @ObservationIgnored private let backgroundPollIntervalNanoseconds: UInt64
 
-    private var stackState: StackState = .stopped
-    private var stackProfile: StackProfile = .full
-    private var hostDownloadsPath: String?
-    private var isDashboardVisible: Bool = false
-    private var isMenuBarOpen: Bool = false
-    private var autoAuthAttemptedForCurrentRun: Bool = false
-    private var pollTask: Task<Void, Never>?
-    private var lastPasteboardChangeCount: Int = -1
-    private var seenIncompleteHashes: Set<String> = []
-    private var flushInProgress: Bool = false
+    @ObservationIgnored internal var stackState: StackState = .stopped
+    @ObservationIgnored internal var stackProfile: StackProfile = .full
+    @ObservationIgnored internal var isMonitorVerified: Bool = false
+    @ObservationIgnored internal var hostDownloadsPath: String?
+    @ObservationIgnored private var isDashboardVisible: Bool = false
+    @ObservationIgnored private var isMenuBarOpen: Bool = false
+    @ObservationIgnored private var autoAuthAttemptedForCurrentRun: Bool = false
+    @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var currentPollInterval: UInt64?
+    @ObservationIgnored private var lastPasteboardChangeCount: Int = -1
+    @ObservationIgnored private var seenIncompleteHashes: Set<String> = []
+    @ObservationIgnored private var flushInProgress: Bool = false
+    @ObservationIgnored private var selectionAnchorHash: String?
+    @ObservationIgnored private var torrentsRevision: UInt64 = 0
+    @ObservationIgnored private var filteredCache: [TorrentFilter: [TorrentItem]] = [:]
 
     private static let skipAddConfirmationKey = "torrentSkipAddConfirmation"
     private static let showSpeedInMenuBarKey = "torrentShowSpeedInMenuBar"
+    private static let showDockProgressKey = "torrentShowDockProgressBar"
     private static let notifyOnCompleteKey = "torrentNotifyOnDownloadComplete"
+    private static let sortOptionKey = "torrentSortOption"
+    private static let sortAscendingKey = "torrentSortAscending"
 
     public init(
         stateDir: URL,
         client: QbtWebAPIClient? = nil,
         defaults: UserDefaults = .standard,
-        previewMode: Bool = false,
+        services: PlatformServices = .live,
         activePollIntervalNanoseconds: UInt64 = 2_000_000_000,
         backgroundPollIntervalNanoseconds: UInt64 = 5_000_000_000
     ) {
         self.stateDir = stateDir
         self.defaults = defaults
-        self.previewMode = previewMode
+        self.services = services
+        self.injectedClient = client
         self.activePollIntervalNanoseconds = activePollIntervalNanoseconds
         self.backgroundPollIntervalNanoseconds = backgroundPollIntervalNanoseconds
-        if let client {
-            self.client = client
-        } else {
-            self.client = try? QbtWebAPIClient(baseURL: URL(string: "http://127.0.0.1:8080")!)
+        if client == nil {
+            let defaultURL = URL(string: "http://127.0.0.1:8080")!
+            self.dynamicClient = try? QbtWebAPIClient(baseURL: defaultURL)
+            self.dynamicClientURL = defaultURL
         }
         self.skipAddConfirmation = defaults.bool(forKey: Self.skipAddConfirmationKey)
         self.showSpeedInMenuBar = defaults.bool(forKey: Self.showSpeedInMenuBarKey)
+        if defaults.object(forKey: Self.showDockProgressKey) == nil {
+            self.showDockProgressBar = true
+        } else {
+            self.showDockProgressBar = defaults.bool(forKey: Self.showDockProgressKey)
+        }
         self.notifyOnDownloadComplete = defaults.bool(forKey: Self.notifyOnCompleteKey)
-        if !previewMode {
-            refreshDefaultHandlerStatus()
+        let resolvedSort: TorrentSortOption
+        if let rawSort = defaults.string(forKey: Self.sortOptionKey),
+           let parsedSort = TorrentSortOption(rawValue: rawSort) {
+            resolvedSort = parsedSort
+        } else {
+            resolvedSort = .added
+        }
+        self.sortOption = resolvedSort
+        if defaults.object(forKey: Self.sortAscendingKey) == nil {
+            self.sortAscending = resolvedSort.defaultAscending
+        } else {
+            self.sortAscending = defaults.bool(forKey: Self.sortAscendingKey)
+        }
+        if services.isLiveEnvironment {
+            refreshDefaultHandlerStatusAsync()
         }
     }
 
-    // MARK: - Computed Properties
-
-    public var activeCount: Int {
-        torrents.filter { $0.state.isActive }.count
+    internal var activeClient: QbtWebAPIClient? {
+        injectedClient ?? dynamicClient
     }
 
-    public var completedCount: Int {
-        torrents.filter(\.isCompleted).count
+    /// Cleanly cancels active polling and releases the underlying `URLSession`.
+    public func shutdown() {
+        pollTask?.cancel()
+        pollTask = nil
+        currentPollInterval = nil
+        let clientToInvalidate = dynamicClient
+        dynamicClient = nil
+        dynamicClientURL = nil
+        if let clientToInvalidate {
+            Task { await clientToInvalidate.invalidate() }
+        }
+    }
+
+    /// Applies deterministic snapshot/preview state without loosening `private(set)` encapsulation.
+    public func applyPreviewFixture(
+        authState: TorrentAuthState = .authenticated,
+        torrents: [TorrentItem] = [],
+        transferInfo: GlobalTransferInfo = GlobalTransferInfo(),
+        speedHistory: SpeedHistoryBuffer = SpeedHistoryBuffer(),
+        qbtPreferences: QbtPreferencesSnapshot? = nil,
+        queuedTorrents: [QueuedTorrentItem] = [],
+        clipboardMagnet: IncomingTorrentSource? = nil
+    ) {
+        self.authState = authState
+        self.torrents = torrents
+        self.transferInfo = transferInfo
+        self.speedHistory = speedHistory
+        self.qbtPreferences = qbtPreferences
+        self.queuedTorrents = queuedTorrents
+        self.clipboardMagnet = clipboardMagnet
+        self.isTurtleModeEnabled = transferInfo.useAltSpeedLimits
+    }
+
+    // MARK: - Computed Properties (Single-Pass Cached)
+
+    public var inspectingTorrentHash: String? {
+        get { primarySelectedHash }
+        set {
+            if let hash = newValue?.lowercased() {
+                selectedTorrentHashes = [hash]
+                selectionAnchorHash = hash
+                primarySelectedHash = hash
+            } else {
+                selectedTorrentHashes.removeAll()
+                selectionAnchorHash = nil
+                primarySelectedHash = nil
+            }
+        }
+    }
+
+    public var inspectingTorrent: TorrentItem? {
+        guard selectedTorrentHashes.count == 1,
+              let hash = primarySelectedHash ?? selectedTorrentHashes.first else {
+            return nil
+        }
+        return torrents.first(where: { $0.hash == hash })
+    }
+
+    public var selectedTorrents: [TorrentItem] {
+        guard !selectedTorrentHashes.isEmpty else { return [] }
+        return torrents.filter { selectedTorrentHashes.contains($0.hash) }
+    }
+
+    public var removeConfirmationTarget: TorrentItem? {
+        get { removeConfirmationTargets.first }
+        set { removeConfirmationTargets = newValue.map { [$0] } ?? [] }
+    }
+
+    public var activeCount: Int { summaryCounts.activeCount }
+    public var activeDownloadingCount: Int { summaryCounts.activeDownloadingCount }
+    public var activeDownloadingHashes: [String] { summaryCounts.activeDownloadingHashes }
+    public var activeUploadingCount: Int { summaryCounts.activeUploadingCount }
+    public var completedCount: Int { summaryCounts.completedCount }
+    public var issuesCount: Int { summaryCounts.issuesCount }
+    public var hasAnyUnpausedTorrent: Bool { summaryCounts.hasAnyUnpausedTorrent }
+    public var hasIncompleteDownloads: Bool { summaryCounts.hasIncompleteDownloads }
+
+    /// Weighted aggregate progress across active (incomplete, unpaused, non-error)
+    /// downloads for the Dock progress bar, or `nil` when idle/stopped.
+    public var aggregateDownloadProgress: Double? {
+        guard isVPNReadyForTorrents, authState == .authenticated else {
+            return nil
+        }
+        return summaryCounts.aggregateDownloadProgress
     }
 
     public func filteredTorrents(filter: TorrentFilter) -> [TorrentItem] {
+        if let cached = filteredCache[filter] {
+            return cached
+        }
+        let base: [TorrentItem]
         switch filter {
         case .active:
-            return torrents.filter { $0.state.isActive }
+            base = torrents.filter { $0.state.isActive }
         case .all:
-            return torrents
+            base = torrents
         case .completed:
-            return torrents.filter(\.isCompleted)
+            base = torrents.filter(\.isCompleted)
+        case .issues:
+            base = torrents.filter(\.isIssue)
+        }
+
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let searched: [TorrentItem]
+        if query.isEmpty {
+            searched = base
+        } else {
+            searched = base.filter { item in
+                item.name.lowercased().contains(query)
+                    || item.hash.contains(query)
+                    || item.state.displayLabel.lowercased().contains(query)
+                    || (item.tracker?.lowercased().contains(query) ?? false)
+            }
+        }
+
+        let sorted = sortTorrents(searched)
+        filteredCache[filter] = sorted
+        return sorted
+    }
+
+    private func sortTorrents(_ list: [TorrentItem]) -> [TorrentItem] {
+        let asc = sortAscending
+        return list.sorted { lhs, rhs in
+            let comparison: ComparisonResult
+            switch sortOption {
+            case .added:
+                comparison = compare(lhs.addedOn, rhs.addedOn)
+            case .name:
+                comparison = lhs.name.localizedStandardCompare(rhs.name)
+            case .progress:
+                comparison = compare(lhs.progress, rhs.progress)
+            case .dlSpeed:
+                comparison = compare(lhs.dlspeed, rhs.dlspeed)
+            case .upSpeed:
+                comparison = compare(lhs.upspeed, rhs.upspeed)
+            case .ratio:
+                comparison = compare(lhs.ratio, rhs.ratio)
+            case .size:
+                comparison = compare(lhs.effectiveTotalBytes, rhs.effectiveTotalBytes)
+            case .eta:
+                let lEta = (lhs.eta <= 0 || lhs.eta >= 8_640_000) ? Int64.max : lhs.eta
+                let rEta = (rhs.eta <= 0 || rhs.eta >= 8_640_000) ? Int64.max : rhs.eta
+                comparison = compare(lEta, rEta)
+            case .queuePosition:
+                let lQ = lhs.priority <= 0 ? Int.max : lhs.priority
+                let rQ = rhs.priority <= 0 ? Int.max : rhs.priority
+                comparison = compare(lQ, rQ)
+            }
+            if comparison == .orderedSame {
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+            return asc ? (comparison == .orderedAscending) : (comparison == .orderedDescending)
+        }
+    }
+
+    private func compare<T: Comparable>(_ lhs: T, _ rhs: T) -> ComparisonResult {
+        if lhs < rhs { return .orderedAscending }
+        if lhs > rhs { return .orderedDescending }
+        return .orderedSame
+    }
+
+    public func chooseSortOption(_ option: TorrentSortOption) {
+        if sortOption == option {
+            sortAscending.toggle()
+        } else {
+            sortOption = option
+            sortAscending = option.defaultAscending
         }
     }
 
     public var menuBarSpeedLabel: String? {
         guard showSpeedInMenuBar,
-              stackState == .running,
-              stackProfile == .full,
+              isVPNReadyForTorrents,
               authState == .authenticated,
               transferInfo.dlInfoSpeed > 0 else {
             return nil
@@ -120,33 +356,151 @@ public final class TorrentManager: ObservableObject {
         return TorrentFormatters.formatMenuBarSpeed(transferInfo.dlInfoSpeed)
     }
 
-    public var inspectingTorrent: TorrentItem? {
-        guard let hash = inspectingTorrentHash else { return nil }
-        return torrents.first(where: { $0.hash == hash })
-    }
-
-    public var hasIncompleteDownloads: Bool {
-        torrents.contains(where: { !$0.isCompleted && !$0.state.isPaused })
-    }
-
+    /// Strict fail-closed readiness gate matching Python's `_require_verified_qbt_running`:
+    /// requires running state, full profile, AND a running, ready safety monitor.
     public var isVPNReadyForTorrents: Bool {
-        stackState == .running && stackProfile == .full
+        stackState == .running && stackProfile == .full && isMonitorVerified
     }
 
     public var downloadsPath: String? {
         hostDownloadsPath
     }
 
+    // MARK: - Multi-Select Operations
+
+    public func selectTorrent(
+        hash rawHash: String,
+        modifier: SelectionModifier,
+        visibleOrder: [TorrentItem]
+    ) {
+        let hash = rawHash.lowercased()
+        switch modifier {
+        case .single:
+            selectedTorrentHashes = [hash]
+            selectionAnchorHash = hash
+            primarySelectedHash = hash
+        case .toggle:
+            if selectedTorrentHashes.contains(hash) {
+                selectedTorrentHashes.remove(hash)
+                if primarySelectedHash == hash {
+                    primarySelectedHash = visibleOrder.first(where: { selectedTorrentHashes.contains($0.hash) })?.hash
+                        ?? selectedTorrentHashes.first
+                }
+                if selectionAnchorHash == hash {
+                    selectionAnchorHash = primarySelectedHash
+                }
+            } else {
+                selectedTorrentHashes.insert(hash)
+                selectionAnchorHash = hash
+                primarySelectedHash = hash
+            }
+        case .range:
+            let orderedHashes = visibleOrder.map(\.hash)
+            guard let targetIdx = orderedHashes.firstIndex(of: hash) else {
+                selectedTorrentHashes = [hash]
+                selectionAnchorHash = hash
+                primarySelectedHash = hash
+                return
+            }
+            if let anchor = selectionAnchorHash,
+               let anchorIdx = orderedHashes.firstIndex(of: anchor) {
+                let lower = min(anchorIdx, targetIdx)
+                let upper = max(anchorIdx, targetIdx)
+                selectedTorrentHashes = Set(orderedHashes[lower...upper])
+                primarySelectedHash = hash
+            } else {
+                selectedTorrentHashes = [hash]
+                selectionAnchorHash = hash
+                primarySelectedHash = hash
+            }
+        }
+    }
+
+    public func selectAll(visibleOrder: [TorrentItem]) {
+        guard !visibleOrder.isEmpty else { return }
+        selectedTorrentHashes = Set(visibleOrder.map(\.hash))
+        if primarySelectedHash == nil || !selectedTorrentHashes.contains(primarySelectedHash ?? "") {
+            primarySelectedHash = visibleOrder.first?.hash
+        }
+        if selectionAnchorHash == nil {
+            selectionAnchorHash = primarySelectedHash
+        }
+    }
+
+    public func moveSelection(delta: Int, extend: Bool, visibleOrder: [TorrentItem]) {
+        guard !visibleOrder.isEmpty else { return }
+        let orderedHashes = visibleOrder.map(\.hash)
+        let currentIdx: Int
+        if let primary = primarySelectedHash, let idx = orderedHashes.firstIndex(of: primary) {
+            currentIdx = idx
+        } else {
+            currentIdx = delta > 0 ? -1 : orderedHashes.count
+        }
+        let nextIdx = min(max(currentIdx + delta, 0), orderedHashes.count - 1)
+        let nextHash = orderedHashes[nextIdx]
+        selectTorrent(
+            hash: nextHash,
+            modifier: extend ? .range : .single,
+            visibleOrder: visibleOrder
+        )
+    }
+
+    public func clearSelection() {
+        if !selectedTorrentHashes.isEmpty {
+            selectedTorrentHashes.removeAll()
+        }
+        selectionAnchorHash = nil
+        if primarySelectedHash != nil {
+            primarySelectedHash = nil
+        }
+    }
+
+    public func openInspectorForTorrent(hash: String) {
+        let lower = hash.lowercased()
+        selectedTorrentHashes = [lower]
+        selectionAnchorHash = lower
+        primarySelectedHash = lower
+        onOpenDashboard?()
+        onOpenInspector?()
+    }
+
+    private func pruneSelection(against items: [TorrentItem]) {
+        let valid = Set(items.map(\.hash))
+        let pruned = selectedTorrentHashes.intersection(valid)
+        if pruned != selectedTorrentHashes {
+            selectedTorrentHashes = pruned
+        }
+        if let primary = primarySelectedHash, !valid.contains(primary) {
+            primarySelectedHash = items.first(where: { selectedTorrentHashes.contains($0.hash) })?.hash
+        }
+        if let anchor = selectionAnchorHash, !valid.contains(anchor) {
+            selectionAnchorHash = primarySelectedHash
+        }
+    }
+
     // MARK: - Stack Lifecycle Sync
 
     public func handleStackStatusChange(_ status: StackStatus) {
-        let previousState = stackState
+        let wasVerified = isVPNReadyForTorrents
         let previousProfile = stackProfile
         stackState = status.state
         stackProfile = status.profile
+        isMonitorVerified = status.monitor.running && status.monitor.ready
         hostDownloadsPath = status.config.downloadsPath
 
-        guard !previewMode else { return }
+        // Reconfigure dynamic loopback client whenever validated Web UI URL changes.
+        if injectedClient == nil, let validatedURL = status.webui.validatedLoopbackURL {
+            if dynamicClientURL != validatedURL {
+                let oldClient = dynamicClient
+                dynamicClient = try? QbtWebAPIClient(baseURL: validatedURL)
+                dynamicClientURL = validatedURL
+                if let oldClient {
+                    Task { await oldClient.invalidate() }
+                }
+            }
+        }
+
+        guard services.isLiveEnvironment else { return }
 
         if status.state == .leak {
             stopPollingAndClearSession()
@@ -157,8 +511,8 @@ public final class TorrentManager: ObservableObject {
             return
         }
 
-        guard status.state == .running && status.profile == .full else {
-            if previousState == .running || previousProfile != status.profile {
+        guard status.isVerifiedForTorrents else {
+            if wasVerified || previousProfile != status.profile {
                 stopPollingAndClearSession()
             }
             autoAuthAttemptedForCurrentRun = false
@@ -181,7 +535,7 @@ public final class TorrentManager: ObservableObject {
         autoAuthAttemptedForCurrentRun = false
         authState = .unknown
         errorMessage = nil
-        if stackState == .running && stackProfile == .full && !previewMode {
+        if isVPNReadyForTorrents && services.isLiveEnvironment {
             Task { @MainActor [weak self] in
                 await self?.attemptAutomaticLoginOnce()
             }
@@ -189,6 +543,7 @@ public final class TorrentManager: ObservableObject {
     }
 
     public func setDashboardVisible(_ visible: Bool) {
+        guard isDashboardVisible != visible else { return }
         isDashboardVisible = visible
         if visible {
             checkClipboardForMagnet()
@@ -197,6 +552,7 @@ public final class TorrentManager: ObservableObject {
     }
 
     public func setMenuBarOpen(_ open: Bool) {
+        guard isMenuBarOpen != open else { return }
         isMenuBarOpen = open
         if open {
             checkClipboardForMagnet()
@@ -207,30 +563,38 @@ public final class TorrentManager: ObservableObject {
     private func stopPollingAndClearSession() {
         pollTask?.cancel()
         pollTask = nil
-        torrents = []
-        transferInfo = GlobalTransferInfo()
-        authState = .unknown
+        currentPollInterval = nil
+        if !torrents.isEmpty { torrents = [] }
+        if transferInfo != GlobalTransferInfo() { transferInfo = GlobalTransferInfo() }
+        if !speedHistory.samples.isEmpty { speedHistory.clear() }
+        if qbtPreferences != nil { qbtPreferences = nil }
+        if authState != .unknown { authState = .unknown }
+        if isTurtleModeEnabled { isTurtleModeEnabled = false }
+        clearSelection()
         seenIncompleteHashes.removeAll()
-        if let client {
+        if let client = activeClient {
             Task { await client.invalidateSession() }
         }
+        onTransferStateChanged?()
     }
 
-    // MARK: - Auth (Single-Attempt Anti-Ban)
+    // MARK: - Auth (Single-Attempt Anti-Ban, Off-Main Secret I/O)
 
     public func attemptAutomaticLoginOnce() async {
-        guard !previewMode,
-              stackState == .running,
-              stackProfile == .full,
-              let client else {
+        guard services.isLiveEnvironment,
+              isVPNReadyForTorrents,
+              let client = activeClient else {
             return
         }
         guard !autoAuthAttemptedForCurrentRun else { return }
         autoAuthAttemptedForCurrentRun = true
 
+        let targetStateDir = stateDir
         let storedPassword: String?
         do {
-            storedPassword = try QbtSecretStore.readPassword(stateDir: stateDir)
+            storedPassword = try await Task.detached(priority: .userInitiated) {
+                try QbtSecretStore.readPassword(stateDir: targetStateDir)
+            }.value
         } catch {
             authState = .needsPassword(reason: error.localizedDescription)
             return
@@ -246,14 +610,14 @@ public final class TorrentManager: ObservableObject {
 
         do {
             try await client.login(username: "admin", password: password)
-            guard stackState == .running && stackProfile == .full else {
+            guard isVPNReadyForTorrents else {
                 await client.invalidateSession()
                 return
             }
             authState = .authenticated
             errorMessage = nil
             await refreshNow()
-            if stackState == .running && stackProfile == .full && !queuedTorrents.isEmpty {
+            if isVPNReadyForTorrents && !queuedTorrents.isEmpty {
                 await flushQueuedTorrents()
             }
             reschedulePolling()
@@ -265,9 +629,9 @@ public final class TorrentManager: ObservableObject {
     }
 
     public func signInAndSave(password: String) async -> Bool {
-        guard !previewMode, !password.isEmpty else { return false }
-        guard stackState == .running, stackProfile == .full, let client else {
-            errorMessage = "Start the VPN in Full profile before signing in to qBittorrent."
+        guard services.isLiveEnvironment, !password.isEmpty else { return false }
+        guard isVPNReadyForTorrents, let client = activeClient else {
+            errorMessage = "Start the VPN in Full profile and wait for monitor verification before signing in to qBittorrent."
             return false
         }
         isSigningIn = true
@@ -276,15 +640,18 @@ public final class TorrentManager: ObservableObject {
 
         do {
             try await client.login(username: "admin", password: password)
-            try QbtSecretStore.writePassword(password, stateDir: stateDir)
-            guard stackState == .running && stackProfile == .full else {
+            let targetStateDir = stateDir
+            try await Task.detached(priority: .userInitiated) {
+                try QbtSecretStore.writePassword(password, stateDir: targetStateDir)
+            }.value
+            guard isVPNReadyForTorrents else {
                 await client.invalidateSession()
                 return false
             }
             authState = .authenticated
             autoAuthAttemptedForCurrentRun = true
             await refreshNow()
-            if stackState == .running && stackProfile == .full && !queuedTorrents.isEmpty {
+            if isVPNReadyForTorrents && !queuedTorrents.isEmpty {
                 await flushQueuedTorrents()
             }
             reschedulePolling()
@@ -295,31 +662,65 @@ public final class TorrentManager: ObservableObject {
         }
     }
 
-    // MARK: - Polling
+    // MARK: - Polling (No-Op Guarded Incremental sync/maindata)
 
     public func shouldPollInBackground() -> Bool {
-        showSpeedInMenuBar || (notifyOnDownloadComplete && hasIncompleteDownloads)
+        showSpeedInMenuBar
+            || (showDockProgressBar && hasIncompleteDownloads)
+            || (notifyOnDownloadComplete && hasIncompleteDownloads)
+            || (externalBackgroundPollingRequired?() ?? false)
     }
 
-    private func reschedulePolling() {
-        pollTask?.cancel()
-        pollTask = nil
+    public func updatePollingSchedule() {
+        reschedulePolling()
+    }
 
-        guard !previewMode,
-              stackState == .running,
-              stackProfile == .full,
+    /// Used by regression tests to verify `reschedulePolling()` does not churn
+    /// the polling task when the desired cadence has not changed.
+    internal var activePollIntervalForTesting: UInt64? {
+        currentPollInterval
+    }
+
+    internal private(set) var pollScheduleRestartCount: Int = 0
+
+    internal func reschedulePolling() {
+        guard services.isLiveEnvironment,
+              isVPNReadyForTorrents,
               authState == .authenticated else {
+            if pollTask != nil {
+                pollTask?.cancel()
+                pollTask = nil
+                currentPollInterval = nil
+            }
             return
         }
 
-        let interval: UInt64
+        let desiredInterval: UInt64?
         if isDashboardVisible || isMenuBarOpen {
-            interval = activePollIntervalNanoseconds
+            desiredInterval = activePollIntervalNanoseconds
         } else if shouldPollInBackground() {
-            interval = backgroundPollIntervalNanoseconds
+            desiredInterval = backgroundPollIntervalNanoseconds
         } else {
+            desiredInterval = nil
+        }
+
+        guard let interval = desiredInterval else {
+            if pollTask != nil {
+                pollTask?.cancel()
+                pollTask = nil
+                currentPollInterval = nil
+            }
             return
         }
+
+        // Prevent self-cancelling cascades when the active interval is unchanged.
+        if let existing = pollTask, !existing.isCancelled, currentPollInterval == interval {
+            return
+        }
+
+        pollTask?.cancel()
+        currentPollInterval = interval
+        pollScheduleRestartCount += 1
 
         pollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -327,6 +728,8 @@ public final class TorrentManager: ObservableObject {
                 guard !Task.isCancelled, let self else { break }
                 await self.refreshNow()
                 if !(self.isDashboardVisible || self.isMenuBarOpen) && !self.shouldPollInBackground() {
+                    self.pollTask = nil
+                    self.currentPollInterval = nil
                     break
                 }
             }
@@ -334,26 +737,46 @@ public final class TorrentManager: ObservableObject {
     }
 
     public func refreshNow() async {
-        guard !previewMode,
-              stackState == .running,
-              stackProfile == .full,
+        guard services.isLiveEnvironment,
+              isVPNReadyForTorrents,
               authState == .authenticated,
-              let client else {
+              let client = activeClient else {
             return
         }
 
         do {
-            let (info, items) = try await client.fetchSnapshot()
-            guard stackState == .running, stackProfile == .full, authState == .authenticated else {
+            let (info, items) = try await client.syncMaindata()
+            guard isVPNReadyForTorrents, authState == .authenticated else {
                 return
             }
             handleCompletionTransitions(for: items)
-            transferInfo = info
-            torrents = items
+            if transferInfo != info {
+                transferInfo = info
+            }
+            if torrents != items {
+                torrents = items
+            }
+            if isTurtleModeEnabled != info.useAltSpeedLimits {
+                isTurtleModeEnabled = info.useAltSpeedLimits
+            }
+            if info.dlInfoSpeed > 0 || info.upInfoSpeed > 0 || !speedHistory.samples.isEmpty {
+                speedHistory.append(
+                    downloadBytesPerSec: info.dlInfoSpeed,
+                    uploadBytesPerSec: info.upInfoSpeed
+                )
+            }
+            pruneSelection(against: items)
+            onTransferStateChanged?()
+            reschedulePolling()
         } catch QbtAPIError.authenticationRequired {
             authState = .needsPassword(reason: "Session expired. Sign in again to reconnect.")
-            torrents = []
-            transferInfo = GlobalTransferInfo()
+            if !torrents.isEmpty { torrents = [] }
+            if transferInfo != GlobalTransferInfo() { transferInfo = GlobalTransferInfo() }
+            speedHistory.clear()
+            qbtPreferences = nil
+            isTurtleModeEnabled = false
+            clearSelection()
+            onTransferStateChanged?()
             reschedulePolling()
         } catch {
             // Keep existing rows visible during transient single-poll glitches.
@@ -361,6 +784,10 @@ public final class TorrentManager: ObservableObject {
     }
 
     private func handleCompletionTransitions(for items: [TorrentItem]) {
+        let liveHashes = Set(items.map(\.hash))
+        if !seenIncompleteHashes.isEmpty {
+            seenIncompleteHashes.formIntersection(liveHashes)
+        }
         for item in items {
             if item.progress < 1.0 && !item.state.isCompleted {
                 seenIncompleteHashes.insert(item.hash)
@@ -368,22 +795,79 @@ public final class TorrentManager: ObservableObject {
                 if notifyOnDownloadComplete {
                     postDownloadCompleteNotification(for: item)
                 }
+                onTorrentCompleted?(item)
             }
         }
     }
 
     private func postDownloadCompleteNotification(for item: TorrentItem) {
-        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
-        let content = UNMutableNotificationContent()
-        content.title = "Download Complete"
-        content.body = item.name
-        content.sound = .default
-        let req = UNNotificationRequest(
-            identifier: "gluetun-dl-\(item.hash)",
-            content: content,
-            trigger: nil
-        )
-        UNUserNotificationCenter.current().add(req)
+        var info: [String: String] = [Self.notificationHashKey: item.hash]
+        let downloadsRoot = hostDownloadsPath
+        let contentPath = item.contentPath
+        let savePath = item.savePath
+        let itemHash = item.hash
+        let itemName = item.name
+        let notifications = services.notifications
+        Task.detached(priority: .utility) {
+            if let resolved = DownloadPathMapper.resolveHostURL(
+                containerContentPath: contentPath,
+                containerSavePath: savePath,
+                hostDownloadsPath: downloadsRoot
+            ) {
+                info[TorrentManager.notificationHostPathKey] = resolved.path
+            }
+            notifications.postNotification(
+                identifier: "gluetun-dl-\(itemHash)",
+                title: "Download Complete",
+                body: itemName,
+                categoryIdentifier: TorrentManager.downloadCompleteCategoryID,
+                userInfo: info
+            )
+        }
+    }
+
+    // MARK: - qBittorrent Live Preferences
+
+    public func loadQbtPreferences() async {
+        guard services.isLiveEnvironment,
+              isVPNReadyForTorrents,
+              authState == .authenticated,
+              let client = activeClient else {
+            return
+        }
+        isLoadingPreferences = true
+        defer { isLoadingPreferences = false }
+        do {
+            let prefs = try await client.fetchPreferences()
+            if qbtPreferences != prefs {
+                qbtPreferences = prefs
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    public func applyQbtPreferencesPatch(_ patch: QbtPreferencesPatch) async -> Bool {
+        guard services.isLiveEnvironment,
+              isVPNReadyForTorrents,
+              authState == .authenticated,
+              let client = activeClient else {
+            errorMessage = "Start the VPN in Full profile and sign in to qBittorrent first."
+            return false
+        }
+        errorMessage = nil
+        do {
+            try await client.applyPreferencesPatch(patch)
+            if let prefs = try? await client.fetchPreferences(), qbtPreferences != prefs {
+                qbtPreferences = prefs
+            }
+            await refreshNow()
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
     }
 
     // MARK: - Incoming Torrents, Clipboard & Fail-Closed Queue
@@ -408,11 +892,15 @@ public final class TorrentManager: ObservableObject {
     }
 
     public func handleIncomingTorrentFile(_ url: URL) {
-        do {
-            let source = try TorrentInputParser.parseTorrentFile(at: url)
-            presentOrAddIncoming(source)
-        } catch {
-            errorMessage = error.localizedDescription
+        Task { @MainActor [weak self] in
+            do {
+                let source = try await Task.detached(priority: .userInitiated) {
+                    try TorrentInputParser.parseTorrentFile(at: url)
+                }.value
+                self?.presentOrAddIncoming(source)
+            } catch {
+                self?.errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -446,7 +934,7 @@ public final class TorrentManager: ObservableObject {
             return
         }
 
-        if stackState == .running && authState == .authenticated, let client {
+        if isVPNReadyForTorrents && authState == .authenticated, let client = activeClient {
             isLoading = true
             errorMessage = nil
             defer { isLoading = false }
@@ -462,6 +950,7 @@ public final class TorrentManager: ObservableObject {
 
         queuedTorrents.append(QueuedTorrentItem(source: source, options: options))
         noticeMessage = "Queued \(source.displayName) until the VPN is verified."
+        onTransferStateChanged?()
         if startVpnIfNeeded && !stackState.isActiveOrTransitioning {
             onRequestStartVPN?()
         }
@@ -469,11 +958,10 @@ public final class TorrentManager: ObservableObject {
 
     public func flushQueuedTorrents() async {
         guard !flushInProgress,
-              stackState == .running,
-              stackProfile == .full,
+              isVPNReadyForTorrents,
               authState == .authenticated,
               !queuedTorrents.isEmpty,
-              let client else {
+              let client = activeClient else {
             return
         }
         flushInProgress = true
@@ -483,9 +971,7 @@ public final class TorrentManager: ObservableObject {
         let snapshot = queuedTorrents
 
         for item in snapshot {
-            guard stackState == .running,
-                  stackProfile == .full,
-                  authState == .authenticated else {
+            guard isVPNReadyForTorrents, authState == .authenticated else {
                 if stackState == .leak {
                     queuedTorrents.removeAll()
                 }
@@ -510,7 +996,7 @@ public final class TorrentManager: ObservableObject {
             noticeMessage = addedNames.count == 1
                 ? "Added queued torrent: \(addedNames[0])."
                 : "Added \(addedNames.count) queued torrents."
-            if stackState == .running && stackProfile == .full && authState == .authenticated {
+            if isVPNReadyForTorrents && authState == .authenticated {
                 await refreshNow()
             }
         }
@@ -518,22 +1004,27 @@ public final class TorrentManager: ObservableObject {
 
     public func removeQueuedTorrent(id: UUID) {
         queuedTorrents.removeAll(where: { $0.id == id })
+        onTransferStateChanged?()
     }
 
     public func clearQueuedTorrents() {
         queuedTorrents.removeAll()
+        onTransferStateChanged?()
     }
 
     public func checkClipboardForMagnet() {
-        guard !previewMode else { return }
-        let pb = NSPasteboard.general
-        guard pb.changeCount != lastPasteboardChangeCount else { return }
-        lastPasteboardChangeCount = pb.changeCount
-        guard let str = pb.string(forType: .string) else {
-            clipboardMagnet = nil
+        guard services.isLiveEnvironment else { return }
+        let changeCount = services.clipboard.changeCount()
+        guard changeCount != lastPasteboardChangeCount else { return }
+        lastPasteboardChangeCount = changeCount
+        guard let str = services.clipboard.readString() else {
+            if clipboardMagnet != nil { clipboardMagnet = nil }
             return
         }
-        clipboardMagnet = TorrentInputParser.parseMagnetURI(str)
+        let parsed = TorrentInputParser.parseMagnetURI(str)
+        if clipboardMagnet != parsed {
+            clipboardMagnet = parsed
+        }
     }
 
     public func clearClipboardMagnet() {
@@ -541,180 +1032,52 @@ public final class TorrentManager: ObservableObject {
     }
 
     public func pasteMagnetFromClipboard() {
-        guard let str = NSPasteboard.general.string(forType: .string) else {
+        guard let str = services.clipboard.readString() else {
             errorMessage = "Clipboard does not contain a magnet link."
             return
         }
         handleIncomingMagnetString(str)
     }
 
-    // MARK: - Torrent Actions
-
-    public func pause(hash: String) async {
-        guard let client, authState == .authenticated else { return }
-        do {
-            try await client.pause(hashes: [hash])
-            await refreshNow()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    public func resume(hash: String) async {
-        guard let client, authState == .authenticated else { return }
-        do {
-            try await client.resume(hashes: [hash])
-            await refreshNow()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    public func pauseAll() async {
-        guard let client, authState == .authenticated else { return }
-        do {
-            try await client.pause(hashes: ["all"])
-            await refreshNow()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    public func resumeAll() async {
-        guard let client, authState == .authenticated else { return }
-        do {
-            try await client.resume(hashes: ["all"])
-            await refreshNow()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    public func remove(item: TorrentItem, deleteFiles: Bool) async {
-        guard let client, authState == .authenticated else { return }
-        do {
-            try await client.delete(hashes: [item.hash], deleteFiles: deleteFiles)
-            if inspectingTorrentHash == item.hash {
-                inspectingTorrentHash = nil
-            }
-            if removeConfirmationTarget?.hash == item.hash {
-                removeConfirmationTarget = nil
-            }
-            await refreshNow()
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    public func revealInFinder(item: TorrentItem) {
-        guard let url = DownloadPathMapper.resolveHostURL(
-            containerContentPath: item.contentPath,
-            containerSavePath: item.savePath,
-            hostDownloadsPath: hostDownloadsPath
-        ) else {
-            errorMessage = "Downloads folder is not available on disk."
-            return
-        }
-        NSWorkspace.shared.activateFileViewerSelecting([url])
-    }
-
-    public func fetchFiles(hash: String) async -> [TorrentFileItem] {
-        guard let client, authState == .authenticated else { return [] }
-        do {
-            return try await client.fetchFiles(hash: hash)
-        } catch {
-            errorMessage = error.localizedDescription
-            return []
-        }
-    }
-
-    public func setFilePriority(hash: String, fileIds: [Int], priority: Int) async -> Bool {
-        guard let client, authState == .authenticated else { return false }
-        do {
-            try await client.setFilePriority(hash: hash, fileIds: fileIds, priority: priority)
-            return true
-        } catch {
-            errorMessage = error.localizedDescription
-            return false
-        }
-    }
-
-    public func setSpeedLimits(hash: String, downloadKiBps: Int, uploadKiBps: Int) async -> Bool {
-        guard let client, authState == .authenticated else { return false }
-        do {
-            let maxKiB = Int.max / 1_024
-            try await client.setDownloadLimit(
-                hash: hash,
-                bytesPerSecond: min(max(downloadKiBps, 0), maxKiB) * 1_024
-            )
-            try await client.setUploadLimit(
-                hash: hash,
-                bytesPerSecond: min(max(uploadKiBps, 0), maxKiB) * 1_024
-            )
-            await refreshNow()
-            return true
-        } catch {
-            errorMessage = error.localizedDescription
-            return false
-        }
-    }
-
-    public func toggleSequentialDownload(hash: String) async -> Bool {
-        guard let client, authState == .authenticated else { return false }
-        do {
-            try await client.toggleSequentialDownload(hash: hash)
-            await refreshNow()
-            return true
-        } catch {
-            errorMessage = error.localizedDescription
-            return false
-        }
-    }
-
-    public func toggleFirstLastPiecePrio(hash: String) async -> Bool {
-        guard let client, authState == .authenticated else { return false }
-        do {
-            try await client.toggleFirstLastPiecePrio(hash: hash)
-            await refreshNow()
-            return true
-        } catch {
-            errorMessage = error.localizedDescription
-            return false
-        }
-    }
-
     // MARK: - Default Handler Registration
 
     public func refreshDefaultHandlerStatus() {
+        refreshDefaultHandlerStatusAsync()
+    }
+
+    private func refreshDefaultHandlerStatusAsync() {
         let bundleURL = Bundle.main.bundleURL.standardizedFileURL
         let isApp = bundleURL.pathExtension == "app"
-        let ws = NSWorkspace.shared
-
-        var magnetMatch = false
-        if isApp,
-           let magnetURL = URL(string: "magnet:?xt=urn:btih:0000000000000000000000000000000000000000"),
-           let appURL = ws.urlForApplication(toOpen: magnetURL) {
-            magnetMatch = appURL.standardizedFileURL == bundleURL
+        Task.detached(priority: .utility) { [weak self] in
+            var magnetMatch = false
+            var torrentMatch = false
+            if isApp {
+                let ws = NSWorkspace.shared
+                if let magnetURL = URL(string: "magnet:?xt=urn:btih:0000000000000000000000000000000000000000"),
+                   let appURL = ws.urlForApplication(toOpen: magnetURL) {
+                    magnetMatch = appURL.standardizedFileURL == bundleURL
+                }
+                if let uti = UTType("org.bittorrent.torrent"),
+                   let appURL = ws.urlForApplication(toOpen: uti) {
+                    torrentMatch = appURL.standardizedFileURL == bundleURL
+                }
+            }
+            let status = DefaultHandlerStatus(
+                magnetIsDefault: magnetMatch,
+                torrentFileIsDefault: torrentMatch,
+                isAppBundle: isApp
+            )
+            await MainActor.run { [weak self] in
+                guard let self, self.defaultHandlerStatus != status else { return }
+                self.defaultHandlerStatus = status
+            }
         }
-
-        var torrentMatch = false
-        if isApp,
-           let uti = UTType("org.bittorrent.torrent"),
-           let appURL = ws.urlForApplication(toOpen: uti) {
-            torrentMatch = appURL.standardizedFileURL == bundleURL
-        }
-
-        defaultHandlerStatus = DefaultHandlerStatus(
-            magnetIsDefault: magnetMatch,
-            torrentFileIsDefault: torrentMatch,
-            isAppBundle: isApp
-        )
     }
 
     public func setAsDefaultTorrentHandler() async {
         let bundleURL = Bundle.main.bundleURL.standardizedFileURL
         guard bundleURL.pathExtension == "app" else {
-            errorMessage = "Default handler registration requires running Gluetun Stack.app."
+            errorMessage = "Default handler registration is available when running Gluetun Stack.app."
             return
         }
         let ws = NSWorkspace.shared
@@ -723,11 +1086,10 @@ public final class TorrentManager: ObservableObject {
             if let uti = UTType("org.bittorrent.torrent") {
                 try await ws.setDefaultApplication(at: bundleURL, toOpen: uti)
             }
-            refreshDefaultHandlerStatus()
-            noticeMessage = "Gluetun Stack is now set as the default handler for magnet links and .torrent files."
+            refreshDefaultHandlerStatusAsync()
+            noticeMessage = "Gluetun Stack is now your default handler for magnet links and .torrent files."
         } catch {
             errorMessage = "Could not set default handler: \(error.localizedDescription)"
-            refreshDefaultHandlerStatus()
         }
     }
 }

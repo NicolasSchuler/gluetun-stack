@@ -147,7 +147,7 @@ class MonitorTests(MonitorFixture):
                          0o600)
         for service, compose_file in (
             ("gluetun", "compose.yaml"),
-            ("qbittorrent", "compose.yaml"),
+            ("qbittorrent", "compose.qbittorrent.yaml"),
             ("trackers-sync", "compose.trackers.yaml"),
         ):
             volumes = compose_service(REPO / compose_file, service)["volumes"]
@@ -249,8 +249,9 @@ class MonitorTests(MonitorFixture):
         project = self.build_monitor_project(root)
         fake_bin = root / "bin"
         install_fake_podman(fake_bin)
-        # The first stable handoff consumes nine state reads; the twelfth lands
-        # between later ticks and simulates Gluetun restarting after readiness.
+        # The first stable handoff consumes six state reads (two batched
+        # inspects across 3 services); the seventh lands on the next tick and
+        # simulates Gluetun restarting after readiness.
         after = root / "after.json"
         after.write_text(
             json.dumps(
@@ -268,7 +269,7 @@ class MonitorTests(MonitorFixture):
             fake_bin,
             root,
             FAKE_INSPECT_STATE_AFTER_FILE=str(after),
-            FAKE_INSPECT_MUTATE_AFTER="12",
+            FAKE_INSPECT_MUTATE_AFTER="7",
             FAKE_INSPECT_COUNTER=str(root / "inspect.count"),
             MONITOR_MAX_TICKS="4",
         )

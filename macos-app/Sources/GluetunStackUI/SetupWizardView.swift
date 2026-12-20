@@ -1,17 +1,20 @@
 import AppKit
 import GluetunStackCore
+import Observation
 import SwiftUI
 
 @MainActor
-public final class SetupWizardViewModel: ObservableObject {
-    @Published public var step: Int
-    @Published public var selectedRuntimeId: String = ""
-    @Published public var downloadsPath: String
-    @Published public var wgConfPath: String = ""
-    @Published public var vpnMode: VpnModeOption = .portForwarding
-    @Published public var trackerMode: TrackerMode = .publicTrackers
-    @Published public var qbtPassword: String = ""
-    @Published public var qbtPasswordConfirm: String = ""
+@Observable
+public final class SetupWizardViewModel {
+    public var step: Int
+    public var selectedRuntimeId: String = ""
+    public var downloadsPath: String
+    public var wgConfPath: String = ""
+    public var wgPreflight: WireGuardPreflightReport?
+    public var vpnMode: VpnModeOption = .portForwarding
+    public var trackerMode: TrackerMode = .publicTrackers
+    public var qbtPassword: String = ""
+    public var qbtPasswordConfirm: String = ""
 
     public init(initialStep: Int = 1) {
         self.step = initialStep
@@ -21,8 +24,8 @@ public final class SetupWizardViewModel: ObservableObject {
 }
 
 public struct SetupWizardView: View {
-    @ObservedObject var controller: AppController
-    @ObservedObject var model: SetupWizardViewModel
+    var controller: AppController
+    @Bindable var model: SetupWizardViewModel
 
     private let totalSteps = 5
 
@@ -345,6 +348,11 @@ public struct SetupWizardView: View {
                         panel.allowsMultipleSelection = false
                         if panel.runModal() == .OK, let url = panel.url {
                             model.wgConfPath = url.path
+                            Task {
+                                model.wgPreflight = await controller.inspectWireguardConf(
+                                    confPath: url.path, vpnMode: model.vpnMode.rawValue
+                                )
+                            }
                         }
                     }
                 }
@@ -356,6 +364,40 @@ public struct SetupWizardView: View {
                             .foregroundStyle(.secondary)
                     }
                     .font(.caption)
+                }
+                if let preflight = model.wgPreflight {
+                    HStack(spacing: 8) {
+                        if let nat = preflight.metadata.natPmp {
+                            Label(
+                                nat ? "NAT-PMP: On" : "NAT-PMP: Off",
+                                systemImage: nat ? "checkmark.shield" : "exclamationmark.triangle"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(nat ? Color.green : Color.orange)
+                        }
+                        if let mod = preflight.metadata.moderateNat {
+                            Text("Moderate NAT: \(mod ? "On" : "Off")")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let ns = preflight.metadata.netshield {
+                            Text("NetShield: \(ns)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    ForEach(preflight.warnings) { warn in
+                        NoticeBanner(
+                            symbol: warn.severity == "warn"
+                                ? "exclamationmark.triangle.fill"
+                                : "info.circle.fill",
+                            tint: warn.severity == "warn" ? .orange : .secondary,
+                            title: warn.severity == "warn"
+                                ? "Proton .conf Preflight Warning"
+                                : "Proton .conf Note",
+                            message: warn.message
+                        )
+                    }
                 }
             }
             .padding(14)

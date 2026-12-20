@@ -1,18 +1,19 @@
 import GluetunStackCore
+import Observation
 import SwiftUI
 
 @MainActor
-private final class MenuBarViewModel: ObservableObject {
-    @Published var isDropTargeted: Bool = false
-    @Published var inlineRemoveTarget: TorrentItem?
-    @Published var inlineDeleteFiles: Bool = false
-    @Published var isCountryDrawerOpen: Bool
-    @Published var countrySearch: String = ""
-    @Published var copiedExitIP: Bool = false
-    @Published var copiedProxy: Bool = false
-    @Published var hoveredDrawerRowID: String?
-    var copyExitIPTask: Task<Void, Never>?
-    var copyProxyTask: Task<Void, Never>?
+@Observable
+private final class MenuBarViewModel {
+    var isDropTargeted: Bool = false
+    var inlineRemoveTarget: TorrentItem?
+    var inlineDeleteFiles: Bool = false
+    var isCountryDrawerOpen: Bool
+    var countrySearch: String = ""
+    var copiedExitIP: Bool = false
+    var copiedProxy: Bool = false
+    @ObservationIgnored var copyExitIPTask: Task<Void, Never>?
+    @ObservationIgnored var copyProxyTask: Task<Void, Never>?
 
     init(isCountryDrawerOpen: Bool = false) {
         self.isCountryDrawerOpen = isCountryDrawerOpen
@@ -20,13 +21,15 @@ private final class MenuBarViewModel: ObservableObject {
 }
 
 public struct MenuBarView: View {
-    @ObservedObject var controller: AppController
-    @ObservedObject var torrents: TorrentManager
+    var controller: AppController
+    var torrents: TorrentManager
+    var powerGuard: PowerGuardManager
+    var diskGuard: DiskGuardManager
     public var onOpenDashboard: () -> Void
     public var onOpenVPNSettings: (() -> Void)?
     public var onQuit: () -> Void
 
-    @StateObject private var viewModel: MenuBarViewModel
+    @State private var viewModel: MenuBarViewModel
 
     public init(
         controller: AppController,
@@ -37,11 +40,13 @@ public struct MenuBarView: View {
     ) {
         self.controller = controller
         self.torrents = controller.torrents
+        self.powerGuard = controller.powerGuard
+        self.diskGuard = controller.diskGuard
         self.onOpenDashboard = onOpenDashboard
         self.onOpenVPNSettings = onOpenVPNSettings
         self.onQuit = onQuit
-        self._viewModel = StateObject(
-            wrappedValue: MenuBarViewModel(isCountryDrawerOpen: initiallyOpenCountryDrawer)
+        self._viewModel = State(
+            initialValue: MenuBarViewModel(isCountryDrawerOpen: initiallyOpenCountryDrawer)
         )
     }
 
@@ -77,7 +82,8 @@ public struct MenuBarView: View {
                             )
                         }
                     }
-                    Text(appearance.menuBarPrimaryLine)
+                    let flagPrefix = controller.countryFlagPrefix(for: controller.status.vpn.country).map { "\($0) " } ?? ""
+                    Text(controller.status.state == .running ? "\(flagPrefix)\(appearance.menuBarPrimaryLine)" : appearance.menuBarPrimaryLine)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -107,6 +113,28 @@ public struct MenuBarView: View {
                     message: notice,
                     actionTitle: "Dismiss",
                     onAction: { controller.quickSwitchNotice = nil }
+                )
+            }
+
+            if let remaining = powerGuard.autoStopState.remainingCountdownSeconds {
+                NoticeBanner(
+                    symbol: "timer",
+                    tint: .orange,
+                    title: "Stopping VPN in \(remaining)s",
+                    message: "Downloads finished. Cancel to keep the VPN running.",
+                    actionTitle: "Cancel",
+                    onAction: { powerGuard.cancelAutoStop() }
+                )
+            }
+
+            if case let .driveDetachedWhileRunning(vol, needsRestart) = diskGuard.alertState {
+                NoticeBanner(
+                    symbol: "externaldrive.badge.xmark",
+                    tint: .red,
+                    title: needsRestart ? "\(vol) Reconnected" : "\(vol) Disconnected",
+                    message: needsRestart
+                        ? "Restart VPN to reattach /downloads cleanly."
+                        : "Active downloads paused. Reconnect drive and restart VPN."
                 )
             }
 
@@ -170,7 +198,11 @@ public struct MenuBarView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!controller.canMutateStack || !controller.status.configured.isReadyForDashboard)
+                    .disabled(
+                        !controller.canMutateStack
+                            || !controller.status.configured.isReadyForDashboard
+                            || diskGuard.isDriveDetachedWhileStopped
+                    )
                 }
 
                 HStack(spacing: 6) {
@@ -239,11 +271,15 @@ public struct MenuBarView: View {
         }
         .padding(14)
         .frame(width: 336)
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.accentColor, lineWidth: viewModel.isDropTargeted ? 2 : 0)
-                .padding(2)
-        )
+        .overlay {
+            if viewModel.isDropTargeted {
+                FrostedDropOverlayView(
+                    stackProfile: controller.status.profile,
+                    vpnReadyAndAuthed: torrents.isVPNReadyForTorrents && torrents.authState == .authenticated,
+                    compact: true
+                )
+            }
+        }
         .onDrop(
             of: [.fileURL, .url, .plainText],
             isTargeted: $viewModel.isDropTargeted
@@ -254,8 +290,9 @@ public struct MenuBarView: View {
             torrents.setMenuBarOpen(true)
             if controller.countryCatalog == nil {
                 Task {
-                    await controller.refreshConfig()
-                    await controller.loadCountries(forMode: nil)
+                    async let c1: Void = controller.refreshConfig()
+                    async let c2: Void = controller.loadCountries(forMode: nil)
+                    _ = await (c1, c2)
                 }
             }
         }
@@ -265,7 +302,6 @@ public struct MenuBarView: View {
             viewModel.inlineDeleteFiles = false
             viewModel.isCountryDrawerOpen = false
             viewModel.countrySearch = ""
-            viewModel.hoveredDrawerRowID = nil
             viewModel.copyExitIPTask?.cancel()
             viewModel.copyExitIPTask = nil
             viewModel.copyProxyTask?.cancel()
@@ -332,7 +368,8 @@ public struct MenuBarView: View {
                             }
                         } label: {
                             ZStack {
-                                Text("Proxy")
+                                let activeCount = controller.status.proxy.telemetry?.activeConnections ?? 0
+                                Text(activeCount > 0 ? "Proxy (\(activeCount))" : "Proxy")
                                     .opacity(viewModel.copiedProxy ? 0 : 1)
                                 if viewModel.copiedProxy {
                                     Image(systemName: "checkmark")
@@ -367,15 +404,23 @@ public struct MenuBarView: View {
                     }
                     if opening {
                         Task {
-                            await controller.refreshConfig()
-                            await controller.loadCountries(forMode: nil)
+                            async let c1: Void = controller.refreshConfig()
+                            async let c2: Void = controller.loadCountries(forMode: nil)
+                            _ = await (c1, c2)
                         }
                     }
                 } label: {
+                    let selected = controller.effectiveSelectedCountries
+                    let singleFlag = selected.count == 1 ? controller.countryFlagPrefix(for: selected[0]) : nil
                     HStack(spacing: 5) {
-                        Image(systemName: "globe")
-                            .font(.caption)
-                            .foregroundStyle(viewModel.isCountryDrawerOpen ? Color.accentColor : .secondary)
+                        if let singleFlag {
+                            Text(singleFlag)
+                                .font(.caption)
+                        } else {
+                            Image(systemName: "globe")
+                                .font(.caption)
+                                .foregroundStyle(viewModel.isCountryDrawerOpen ? Color.accentColor : .secondary)
+                        }
                         Text(controller.currentCountrySummaryLabel)
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.primary)
@@ -465,327 +510,13 @@ public struct MenuBarView: View {
             }
 
             if viewModel.isCountryDrawerOpen {
-                inlineCountryDrawer
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var inlineCountryDrawer: some View {
-        let catalog = controller.countryCatalog
-        let allEntries = catalog?.countries ?? []
-        let query = viewModel.countrySearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let filteredEntries = query.isEmpty
-            ? allEntries
-            : allEntries.filter {
-                $0.name.lowercased().contains(query)
-                    || ($0.privacyTier?.lowercased().contains(query) ?? false)
-            }
-        let offeredNames = Set(allEntries.map(\.name))
-        let favoriteEntries = controller.favoriteCountries.compactMap { name -> CountryEntry? in
-            if let found = filteredEntries.first(where: { $0.name == name }) {
-                return found
-            }
-            if !allEntries.isEmpty || (!query.isEmpty && !name.lowercased().contains(query)) {
-                return nil
-            }
-            return CountryEntry(name: name)
-        }
-        let favoriteSet = Set(controller.favoriteCountries)
-        let recentEntries = controller.recentCountries
-            .filter { !favoriteSet.contains($0) }
-            .compactMap { name -> CountryEntry? in
-                if let found = filteredEntries.first(where: { $0.name == name }) {
-                    return found
-                }
-                if !allEntries.isEmpty || (!query.isEmpty && !name.lowercased().contains(query)) {
-                    return nil
-                }
-                return CountryEntry(name: name)
-            }
-        let excludedNames = favoriteSet.union(recentEntries.map(\.name))
-        let otherEntries = filteredEntries.filter { !excludedNames.contains($0.name) }
-        let selectedList = controller.effectiveSelectedCountries
-        let selectedSet = Set(selectedList)
-        let defaults = catalog?.defaults ?? []
-        let isDefaultsActive = !defaults.isEmpty && selectedSet == Set(defaults)
-        let isSavedPoolActive = controller.hasDistinctSavedPool && selectedSet == Set(controller.savedCountryPool)
-
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextField("Filter countries…", text: $viewModel.countrySearch)
-                    .textFieldStyle(.plain)
-                    .font(.caption)
-                if !viewModel.countrySearch.isEmpty {
-                    Button {
-                        viewModel.countrySearch = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(Color(nsColor: .textBackgroundColor))
-
-            Divider()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 2) {
-                    if query.isEmpty && (!defaults.isEmpty || controller.hasDistinctSavedPool) {
-                        drawerSectionHeader("PRESETS")
-                        if !defaults.isEmpty {
-                            drawerPresetRow(
-                                symbol: "globe",
-                                title: "Privacy Defaults (\(defaults.count))",
-                                isSelected: isDefaultsActive
-                            ) {
-                                viewModel.isCountryDrawerOpen = false
-                                viewModel.countrySearch = ""
-                                Task {
-                                    await controller.quickSelectCountries(
-                                        defaults,
-                                        label: "Privacy Defaults"
-                                    )
-                                }
-                            }
-                        }
-                        if controller.hasDistinctSavedPool {
-                            let pool = offeredNames.isEmpty
-                                ? controller.savedCountryPool
-                                : controller.savedCountryPool.filter { offeredNames.contains($0) }
-                            if pool.count > 1 {
-                                drawerPresetRow(
-                                    symbol: "line.3.horizontal",
-                                    title: "Saved Pool (\(pool.count))",
-                                    isSelected: isSavedPoolActive
-                                ) {
-                                    viewModel.isCountryDrawerOpen = false
-                                    viewModel.countrySearch = ""
-                                    Task {
-                                        await controller.quickSelectCountries(
-                                            pool,
-                                            label: "Saved Pool"
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if !favoriteEntries.isEmpty {
-                        drawerSectionHeader("FAVORITES")
-                        ForEach(favoriteEntries) { entry in
-                            drawerCountryRow(entry, isPinned: selectedList == [entry.name])
-                        }
-                    }
-
-                    if !recentEntries.isEmpty {
-                        drawerSectionHeader("RECENT")
-                        ForEach(recentEntries) { entry in
-                            drawerCountryRow(entry, isPinned: selectedList == [entry.name])
-                        }
-                    }
-
-                    if !otherEntries.isEmpty {
-                        drawerSectionHeader("ALL COMPATIBLE")
-                        ForEach(otherEntries) { entry in
-                            drawerCountryRow(entry, isPinned: selectedList == [entry.name])
-                        }
-                    } else if catalog?.catalogAvailable == false && favoriteEntries.isEmpty && recentEntries.isEmpty {
-                        Text("Start VPN once to load full Proton server list.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                    } else if favoriteEntries.isEmpty && recentEntries.isEmpty && !query.isEmpty {
-                        Text("No matching countries")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                    }
-                }
-                .padding(.vertical, 5)
-            }
-            .frame(maxHeight: 244)
-
-            Divider()
-
-            HStack {
-                Button("Customize Pool in Settings…") {
-                    viewModel.isCountryDrawerOpen = false
-                    viewModel.countrySearch = ""
-                    (onOpenVPNSettings ?? onOpenDashboard)()
-                }
-                .buttonStyle(.plain)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(Color.accentColor)
-                Spacer()
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-        }
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-        )
-    }
-
-    private func drawerSectionHeader(_ title: String) -> some View {
-        Text(title)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 10)
-            .padding(.top, 6)
-            .padding(.bottom, 2)
-    }
-
-    private func drawerPresetRow(
-        symbol: String,
-        title: String,
-        isSelected: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        let rowID = "preset:\(title)"
-        let isHovered = viewModel.hoveredDrawerRowID == rowID
-        return Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: symbol)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 14)
-                Text(title)
-                    .font(.caption.weight(isSelected ? .semibold : .regular))
-                    .foregroundStyle(.primary)
-                Spacer(minLength: 4)
-                if isSelected {
-                    Image(systemName: "checkmark")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(Color.accentColor)
-                }
-            }
-            .contentShape(Rectangle())
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(isHovered ? Color.primary.opacity(0.06) : Color.clear)
-                    .padding(.horizontal, 4)
-            )
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            if hovering {
-                viewModel.hoveredDrawerRowID = rowID
-            } else if viewModel.hoveredDrawerRowID == rowID {
-                viewModel.hoveredDrawerRowID = nil
-            }
-        }
-    }
-
-    private func drawerCountryRow(_ entry: CountryEntry, isPinned: Bool) -> some View {
-        let isFav = controller.isFavoriteCountry(entry.name)
-        let rowID = "country:\(entry.name)"
-        let isHovered = viewModel.hoveredDrawerRowID == rowID
-        return HStack(spacing: 6) {
-            Button {
-                controller.toggleFavoriteCountry(entry.name)
-            } label: {
-                Image(systemName: isFav ? "star.fill" : "star")
-                    .font(.system(size: 11))
-                    .foregroundStyle(isFav ? Color.yellow : .secondary)
-                    .frame(width: 16, height: 18)
-            }
-            .buttonStyle(.plain)
-            .help(isFav ? "Remove from Favorites" : "Pin to Favorites")
-
-            Button {
-                viewModel.isCountryDrawerOpen = false
-                viewModel.countrySearch = ""
-                Task {
-                    await controller.quickSelectCountries([entry.name], label: entry.name)
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Text(entry.name)
-                        .font(.caption.weight(isPinned ? .semibold : .regular))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    Spacer(minLength: 2)
-
-                    if isPinned {
-                        Image(systemName: "checkmark")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                    }
-
-                    if entry.isMixedRouting {
-                        Text("Mixed")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(Color.orange.opacity(0.14))
-                            )
-                    }
-
-                    if let tier = entry.privacyTier {
-                        let tierColor = privacyTierColor(tier)
-                        Text(tier.uppercased())
-                            .font(.system(size: 9, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(tierColor)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(tierColor.opacity(0.14))
-                            )
-                    }
-
-                    if let count = entry.serverCount {
-                        Text("\(count)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .frame(width: 24, alignment: .trailing)
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(
-                controller.status.state.isActiveOrTransitioning
-                    ? "Switch to \(entry.name) and reconnect"
-                    : "Select \(entry.name) for next start"
-            )
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 3.5)
-        .background(
-            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .fill(isHovered ? Color.primary.opacity(0.06) : Color.clear)
-                .padding(.horizontal, 4)
-        )
-        .onHover { hovering in
-            if hovering {
-                viewModel.hoveredDrawerRowID = rowID
-            } else if viewModel.hoveredDrawerRowID == rowID {
-                viewModel.hoveredDrawerRowID = nil
+                QuickCountryPickerView(
+                    controller: controller,
+                    searchText: $viewModel.countrySearch,
+                    maxListHeight: 244,
+                    onSelectDone: { viewModel.isCountryDrawerOpen = false },
+                    onOpenVPNSettings: onOpenVPNSettings ?? onOpenDashboard
+                )
             }
         }
     }
@@ -813,7 +544,7 @@ public struct MenuBarView: View {
                     if torrents.authState == .authenticated {
                         HStack(spacing: 8) {
                             Text("↓ \(TorrentFormatters.formatSpeed(torrents.transferInfo.dlInfoSpeed))")
-                                .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(torrents.isTurtleModeEnabled ? Color.orange : Color.accentColor)
                             Text("↑ \(TorrentFormatters.formatSpeed(torrents.transferInfo.upInfoSpeed))")
                                 .foregroundStyle(Color.green)
                         }
@@ -826,111 +557,178 @@ public struct MenuBarView: View {
 
             if !viewModel.isCountryDrawerOpen {
 
-            if let clip = torrents.clipboardMagnet {
-                Button {
-                    torrents.pendingAddDraft = clip
-                    onOpenDashboard()
-                } label: {
-                    Label("Add Magnet from Clipboard", systemImage: "doc.on.clipboard")
-                        .frame(maxWidth: .infinity)
+                if let clip = torrents.clipboardMagnet {
+                    Button {
+                        torrents.pendingAddDraft = clip
+                        onOpenDashboard()
+                    } label: {
+                        Label("Add Magnet from Clipboard", systemImage: "doc.on.clipboard")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.accentColor)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.bordered)
-                .tint(.accentColor)
-                .controlSize(.small)
-            }
 
-            if let target = viewModel.inlineRemoveTarget {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Remove '\(target.name)'?")
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Toggle("Also delete files from disk", isOn: $viewModel.inlineDeleteFiles)
+                if let target = viewModel.inlineRemoveTarget {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Remove '\(target.name)'?")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Toggle("Also delete files from disk", isOn: $viewModel.inlineDeleteFiles)
+                            .font(.caption2)
+                            .toggleStyle(.checkbox)
+                        HStack {
+                            Spacer()
+                            Button("Cancel") {
+                                viewModel.inlineRemoveTarget = nil
+                                viewModel.inlineDeleteFiles = false
+                            }
+                            .controlSize(.mini)
+                            Button("Remove", role: .destructive) {
+                                let del = viewModel.inlineDeleteFiles
+                                viewModel.inlineRemoveTarget = nil
+                                viewModel.inlineDeleteFiles = false
+                                Task { await torrents.remove(item: target, deleteFiles: del) }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.red)
+                            .controlSize(.mini)
+                        }
+                    }
+                    .padding(8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.red.opacity(0.08))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.red.opacity(0.3), lineWidth: 1)
+                    )
+                }
+
+                if case let .needsPassword(reason) = torrents.authState {
+                    TorrentConnectCardView(
+                        reason: reason,
+                        isSigningIn: torrents.isSigningIn,
+                        compact: true,
+                        onSignIn: { password in
+                            Task { _ = await torrents.signInAndSave(password: password) }
+                        }
+                    )
+                } else if torrents.torrents.isEmpty {
+                    Text("No active transfers. Drop a .torrent file here or open Dashboard to add.")
                         .font(.caption2)
-                        .toggleStyle(.checkbox)
-                    HStack {
-                        Spacer()
-                        Button("Cancel") {
-                            viewModel.inlineRemoveTarget = nil
-                            viewModel.inlineDeleteFiles = false
-                        }
-                        .controlSize(.mini)
-                        Button("Remove", role: .destructive) {
-                            let del = viewModel.inlineDeleteFiles
-                            viewModel.inlineRemoveTarget = nil
-                            viewModel.inlineDeleteFiles = false
-                            Task { await torrents.remove(item: target, deleteFiles: del) }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.red)
-                        .controlSize(.mini)
-                    }
-                }
-                .padding(8)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.red.opacity(0.08))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(Color.red.opacity(0.3), lineWidth: 1)
-                )
-            }
-
-            if case let .needsPassword(reason) = torrents.authState {
-                TorrentConnectCardView(
-                    reason: reason,
-                    isSigningIn: torrents.isSigningIn,
-                    compact: true,
-                    onSignIn: { password in
-                        Task { _ = await torrents.signInAndSave(password: password) }
-                    }
-                )
-            } else if torrents.torrents.isEmpty {
-                Text("No active transfers. Drop a .torrent file here or open Dashboard to add.")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 6)
-            } else {
-                ScrollView {
-                    VStack(spacing: 0) {
-                        ForEach(Array(torrents.torrents.enumerated()), id: \.element.id) { idx, item in
-                            if idx > 0 { Divider().padding(.leading, 10) }
-                            TorrentRowView(
-                                item: item,
-                                compact: true,
-                                onTogglePause: {
-                                    Task {
-                                        if item.state.isPaused {
-                                            await torrents.resume(hash: item.hash)
-                                        } else {
-                                            await torrents.pause(hash: item.hash)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 6)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(torrents.torrents.enumerated()), id: \.element.id) { idx, item in
+                                if idx > 0 { Divider().padding(.leading, 10) }
+                                TorrentRowView(
+                                    item: item,
+                                    compact: true,
+                                    onTogglePause: {
+                                        Task {
+                                            if item.state.isPaused {
+                                                await torrents.resume(hash: item.hash)
+                                            } else {
+                                                await torrents.pause(hash: item.hash)
+                                            }
                                         }
+                                    },
+                                    onReveal: { torrents.revealInFinder(item: item) },
+                                    onInspect: {
+                                        torrents.openInspectorForTorrent(hash: item.hash)
+                                        onOpenDashboard()
+                                    },
+                                    onRemove: {
+                                        viewModel.inlineDeleteFiles = false
+                                        viewModel.inlineRemoveTarget = item
                                     }
-                                },
-                                onReveal: { torrents.revealInFinder(item: item) },
-                                onInspect: {
-                                    torrents.inspectingTorrentHash = item.hash
-                                    onOpenDashboard()
-                                },
-                                onRemove: {
-                                    viewModel.inlineDeleteFiles = false
-                                    viewModel.inlineRemoveTarget = item
-                                }
+                                )
+                                .equatable()
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 205)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color(nsColor: .controlBackgroundColor))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                    )
+                }
+
+                if torrents.authState == .authenticated {
+                    HStack(spacing: 6) {
+                        Button {
+                            Task { _ = try? await torrents.toggleTurtleMode() }
+                        } label: {
+                            Label(
+                                torrents.isTurtleModeEnabled ? "Turtle On" : "Turtle",
+                                systemImage: "tortoise.fill"
                             )
+                            .font(.system(size: 10, weight: .semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(torrents.isTurtleModeEnabled ? .orange : .secondary)
+                        .controlSize(.mini)
+                        .help("Toggle Turtle Mode / Alternative Speed Limits (⇧⌘T)")
+
+                        ConnectionReachabilityPill(
+                            connectionStatus: torrents.transferInfo.connectionStatus,
+                            vpnMode: controller.effectiveVpnMode
+                        )
+
+                        Spacer(minLength: 4)
+
+                        if let freeBytes = diskGuard.effectiveFreeBytes ?? torrents.transferInfo.freeSpaceOnDisk {
+                            Text("\(TorrentFormatters.formatBytes(freeBytes)) free")
+                                .font(.system(size: 10).monospacedDigit())
+                                .foregroundStyle(diskGuard.isLowDiskWarningOrPaused ? Color.orange : Color.secondary)
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        Toggle(
+                            isOn: Binding(
+                                get: { powerGuard.isAutoStopActive },
+                                set: { _ = powerGuard.setAutoStopWhenDone($0) }
+                            )
+                        ) {
+                            Text("Stop VPN when done")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .toggleStyle(.checkbox)
+                        .controlSize(.small)
+                        .disabled(!powerGuard.isAutoStopActive && !powerGuard.canArmAutoStop)
+                        .help(
+                            powerGuard.canArmAutoStop || powerGuard.isAutoStopActive
+                                ? "Automatically stop the VPN after active downloads finish (15s grace window)."
+                                : "Start a download first to arm automatic VPN stop."
+                        )
+
+                        Spacer(minLength: 4)
+
+                        if powerGuard.isPreventingSleep {
+                            Label("Awake", systemImage: "bolt.shield.fill")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .help("Preventing idle Mac sleep while transfers are active")
+                        } else if powerGuard.sleepBlockedByBatteryGuard {
+                            Label("Low Battery", systemImage: "battery.25")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.orange)
+                                .help("Battery Guard paused idle-sleep prevention")
                         }
                     }
                 }
-                .frame(maxHeight: 205)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color(nsColor: .controlBackgroundColor))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-                )
-            }
             }
         }
     }

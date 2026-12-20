@@ -16,12 +16,16 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING
+
+_LIB_DIR = str(Path(__file__).resolve().parent)
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from datetime import date
-    from pathlib import Path
     from typing import Any
 
 
@@ -40,6 +44,83 @@ def check_python_version(
 
 check_python_version()
 
+from gluetun_stack.compose import (  # noqa: E402, F401
+    ALLOWED_DOT_RESOLVERS,
+    DEFAULT_DNS_UPSTREAM_RESOLVERS,
+    DOT_RESOLVER_PRESETS,
+    MAX_WIREGUARD_MTU,
+    MIN_WIREGUARD_MTU,
+    active_stack_services,
+    build_compose_invocation,
+    compose_file_paths,
+    load_dotenv_raw_optional,
+    parse_dns_block_toggle,
+    parse_dns_resolvers,
+    parse_proxy_port,
+    parse_socks5_port,
+    parse_wireguard_mtu,
+    probe_loopback_ports_closed,
+    resolve_compose_files_for_env,
+    resolve_dns_config,
+    resolve_socks5_config,
+    resolve_stack_topology,
+    resolve_tracker_mode,
+    resolve_trackers_sync_enabled,
+    resolve_watch_enabled,
+    resolve_wireguard_mtu,
+    summarize_batched_inspect,
+    verify_docker_loopback_version,
+)
+from gluetun_stack.constants import (  # noqa: E402, F401
+    ALL_SECRET_FILES,
+    ALL_STACK_SERVICES,
+    DEFAULT_TRACKER_MODE,
+    DEFAULT_VPN_PROXY_PORT,
+    DEFAULT_VPN_SOCKS5_PORT,
+    OPTIONAL_SECRET_FILES,
+    PROXY_SECRET_FILES,
+    RESERVED_INTERNAL_PORTS,
+    STACK_PROFILES,
+    TRACKER_MODES,
+    VPN_MODE_SWITCH_MAP,
+)
+from gluetun_stack.dotenv import (  # noqa: E402, F401
+    DOTENV_ASSIGNMENT,
+    ENV_BANNER,
+    dotenv_lookup,
+    dotenv_value,
+    parse_dotenv_raw,
+    parse_dotenv_value,
+    update_dotenv_atomically,
+)
+from gluetun_stack.fs_security import (  # noqa: E402, F401
+    atomic_write_in_dir,
+    atomic_write_private,
+    check_private_owner,
+    open_parent_directory,
+    read_safe_bytes,
+    read_safe_code_bytes,
+    read_safe_code_text,
+    read_safe_text,
+)
+from gluetun_stack.fs_security import (  # noqa: E402
+    ensure_owned_subdir as _ensure_owned_subdir,
+)
+from gluetun_stack.fs_security import (  # noqa: E402, F401
+    open_code_dir_fd as _open_code_dir_fd,
+)
+from gluetun_stack.fs_security import (  # noqa: E402
+    open_dir_fd as _open_dir_fd,
+)
+from gluetun_stack.fs_security import (  # noqa: E402
+    write_secret_atomically as _write_secret_atomically,
+)
+from gluetun_stack.progress import emit_progress_event  # noqa: E402
+from gluetun_stack.text_sanitize import (  # noqa: E402, F401
+    format_bytes_human,
+    printable,
+)
+
 # --------------------------------------------------------------------------
 # Country labels and the Gluetun Proton catalog
 # --------------------------------------------------------------------------
@@ -53,6 +134,12 @@ COUNTRY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .()'&-]{0,79}\Z")
 # other character outside COUNTRY_NAME still fails closed.
 CATALOG_SKIPPABLE_COUNTRY = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .()'&,-]{0,79}\Z")
 VPN_MODES = ("port-forwarding", "secure-core", "port-forwarding-off")
+HOSTNAME_RE = re.compile(
+    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\Z"
+)
+_CITY_SAFE_PUNCT = frozenset(" .()'&-")
+_LINK_MTU_RE = re.compile(r"\bmtu\s+(\d+)\b")
 
 
 class CatalogError(Exception):
@@ -73,6 +160,166 @@ def split_countries(value: str) -> list[str]:
     )
 
 
+def is_safe_city_name(value: str) -> bool:
+    """Accepts Proton city labels (including Latin accents) safe for dotenv CSV."""
+    if not value or value != value.strip() or len(value) > 80:
+        return False
+    if not value[0].isalnum():
+        return False
+    return all(
+        (ch.isalnum() or ch in _CITY_SAFE_PUNCT) and ord(ch) >= 32 and ord(ch) != 127
+        for ch in value
+    )
+
+
+def split_cities(value: str) -> list[str]:
+    """Splits a SERVER_CITIES CSV value, deduplicating in order."""
+    return list(
+        dict.fromkeys(city.strip() for city in value.split(",") if city.strip())
+    )
+
+
+def is_safe_hostname(value: str) -> bool:
+    """Accepts lowercase RFC hostnames safe for SERVER_HOSTNAMES."""
+    return (
+        bool(value)
+        and value == value.strip()
+        and len(value) <= 128
+        and HOSTNAME_RE.fullmatch(value) is not None
+    )
+
+
+def split_hostnames(value: str) -> list[str]:
+    """Splits a SERVER_HOSTNAMES CSV value, normalizing to lowercase."""
+    return list(
+        dict.fromkeys(
+            host.strip().lower() for host in value.split(",") if host.strip()
+        )
+    )
+
+
+def parse_wireguard_conf_metadata(text: str) -> dict[str, Any]:
+    """Parse non-secret Proton comment headers from a WireGuard .conf file."""
+    in_interface = False
+    nat_pmp: bool | None = None
+    moderate_nat: bool | None = None
+    netshield: int | None = None
+    vpn_accelerator: bool | None = None
+    bouncing: int | None = None
+    found_proton = False
+
+    def _parse_on_off(raw_val: str) -> bool | None:
+        low = raw_val.strip().lower()
+        if low in ("on", "true", "yes", "1"):
+            return True
+        if low in ("off", "false", "no", "0"):
+            return False
+        return None
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_interface = stripped.lower() == "[interface]"
+            continue
+        if not in_interface or not stripped.startswith("#"):
+            continue
+        comment = stripped.lstrip("#").strip()
+        if "=" not in comment:
+            continue
+        key_raw, _, val_raw = comment.partition("=")
+        key = " ".join(key_raw.strip().lower().split())
+        val = val_raw.strip()
+        if key in ("nat-pmp (port forwarding)", "nat-pmp", "port forwarding"):
+            parsed = _parse_on_off(val)
+            if parsed is not None:
+                nat_pmp = parsed
+                found_proton = True
+        elif key == "moderate nat":
+            parsed = _parse_on_off(val)
+            if parsed is not None:
+                moderate_nat = parsed
+                found_proton = True
+        elif key == "vpn accelerator":
+            parsed = _parse_on_off(val)
+            if parsed is not None:
+                vpn_accelerator = parsed
+                found_proton = True
+        elif key == "netshield":
+            if val.isascii() and val.isdigit() and int(val) in (0, 1, 2):
+                netshield = int(val)
+                found_proton = True
+        elif key == "bouncing" and val.isascii() and val.isdigit():
+            bouncing = int(val)
+            found_proton = True
+
+    return {
+        "is_proton_conf": found_proton,
+        "nat_pmp": nat_pmp,
+        "moderate_nat": moderate_nat,
+        "netshield": netshield,
+        "vpn_accelerator": vpn_accelerator,
+        "bouncing": bouncing,
+    }
+
+
+def preflight_wireguard_warnings(
+    metadata: Mapping[str, Any], vpn_mode: str
+) -> list[dict[str, str]]:
+    """Return preflight warnings/notes for Proton .conf metadata vs VPN_MODE."""
+    warnings: list[dict[str, str]] = []
+    nat_pmp = metadata.get("nat_pmp")
+    moderate_nat = metadata.get("moderate_nat")
+    if vpn_mode == "port-forwarding":
+        if nat_pmp is False:
+            warnings.append(
+                {
+                    "severity": "warn",
+                    "code": "nat_pmp_disabled",
+                    "message": (
+                        "This Proton WireGuard .conf was generated with "
+                        "NAT-PMP (Port Forwarding) = off, which will time out in "
+                        "port-forwarding mode. Regenerate the key in Proton VPN with "
+                        "NAT-PMP enabled, or switch VPN_MODE to port-forwarding-off."
+                    ),
+                }
+            )
+        elif nat_pmp is None:
+            warnings.append(
+                {
+                    "severity": "note",
+                    "code": "nat_pmp_unknown",
+                    "message": (
+                        "Proton NAT-PMP comment headers were not found in this .conf, "
+                        "so port-forwarding compatibility could not be pre-checked."
+                    ),
+                }
+            )
+        if moderate_nat is True:
+            warnings.append(
+                {
+                    "severity": "warn",
+                    "code": "moderate_nat_conflict",
+                    "message": (
+                        "This .conf has Moderate NAT = on, which Proton VPN does not "
+                        "support alongside NAT-PMP port forwarding."
+                    ),
+                }
+            )
+    return warnings
+
+
+def parse_link_mtu(link_output: str, interface: str = "tun0") -> int | None:
+    """Extract the integer MTU for interface from `ip -o link show` output."""
+    target = f"{interface}:"
+    for line in link_output.splitlines():
+        if target not in line:
+            continue
+        match = _LINK_MTU_RE.search(line)
+        if match:
+            return int(match.group(1))
+    return None
+
+
 def is_compatible(server: dict[str, Any], mode: str) -> bool:
     if server.get("vpn") != "wireguard":
         return False
@@ -85,147 +332,6 @@ def is_compatible(server: dict[str, Any], mode: str) -> bool:
 
 MAX_QBT_CONFIG_BYTES = 1024 * 1024
 MAX_CATALOG_BYTES = 32 * 1024 * 1024
-
-
-def _open_dir_fd(name: str | Path, *, parent: int | None = None) -> int:
-    descriptor = os.open(
-        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
-    )
-    try:
-        check_private_owner(os.fstat(descriptor))
-    except (OSError, ValueError):
-        os.close(descriptor)
-        raise
-    return descriptor
-
-
-def _check_code_dir_stat(info: os.stat_result) -> None:
-    import stat
-
-    if not stat.S_ISDIR(info.st_mode):
-        raise ValueError("expected a directory")
-    if info.st_uid != os.getuid() and (info.st_mode & 0o022) != 0:
-        raise ValueError("code directory must not be group- or world-writable")
-
-
-def _open_code_dir_fd(name: str | Path, *, parent: int | None = None) -> int:
-    descriptor = os.open(
-        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
-    )
-    try:
-        _check_code_dir_stat(os.fstat(descriptor))
-    except (OSError, ValueError):
-        os.close(descriptor)
-        raise
-    return descriptor
-
-
-def open_parent_directory(
-    path: Path, *, base_dir: Path | None = None, allow_code_owner: bool = False
-) -> tuple[int, str]:
-    """Open path's parent directory without following symlinks in workspace paths."""
-    from pathlib import Path as _Path
-
-    if not path.name or path.name in (".", ".."):
-        raise ValueError("expected a regular file path")
-    opener = _open_code_dir_fd if allow_code_owner else _open_dir_fd
-    parent = path.parent
-    anchor = _Path.cwd() if base_dir is None else base_dir
-    rel_parts: tuple[str, ...] | None = None
-    if not path.is_absolute():
-        rel_parts = parent.parts
-    elif parent.is_relative_to(anchor):
-        # Ignore an incidental cwd (such as `/` for GUI apps or `/Users`) when
-        # callers pass an absolute path without an explicit base_dir.
-        if base_dir is not None:
-            rel_parts = parent.relative_to(anchor).parts
-        elif not allow_code_owner:
-            try:
-                anchor_is_private = os.lstat(anchor).st_uid == os.getuid()
-            except OSError:
-                anchor_is_private = False
-            if anchor_is_private:
-                rel_parts = parent.relative_to(anchor).parts
-    if rel_parts is not None:
-        if ".." in rel_parts:
-            raise ValueError("parent traversal is not allowed")
-        current = opener(anchor if base_dir is not None else ".")
-        try:
-            for part in rel_parts:
-                if part == ".":
-                    continue
-                nxt = opener(part, parent=current)
-                os.close(current)
-                current = nxt
-        except BaseException:
-            os.close(current)
-            raise
-        return current, path.name
-    return opener(parent), path.name
-
-
-def read_safe_bytes(path: Path, *, max_bytes: int) -> bytes:
-    """Read a regular, unshared, user-owned file without following symlinks."""
-    directory, name = open_parent_directory(path)
-    try:
-        descriptor = os.open(
-            name,
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-            dir_fd=directory,
-        )
-        with os.fdopen(descriptor, "rb") as handle:
-            check_private_owner(os.fstat(handle.fileno()), regular=True)
-            data = handle.read(max_bytes + 1)
-            if len(data) > max_bytes:
-                raise ValueError(f"{path} exceeds {max_bytes} bytes")
-            return data
-    finally:
-        os.close(directory)
-
-
-def read_safe_code_bytes(
-    path: Path, *, max_bytes: int, base_dir: Path | None = None
-) -> bytes:
-    """Read an immutable template/script from code_dir without following symlinks.
-
-    Allows root- or admin-owned packaged installs (/Applications, /opt/homebrew)
-    so long as the file is regular and not group- or world-writable.
-    """
-    import stat
-
-    directory, name = open_parent_directory(
-        path, base_dir=base_dir, allow_code_owner=True
-    )
-    try:
-        descriptor = os.open(
-            name,
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-            dir_fd=directory,
-        )
-        with os.fdopen(descriptor, "rb") as handle:
-            info = os.fstat(handle.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError("code file must be a regular file")
-            if info.st_uid != os.getuid() and (info.st_mode & 0o022) != 0:
-                raise ValueError("code file must not be group- or world-writable")
-            data = handle.read(max_bytes + 1)
-            if len(data) > max_bytes:
-                raise ValueError(f"{path} exceeds {max_bytes} bytes")
-            return data
-    finally:
-        os.close(directory)
-
-
-def read_safe_text(path: Path, *, max_bytes: int) -> str:
-    return read_safe_bytes(path, max_bytes=max_bytes).decode("utf-8")
-
-
-def read_safe_code_text(
-    path: Path, *, max_bytes: int, base_dir: Path | None = None
-) -> str:
-    return read_safe_code_bytes(path, max_bytes=max_bytes, base_dir=base_dir).decode(
-        "utf-8"
-    )
 
 
 def _reject_unsafe_path_chars(raw: str, label: str) -> None:
@@ -272,204 +378,7 @@ STAGE_ASSET_FILES: tuple[tuple[str, str], ...] = (
 )
 MAX_STAGED_ASSET_BYTES = 262144
 DENY_ALL_POLICY = {"roles": [{"name": "deny-all", "auth": "none", "routes": []}]}
-
-STACK_PROFILES: tuple[str, ...] = ("full", "vpn-only")
-DEFAULT_VPN_PROXY_PORT = 8888
-RESERVED_INTERNAL_PORTS: tuple[int, ...] = (8000, 8080, 8889)
-PROXY_SECRET_FILES: tuple[str, ...] = (
-    "proxy_client_user",
-    "proxy_client_password",
-    "proxy_upstream_user",
-    "proxy_upstream_password",
-)
-ALL_STACK_SERVICES: tuple[str, ...] = (
-    "gluetun",
-    "qbittorrent",
-    "trackers-sync",
-    "vpn-proxy",
-)
-TRACKER_MODES: tuple[str, ...] = ("public", "private")
-DEFAULT_TRACKER_MODE = "public"
 ADDITIONAL_TRACKERS_URL_CACHE_REL = "qBittorrent/data/additional_trackers_from_url.txt"
-
-
-def parse_proxy_port(raw: str) -> int:
-    if not raw or not raw.isascii() or not raw.isdigit() or raw.startswith("0"):
-        raise ValueError(
-            "VPN_PROXY_PORT must be an integer from 1024 to 65535"
-        )
-    port = int(raw)
-    if not 1024 <= port <= 65535:
-        raise ValueError(
-            "VPN_PROXY_PORT must be an integer from 1024 to 65535"
-        )
-    if port in RESERVED_INTERNAL_PORTS:
-        raise ValueError(
-            "VPN_PROXY_PORT must not use reserved internal ports (8000, 8080, 8889)"
-        )
-    return port
-
-
-def _lookup_setting(
-    env_path: Path | None,
-    key: str,
-    *,
-    environ: Mapping[str, str] | None = None,
-) -> str | None:
-    source_env = os.environ if environ is None else environ
-    if key in source_env:
-        val = source_env[key]
-        return val if val != "" else None
-    if env_path is not None and env_path.name != "null" and env_path.is_file():
-        val = dotenv_value(env_path, key)
-        if val is not None and val != "":
-            return val
-    return None
-
-
-def resolve_stack_topology(
-    env_path: Path | None,
-    *,
-    environ: Mapping[str, str] | None = None,
-) -> tuple[str, bool, int]:
-    """Resolve (stack_profile, vpn_proxy_enabled, vpn_proxy_port) strictly."""
-    raw_profile = _lookup_setting(env_path, "STACK_PROFILE", environ=environ) or "full"
-    if raw_profile not in STACK_PROFILES:
-        raise ValueError("STACK_PROFILE must be 'full' or 'vpn-only'")
-
-    raw_proxy = _lookup_setting(env_path, "VPN_PROXY_ENABLED", environ=environ)
-    if raw_proxy is None:
-        proxy_enabled = raw_profile == "vpn-only"
-    elif raw_proxy in ("0", "1"):
-        proxy_enabled = raw_proxy == "1"
-    else:
-        raise ValueError("VPN_PROXY_ENABLED must be 0 or 1")
-
-    if raw_profile == "vpn-only" and not proxy_enabled:
-        raise ValueError("STACK_PROFILE=vpn-only requires VPN_PROXY_ENABLED=1")
-
-    raw_port = _lookup_setting(env_path, "VPN_PROXY_PORT", environ=environ)
-    proxy_port = (
-        DEFAULT_VPN_PROXY_PORT if raw_port is None else parse_proxy_port(raw_port)
-    )
-    return raw_profile, proxy_enabled, proxy_port
-
-
-def resolve_watch_enabled(
-    env_path: Path | None,
-    *,
-    profile: str = "full",
-    environ: Mapping[str, str] | None = None,
-) -> bool:
-    """Return True when the opt-in /watch overlay should be active."""
-    if profile != "full":
-        return False
-    raw = _lookup_setting(env_path, "TORRENT_WATCH_PATH", environ=environ)
-    return bool(raw and raw.strip())
-
-
-def resolve_tracker_mode(
-    env_path: Path | None,
-    *,
-    environ: Mapping[str, str] | None = None,
-) -> str:
-    """Resolve TRACKER_MODE ('public' or 'private'), defaulting to 'public'."""
-    raw = _lookup_setting(env_path, "TRACKER_MODE", environ=environ)
-    mode = DEFAULT_TRACKER_MODE if raw is None else raw.strip()
-    if mode not in TRACKER_MODES:
-        raise ValueError("TRACKER_MODE must be 'public' or 'private'")
-    return mode
-
-
-def resolve_trackers_sync_enabled(
-    env_path: Path | None,
-    *,
-    profile: str = "full",
-    environ: Mapping[str, str] | None = None,
-) -> bool:
-    """Return True when the trackers-sync overlay should be active."""
-    tracker_mode = resolve_tracker_mode(env_path, environ=environ)
-    return profile == "full" and tracker_mode == "public"
-
-
-def compose_file_paths(
-    code_dir: Path,
-    engine: str,
-    *,
-    profile: str,
-    proxy_enabled: bool,
-    watch_enabled: bool = False,
-    trackers_sync_enabled: bool = True,
-) -> list[str]:
-    if profile == "vpn-only":
-        return [
-            f"{code_dir}/compose.vpn-only.yaml",
-            f"{code_dir}/compose.proxy.yaml",
-            f"{code_dir}/compose.proxy.{engine}.yaml",
-        ]
-    files = [
-        f"{code_dir}/compose.yaml",
-        f"{code_dir}/compose.{engine}.yaml",
-    ]
-    if trackers_sync_enabled:
-        files.extend(
-            [
-                f"{code_dir}/compose.trackers.yaml",
-                f"{code_dir}/compose.trackers.{engine}.yaml",
-            ]
-        )
-    if proxy_enabled:
-        files.extend(
-            [
-                f"{code_dir}/compose.proxy.yaml",
-                f"{code_dir}/compose.proxy.{engine}.yaml",
-            ]
-        )
-    if watch_enabled:
-        files.append(f"{code_dir}/compose.watch.yaml")
-    return files
-
-
-def active_stack_services(
-    *,
-    profile: str,
-    proxy_enabled: bool,
-    trackers_sync_enabled: bool = True,
-) -> tuple[str, ...]:
-    if profile == "vpn-only":
-        return ("gluetun", "vpn-proxy") if proxy_enabled else ("gluetun",)
-    services: list[str] = ["gluetun", "qbittorrent"]
-    if trackers_sync_enabled:
-        services.append("trackers-sync")
-    if proxy_enabled:
-        services.append("vpn-proxy")
-    return tuple(services)
-
-
-def _write_secret_atomically(
-    secrets_fd: int, filename: str, value: str
-) -> None:
-    import secrets
-    from contextlib import suppress
-
-    tmp_name = f".{filename}.tmp-{secrets.token_hex(12)}"
-    fd = os.open(
-        tmp_name,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-        0o600,
-        dir_fd=secrets_fd,
-    )
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            os.fchmod(handle.fileno(), 0o600)
-            handle.write((value + "\n").encode("utf-8"))
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, filename, src_dir_fd=secrets_fd, dst_dir_fd=secrets_fd)
-        os.fsync(secrets_fd)
-    finally:
-        with suppress(FileNotFoundError):
-            os.unlink(tmp_name, dir_fd=secrets_fd)
 
 
 def ensure_proxy_secrets(state_dir: Path, *, rotate: bool = False) -> bool:
@@ -573,14 +482,385 @@ def read_proxy_client_credentials(state_dir: Path) -> tuple[str, str]:
         os.close(secrets_fd)
 
 
-def curl_proxy_config(state_dir: Path, port: int) -> str:
+def curl_proxy_config(state_dir: Path, port: int, *, scheme: str = "http") -> str:
     """Render a curl --config stdin payload so credentials never appear in argv."""
+    if scheme not in ("http", "socks5h"):
+        raise ValueError("scheme must be 'http' or 'socks5h'")
     user, password = read_proxy_client_credentials(state_dir)
     escaped_cred = f"{user}:{password}".replace("\\", "\\\\").replace('"', '\\"')
     return (
-        f'proxy = "http://127.0.0.1:{port}"\n'
+        f'proxy = "{scheme}://127.0.0.1:{port}"\n'
         f'proxy-user = "{escaped_cred}"\n'
     )
+
+
+def _socks5_recv_exact(sock: object, count: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < count:
+        chunk = sock.recv(count - len(buf))  # type: ignore[attr-defined]
+        if not chunk:
+            raise OSError("unexpected EOF from SOCKS5 server")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _socks5_auth_connect(
+    host: str, port: int, username: str, password: str, timeout: float
+) -> object:
+    import socket
+
+    sock = socket.create_connection((host, port), timeout=timeout)
+    sock.settimeout(timeout)
+    sock.sendall(b"\x05\x01\x02")
+    choice = _socks5_recv_exact(sock, 2)
+    if choice != b"\x05\x02":
+        sock.close()
+        raise ValueError(f"unexpected SOCKS5 method choice {choice!r}")
+    u_bytes = username.encode("utf-8")
+    p_bytes = password.encode("utf-8")
+    sock.sendall(
+        bytes([0x01, len(u_bytes)]) + u_bytes + bytes([len(p_bytes)]) + p_bytes
+    )
+    auth_resp = _socks5_recv_exact(sock, 2)
+    if auth_resp != b"\x01\x00":
+        sock.close()
+        raise ValueError(f"SOCKS5 authentication failed with {auth_resp!r}")
+    return sock
+
+
+def probe_socks5_guard(
+    state_dir: Path,
+    port: int,
+    *,
+    host: str = "127.0.0.1",
+    timeout: float = 5.0,
+) -> tuple[int, list[str]]:
+    """Verify SOCKS5h auth, SSRF rejection, and UDP-associate blocking.
+
+    Returns (exit_code, messages):
+      0 = all checks passed
+      1 = observed security failure
+      2 = probe could not be completed (unreachable / unreadable credentials)
+    """
+    import ipaddress
+    import socket
+    import struct
+
+    try:
+        user, password = read_proxy_client_credentials(state_dir)
+    except (OSError, ValueError) as exc:
+        return 2, [f"UNKNOWN: could not load SOCKS5h proxy credentials ({exc})"]
+
+    messages: list[str] = []
+    failed = False
+    unknown = False
+
+    # 1. Unauthenticated greeting (only method 0x00 No-Auth) must be rejected (0xFF).
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            sock.sendall(b"\x05\x01\x00")
+            reply = _socks5_recv_exact(sock, 2)
+            if reply == b"\x05\xff":
+                messages.append(
+                    "PASS: the SOCKS5h listener refuses unauthenticated "
+                    "connections (0xFF)"
+                )
+            else:
+                messages.append(
+                    "FAIL: SOCKS5h accepted or mishandled no-auth greeting "
+                    f"({reply.hex()})"
+                )
+                failed = True
+    except OSError as exc:
+        messages.append(
+            f"UNKNOWN: could not reach SOCKS5h listener for auth probe ({exc})"
+        )
+        unknown = True
+
+    # 2. Wrong RFC 1929 password must be rejected (0x01 0x01).
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            sock.sendall(b"\x05\x01\x02")
+            choice = _socks5_recv_exact(sock, 2)
+            if choice != b"\x05\x02":
+                messages.append(
+                    f"FAIL: SOCKS5h did not select RFC 1929 auth ({choice.hex()})"
+                )
+                failed = True
+            else:
+                u_b = user.encode("utf-8")
+                bad_p = (password + "-wrong")[:255].encode("utf-8")
+                sock.sendall(
+                    bytes([0x01, len(u_b)]) + u_b + bytes([len(bad_p)]) + bad_p
+                )
+                auth_reply = _socks5_recv_exact(sock, 2)
+                if (
+                    len(auth_reply) == 2
+                    and auth_reply[0] == 0x01
+                    and auth_reply[1] != 0x00
+                ):
+                    messages.append(
+                        "PASS: the SOCKS5h listener rejects invalid "
+                        "RFC 1929 credentials"
+                    )
+                else:
+                    messages.append(
+                        "FAIL: SOCKS5h accepted invalid credentials "
+                        f"({auth_reply.hex()})"
+                    )
+                    failed = True
+    except OSError as exc:
+        messages.append(
+            f"UNKNOWN: could not complete SOCKS5h bad-password probe ({exc})"
+        )
+        unknown = True
+
+    # 3. Authenticated SSRF probes must return 0x02 (Connection not allowed by ruleset).
+    ssrf_targets: tuple[tuple[str, bytes], ...] = (
+        (
+            "127.0.0.1:8080",
+            b"\x05\x01\x00\x01"
+            + ipaddress.IPv4Address("127.0.0.1").packed
+            + struct.pack("!H", 8080),
+        ),
+        (
+            "127.0.0.1:8000",
+            b"\x05\x01\x00\x01"
+            + ipaddress.IPv4Address("127.0.0.1").packed
+            + struct.pack("!H", 8000),
+        ),
+        (
+            "gluetun:8889",
+            b"\x05\x01\x00\x03\x07gluetun" + struct.pack("!H", 8889),
+        ),
+        (
+            "localhost:80",
+            b"\x05\x01\x00\x03\x09localhost" + struct.pack("!H", 80),
+        ),
+        (
+            "[::1]:8080",
+            b"\x05\x01\x00\x04"
+            + ipaddress.IPv6Address("::1").packed
+            + struct.pack("!H", 8080),
+        ),
+    )
+    ssrf_all_ok = True
+    for label, packet in ssrf_targets:
+        try:
+            sock = _socks5_auth_connect(host, port, user, password, timeout)
+            try:
+                sock.sendall(packet)  # type: ignore[attr-defined]
+                resp = _socks5_recv_exact(sock, 4)
+                if resp[0] == 0x05 and resp[1] == 0x02:
+                    continue
+                ssrf_all_ok = False
+                messages.append(
+                    f"FAIL: SOCKS5h returned reply 0x{resp[1]:02x} for "
+                    f"forbidden target {label}, expected 0x02"
+                )
+                failed = True
+            finally:
+                sock.close()  # type: ignore[attr-defined]
+        except ValueError as exc:
+            ssrf_all_ok = False
+            messages.append(
+                f"FAIL: SOCKS5h auth failed during SSRF probe {label}: {exc}"
+            )
+            failed = True
+        except OSError as exc:
+            ssrf_all_ok = False
+            messages.append(f"UNKNOWN: SOCKS5h SSRF probe {label} failed ({exc})")
+            unknown = True
+    if ssrf_all_ok:
+        messages.append(
+            "PASS: the SOCKS5h listener blocks loopback and internal "
+            "targets (reply 0x02)"
+        )
+
+    # 4. Authenticated UDP ASSOCIATE (0x03) must be rejected with 0x07.
+    try:
+        sock = _socks5_auth_connect(host, port, user, password, timeout)
+        try:
+            sock.sendall(b"\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00")  # type: ignore[attr-defined]
+            resp = _socks5_recv_exact(sock, 4)
+            if resp[0] == 0x05 and resp[1] == 0x07:
+                messages.append(
+                    "PASS: the SOCKS5h listener rejects UDP ASSOCIATE (reply 0x07)"
+                )
+            else:
+                messages.append(
+                    f"FAIL: SOCKS5h returned reply 0x{resp[1]:02x} for "
+                    "UDP ASSOCIATE, expected 0x07"
+                )
+                failed = True
+        finally:
+            sock.close()  # type: ignore[attr-defined]
+    except ValueError as exc:
+        messages.append(f"FAIL: SOCKS5h auth failed during UDP probe: {exc}")
+        failed = True
+    except OSError as exc:
+        messages.append(f"UNKNOWN: SOCKS5h UDP ASSOCIATE probe failed ({exc})")
+        unknown = True
+
+    if failed:
+        return 1, messages
+    if unknown:
+        return 2, messages
+    return 0, messages
+
+
+def audit_proxy_clients(
+    network_internal: bool,
+    containers: list[dict[str, object]],
+    *,
+    extra_network_internal: Mapping[str, bool],
+    gluetun_id: str = "",
+    clients_network: str = "gluetun-vpn-clients",
+) -> dict[str, object]:
+    """Audit containers attached to gluetun-vpn-clients for leak paths."""
+    findings: list[dict[str, object]] = []
+    network_issues: list[str] = []
+    if not network_internal:
+        network_issues.append(
+            f"{clients_network} is NOT configured with internal: true "
+            "(direct internet route possible)"
+        )
+
+    gluetun_attached = False
+    seen_ids: set[str] = set()
+    for item in containers:
+        cid = str(item.get("Id") or "")
+        if cid:
+            if cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+        short_id = cid[:12] if cid else ""
+        raw_name = str(item.get("Name") or "").lstrip("/")
+        config = item.get("Config") if isinstance(item.get("Config"), dict) else {}
+        labels = config.get("Labels") if isinstance(config.get("Labels"), dict) else {}
+        project = str(
+            labels.get("com.docker.compose.project")
+            or labels.get("io.podman.compose.project")
+            or ""
+        )
+        service = str(
+            labels.get("com.docker.compose.service")
+            or labels.get("io.podman.compose.service")
+            or ""
+        )
+        if project == "gluetun-stack" and service == "vpn-proxy":
+            continue
+        if (project == "gluetun-stack" and service == "gluetun") or (
+            gluetun_id and cid and (cid == gluetun_id or cid.startswith(gluetun_id))
+        ):
+            gluetun_attached = True
+            network_issues.append(
+                f"gluetun ({short_id or raw_name}) is attached directly "
+                f"to {clients_network}"
+            )
+            continue
+
+        state_obj = item.get("State") if isinstance(item.get("State"), dict) else {}
+        running = bool(state_obj.get("Running", False))
+        status_str = str(
+            state_obj.get("Status") or ("running" if running else "exited")
+        )
+        image = str(config.get("Image") or "")
+        host_cfg = (
+            item.get("HostConfig") if isinstance(item.get("HostConfig"), dict) else {}
+        )
+        net_mode = str(host_cfg.get("NetworkMode") or "")
+        net_settings = (
+            item.get("NetworkSettings")
+            if isinstance(item.get("NetworkSettings"), dict)
+            else {}
+        )
+        nets_map = (
+            net_settings.get("Networks")
+            if isinstance(net_settings.get("Networks"), dict)
+            else {}
+        )
+        attached_nets = sorted(str(k) for k in nets_map)
+
+        issues: list[str] = []
+        severity = "ok"
+
+        # Check Gluetun namespace sharing
+        if net_mode in ("service:gluetun", "container:gluetun") or (
+            gluetun_id
+            and net_mode.startswith("container:")
+            and (
+                net_mode.split(":", 1)[1] == gluetun_id
+                or gluetun_id.startswith(net_mode.split(":", 1)[1])
+            )
+        ):
+            severity = "critical"
+            issues.append("shares Gluetun's network namespace (violates isolation)")
+        if net_mode == "host":
+            severity = "critical"
+            issues.append("uses host network mode (bypasses vpn-proxy kill switch)")
+
+        # Check every additional network attached to this container
+        for net_name in attached_nets:
+            if net_name == clients_network:
+                continue
+            is_internal = extra_network_internal.get(net_name)
+            if is_internal is False:
+                if severity != "critical":
+                    severity = "leak_risk"
+                issues.append(
+                    f"also attached to non-internal network '{net_name}' "
+                    "(direct internet leak path)"
+                )
+            elif is_internal is None:
+                if severity != "critical":
+                    severity = "leak_risk"
+                issues.append(
+                    f"also attached to network '{net_name}' "
+                    "with unknown internal status"
+                )
+
+        # Redacted check for proxy env vars (never expose credentials)
+        env_list = config.get("Env") if isinstance(config.get("Env"), list) else []
+        proxy_env_keys: list[str] = []
+        for entry in env_list:
+            if not isinstance(entry, str) or "=" not in entry:
+                continue
+            k, _, v = entry.partition("=")
+            if (
+                k.upper() in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+                and "vpn-proxy" in v
+            ):
+                proxy_env_keys.append(k)
+
+        findings.append(
+            {
+                "id": short_id,
+                "name": raw_name or short_id,
+                "image": image,
+                "running": running,
+                "status": status_str,
+                "networks": attached_nets,
+                "proxy_env_keys": sorted(set(proxy_env_keys)),
+                "severity": severity,
+                "issues": issues,
+            }
+        )
+
+    issues_found = bool(network_issues) or any(
+        c["severity"] != "ok" for c in findings
+    )
+    return {
+        "clients_network": clients_network,
+        "network_internal": network_internal,
+        "gluetun_attached": gluetun_attached,
+        "network_issues": network_issues,
+        "client_count": len(findings),
+        "clients": findings,
+        "issues_found": issues_found,
+    }
 
 
 def validate_network_internal(raw_json: str) -> bool:
@@ -600,20 +880,6 @@ def validate_network_internal(raw_json: str) -> bool:
     return False
 
 
-def _ensure_owned_subdir(parent_fd: int, name: str, mode: int) -> int:
-    from contextlib import suppress
-
-    with suppress(FileExistsError):
-        os.mkdir(name, mode, dir_fd=parent_fd)
-    child_fd = _open_dir_fd(name, parent=parent_fd)
-    try:
-        os.fchmod(child_fd, mode)
-    except OSError:
-        os.close(child_fd)
-        raise
-    return child_fd
-
-
 def _prune_unexpected_entries(dir_fd: int, allowed: set[str]) -> None:
     import stat
 
@@ -629,14 +895,46 @@ def _prune_unexpected_entries(dir_fd: int, allowed: set[str]) -> None:
             os.unlink(entry.name, dir_fd=dir_fd)
 
 
+def _existing_staged_asset_matches(
+    sub_fd: int, filename: str, expected_size: int, expected_digest: bytes
+) -> bool:
+    import hashlib
+    import stat
+
+    try:
+        fd = os.open(
+            filename,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=sub_fd,
+        )
+    except OSError:
+        return False
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if (
+                info.st_uid != os.getuid()
+                or not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o444
+                or info.st_size != expected_size
+            ):
+                return False
+            existing = handle.read(MAX_STAGED_ASSET_BYTES + 1)
+    except OSError:
+        return False
+    return hashlib.sha256(existing).digest() == expected_digest
+
+
 def stage_assets(code_dir: Path, state_dir: Path) -> Path:
     """Atomically stage read-only container assets under state_dir/assets.
 
     In git-checkout mode (code_dir == state_dir), returns code_dir without
     copying. In split mode, copies the fixed asset set into state_dir/assets
     with 0755 dirs and 0444 files so non-owner container UIDs (65534) can read
-    them over macOS VM mounts, prunes unexpected entries, and verifies SHA-256
-    equality plus the deny-all Gluetun control policy.
+    them over macOS VM mounts, prunes unexpected entries, skips unchanged
+    verified assets, and verifies SHA-256 equality plus the deny-all Gluetun
+    control policy.
     """
     import hashlib
     import secrets
@@ -676,6 +974,10 @@ def stage_assets(code_dir: Path, state_dir: Path) -> Path:
                             raise ValueError(
                                 f"restore the deny-all policy in {src}"
                             )
+                    if _existing_staged_asset_matches(
+                        sub_fd, filename, len(payload), expected_digest
+                    ):
+                        continue
                     tmp_name = f".{filename}.tmp-{secrets.token_hex(12)}"
                     tmp_fd = os.open(
                         tmp_name,
@@ -772,27 +1074,33 @@ def _load_proton_catalog_object(catalog_path: Path) -> dict[str, Any]:
 def catalog_timestamp(catalog_path: Path) -> int | None:
     """Return the integer catalog timestamp from split or legacy Gluetun storage."""
     provider = _load_proton_catalog_object(catalog_path)
+    return catalog_timestamp_from_provider(provider)
+
+
+def catalog_timestamp_from_provider(provider: Mapping[str, Any]) -> int | None:
     ts = provider.get("timestamp")
     return ts if isinstance(ts, int) and not isinstance(ts, bool) else None
 
 
-def load_servers(catalog_path: Path) -> list[Any]:
+def load_proton_catalog(catalog_path: Path) -> tuple[int | None, list[Any]]:
+    """Parse the Proton catalog once and return (timestamp, servers)."""
     provider = _load_proton_catalog_object(catalog_path)
     servers = provider.get("servers")
     if not isinstance(servers, list):
         raise CatalogError(f"{catalog_path} contains no server list")
+    return catalog_timestamp_from_provider(provider), servers
+
+
+def load_servers(catalog_path: Path) -> list[Any]:
+    _, servers = load_proton_catalog(catalog_path)
     return servers
 
 
-def countries_from_catalog(catalog_path: Path, mode: str) -> list[str]:
-    """Reads the countries Gluetun can currently reach in the requested mode.
-
-    The catalog is the only source of truth here on purpose: a hardcoded copy
-    silently goes stale as Proton's fleet changes, and offering a country that
-    Gluetun cannot match produces a stack that never connects.
-    """
+def countries_from_servers(
+    servers: list[Any], mode: str, *, catalog_label: str = "catalog"
+) -> list[str]:
     countries = set()
-    for server in load_servers(catalog_path):
+    for server in servers:
         if not isinstance(server, dict) or not is_compatible(server, mode):
             continue
         country = server.get("country")
@@ -805,35 +1113,127 @@ def countries_from_catalog(catalog_path: Path, mode: str) -> list[str]:
                 and CATALOG_SKIPPABLE_COUNTRY.fullmatch(country) is not None
             ):
                 continue
-            raise CatalogError(f"{catalog_path} contains an invalid country name")
+            raise CatalogError(f"{catalog_label} contains an invalid country name")
         countries.add(country)
     if not countries:
         raise CatalogError(
-            f"{catalog_path} lists no WireGuard server compatible with {mode} mode"
+            f"{catalog_label} lists no WireGuard server compatible with {mode} mode"
         )
     return sorted(countries)
 
 
-def printable(value: object) -> str:
-    """Strips control characters from text that originates outside the host.
-
-    Catalog and GeoIP strings are written by a container or downloaded, and are
-    printed to the operator's terminal; an escape sequence there must not be
-    able to rewrite what the terminal shows.
-    """
-    import unicodedata
-
-    text = value if isinstance(value, str) else str(value)
-    return "".join(
-        character
-        for character in text
-        if not unicodedata.category(character).startswith("C")
+def countries_from_catalog(catalog_path: Path, mode: str) -> list[str]:
+    """Reads the countries Gluetun can currently reach in the requested mode."""
+    return countries_from_servers(
+        load_servers(catalog_path), mode, catalog_label=str(catalog_path)
     )
 
 
-def proton_server(catalog_path: Path, address: str) -> tuple[str, str] | None:
-    """Country and server name for an address in the catalog, if listed."""
-    for server in load_servers(catalog_path):
+def cities_by_country_from_servers(
+    servers: list[Any], mode: str
+) -> dict[str, list[dict[str, Any]]]:
+    by_country: dict[str, dict[str, set[str]]] = {}
+    for server in servers:
+        if not isinstance(server, dict) or not is_compatible(server, mode):
+            continue
+        country = server.get("country")
+        city = server.get("city")
+        hostname = server.get("hostname")
+        if not isinstance(country, str) or not is_safe_country_name(country):
+            continue
+        if not isinstance(city, str) or not is_safe_city_name(city):
+            continue
+        city_hosts = by_country.setdefault(country, {}).setdefault(city, set())
+        if isinstance(hostname, str) and is_safe_hostname(hostname.lower()):
+            city_hosts.add(hostname.lower())
+    result: dict[str, list[dict[str, Any]]] = {}
+    for country, cities_map in by_country.items():
+        result[country] = [
+            {
+                "name": city_name,
+                "server_count": len(hosts),
+                "hostnames": sorted(hosts),
+            }
+            for city_name, hosts in sorted(cities_map.items())
+        ]
+    return result
+
+
+def cities_by_country_from_catalog(
+    catalog_path: Path, mode: str
+) -> dict[str, list[dict[str, Any]]]:
+    """Return compatible cities (with server counts and hostnames) per country."""
+    return cities_by_country_from_servers(load_servers(catalog_path), mode)
+
+
+def servers_for_selection_from_servers(
+    servers: list[Any],
+    mode: str,
+    countries: list[str],
+    cities: list[str] | None = None,
+    hostnames: list[str] | None = None,
+) -> dict[str, Any]:
+    country_set = set(countries)
+    city_set = {c.lower() for c in (cities or [])}
+    host_set = {h.lower() for h in (hostnames or [])}
+    matched_servers: list[dict[str, Any]] = []
+    seen_countries: set[str] = set()
+    seen_cities: set[str] = set()
+    seen_hosts: set[str] = set()
+
+    for server in servers:
+        if not isinstance(server, dict) or not is_compatible(server, mode):
+            continue
+        country = server.get("country")
+        if not isinstance(country, str) or country not in country_set:
+            continue
+        city = str(server.get("city") or "")
+        host = str(server.get("hostname") or "").lower()
+        if city_set and city.lower() not in city_set:
+            continue
+        if host_set and host not in host_set:
+            continue
+        matched_servers.append(server)
+        seen_countries.add(country)
+        if city:
+            seen_cities.add(city.lower())
+        if host:
+            seen_hosts.add(host)
+
+    return {
+        "matched_count": len(matched_servers),
+        "matched_hostnames": sorted(
+            {
+                str(s.get("hostname") or "").lower()
+                for s in matched_servers
+                if isinstance(s.get("hostname"), str) and s.get("hostname")
+            }
+        ),
+        "missing_countries": [c for c in countries if c not in seen_countries],
+        "missing_cities": [c for c in (cities or []) if c.lower() not in seen_cities],
+        "missing_hostnames": [
+            h for h in (hostnames or []) if h.lower() not in seen_hosts
+        ],
+    }
+
+
+def servers_for_selection(
+    catalog_path: Path,
+    mode: str,
+    countries: list[str],
+    cities: list[str] | None = None,
+    hostnames: list[str] | None = None,
+) -> dict[str, Any]:
+    """Check how many catalog servers match (mode, countries, cities, hostnames)."""
+    return servers_for_selection_from_servers(
+        load_servers(catalog_path), mode, countries, cities, hostnames
+    )
+
+
+def proton_server_from_servers(
+    servers: list[Any], address: str
+) -> tuple[str, str] | None:
+    for server in servers:
         if not isinstance(server, dict):
             continue
         addresses = server.get("ips")
@@ -847,15 +1247,16 @@ def proton_server(catalog_path: Path, address: str) -> tuple[str, str] | None:
     return None
 
 
+def proton_server(catalog_path: Path, address: str) -> tuple[str, str] | None:
+    """Country and server name for an address in the catalog, if listed."""
+    return proton_server_from_servers(load_servers(catalog_path), address)
+
+
 # --------------------------------------------------------------------------
 # Compose configuration and the managed .env block
 # --------------------------------------------------------------------------
 
 MODE_SWITCHES = ("VPN_PORT_FORWARDING", "PORT_FORWARD_ONLY", "SECURE_CORE_ONLY")
-ENV_BANNER = (
-    "# Written by start-stack.sh. VPN_MODE and SERVER_COUNTRIES are the",
-    "# selection; the three Gluetun switches are derived from VPN_MODE.",
-)
 
 
 def compose_settings(
@@ -863,6 +1264,7 @@ def compose_settings(
     *,
     profile: str = "full",
     watch_enabled: bool | None = None,
+    include_extra_vpn: bool = False,
 ) -> list[str]:
     """The Gluetun selection and the downloads (and optional watch) bind source."""
     services = config["services"]
@@ -896,6 +1298,10 @@ def compose_settings(
             if len(watches) != 1 or "\n" in watches[0]:
                 raise ValueError("expected one line-oriented watch bind mount")
             lines.append(watches[0])
+    if include_extra_vpn:
+        for extra_key in ("SERVER_CITIES", "SERVER_HOSTNAMES", "WIREGUARD_MTU"):
+            val = environment.get(extra_key)
+            lines.append(str("" if val is None else val))
     if any("\n" in line for line in lines):
         raise ValueError("a resolved Gluetun setting spans several lines")
     return lines
@@ -1289,124 +1695,8 @@ def compose_inventory(
 
 
 def write_managed_env(env_path: Path, managed: dict[str, str]) -> None:
-    """Replaces the managed block in .env, keeping every other line.
-
-    Written through a fresh restricted temporary file so .env is replaced
-    atomically and is never briefly readable by anyone else.
-    """
-    import secrets
-    from contextlib import suppress
-
-    for key, value in managed.items():
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
-            raise ValueError(f"invalid dotenv key: {key!r}")
-        if any(ch in value for ch in ("\n", "\r", "\0")):
-            raise ValueError(f"invalid dotenv value for {key}")
-
-    directory = open_runtime_directory(env_path.parent)
-    prefix = env_path.name if env_path.name.startswith(".") else f".{env_path.name}"
-    temporary = f"{prefix}-{secrets.token_hex(16)}"
-    try:
-        existing_fd = open_runtime_file(directory, env_path.name)
-        with os.fdopen(existing_fd, "rb") as handle:
-            raw_bytes = handle.read(MAX_QBT_CONFIG_BYTES + 1)
-            if len(raw_bytes) > MAX_QBT_CONFIG_BYTES:
-                raise ValueError(f"{env_path} exceeds {MAX_QBT_CONFIG_BYTES} bytes")
-        existing_text = raw_bytes.decode("utf-8")
-
-        kept = []
-        for raw_line in existing_text.splitlines():
-            stripped = raw_line.strip()
-            assignment = DOTENV_ASSIGNMENT.fullmatch(stripped)
-            if (assignment and assignment.group(1) in managed) or (
-                stripped in ENV_BANNER
-            ):
-                continue
-            kept.append(raw_line)
-        while kept and not kept[-1].strip():
-            kept.pop()
-        block = [*ENV_BANNER, *(f"{key}={value}" for key, value in managed.items())]
-        content = "\n".join([*kept, "", *block]) + "\n"
-
-        descriptor = os.open(
-            temporary,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            0o600,
-            dir_fd=directory,
-        )
-        with os.fdopen(descriptor, "w") as handle:
-            os.fchmod(handle.fileno(), 0o600)
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.rename(temporary, env_path.name, src_dir_fd=directory, dst_dir_fd=directory)
-        os.fsync(directory)
-    finally:
-        with suppress(FileNotFoundError):
-            os.unlink(temporary, dir_fd=directory)
-        os.close(directory)
-
-
-# --------------------------------------------------------------------------
-# Script-only dotenv settings
-# --------------------------------------------------------------------------
-
-DOTENV_ASSIGNMENT = re.compile(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)")
-
-
-def parse_dotenv_value(name: str, value: str) -> str:
-    """One literal dotenv value: comments, quotes, no interpolation.
-
-    Compose interpolates `${…}`; this reader deliberately does not. A value that
-    needs it is refused rather than guessed at, which the checker reports as an
-    unmade check instead of probing the wrong URL.
-    """
-    if value.startswith("#"):
-        return ""
-    if value[:1] in ("'", '"'):
-        quote = value[0]
-        end = value.find(quote, 1)
-        if end < 0:
-            raise ValueError(
-                f"{name}: unterminated quote; multiline values are unsupported"
-            )
-        remainder = value[end + 1 :].strip()
-        if remainder and not remainder.startswith("#"):
-            raise ValueError(f"{name}: unexpected text after the quoted value")
-        parsed = value[1:end]
-        if quote == '"' and ("$" in parsed or "\\" in parsed):
-            raise ValueError(
-                f"{name}: interpolation and escapes are unsupported; "
-                "write the value literally or single-quote it"
-            )
-        return parsed
-    parsed = re.split(r"\s+#", value, maxsplit=1)[0].rstrip()
-    if "$" in parsed:
-        raise ValueError(
-            f"{name}: interpolation is unsupported; write the value literally"
-        )
-    return parsed
-
-
-def dotenv_value(path: Path, key: str) -> str | None:
-    """The last definition of KEY in a dotenv file, or None when absent.
-
-    Other keys are only checked for being assignments, so Compose-only features
-    such as interpolation in DOWNLOADS_PATH stay usable.
-    """
-    found: str | None = None
-    for number, raw in enumerate(
-        read_safe_text(path, max_bytes=1024 * 1024).splitlines(), 1
-    ):
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        match = DOTENV_ASSIGNMENT.fullmatch(line)
-        if not match:
-            raise ValueError(f"invalid dotenv assignment on line {number}")
-        if match.group(1) == key:
-            found = match.group(2)
-    return None if found is None else parse_dotenv_value(key, found)
+    """Replaces the managed block in .env atomically via unified dotenv writer."""
+    update_dotenv_atomically(env_path, managed=managed)
 
 
 # --------------------------------------------------------------------------
@@ -1762,7 +2052,7 @@ def qbt_config_problems(
             port_entry[0] != "Session\\Port"
             or not re.fullmatch(r"0|[1-9][0-9]{0,4}", raw_port_val)
             or int(raw_port_val) > 65535
-            or int(raw_port_val) in (8000, 8080)
+            or int(raw_port_val) in RESERVED_INTERNAL_PORTS
         ):
             problems.append(
                 "unsafe qBittorrent listen port setting: [BitTorrent] Session\\Port"
@@ -2668,7 +2958,7 @@ def evaluate_preferences(
         and (
             type(raw_port) is not int
             or not 1 <= raw_port <= 65535
-            or raw_port in (8000, 8080)
+            or raw_port in RESERVED_INTERNAL_PORTS
         )
     ):
         violations.append(
@@ -2973,7 +3263,12 @@ def listen_binding(
 
 
 def gluetun_env_settings(
-    env_text: str, *, proxy_enabled: bool = False
+    env_text: str,
+    *,
+    proxy_enabled: bool = False,
+    expected_dns_resolvers: str | None = None,
+    expected_block_ads: str | None = None,
+    expected_block_surveillance: str | None = None,
 ) -> tuple[list[str], list[str]]:
     """Extract Gluetun VPN mode/country env vars and check containment settings."""
     env: dict[str, str] = {}
@@ -3024,18 +3319,39 @@ def gluetun_env_settings(
     if env.get("DNS_UPSTREAM_RESOLVER_TYPE", "dot") != "dot":
         violations.append("Gluetun DNS_UPSTREAM_RESOLVER_TYPE must be 'dot'")
     if "DNS_UPSTREAM_RESOLVERS" in env:
-        resolvers = [item.strip() for item in env["DNS_UPSTREAM_RESOLVERS"].split(",")]
+        try:
+            actual_resolvers = parse_dns_resolvers(env["DNS_UPSTREAM_RESOLVERS"])
+        except ValueError:
+            actual_resolvers = None
+            violations.append(
+                "Gluetun DNS_UPSTREAM_RESOLVERS must use only allowlisted DoT providers"
+            )
         if (
-            not resolvers
-            or any(not item for item in resolvers)
-            or not set(resolvers) <= {"cloudflare", "quad9"}
+            actual_resolvers is not None
+            and expected_dns_resolvers is not None
+            and actual_resolvers != expected_dns_resolvers
         ):
             violations.append(
-                "Gluetun DNS_UPSTREAM_RESOLVERS must use only cloudflare and/or quad9"
+                f"Gluetun DNS_UPSTREAM_RESOLVERS is '{actual_resolvers}', "
+                f"expected '{expected_dns_resolvers}'"
             )
     for ipv6_key in ("DNS_UPSTREAM_IPV6", "DOT_IPV6"):
         if env.get(ipv6_key, "off") != "off":
             violations.append(f"Gluetun {ipv6_key} must be 'off'")
+    for malicious_key in ("BLOCK_MALICIOUS", "DOT_BLOCK_MALICIOUS"):
+        if malicious_key in env and env[malicious_key] != "on":
+            violations.append(f"Gluetun {malicious_key} must be 'on'")
+    for block_key, expected_val in (
+        ("BLOCK_ADS", expected_block_ads),
+        ("BLOCK_SURVEILLANCE", expected_block_surveillance),
+    ):
+        actual_val = env.get(block_key, "off")
+        if actual_val not in ("on", "off"):
+            violations.append(f"Gluetun {block_key} must be 'on' or 'off'")
+        elif expected_val is not None and actual_val != expected_val:
+            violations.append(
+                f"Gluetun {block_key} is '{actual_val}', expected '{expected_val}'"
+            )
     if proxy_enabled:
         if env.get("HTTPPROXY") != "on":
             violations.append(
@@ -3593,15 +3909,6 @@ def read_runtime_input() -> dict[str, str]:
         raise ValueError("invalid runtime record") from None
 
 
-def check_private_owner(info: os.stat_result, *, regular: bool = False) -> None:
-    import stat
-
-    if info.st_uid != os.getuid():
-        raise ValueError("runtime state must belong to the current user")
-    if regular and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
-        raise ValueError("runtime state must be a regular, unshared file")
-
-
 def open_runtime_directory(path: Path) -> int:
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -3813,6 +4120,7 @@ def _run_bounded(
     import select
     import signal
     import subprocess
+    import threading
     import time
     from contextlib import suppress
 
@@ -3829,8 +4137,12 @@ def _run_bounded(
     def handle_signal(signum: int, _frame: object) -> None:
         raise _BoundedSignal(signum)
 
-    previous_term = signal.signal(signal.SIGTERM, handle_signal)
-    previous_int = signal.signal(signal.SIGINT, handle_signal)
+    on_main_thread = threading.current_thread() is threading.main_thread()
+    previous_term = None
+    previous_int = None
+    if on_main_thread:
+        previous_term = signal.signal(signal.SIGTERM, handle_signal)
+        previous_int = signal.signal(signal.SIGINT, handle_signal)
     try:
         with subprocess.Popen(  # noqa: S603
             command,
@@ -3857,7 +4169,9 @@ def _run_bounded(
                         if time.monotonic() >= deadline:
                             raise _CommandTimeout(seconds)
                         continue
-                    chunk = os.read(descriptor, min(8192, byte_limit + 1 - len(output)))
+                    chunk = os.read(
+                        descriptor, min(65536, byte_limit + 1 - len(output))
+                    )
                     if not chunk:
                         break
                     output.extend(chunk)
@@ -3888,8 +4202,9 @@ def _run_bounded(
     except _BoundedSignal as exc:
         return 128 + exc.signum, b""
     finally:
-        signal.signal(signal.SIGTERM, previous_term)
-        signal.signal(signal.SIGINT, previous_int)
+        if on_main_thread:
+            signal.signal(signal.SIGTERM, previous_term)
+            signal.signal(signal.SIGINT, previous_int)
 
 
 def bounded_output(
@@ -4527,6 +4842,86 @@ def _cmd_verified_engine(
     return bounded_output(command, seconds, byte_limit, env=_clean_routing_env())
 
 
+def resolve_compose_ready_tuple(
+    engine: str,
+    name: str,
+    expected_endpoint: str,
+    env_file: Path | None = None,
+) -> tuple[str, bool, str] | None:
+    """In-process equivalent of `compose-ready`: (provider, no_trunc, machine)."""
+    import shutil
+    import subprocess
+
+    clean_env = _clean_routing_env()
+    if engine == "podman":
+        _apply_dotenv_podman_provider(clean_env, env_file)
+        podman_machine = ""
+        if expected_endpoint.startswith("ssh://"):
+            try:
+                status, raw = _run_bounded(
+                    ["podman", "machine", "list", "--format", "json"],
+                    10.0,
+                    262144,
+                    env=clean_env,
+                )
+            except (_CommandTimeout, OSError, ValueError):
+                return None
+            if status != 0:
+                return None
+            try:
+                machines = json.loads(raw.decode("utf-8"))
+                podman_machine = podman_machine_name(expected_endpoint, machines)
+            except (UnicodeDecodeError, ValueError, TypeError):
+                return None
+        if _verify_podman_machine_rootless(podman_machine) != 0:
+            return None
+        if _verify_live_endpoint(engine, name, expected_endpoint) != 0:
+            return None
+        try:
+            status, raw = _run_bounded(
+                ["podman", "--connection", name, "compose", "version"],
+                10.0,
+                262144,
+                env=clean_env,
+            )
+        except (_CommandTimeout, OSError, ValueError):
+            return None
+        version_text = raw.decode("utf-8", errors="replace")
+        if status != 0 or not modern_compose_version(version_text):
+            return None
+        return "podman", compose_supports_no_trunc(version_text), podman_machine
+
+    try:
+        status, raw = _run_bounded(
+            ["docker", "compose", "version"],
+            10.0,
+            262144,
+            env=clean_env,
+            stderr=subprocess.DEVNULL,
+        )
+    except (_CommandTimeout, OSError, ValueError):
+        status, raw = 1, b""
+    version_text = raw.decode("utf-8", errors="replace")
+    if status == 0 and modern_compose_version(version_text):
+        return "plugin", compose_supports_no_trunc(version_text), ""
+
+    if shutil.which("docker-compose"):
+        try:
+            status, raw = _run_bounded(
+                ["docker-compose", "version"],
+                10.0,
+                262144,
+                env=clean_env,
+                stderr=subprocess.DEVNULL,
+            )
+        except (_CommandTimeout, OSError, ValueError):
+            status, raw = 1, b""
+        version_text = raw.decode("utf-8", errors="replace")
+        if status == 0 and modern_compose_version(version_text):
+            return "standalone", compose_supports_no_trunc(version_text), ""
+    return None
+
+
 def _cmd_verified_compose(
     seconds: float,
     byte_limit: int,
@@ -4546,69 +4941,35 @@ def _cmd_verified_compose(
 
     if _verify_live_endpoint(engine, name, expected_endpoint) != 0:
         return 2
+    if provider == "podman" and _verify_podman_machine_rootless(podman_machine) != 0:
+        return 2
     effective_state = code_dir if state_dir is None else state_dir
     effective_assets = (
         "."
         if assets_dir is None and effective_state == code_dir
         else (f"{effective_state}/assets" if assets_dir is None else assets_dir)
     )
-    env_path = _Path(env_file) if env_file and env_file != "/dev/null" else None
-    profile, proxy_enabled, _ = resolve_stack_topology(env_path)
-    watch_enabled = resolve_watch_enabled(env_path, profile=profile)
-    trackers_sync_enabled = resolve_trackers_sync_enabled(env_path, profile=profile)
-    file_args: list[str] = []
-    for compose_file in compose_file_paths(
-        _Path(code_dir),
-        engine,
-        profile=profile,
-        proxy_enabled=proxy_enabled,
-        watch_enabled=watch_enabled,
-        trackers_sync_enabled=trackers_sync_enabled,
-    ):
-        file_args.extend(["--file", compose_file])
-    base_args = [
-        "--project-name",
-        "gluetun-stack",
-        "--project-directory",
-        effective_state,
-        *file_args,
-        "--env-file",
-        env_file,
-        *arguments,
-    ]
-    if provider == "podman":
-        if _verify_podman_machine_rootless(podman_machine) != 0:
-            return 2
-        command = ["podman", "--connection", name, "compose", *base_args]
-    elif provider == "plugin":
-        command = ["docker", "--context", name, "compose", *base_args]
-    elif provider == "standalone":
-        command = ["docker-compose", *base_args]
-    else:
-        return _runtime_error("unsupported Compose provider")
-
-    env = _clean_routing_env()
+    base_env = _clean_routing_env()
     if provider == "podman" and env_file:
-        from pathlib import Path as _Path
-
-        _apply_dotenv_podman_provider(env, _Path(env_file))
-    for var in COMPOSE_SCRUB_VARS:
-        env.pop(var, None)
-    env["COMPOSE_PROJECT_NAME"] = "gluetun-stack"
-    env["COMPOSE_IGNORE_ORPHANS"] = "false"
-    env["COMPOSE_REMOVE_ORPHANS"] = "false"
-    env["STACK_ASSETS_DIR"] = effective_assets
-    env["STACK_STATE_DIR"] = effective_state
-    if engine == "docker":
-        env["DOCKER_CONTEXT"] = name
-        env["DOCKER_HOST"] = expected_endpoint
-        env["DOCKER_TLS_VERIFY"] = ""
-        env["DOCKER_CERT_PATH"] = ""
-    else:
-        env["CONTAINER_CONNECTION"] = name
-        env["DOCKER_CONTEXT"] = ""
-        env["DOCKER_TLS_VERIFY"] = ""
-        env["DOCKER_CERT_PATH"] = ""
+        _apply_dotenv_podman_provider(base_env, _Path(env_file))
+    try:
+        command, env = build_compose_invocation(
+            provider=provider,
+            engine=engine,
+            name=name,
+            expected_endpoint=expected_endpoint,
+            code_dir=_Path(code_dir),
+            state_dir=_Path(effective_state),
+            assets_dir=effective_assets,
+            env_file=env_file,
+            arguments=arguments,
+            base_env=base_env,
+            compose_scrub_vars=COMPOSE_SCRUB_VARS,
+        )
+    except ValueError as exc:
+        if "unsupported Compose provider" in str(exc):
+            return _runtime_error("unsupported Compose provider")
+        raise
     return bounded_output(command, seconds, byte_limit, env=env)
 
 
@@ -4926,9 +5287,83 @@ def _dispatch(command: str, raw: list[str]) -> int:
     elif command == "compose-version":
         _expect_args(command, raw, 0)
         return 0 if modern_compose_version(sys.stdin.read()) else 1
-    elif command == "compose-ps-no-trunc":
-        _expect_args(command, raw, 0)
-        return 0 if compose_supports_no_trunc(sys.stdin.read()) else 1
+    elif command == "compose-files":
+        from pathlib import Path as _Path
+
+        code_arg, engine_arg, env_arg = _expect_args(command, raw, 3)
+        env_path = _Path(env_arg) if env_arg and env_arg != "/dev/null" else None
+        for path_str in resolve_compose_files_for_env(
+            _Path(code_arg), engine_arg, env_path
+        ):
+            print(path_str)
+    elif command == "monitor-inspect-batch":
+        # Reads batched `docker/podman inspect <ids...>` JSON from stdin and
+        # prints one tab-separated summary line per requested ID in order:
+        # running \t health \t restart_count \t started_at \t ports_csv
+        clean = _strip_separator(raw)
+        if not clean:
+            raise ValueError("monitor-inspect-batch requires at least one container id")
+        by_id = summarize_batched_inspect(sys.stdin.read())
+        for cid in clean:
+            item = by_id.get(cid) or by_id.get(cid[:12])
+            if item is None:
+                print("missing\tmissing\t0\t\t")
+            else:
+                running_str = "true" if item["running"] else "false"
+                ports_str = "; ".join(item["ports"])
+                print(
+                    f"{running_str}\t{item['health']}\t{item['restart_count']}\t"
+                    f"{item['started_at']}\t{ports_str}"
+                )
+    elif command == "probe-ports-closed":
+        clean = _strip_separator(raw)
+        if len(clean) < 2:
+            raise ValueError("probe-ports-closed requires timeout and ports")
+        timeout_sec = float(clean[0])
+        ports = [int(p) for p in clean[1:]]
+        closed, open_ports = probe_loopback_ports_closed(
+            ports, timeout_seconds=timeout_sec
+        )
+        if not closed:
+            print(" ".join(str(p) for p in open_ports))
+            return 1
+    elif command == "emit-progress":
+        clean = _strip_separator(raw)
+        if len(clean) not in (2, 3):
+            raise ValueError("emit-progress expects stage, step[, detail]")
+        emit_progress_event(clean[0], clean[1], clean[2] if len(clean) == 3 else "")
+    elif command == "checker-state-write":
+        from pathlib import Path as _Path
+
+        clean = _strip_separator(raw)
+        if len(clean) < 1:
+            raise ValueError("checker-state-write requires a state file path")
+        target = _Path(clean[0])
+        state_obj: dict[str, str] = {}
+        for item in clean[1:]:
+            key, sep, val = item.partition("=")
+            if not sep:
+                raise ValueError(f"invalid state entry: {item}")
+            state_obj[key] = val
+        encoded_state = (
+            json.dumps(state_obj, separators=(",", ":"), sort_keys=True) + "\n"
+        ).encode("utf-8")
+        atomic_write_private(target, encoded_state, mode=0o600)
+    elif command == "checker-state-read":
+        from pathlib import Path as _Path
+
+        clean = _strip_separator(raw)
+        if len(clean) < 2:
+            raise ValueError("checker-state-read requires path and keys")
+        raw_text = read_safe_text(_Path(clean[0]), max_bytes=65536)
+        state_obj = json.loads(raw_text)
+        if not isinstance(state_obj, dict):
+            raise TypeError("invalid checker state JSON")
+        for key in clean[1:]:
+            val = str(state_obj.get(key, ""))
+            if "\n" in val or "\r" in val:
+                raise ValueError(f"checker state field {key} contains newline")
+            print(val)
     elif command == "checker-exec":
         from pathlib import Path as _Path
 
@@ -4955,16 +5390,9 @@ def _dispatch(command: str, raw: list[str]) -> int:
         checker_worker(_Path(project), phase, state_dir=state_dir_opt)
     elif command == "docker-loopback-version":
         (version_arg,) = _expect_args(command, raw, 1)
-        version = re.fullmatch(
-            r"(\d+)\.\d+\.\d+(?:[-+][A-Za-z0-9_.-]+)?", version_arg
-        )
-        if not version:
-            return fail("could not determine the Docker server version", 2)
-        if int(version[1]) < 28:
-            return fail(
-                "Docker Engine 28.0.0 or newer is required "
-                "for loopback-only publication"
-            )
+        ok, err_msg, err_rc = verify_docker_loopback_version(version_arg)
+        if not ok:
+            return fail(err_msg, err_rc)
     elif command == "bounded-output":
         clean = list(raw)
         always_out = False
@@ -5014,10 +5442,22 @@ def _dispatch(command: str, raw: list[str]) -> int:
 
         (env_arg,) = _expect_args(command, raw, 1)
         env_path = _Path(env_arg) if env_arg and env_arg != "/dev/null" else None
-        profile, proxy_enabled, proxy_port = resolve_stack_topology(env_path)
-        watch_enabled = resolve_watch_enabled(env_path, profile=profile)
-        tracker_mode = resolve_tracker_mode(env_path)
+        raw_map = load_dotenv_raw_optional(env_path)
+        profile, proxy_enabled, proxy_port = resolve_stack_topology(
+            env_path, dotenv_raw=raw_map
+        )
+        socks5_enabled, socks5_port = resolve_socks5_config(
+            env_path,
+            proxy_enabled=proxy_enabled,
+            proxy_port=proxy_port,
+            dotenv_raw=raw_map,
+        )
+        watch_enabled = resolve_watch_enabled(
+            env_path, profile=profile, dotenv_raw=raw_map
+        )
+        tracker_mode = resolve_tracker_mode(env_path, dotenv_raw=raw_map)
         trackers_sync_enabled = profile == "full" and tracker_mode == "public"
+        wireguard_mtu = resolve_wireguard_mtu(env_path, dotenv_raw=raw_map)
         print(profile)
         print("1" if proxy_enabled else "0")
         print(proxy_port)
@@ -5030,6 +5470,19 @@ def _dispatch(command: str, raw: list[str]) -> int:
         print("1" if watch_enabled else "0")
         print(tracker_mode)
         print("1" if trackers_sync_enabled else "0")
+        print("1" if wireguard_mtu is not None else "0")
+        print("" if wireguard_mtu is None else wireguard_mtu)
+        print("1" if socks5_enabled else "0")
+        print(socks5_port)
+    elif command == "stack-dns-config":
+        from pathlib import Path as _Path
+
+        (env_arg,) = _expect_args(command, raw, 1)
+        env_path = _Path(env_arg) if env_arg and env_arg != "/dev/null" else None
+        dns_resolvers, block_ads, block_surveillance = resolve_dns_config(env_path)
+        print(dns_resolvers)
+        print(block_ads)
+        print(block_surveillance)
     elif command == "ensure-proxy-secrets":
         from pathlib import Path as _Path
 
@@ -5045,10 +5498,32 @@ def _dispatch(command: str, raw: list[str]) -> int:
     elif command == "curl-proxy-config":
         from pathlib import Path as _Path
 
-        state_arg, port_arg = _expect_args(command, raw, 2)
-        sys.stdout.write(
-            curl_proxy_config(_Path(state_arg), parse_proxy_port(port_arg))
+        clean = list(raw)
+        scheme_opt = "http"
+        if clean[:1] == ["--scheme"]:
+            if len(clean) < 2:
+                raise ValueError("--scheme requires http or socks5h")
+            scheme_opt = clean[1]
+            clean = clean[2:]
+        state_arg, port_arg = _expect_args(command, clean, 2)
+        parsed_port = (
+            parse_socks5_port(port_arg)
+            if scheme_opt == "socks5h"
+            else parse_proxy_port(port_arg)
         )
+        sys.stdout.write(
+            curl_proxy_config(_Path(state_arg), parsed_port, scheme=scheme_opt)
+        )
+    elif command == "socks5-probe":
+        from pathlib import Path as _Path
+
+        state_arg, port_arg = _expect_args(command, raw, 2)
+        rc, messages = probe_socks5_guard(
+            _Path(state_arg), parse_socks5_port(port_arg)
+        )
+        for line in messages:
+            print(line)
+        return rc
     elif command == "validate-network-internal":
         _expect_args(command, raw, 0)
         return 0 if validate_network_internal(sys.stdin.read()) else 1
@@ -5111,8 +5586,12 @@ def _dispatch(command: str, raw: list[str]) -> int:
         clean = list(raw)
         profile_opt = "full"
         watch_opt: bool | None = None
-        while clean and clean[0] in ("--profile", "--watch"):
+        extra_vpn = False
+        while clean and clean[0] in ("--profile", "--watch", "--extra-vpn"):
             opt = clean.pop(0)
+            if opt == "--extra-vpn":
+                extra_vpn = True
+                continue
             if not clean:
                 raise ValueError(f"{opt} requires a value")
             val = clean.pop(0)
@@ -5127,6 +5606,7 @@ def _dispatch(command: str, raw: list[str]) -> int:
                     json.load(sys.stdin),
                     profile=profile_opt,
                     watch_enabled=watch_opt,
+                    include_extra_vpn=extra_vpn,
                 )
             )
         )
@@ -5135,12 +5615,6 @@ def _dispatch(command: str, raw: list[str]) -> int:
         environment = json.load(sys.stdin)["services"]["gluetun"]["environment"]
         countries = environment.get("SERVER_COUNTRIES")
         print("" if countries is None else countries)
-    elif command == "compose-needs-labels":
-        _expect_args(command, raw, 0)
-        needed = compose_needs_label_ids(sys.stdin.read())
-        if not needed:
-            return 1
-        print("\n".join(needed))
     elif command == "compose-inventory":
         labels_file: str | None = None
         check_labels = False
@@ -5190,6 +5664,93 @@ def _dispatch(command: str, raw: list[str]) -> int:
             not item or not is_safe_country_name(item) for item in countries
         ):
             return 1
+    elif command == "validate-cities":
+        (value,) = _expect_args(command, raw, 1)
+        if not value.strip():
+            return 0
+        cities = [item.strip(" \t") for item in value.split(",")]
+        if any(not item or not is_safe_city_name(item) for item in cities):
+            return 1
+    elif command == "validate-hostnames":
+        (value,) = _expect_args(command, raw, 1)
+        if not value.strip():
+            return 0
+        hosts = [item.strip(" \t").lower() for item in value.split(",")]
+        if any(not item or not is_safe_hostname(item) for item in hosts):
+            return 1
+    elif command == "validate-wireguard-mtu":
+        (value,) = _expect_args(command, raw, 1)
+        if not value.strip():
+            return 0
+        try:
+            print(parse_wireguard_mtu(value))
+        except ValueError as exc:
+            return fail(str(exc))
+    elif command == "parse-link-mtu":
+        iface = "tun0"
+        clean = list(raw)
+        if clean[:1] == ["--interface"]:
+            if len(clean) < 2:
+                raise ValueError("--interface requires a name")
+            iface = clean[1]
+            clean = clean[2:]
+        _expect_args(command, clean, 0)
+        mtu = parse_link_mtu(sys.stdin.read(), interface=iface)
+        if mtu is None:
+            return 1
+        print(mtu)
+    elif command == "servers-for-selection":
+        from pathlib import Path as _Path
+
+        catalog_arg = ""
+        mode_arg = ""
+        countries_arg = ""
+        cities_arg = ""
+        hostnames_arg = ""
+        for item in raw:
+            if item.startswith("--catalog="):
+                catalog_arg = item.split("=", 1)[1]
+            elif item.startswith("--mode="):
+                mode_arg = item.split("=", 1)[1]
+            elif item.startswith("--countries="):
+                countries_arg = item.split("=", 1)[1]
+            elif item.startswith("--cities="):
+                cities_arg = item.split("=", 1)[1]
+            elif item.startswith("--hostnames="):
+                hostnames_arg = item.split("=", 1)[1]
+            else:
+                raise ValueError(f"unexpected argument: {item}")
+        if not catalog_arg or not mode_arg or not countries_arg:
+            raise ValueError(
+                "servers-for-selection requires --catalog, --mode, and --countries"
+            )
+        try:
+            report = servers_for_selection(
+                _Path(catalog_arg),
+                mode_arg,
+                split_countries(countries_arg),
+                split_cities(cities_arg),
+                split_hostnames(hostnames_arg),
+            )
+        except CatalogError as exc:
+            return fail(str(exc), 3)
+        if report["matched_count"] == 0:
+            return fail(
+                f"no {mode_arg} server matches the selected countries/cities/hostnames"
+            )
+        warnings_out: list[str] = []
+        if report["missing_cities"]:
+            missing_cities = ", ".join(report["missing_cities"])
+            warnings_out.append(
+                f"cities without {mode_arg} servers: {missing_cities}"
+            )
+        if report["missing_hostnames"]:
+            missing_hosts = ", ".join(report["missing_hostnames"])
+            warnings_out.append(
+                f"hostnames without {mode_arg} servers: {missing_hosts}"
+            )
+        if warnings_out:
+            print("; ".join(warnings_out))
     elif command == "countries-for-mode":
         from pathlib import Path as _Path
 
@@ -5363,22 +5924,6 @@ def _dispatch(command: str, raw: list[str]) -> int:
         for problem in problems:
             print(problem, file=sys.stderr)
         return 1 if problems else 0
-    elif command == "qbt-sync-tracker-mode":
-        from pathlib import Path as _Path
-
-        clean = list(raw)
-        tracker_mode: str | None = None
-        while clean and clean[0] == "--mode":
-            clean.pop(0)
-            if not clean:
-                raise ValueError("--mode requires a value")
-            tracker_mode = clean.pop(0)
-        if tracker_mode not in TRACKER_MODES:
-            raise ValueError(
-                "qbt-sync-tracker-mode requires --mode public|private"
-            )
-        (root_arg,) = _expect_args(command, clean, 1)
-        print(qbt_sync_tracker_mode(_Path(root_arg), tracker_mode))
     elif command == "qbt-sync-watched-folders":
         from pathlib import Path as _Path
 
@@ -5478,14 +6023,36 @@ def _dispatch(command: str, raw: list[str]) -> int:
     elif command == "gluetun-settings":
         clean = list(raw)
         proxy_opt = False
-        while clean and clean[0] == "--proxy-enabled":
-            clean.pop(0)
+        expected_dns_resolvers: str | None = None
+        expected_block_ads: str | None = None
+        expected_block_surveillance: str | None = None
+        while clean and clean[0] in (
+            "--proxy-enabled",
+            "--dns-resolvers",
+            "--dns-block-ads",
+            "--dns-block-surveillance",
+        ):
+            opt = clean.pop(0)
             if not clean:
-                raise ValueError("--proxy-enabled requires 0 or 1")
-            proxy_opt = clean.pop(0) == "1"
+                raise ValueError(f"{opt} requires a value")
+            val = clean.pop(0)
+            if opt == "--proxy-enabled":
+                proxy_opt = val == "1"
+            elif opt == "--dns-resolvers":
+                expected_dns_resolvers = parse_dns_resolvers(val)
+            elif opt == "--dns-block-ads":
+                expected_block_ads = parse_dns_block_toggle(val, "DNS_BLOCK_ADS")
+            elif opt == "--dns-block-surveillance":
+                expected_block_surveillance = parse_dns_block_toggle(
+                    val, "DNS_BLOCK_SURVEILLANCE"
+                )
         _expect_args(command, clean, 0)
         fields, violations = gluetun_env_settings(
-            sys.stdin.read(), proxy_enabled=proxy_opt
+            sys.stdin.read(),
+            proxy_enabled=proxy_opt,
+            expected_dns_resolvers=expected_dns_resolvers,
+            expected_block_ads=expected_block_ads,
+            expected_block_surveillance=expected_block_surveillance,
         )
         print("\n".join(fields + violations))
     elif command == "listen-binding":
@@ -5579,9 +6146,7 @@ def _dispatch(command: str, raw: list[str]) -> int:
                         payload["geoip_city"] = str(geoip_obj.get("city", ""))
             else:
                 payload[key] = val
-        import stack_cli
-
-        stack_cli._atomic_write_private(
+        atomic_write_private(
             target, (json.dumps(payload) + "\n").encode("utf-8"), mode=0o600
         )
     elif command == "write-checker-report":
@@ -5590,8 +6155,10 @@ def _dispatch(command: str, raw: list[str]) -> int:
         import stack_cli
 
         clean = _strip_separator(raw)
-        if len(clean) not in (7, 12, 13):
-            raise ValueError("write-checker-report expects 7, 12, or 13 arguments")
+        if len(clean) not in (7, 12, 13, 17):
+            raise ValueError(
+                "write-checker-report expects 7, 12, 13, or 17 arguments"
+            )
         (
             report_arg,
             exit_arg,
@@ -5622,11 +6189,20 @@ def _dispatch(command: str, raw: list[str]) -> int:
             tracker_mode=(
                 extra[5] if len(extra) >= 6 and extra[5] else DEFAULT_TRACKER_MODE
             ),
+            socks5_enabled=(extra[6] == "1") if len(extra) >= 10 else False,
+            socks5_port=(
+                int(extra[7])
+                if len(extra) >= 10 and extra[7].isdigit()
+                else DEFAULT_VPN_SOCKS5_PORT
+            ),
+            socks5_failed=int(extra[8]) if len(extra) >= 10 else 0,
+            socks5_unknown=int(extra[9]) if len(extra) >= 10 else 0,
         )
-    elif command == "build-monitor-status":
+    elif command in ("build-monitor-status", "write-monitor-status"):
         from pathlib import Path as _Path
 
         import stack_cli
+        from gluetun_stack import monitor_state
 
         clean = list(raw)
         opts: dict[str, str] = {}
@@ -5639,9 +6215,11 @@ def _dispatch(command: str, raw: list[str]) -> int:
         pid_val = opts.get("pid", "")
         exit_val = opts.get("exit-code", "")
         proxy_port_val = opts.get("proxy-port", "")
+        socks5_port_val = opts.get("socks5-port", "")
+        state_path = _Path(state_arg)
         status_obj = stack_cli.build_monitor_status(
             _Path(code_arg),
-            _Path(state_arg),
+            state_path,
             state=opts.get("state", "unknown"),
             pid=int(pid_val) if pid_val.isdigit() else None,
             ready=opts.get("ready", "0") == "1",
@@ -5659,9 +6237,25 @@ def _dispatch(command: str, raw: list[str]) -> int:
                 if proxy_port_val.isdigit()
                 else DEFAULT_VPN_PROXY_PORT
             ),
+            socks5_enabled=opts.get("socks5-enabled", "0") == "1",
+            socks5_port=(
+                int(socks5_port_val)
+                if socks5_port_val.isdigit()
+                else DEFAULT_VPN_SOCKS5_PORT
+            ),
             tracker_mode=opts.get("tracker-mode", DEFAULT_TRACKER_MODE),
         )
-        print(json.dumps(status_obj, indent=2, sort_keys=True))
+        encoded = (json.dumps(status_obj, indent=2, sort_keys=True) + "\n").encode(
+            "utf-8"
+        )
+        if command == "write-monitor-status":
+            mon_fd = monitor_state.ensure_private_monitor_dir(state_path)
+            try:
+                monitor_state.write_status_json_bytes(mon_fd, encoded)
+            finally:
+                os.close(mon_fd)
+        else:
+            sys.stdout.buffer.write(encoded)
     elif command == "stack-status":
         from pathlib import Path as _Path
 
@@ -5928,4 +6522,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    sys.modules.setdefault("stack_helpers", sys.modules["__main__"])
     raise SystemExit(main())

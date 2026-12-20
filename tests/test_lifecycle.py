@@ -526,6 +526,32 @@ class PreflightTests(PreflightFixture):
         ok_res = self.run_preflight(project, fake_bin)
         self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
 
+    def test_completion_webhook_url_secret_permissions_are_enforced(self) -> None:
+        project, fake_bin = self.prepared_project()
+        secret = project / "secrets/completion_webhook_url"
+
+        secret.write_text("https://hooks.example.test/abc\n", encoding="utf-8")
+        secret.chmod(0o644)
+        bad_mode = self.run_preflight(project, fake_bin)
+        self.assertEqual(bad_mode.returncode, 1)
+        self.assertIn("completion_webhook_url", bad_mode.stderr)
+        self.assertIn("600", bad_mode.stderr)
+
+        secret.unlink()
+        decoy = project / "decoy-webhook"
+        decoy.write_text("https://hooks.example.test/abc\n", encoding="utf-8")
+        decoy.chmod(0o600)
+        secret.symlink_to(decoy)
+        symlink_res = self.run_preflight(project, fake_bin)
+        self.assertEqual(symlink_res.returncode, 1)
+        self.assertIn("symbolic link", symlink_res.stderr)
+
+        secret.unlink()
+        secret.write_text("https://hooks.example.test/abc\n", encoding="utf-8")
+        secret.chmod(0o600)
+        ok_res = self.run_preflight(project, fake_bin)
+        self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+
 
 class TeardownTests(MonitorFixture):
     def test_stop_stack_keeps_the_log_that_records_the_teardown(self) -> None:

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import gzip
+import json
 import os
 import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
 from support import (
     GEOIP,
     MMDB_METADATA_MARKER,
+    REPO,
     GeoIpFixture,
     ScriptTestCase,
     build_mmdb,
@@ -437,6 +440,36 @@ class GeoIpUpdateTests(ScriptTestCase):
         )
         self.assertEqual(bad_res.returncode, 1, bad_res.stderr)
         self.assertIn("FAIL: unknown argument: --bogus", bad_res.stderr)
+
+    def test_label_and_json_returns_both_outputs_in_single_mmap_lookup(self) -> None:
+        valid_db = build_mmdb(
+            {
+                "city": {"names": {"en": "Zurich"}},
+                "country": {"names": {"en": "Switzerland"}},
+            }
+        )
+        db_path = self.temporary_directory() / "city.mmdb"
+        db_path.write_bytes(valid_db)
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(REPO / "lib/geoip-lookup.py"),
+                "--label-and-json",
+                str(db_path),
+                "198.51.100.7",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = res.stdout.splitlines()
+        self.assertEqual(len(lines), 2, res.stdout)
+        self.assertEqual(lines[0], "Zurich, Switzerland")
+        payload = json.loads(lines[1])
+        self.assertEqual(payload["label"], "Zurich, Switzerland")
+        self.assertEqual(payload["city"], "Zurich")
+        self.assertEqual(payload["country"], "Switzerland")
 
 
 if __name__ == "__main__":

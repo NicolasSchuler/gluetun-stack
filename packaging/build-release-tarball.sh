@@ -74,14 +74,18 @@ for file in \
   compose.yaml \
   compose.docker.yaml \
   compose.podman.yaml \
+  compose.qbittorrent.yaml \
+  compose.qbittorrent.docker.yaml \
+  compose.qbittorrent.podman.yaml \
   compose.proxy.yaml \
   compose.proxy.docker.yaml \
   compose.proxy.podman.yaml \
+  compose.socks5.yaml \
   compose.trackers.yaml \
   compose.trackers.docker.yaml \
   compose.trackers.podman.yaml \
-  compose.vpn-only.yaml \
   compose.watch.yaml \
+  compose.mtu.yaml \
   gluetun-stack \
   start-stack.sh \
   stop-stack.sh \
@@ -107,13 +111,21 @@ for file in \
   lib/vpn-mode.sh \
   lib/monitor-lock.sh \
   lib/country_ranking.py \
+  lib/stack_entry.py \
+  lib/cli_main.py \
   lib/stack_helpers.py \
   lib/stack_cli.py \
+  lib/completion_hooks.py \
   lib/monitor-files.py \
   lib/select-countries.py \
   lib/geoip-lookup.py
 do
   cp -p "$repo_dir/$file" "$stage_dir/$file"
+done
+mkdir -p "$stage_dir/lib/gluetun_stack"
+for py_mod in "$repo_dir/lib/gluetun_stack/"*.py; do
+  [ -f "$py_mod" ] || continue
+  cp -p "$py_mod" "$stage_dir/lib/gluetun_stack/"
 done
 
 cp -p "$repo_dir/gluetun/control-server-auth.toml" "$stage_dir/gluetun/control-server-auth.toml"

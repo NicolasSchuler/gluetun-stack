@@ -1,0 +1,174 @@
+"""Offline regression tests for the E2E harness safety interlocks and reporting."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from e2e import common, engine_integration_e2e, fault_injection_e2e, live_vpn_e2e  # noqa: E402
+
+
+class E2ESafetyInterlockTests(unittest.TestCase):
+    def test_require_opt_in_env_blocks_missing_or_zero(self) -> None:
+        with self.assertRaises(common.E2ESafetyError):
+            common.require_opt_in_env(common.ENGINE_E2E_ENV, environ={})
+        with self.assertRaises(common.E2ESafetyError):
+            common.require_opt_in_env(
+                common.LIVE_E2E_ENV, environ={"GLUETUN_LIVE_E2E": "0"}
+            )
+        common.require_opt_in_env(
+            common.ENGINE_E2E_ENV, environ={"GLUETUN_ENGINE_E2E": "1"}
+        )
+
+    def test_validate_isolated_home_blocks_repo_production_and_tmp(self) -> None:
+        with tempfile.TemporaryDirectory() as fake_home_str:
+            fake_home = Path(fake_home_str).resolve()
+            # Reject /tmp and /private/tmp
+            with self.assertRaises(common.E2ESafetyError):
+                common.validate_isolated_home(
+                    "/tmp/e2e-home", home_dir=fake_home  # noqa: S108
+                )
+            with self.assertRaises(common.E2ESafetyError):
+                common.validate_isolated_home(
+                    "/private/tmp/e2e-home", home_dir=fake_home
+                )
+            # Reject repo root & subdirectory
+            with self.assertRaises(common.E2ESafetyError):
+                common.validate_isolated_home(REPO_ROOT, home_dir=fake_home)
+            with self.assertRaises(common.E2ESafetyError):
+                common.validate_isolated_home(REPO_ROOT / "e2e", home_dir=fake_home)
+            # Reject default production ~/.local/share/gluetun-stack
+            with self.assertRaises(common.E2ESafetyError):
+                common.validate_isolated_home(
+                    fake_home / ".local" / "share" / "gluetun-stack",
+                    home_dir=fake_home,
+                )
+            # Reject the parent cache dir itself (must be dedicated subdir)
+            with self.assertRaises(common.E2ESafetyError):
+                common.validate_isolated_home(
+                    fake_home / ".cache" / "gluetun-stack-e2e",
+                    home_dir=fake_home,
+                )
+            # Accept dedicated subdir under ~/.cache/gluetun-stack-e2e/
+            good = fake_home / ".cache" / "gluetun-stack-e2e" / "run-colima"
+            resolved = common.validate_isolated_home(good, home_dir=fake_home)
+            self.assertEqual(resolved, good.resolve(strict=False))
+
+    def test_check_no_active_macos_vpn_flags_utun_route(self) -> None:
+        def fake_utun(*_args, **_kwargs):
+            return subprocess.CompletedProcess(
+                args=[],
+                returncode=0,
+                stdout="   route to: 1.1.1.1\n  interface: utun4\n",
+                stderr="",
+            )
+
+        with self.assertRaises(common.E2ESafetyError):
+            common.check_no_active_macos_vpn(runner=fake_utun, platform_name="darwin")
+
+        def fake_en0(*_args, **_kwargs):
+            return subprocess.CompletedProcess(
+                args=[],
+                returncode=0,
+                stdout="   route to: 1.1.1.1\n  interface: en0\n",
+                stderr="",
+            )
+
+        common.check_no_active_macos_vpn(runner=fake_en0, platform_name="darwin")
+
+    def test_check_no_existing_stack_containers_blocks_running_stack(self) -> None:
+        def fake_ps_nonempty(*_args, **_kwargs):
+            return subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="gluetun-stack-gluetun-1\n", stderr=""
+            )
+
+        with self.assertRaises(common.E2ESafetyError):
+            common.check_no_existing_stack_containers(
+                "docker", "colima", runner=fake_ps_nonempty
+            )
+
+        def fake_ps_empty(*_args, **_kwargs):
+            return subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="", stderr=""
+            )
+
+        common.check_no_existing_stack_containers(
+            "docker", "colima", runner=fake_ps_empty
+        )
+
+    def test_raw_fault_rule_builder_uses_raw_table_only_and_forbids_flushes(
+        self,
+    ) -> None:
+        ins = common.build_raw_fault_rule_args(
+            action="-I", match_args=("-o", "eth0", "-p", "udp", "--dport", "51820")
+        )
+        delete = common.build_raw_fault_rule_args(
+            action="-D", match_args=("-o", "eth0", "-p", "udp", "--dport", "51820")
+        )
+        self.assertEqual(ins[:4], ["iptables", "-t", "raw", "-I"])
+        self.assertIn("--comment", ins)
+        self.assertIn(common.RAW_FAULT_RULE_COMMENT, ins)
+        self.assertNotIn("filter", ins)
+
+        watchdog = common.build_in_container_watchdog_shell(delete, 45)
+        self.assertTrue(watchdog.startswith("sleep 45; "))
+        self.assertIn("'-t' 'raw' '-D'", watchdog)
+
+        for bad_action in ("-F", "--flush", "-X", "-P"):
+            with self.assertRaises(ValueError):
+                common.build_raw_fault_rule_args(action=bad_action, match_args=())
+        with self.assertRaises(ValueError):
+            common.build_raw_fault_rule_args(action="-I", match_args=("-F",))
+        with self.assertRaises(ValueError):
+            common.build_in_container_watchdog_shell(["iptables", "-F"], 10)
+
+    def test_markdown_report_redacts_secrets_and_private_paths(self) -> None:
+        fake_state = Path("/Users/alice/.cache/gluetun-stack-e2e/run-1")
+        dummy_credential = "e2e-redaction-sample-987654"
+        results = [
+            common.ScenarioResult(
+                name="Proxy Egress",
+                status="PASS",
+                duration_seconds=4.2,
+                detail=(
+                    f"Tested in {fake_state} with pass {dummy_credential} "
+                    "exit 198.51.100.42"
+                ),
+            )
+        ]
+        md = common.format_markdown_report(
+            suite_title="Live VPN Acceptance",
+            engine="docker",
+            target_name="colima",
+            results=results,
+            image_digests={"docker.io/qmcgaw/gluetun:latest": '["sha256:abc"]'},
+            state_dir=fake_state,
+            extra_secrets=(dummy_credential,),
+            run_date="2026-12-20",
+        )
+        self.assertIn("## Live VPN Acceptance (2026-12-20)", md)
+        self.assertIn("**PASS**", md)
+        self.assertNotIn(dummy_credential, md)
+        self.assertNotIn("198.51.100.42", md)
+        self.assertNotIn("/Users/alice", md)
+
+    def test_runner_entrypoints_refuse_execution_without_opt_in_env(self) -> None:
+        # Ensure invoking CLI entrypoints without opt-in fails closed with exit code 2.
+        for mod, argv in (
+            (engine_integration_e2e, ["--engine", "docker", "--target", "colima"]),
+            (live_vpn_e2e, ["--wg-conf", "/nonexistent/wg.conf"]),
+            (fault_injection_e2e, ["--wg-conf", "/nonexistent/wg.conf"]),
+        ):
+            rc = mod.main(argv)
+            self.assertEqual(rc, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

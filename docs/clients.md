@@ -44,22 +44,51 @@ gluetun-stack torrent add --paused --subfolder Linux ./ubuntu.torrent
 # Pipe newline-delimited targets from stdin
 pbpaste | gluetun-stack torrent add -
 
-# List transfers (filters: active, all, completed)
+# List transfers (filters: active, all, completed, issues)
 gluetun-stack torrent list
 gluetun-stack torrent list --filter active --json
+gluetun-stack torrent list --filter issues
 
-# Pause or resume by full hash, unique prefix (>= 4 hex chars), or --all
+# Pause, resume, reannounce, or recheck by full hash, unique prefix (>= 4 hex chars), or --all
 gluetun-stack torrent pause abcd1234
 gluetun-stack torrent resume --all
+gluetun-stack torrent reannounce --all
+gluetun-stack torrent recheck abcd1234
+
+# Global bandwidth caps, Turtle Mode (Alternative Speed Limits), and speed scheduler
+gluetun-stack torrent throttle status
+gluetun-stack torrent throttle on       # idempotent (on|off|toggle|status)
+gluetun-stack torrent limit --down 5000 --up 500        # normal caps (KiB/s; 0 = unlimited)
+gluetun-stack torrent limit --alt --down 1000 --up 200  # Turtle Mode caps
+gluetun-stack torrent limit --hash abcd1234 --down 2000 # per-torrent cap
+gluetun-stack torrent schedule on --from 09:00 --to 18:00 --days weekdays
+
+# Seeding governance (per-torrent overrides and global defaults)
+gluetun-stack torrent share-limits abcd1234 --ratio 2.0 --time 4320 --action stop --mode match-all
+gluetun-stack torrent seeding-defaults --ratio 2.0 --time 10080 --inactive-time off --action stop --mode match-any
+
+# Export a torrent's .torrent metadata file safely (mode 0600, symlink-safe)
+gluetun-stack torrent export abcd1234 --output ./backup.torrent
 
 # Remove by explicit hash/prefix (keeps downloaded files by default)
 gluetun-stack torrent remove abcd1234
 gluetun-stack torrent remove --delete-files abcd1234
 ```
 
-`torrent remove` always refuses `--all` to prevent accidental bulk deletion.
-`--subfolder` accepts relative paths only (no leading `/`, `\`, `.`, `..`, or
-control characters) and maps to `/downloads/<subfolder>`.
+Safety guardrails enforced across every subcommand:
+- `torrent remove` always refuses `--all` to prevent accidental bulk deletion.
+- `--subfolder` accepts relative paths only (no leading `/`, `\`, `.`, `..`, or
+  control characters) and maps to `/downloads/<subfolder>`.
+- Global bandwidth, scheduler, and seeding-default mutations go strictly through
+  qBittorrent's live Web API (`app/setPreferences`) with an allowlisted minimal
+  patch — never overwriting `qBittorrent.conf` offline or weakening `QBT_SETTINGS`.
+- `--action remove-with-content` (deleting downloaded files automatically once
+  share limits are reached) is refused on both `share-limits` and
+  `seeding-defaults` unless `--confirm-delete` is explicitly passed.
+- `torrent export` refuses symlinks and existing files (unless `--force`), writes
+  atomically with mode `0600`, caps payloads at 20 MiB, and emits a privacy
+  warning when an exported torrent has `info.private=1` (may contain personal
+  tracker passkeys).
 
 ### `--json` output schema (`list`)
 
@@ -249,6 +278,93 @@ enabled.
    ```sh
    gluetun-stack start
    ```
+
+---
+
+## Leak-Proof IRC & XDCC Clients (Guarded SOCKS5h)
+
+When `VPN_PROXY_ENABLED=1` and `VPN_SOCKS5_ENABLED=1` are enabled, `vpn-proxy`
+exposes an RFC 1929 username/password-authenticated **SOCKS5h** (`CONNECT`-only)
+listener on `127.0.0.1:${VPN_SOCKS5_PORT:-1080}` (and `vpn-proxy:1080` on
+`gluetun-vpn-clients`). All targets pass the exact same SSRF blocklist as HTTP
+`CONNECT`, `BIND` and `UDP ASSOCIATE` are rejected, and DNS resolves strictly
+through Gluetun's DoT server inside the WireGuard tunnel.
+
+### Enable SOCKS5h & inspect credentials
+
+```sh
+gluetun-stack config set --proxy on --socks5 on --socks5-port 1080
+gluetun-stack start
+gluetun-stack proxy url --socks5
+```
+
+### Mandatory leak-prevention rules for IRC & XDCC
+
+1. **Always use SOCKS5h (remote DNS):** Ensure your client sends domain names
+   to the proxy (`ATYP=0x03`, `socks5h://`) rather than resolving IRC/bot
+   hostnames locally on macOS.
+2. **Require TLS (`6697`) and certificate verification:** Never send IRC
+   credentials or NickServ passwords in plaintext.
+3. **Proxy both IRC control and Active DCC sockets; disable Passive/Reverse DCC:**
+   Passive DCC asks your client to open an inbound listening port and advertise
+   your Mac's LAN IP (`CTCP DCC SEND`). Disable passive/reverse DCC so every
+   XDCC transfer uses outbound Active DCC connections through SOCKS5h.
+4. **Keep IRC `PING` keepalives under 300s:** `vpn-proxy` enforces a 300-second
+   idle relay timeout (`RELAY_IDLE_TIMEOUT_SECONDS=300`). Set your client's
+   server ping / lag-check interval to **60–120 seconds** so idle channels do
+   not disconnect.
+
+### Client recipes
+
+- **WeeChat** (run inside `gluetun-stack run --socks5 -- weechat` or configure directly):
+  ```text
+  /proxy add gluetun socks5 127.0.0.1 1080
+  /set proxy.gluetun.username "<PROXY_USER>"
+  /set proxy.gluetun.password "<PROXY_PASS>"
+  /set irc.server_default.proxy "gluetun"
+  /set irc.server_default.ssl on
+  /set irc.server_default.ssl_verify on
+  /set irc.network.lag_check 60
+  /set xfer.network.own_ip ""
+  ```
+- **Irssi:** Use `socks5` proxy settings (`set use_proxy ON`, `set proxy_address 127.0.0.1`, `set proxy_port 1080`, `set proxy_string` / `torsocks`-free native SOCKS5h auth) with `-tls -tls_verify` on port `6697`, and keep `dcc_autoget_max_size` / passive DCC disabled.
+- **Halloy (`config.toml`):**
+  ```toml
+  [proxy.socks5]
+  host = "127.0.0.1"
+  port = 1080
+  username = "<PROXY_USER>"
+  password = "<PROXY_PASS>"
+  ```
+  Enable `use_tls = true` and `ping_time = 60` on every server entry.
+- **Textual (macOS):** Under **Server Properties → Proxy Server**, choose
+  **SOCKS5**, host `127.0.0.1`, port `1080`, enter your `proxy_client_user` /
+  `proxy_client_password`, enable **Connect using SSL/TLS** on port `6697`, and
+  disable Passive DCC in **Preferences → Transfers**.
+- **`xdcc-dl` / CLI tools:** Launch fail-closed via:
+  ```sh
+  gluetun-stack run --socks5 --check -- xdcc-dl ...
+  ```
+- **SSH over SOCKS5h:** macOS `nc -X 5` does not support RFC 1929 username/password
+  auth; use `ncat` (from `nmap`) instead:
+  ```sh
+  ssh -o "ProxyCommand=ncat --proxy 127.0.0.1:1080 --proxy-type socks5 --proxy-auth <USER>:<PASS> %h %p" user@host
+  ```
+
+### Auditing external containers on `gluetun-vpn-clients`
+
+If you run external IRC/XDCC or indexer containers on `gluetun-vpn-clients`,
+verify that none of them accidentally attach to a second non-internal bridge
+network (which would provide a direct internet leak path) or share Gluetun's
+network namespace:
+
+```sh
+gluetun-stack proxy clients
+gluetun-stack proxy clients --json
+```
+
+Exits `0` when all attached containers are isolated on internal-only networks
+and `1` if any leak risk or critical isolation violation is detected.
 5. Open `http://127.0.0.1:8080`.
 
 ### Recovery

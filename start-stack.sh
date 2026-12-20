@@ -26,8 +26,13 @@ case "${1:-}" in
 esac
 
 env_file=.env
-helpers="$code_dir/lib/stack_helpers.py"
+helpers=$(stack_helper_script)
 catalog_path=state/servers.json
+
+emit_progress() {
+  [ "${GLUETUN_PROGRESS_EVENTS:-0}" = "1" ] || return 0
+  helper emit-progress -- "$@" || :
+}
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
@@ -69,7 +74,7 @@ resolve_compose_settings() {
     -- "$state_dir" "$stack_assets_dir" ||
     fail "Compose mount verification failed; check compose.yaml and $env_file"
   compose_settings=$(printf '%s' "$compose_json" | helper compose-settings \
-    --profile "$stack_profile" --watch "$stack_watch_enabled") ||
+    --profile "$stack_profile" --watch "$stack_watch_enabled" --extra-vpn) ||
     fail "could not read Gluetun settings from the resolved Compose configuration"
 
   {
@@ -79,6 +84,9 @@ resolve_compose_settings() {
     IFS= read -r effective_server_countries || effective_server_countries=''
     IFS= read -r downloads_path || downloads_path=''
     IFS= read -r watch_path || watch_path=''
+    IFS= read -r effective_server_cities || effective_server_cities=''
+    IFS= read -r effective_server_hostnames || effective_server_hostnames=''
+    IFS= read -r effective_wireguard_mtu || effective_wireguard_mtu=''
   } <<EOF
 $compose_settings
 EOF
@@ -193,8 +201,52 @@ select_server_countries() {
   [ "$persisted_countries" = "$recorded_countries" ] || settings_changed=1
   validate_server_countries "$server_countries"
   validate_server_countries "$persisted_countries"
+  if [ -n "${effective_server_cities:-}" ]; then
+    helper validate-cities -- "$effective_server_cities" ||
+      fail "SERVER_CITIES contains an unsafe or unsupported city label"
+  fi
+  if [ -n "${effective_server_hostnames:-}" ]; then
+    helper validate-hostnames -- "$effective_server_hostnames" ||
+      fail "SERVER_HOSTNAMES contains an unsafe or unsupported hostname"
+  fi
+  if [ -n "${effective_wireguard_mtu:-}" ]; then
+    helper validate-wireguard-mtu -- "$effective_wireguard_mtu" >/dev/null ||
+      fail "WIREGUARD_MTU must be an integer between 1280 and 1420"
+    pass "configured WireGuard MTU: $effective_wireguard_mtu"
+  fi
   check_countries_offered
+  check_selection_offered
   pass "selected VPN countries: $server_countries"
+  [ -z "${effective_server_cities:-}" ] ||
+    pass "selected VPN cities: $effective_server_cities"
+  [ -z "${effective_server_hostnames:-}" ] ||
+    pass "pinned VPN hostnames: $effective_server_hostnames"
+}
+
+check_selection_offered() {
+  if [ -z "${effective_server_cities:-}" ] && [ -z "${effective_server_hostnames:-}" ]; then
+    return 0
+  fi
+  sel_status=0
+  sel_warn=$(helper servers-for-selection \
+    --catalog="$catalog_path" \
+    --mode="$vpn_mode" \
+    --countries="$server_countries" \
+    --cities="${effective_server_cities:-}" \
+    --hostnames="${effective_server_hostnames:-}" 2>/dev/null) || sel_status=$?
+  case "$sel_status" in
+    0)
+      [ -z "$sel_warn" ] ||
+        printf 'WARN: %s\n' "$sel_warn" >&2
+      ;;
+    3)
+      printf 'NOTE: %s is missing or unusable, so cities/hostnames were not checked against %s mode\n' \
+        "$catalog_path" "$vpn_mode"
+      ;;
+    *)
+      fail "no $vpn_mode server matches the selected countries/cities/hostnames"
+      ;;
+  esac
 }
 
 # Keep the persisted dotenv value line-oriented and inert regardless of whether
@@ -296,7 +348,9 @@ complete_startup_transaction() {
 }
 
 wait_for_gluetun_health() {
+  emit_progress start gluetun_health "Waiting for Gluetun to report healthy"
   printf 'Waiting for Gluetun to report healthy...\n'
+  health_poll=0
   while :; do
     health=$(stack_engine inspect --format '{{.State.Health.Status}}' "$gluetun_id" 2>/dev/null) ||
       health=""
@@ -307,15 +361,22 @@ wait_for_gluetun_health() {
     if startup_deadline_reached; then
       fail "Gluetun did not report healthy within ${startup_timeout_seconds}s (last status: $health)"
     fi
-    sleep 2
+    health_poll=$((health_poll + 1))
+    if [ "$health_poll" -le 4 ]; then
+      sleep 1
+    else
+      sleep 2
+    fi
   done
   pass "Gluetun reports healthy"
 }
 
 wait_for_proxy_health() {
+  emit_progress start proxy_health "Waiting for vpn-proxy to report healthy"
   proxy_id=$(stack_compose "$state_dir/$env_file" ps -q vpn-proxy 2>/dev/null)
   [ -n "$proxy_id" ] || fail "vpn-proxy did not start"
   printf 'Waiting for vpn-proxy to report healthy...\n'
+  proxy_poll=0
   while :; do
     proxy_health=$(stack_engine inspect --format '{{.State.Health.Status}}' "$proxy_id" 2>/dev/null) ||
       proxy_health=""
@@ -326,7 +387,12 @@ wait_for_proxy_health() {
     if startup_deadline_reached; then
       fail "vpn-proxy did not report healthy within ${startup_timeout_seconds}s (last status: $proxy_health)"
     fi
-    sleep 2
+    proxy_poll=$((proxy_poll + 1))
+    if [ "$proxy_poll" -le 4 ]; then
+      sleep 1
+    else
+      sleep 2
+    fi
   done
   pass "vpn-proxy reports healthy"
 }
@@ -354,7 +420,7 @@ set -e
 ' 2>/dev/null) || return 1
   forwarded_port=$(printf '%s' "$forwarded_port" | tr -d '[:space:]')
   case "$forwarded_port" in
-    ''|*[!0-9]*|0*|8000|8080) return 1 ;;
+    ''|*[!0-9]*|0*|8000|8080|8889) return 1 ;;
   esac
   [ "$forwarded_port" -le 65535 ] || return 1
 
@@ -397,6 +463,9 @@ start_stack_monitor() {
     STACK_PROFILE="$stack_profile" \
     VPN_PROXY_ENABLED="$stack_proxy_enabled" \
     VPN_PROXY_PORT="$stack_proxy_port" \
+    VPN_SOCKS5_ENABLED="$stack_socks5_enabled" \
+    VPN_SOCKS5_PORT="$stack_socks5_port" \
+    WIREGUARD_MTU="$stack_wireguard_mtu" \
     TRACKER_MODE="$stack_tracker_mode" \
     nohup "$stack_python" "$code_dir/lib/monitor-files.py" "$monitor_state_dir" run --detach 9>&- </dev/null >/dev/null 2>&1 &
   launched_pid=$!
@@ -452,8 +521,10 @@ start_stack_monitor() {
 }
 
 run_connection_check() {
+  emit_progress start verify "Running live connection check"
   printf 'Running the live connection check...\n'
   check_output=$(mktemp "${TMPDIR:-/tmp}/gluetun-connection-check.XXXXXX")
+  check_attempt=0
 
   while :; do
     check_status=0
@@ -461,6 +532,9 @@ run_connection_check() {
       STACK_PROFILE="$stack_profile" \
       VPN_PROXY_ENABLED="$stack_proxy_enabled" \
       VPN_PROXY_PORT="$stack_proxy_port" \
+      VPN_SOCKS5_ENABLED="$stack_socks5_enabled" \
+      VPN_SOCKS5_PORT="$stack_socks5_port" \
+      WIREGUARD_MTU="$stack_wireguard_mtu" \
       TRACKER_MODE="$stack_tracker_mode" \
       "$code_dir/check-connection.sh" >"$check_output" 2>&1 &
     check_child_pid=$!
@@ -505,7 +579,12 @@ run_connection_check() {
     if [ "$check_status" -eq 5 ] && [ "$stack_profile" = "full" ] && [ "$vpn_mode" = "port-forwarding" ]; then
       reconcile_forwarded_qbittorrent || :
     fi
-    sleep 5
+    check_attempt=$((check_attempt + 1))
+    if [ "$check_attempt" -le 2 ]; then
+      sleep 2
+    else
+      sleep 5
+    fi
   done
   cat "$check_output"
 }
@@ -632,7 +711,10 @@ stack_compose_ready || fail 'a supported Compose provider is required'
 [ "$(file_mode "$env_file")" = "600" ] || fail "$env_file must have mode 600"
 
 stack_resolve_topology "$state_dir/$env_file" ||
-  fail "invalid STACK_PROFILE, VPN_PROXY_ENABLED, or VPN_PROXY_PORT configuration"
+  fail "invalid STACK_PROFILE, VPN_PROXY_ENABLED, VPN_PROXY_PORT, VPN_SOCKS5_ENABLED, or VPN_SOCKS5_PORT configuration"
+
+helper stack-dns-config -- "$state_dir/$env_file" >/dev/null ||
+  fail "invalid DNS_UPSTREAM_RESOLVERS, DNS_BLOCK_ADS, or DNS_BLOCK_SURVEILLANCE configuration"
 
 [ ! -L secrets ] || fail "secrets must not be a symbolic link"
 [ ! -L secrets/wireguard_private_key ] ||
@@ -643,14 +725,16 @@ stack_resolve_topology "$state_dir/$env_file" ||
 [ "$(file_mode secrets/wireguard_private_key)" = "600" ] ||
   fail "secrets/wireguard_private_key must have mode 600"
 
-if [ -e secrets/qbt_webui_password ] || [ -L secrets/qbt_webui_password ]; then
-  [ ! -L secrets/qbt_webui_password ] ||
-    fail "secrets/qbt_webui_password must not be a symbolic link"
-  [ "$(file_mode secrets/qbt_webui_password)" = "600" ] ||
-    fail "secrets/qbt_webui_password must have mode 600"
-  helper validate-secret-file -- secrets/qbt_webui_password ||
-    fail "local secret files must be regular, unshared files owned by the current user"
-fi
+for optional_secret in secrets/qbt_webui_password secrets/completion_webhook_url; do
+  if [ -e "$optional_secret" ] || [ -L "$optional_secret" ]; then
+    [ ! -L "$optional_secret" ] ||
+      fail "$optional_secret must not be a symbolic link"
+    [ "$(file_mode "$optional_secret")" = "600" ] ||
+      fail "$optional_secret must have mode 600"
+    helper validate-secret-file -- "$optional_secret" ||
+      fail "local secret files must be regular, unshared files owned by the current user"
+  fi
+done
 
 if [ "$stack_proxy_enabled" = "1" ]; then
   proxy_secrets_action=$(helper ensure-proxy-secrets -- "$state_dir") ||
@@ -752,6 +836,9 @@ if [ "$stack_profile" = "full" ]; then
   if [ "$stack_proxy_enabled" = "1" ] && [ "$torrent_port" = "$stack_proxy_port" ]; then
     fail "QBT_UNFORWARDED_PORT must not collide with VPN_PROXY_PORT ($stack_proxy_port)"
   fi
+  if [ "$stack_proxy_enabled" = "1" ] && [ "$stack_socks5_enabled" = "1" ] && [ "$torrent_port" = "$stack_socks5_port" ]; then
+    fail "QBT_UNFORWARDED_PORT must not collide with VPN_SOCKS5_PORT ($stack_socks5_port)"
+  fi
 else
   helper validate-host-paths --no-downloads --code-dir "$code_dir" --state-dir "$state_dir" \
     --auth-file "$stack_assets_dir/gluetun/control-server-auth.toml" ||
@@ -768,7 +855,11 @@ if [ "$stack_proxy_enabled" = "1" ]; then
   [ -r "$proxy_guard_script" ] || fail "$proxy_guard_script is missing or unreadable"
   helper check-python-syntax --code-dir "$stack_assets_dir" -- "$proxy_guard_script" ||
     fail "$proxy_guard_script has invalid Python syntax"
-  pass "shared VPN proxy guard script passed static validation (127.0.0.1:$stack_proxy_port)"
+  if [ "$stack_socks5_enabled" = "1" ]; then
+    pass "shared VPN proxy guard script passed static validation (HTTP 127.0.0.1:$stack_proxy_port, SOCKS5h 127.0.0.1:$stack_socks5_port)"
+  else
+    pass "shared VPN proxy guard script passed static validation (127.0.0.1:$stack_proxy_port)"
+  fi
 fi
 
 startup_timeout_seconds="${STARTUP_TIMEOUT_SECONDS-$(stack_dotenv_default STARTUP_TIMEOUT_SECONDS 180)}"
@@ -786,7 +877,9 @@ export VPN_PORT_FORWARDING="$vpn_port_forwarding"
 export PORT_FORWARD_ONLY="$port_forward_only"
 export SECURE_CORE_ONLY="$secure_core_only"
 export SERVER_COUNTRIES="$server_countries"
-stack_compose "$state_dir/$env_file" config --quiet
+if [ "$settings_changed" -ne 0 ]; then
+  stack_compose "$state_dir/$env_file" config --quiet
+fi
 
 if [ "${CHECK_ONLY:-0}" = "1" ]; then
   pass "static preflight completed without starting containers"
@@ -819,6 +912,9 @@ if [ "$stack_proxy_enabled" = "1" ]; then
     fail "could not inspect vpn-proxy before checking port availability"
   if [ -z "$existing_proxy" ] && helper port-in-use "$stack_proxy_port"; then
     fail "127.0.0.1:$stack_proxy_port is already in use by another program; stop it before starting the stack"
+  fi
+  if [ "$stack_socks5_enabled" = "1" ] && [ -z "$existing_proxy" ] && helper port-in-use "$stack_socks5_port"; then
+    fail "127.0.0.1:$stack_socks5_port is already in use by another program; stop it before starting the stack"
   fi
 fi
 # Persist before creation so even partial startup and independent teardown
@@ -857,6 +953,7 @@ fi
 
 mkdir -p state
 chmod 700 state
+emit_progress start compose_up "Starting stack containers"
 stack_compose "$state_dir/$env_file" up -d
 stack_compose "$state_dir/$env_file" ps
 
@@ -888,6 +985,7 @@ pass "stack started and passed the live connection check"
 # .monitor/. MONITOR_* settings pass through the environment.
 if [ "${MONITOR_DISABLE:-0}" != "1" ]; then
   if [ -x "$code_dir/monitor-stack.sh" ]; then
+    emit_progress start monitor "Starting host monitor"
     start_stack_monitor
   else
     printf 'WARN: %s/monitor-stack.sh is missing; the stack runs without continuous monitoring\n' "$code_dir" >&2

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import math
+import mmap
 import os
 import stat
 import struct
@@ -13,9 +14,15 @@ import time
 from pathlib import Path
 from typing import Any
 
-from stack_helpers import printable
+_LIB_DIR = str(Path(__file__).resolve().parent)
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+from gluetun_stack.text_sanitize import printable  # noqa: E402
 
 METADATA_MARKER = b"\xab\xcd\xefMaxMind.com"
+# MaxMind DB spec guarantees the metadata section is at most 128 KiB.
+METADATA_SEARCH_WINDOW = 128 * 1024 + len(METADATA_MARKER)
 POINTER_OFFSETS = (0, 0, 2048, 526336, 0)
 # A depth bound alone does not stop repeated pointers expanding exponentially.
 # These limits apply independently to each metadata/record decode, with ample
@@ -33,7 +40,10 @@ class InvalidDatabaseError(ValueError):
 
 class Decoder:
     def __init__(
-        self, data: bytes, pointer_base: int, end_offset: int | None = None
+        self,
+        data: bytes | mmap.mmap,
+        pointer_base: int,
+        end_offset: int | None = None,
     ) -> None:
         self.data = data
         self.pointer_base = pointer_base
@@ -45,7 +55,11 @@ class Decoder:
             self.remaining_bytes = MAX_DECODE_BYTES
             self.deadline = time.monotonic() + MAX_DECODE_SECONDS
         self.remaining_values -= 1
-        if self.remaining_values < 0 or time.monotonic() > self.deadline:
+        if self.remaining_values < 0:
+            raise InvalidDatabaseError("MMDB decoding budget exceeded")
+        if (depth == 0 or (self.remaining_values & 63) == 0) and (
+            time.monotonic() > self.deadline
+        ):
             raise InvalidDatabaseError("MMDB decoding budget exceeded")
         if depth > 128 or offset < 0 or offset >= self.end_offset:
             raise InvalidDatabaseError("invalid or cyclic MMDB data pointer")
@@ -148,22 +162,35 @@ class Decoder:
         return base + extra, end
 
 
-def _read_database_bytes(path: Path) -> bytes:
+def _open_database_view(path: Path) -> tuple[bytes | mmap.mmap, mmap.mmap | None]:
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(descriptor, "rb") as handle:
-        info = os.fstat(handle.fileno())
+    try:
+        info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
             raise InvalidDatabaseError("MMDB database must be a regular file")
-        data = handle.read(MAX_DATABASE_BYTES + 1)
-        if len(data) > MAX_DATABASE_BYTES:
+        if info.st_size > MAX_DATABASE_BYTES:
             raise InvalidDatabaseError("MMDB database exceeds maximum allowed size")
-        return data
+        if info.st_size == 0:
+            return b"", None
+        mm = mmap.mmap(descriptor, 0, access=mmap.ACCESS_READ)
+        return mm, mm
+    finally:
+        os.close(descriptor)
 
 
 class MmdbReader:
     def __init__(self, path: Path) -> None:
-        self.data = _read_database_bytes(path)
-        marker_offset = self.data.rfind(METADATA_MARKER)
+        self._mmap: mmap.mmap | None = None
+        self.data, self._mmap = _open_database_view(path)
+        try:
+            self._init_from_data()
+        except BaseException:
+            self.close()
+            raise
+
+    def _init_from_data(self) -> None:
+        search_start = max(0, len(self.data) - METADATA_SEARCH_WINDOW)
+        marker_offset = self.data.rfind(METADATA_MARKER, search_start)
         if marker_offset < 0:
             raise InvalidDatabaseError("MMDB metadata marker is missing")
         metadata_offset = marker_offset + len(METADATA_MARKER)
@@ -185,11 +212,27 @@ class MmdbReader:
         self.data_section_start = self.search_tree_size + 16
         if self.data_section_start > marker_offset:
             raise InvalidDatabaseError("MMDB search tree overlaps metadata")
-        if self.data[self.search_tree_size : self.data_section_start] != b"\x00" * 16:
+        separator = self.data[self.search_tree_size : self.data_section_start]
+        if separator != b"\x00" * 16:
             raise InvalidDatabaseError("MMDB search-tree separator is invalid")
         self.decoder = Decoder(
             self.data, self.data_section_start, end_offset=marker_offset
         )
+        self._ipv4_start_node: int | None = None
+
+    def close(self) -> None:
+        if self._mmap is not None:
+            self._mmap.close()
+            self._mmap = None
+
+    def __enter__(self) -> MmdbReader:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
 
     def _metadata_integer(self, key: str) -> int:
         value = self.metadata.get(key)
@@ -197,16 +240,25 @@ class MmdbReader:
             raise InvalidDatabaseError(f"MMDB metadata {key!r} is missing")
         return value
 
-    def lookup(self, address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> Any:
-        if address.version == 6 and self.ip_version == 4:
-            raise ValueError("IPv6 address cannot be queried in an IPv4 database")
-
-        node = 0
-        if address.version == 4 and self.ip_version == 6:
+    def _resolve_ipv4_start_node(self) -> int:
+        if self._ipv4_start_node is None:
+            node = 0
             for _ in range(96):
                 if node >= self.node_count:
                     break
                 node = self._read_node(node, 0)
+            self._ipv4_start_node = node
+        return self._ipv4_start_node
+
+    def lookup(self, address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> Any:
+        if address.version == 6 and self.ip_version == 4:
+            raise ValueError("IPv6 address cannot be queried in an IPv4 database")
+
+        node = (
+            self._resolve_ipv4_start_node()
+            if address.version == 4 and self.ip_version == 6
+            else 0
+        )
 
         for byte in address.packed:
             for bit_index in range(7, -1, -1):
@@ -335,6 +387,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("ip", nargs="?")
     parser.add_argument("--validate", action="store_true")
     parser.add_argument("--json", action="store_true", dest="as_json")
+    parser.add_argument(
+        "--label-and-json", action="store_true", dest="label_and_json"
+    )
     args = parser.parse_args()
     if not args.validate and args.ip is None:
         parser.error("ip is required unless --validate is used")
@@ -346,14 +401,18 @@ def main() -> int:
 
     args = parse_args()
     try:
-        reader = MmdbReader(args.database)
-        if args.validate:
-            validate_city_database(reader)
-            return 0
-        if args.as_json:
-            print(json.dumps(describe_address_structured(reader, args.ip)))
-        else:
-            print(describe_address(reader, args.ip))
+        with MmdbReader(args.database) as reader:
+            if args.validate:
+                validate_city_database(reader)
+                return 0
+            if args.label_and_json:
+                info = describe_address_structured(reader, args.ip)
+                print(info["label"])
+                print(json.dumps(info))
+            elif args.as_json:
+                print(json.dumps(describe_address_structured(reader, args.ip)))
+            else:
+                print(describe_address(reader, args.ip))
     except (OSError, ValueError) as exc:
         print(f"geoip-lookup: {exc}", file=sys.stderr)
         return 1

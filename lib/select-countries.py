@@ -17,7 +17,9 @@ from country_ranking import (
 )
 from stack_helpers import (
     CatalogError,
+    cities_by_country_from_catalog,
     countries_from_catalog,
+    split_cities,
     split_countries,
 )
 
@@ -49,12 +51,82 @@ def _draw_line(
         screen.addnstr(row, 0, text, width - 1, attr)
 
 
+def city_checklist(
+    screen: curses.window,
+    country: str,
+    cities: list[str],
+    selected_cities: set[str],
+) -> set[str]:
+    if not cities:
+        return selected_cities
+    working = set(selected_cities)
+    current = 0
+    top = 0
+    controls = "↑/↓ move  Space toggle  A all  N clear  Enter done  Q back"
+    while True:
+        screen.erase()
+        height, width = screen.getmaxyx()
+        if height < 5 or width < 10:
+            _draw_line(screen, 0, "Terminal too small; press Q", curses.A_BOLD)
+            screen.refresh()
+            key = screen.getch()
+            if key in (-1, ord("q"), ord("Q"), 27):
+                return selected_cities
+            continue
+        list_height = max(1, height - 4)
+        if current < top:
+            top = current
+        elif current >= top + list_height:
+            top = current - list_height + 1
+        top = min(top, max(0, len(cities) - list_height))
+        _draw_line(
+            screen, 0, f"Cities in {country} (leave empty for all)", curses.A_BOLD
+        )
+        _draw_line(screen, 1, controls)
+        selected_in_country = sum(1 for c in cities if c in working)
+        _draw_line(
+            screen,
+            2,
+            f"Pinned {selected_in_country} of {len(cities)} cities",
+        )
+        for row, index in enumerate(range(top, min(len(cities), top + list_height))):
+            marker = "[x]" if cities[index] in working else "[ ]"
+            prefix = ">" if index == current else " "
+            attr = curses.A_REVERSE if index == current else curses.A_NORMAL
+            _draw_line(screen, row + 3, f"{prefix} {marker} {cities[index]}", attr)
+        _draw_line(
+            screen, height - 1, "Empty city filter allows all cities.", curses.A_BOLD
+        )
+        screen.refresh()
+        key = screen.getch()
+        if key in (-1, ord("q"), ord("Q"), 27):
+            return selected_cities
+        if key in (curses.KEY_UP, ord("k")):
+            current = max(0, current - 1)
+        elif key in (curses.KEY_DOWN, ord("j")):
+            current = min(len(cities) - 1, current + 1)
+        elif key == ord(" "):
+            city = cities[current]
+            if city in working:
+                working.remove(city)
+            else:
+                working.add(city)
+        elif key in (ord("a"), ord("A")):
+            working.update(cities)
+        elif key in (ord("n"), ord("N")):
+            working.difference_update(cities)
+        elif key in (curses.KEY_ENTER, 10, 13):
+            return working
+
+
 def checklist(
     screen: curses.window,
     choices: list[str],
     initially_selected: set[str],
     mode: str,
     recommended: list[str],
+    cities_by_country: dict[str, list[str]] | None = None,
+    selected_cities: set[str] | None = None,
 ) -> list[str] | None:
     if not choices:
         return None
@@ -71,6 +143,8 @@ def checklist(
     message = ""
 
     controls = ["↑/↓ move", "Space toggle", "A all", "N none"]
+    if cities_by_country:
+        controls.append("C cities")
     if offered_recommended:
         controls.append("D defaults")
     controls += ["Enter confirm", "Q cancel"]
@@ -162,6 +236,23 @@ def checklist(
                 if withheld
                 else "."
             )
+        elif (
+            key in (ord("c"), ord("C"))
+            and cities_by_country
+            and selected_cities is not None
+        ):
+            country = choices[current]
+            country_cities = cities_by_country.get(country, [])
+            if country_cities:
+                updated = city_checklist(
+                    screen, country, country_cities, selected_cities
+                )
+                selected_cities.clear()
+                selected_cities.update(updated)
+                if any(c in selected_cities for c in country_cities):
+                    selected.add(country)
+            else:
+                message = f"No city metadata available for {country}."
         elif key in (curses.KEY_ENTER, 10, 13):
             if selected:
                 return [country for country in choices if country in selected]
@@ -175,8 +266,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mode", choices=MODE_LABELS, required=True)
     parser.add_argument("--selected", default="")
     parser.add_argument("--recommended", default="")
+    parser.add_argument("--cities", default="")
     parser.add_argument("--catalog", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output-cities", type=Path, default=None)
     return parser.parse_args()
 
 
@@ -192,6 +285,16 @@ def main() -> int:
         print(f"select-countries: {exc}", file=sys.stderr)
         return 1
 
+    cities_map: dict[str, list[str]] = {}
+    if args.output_cities is not None:
+        with suppress(CatalogError):
+            raw_cities = cities_by_country_from_catalog(args.catalog, args.mode)
+            cities_map = {
+                country: [item["name"] for item in items]
+                for country, items in raw_cities.items()
+            }
+    selected_cities = set(split_cities(args.cities))
+
     non_virtual = [
         country
         for country in available
@@ -203,7 +306,15 @@ def main() -> int:
     choices = ordered_choices(available, configured)
     initial = set(configured) & set(available)
     try:
-        result = curses.wrapper(checklist, choices, initial, args.mode, recommended)
+        result = curses.wrapper(
+            checklist,
+            choices,
+            initial,
+            args.mode,
+            recommended,
+            cities_map if args.output_cities is not None else None,
+            selected_cities if args.output_cities is not None else None,
+        )
     except KeyboardInterrupt:
         return 130
     except (curses.error, OSError) as exc:
@@ -212,6 +323,14 @@ def main() -> int:
     if result is None:
         return 130
     args.output.write_text(",".join(result) + "\n")
+    if args.output_cities is not None:
+        allowed_cities = {
+            city
+            for country in result
+            for city in cities_map.get(country, [])
+        }
+        filtered_cities = sorted(selected_cities & allowed_cities)
+        args.output_cities.write_text(",".join(filtered_cities) + "\n")
     return 0
 
 

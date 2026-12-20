@@ -1,8 +1,18 @@
+# Base Compose file defining the Gluetun VPN gateway (shared across every
+# STACK_PROFILE). Additional services are layered explicitly by
+# stack-compose.sh:
+#   - compose.qbittorrent.yaml (+ .<engine>.yaml) when STACK_PROFILE=full
+#   - compose.trackers.yaml    (+ .<engine>.yaml) when full & TRACKER_MODE=public
+#   - compose.proxy.yaml       (+ .<engine>.yaml) when VPN_PROXY_ENABLED=1
+#   - compose.socks5.yaml                         when VPN_SOCKS5_ENABLED=1
+#   - compose.watch.yaml                          when full & TORRENT_WATCH_PATH
+#   - compose.mtu.yaml                            when WIREGUARD_MTU is set
+
 name: gluetun-stack
 
 services:
   gluetun:
-    image: &gluetun-image docker.io/qmcgaw/gluetun:latest
+    image: docker.io/qmcgaw/gluetun:latest
     restart: "no"
     # WireGuard/firewall need NET_ADMIN; DNS binds port 53. Gluetun
     # chowns its public-IP and forwarded-port files to PUID/PGID, then rewrites
@@ -20,8 +30,6 @@ services:
       - no-new-privileges:true
     devices:
       - /dev/net/tun:/dev/net/tun
-    ports:
-      - 127.0.0.1:8080:8080/tcp
     # Override inherited host DNS and search domains on both runtimes: Docker's
     # embedded 127.0.0.11 resolver otherwise forwards from the daemon's network
     # namespace outside Gluetun's firewall, and inherited search domains would
@@ -56,29 +64,12 @@ services:
       SHADOWSOCKS: "off"
       SOCKS5_ENABLED: "off"
       VERSION_INFORMATION: "off"
-      VPN_PORT_FORWARDING: "${VPN_PORT_FORWARDING:-on}"
-      # Retries here are wanted: Gluetun can hold a forwarded port before
-      # qBittorrent's Web API is listening, and this is the call that keeps the
-      # two agreeing on the port.
-      VPN_PORT_FORWARDING_UP_COMMAND: >-
-        /bin/sh -c 'wget --no-config --no-proxy --no-hsts --max-redirect=0 --timeout=5 --tries=10 --waitretry=3 -O- -nv --retry-connrefused --post-data "json={\"listen_port\":{{PORT}},\"current_network_interface\":\"{{VPN_INTERFACE}}\",\"current_interface_address\":\"\",\"random_port\":false,\"upnp\":false}" http://127.0.0.1:8080/api/v2/app/setPreferences'
-      # The reverse call must not retry a refused connection. A teardown stops
-      # qBittorrent before Gluetun, so at shutdown this command's target is
-      # always already gone and every retry is spent on a connection that
-      # cannot come back. With --retry-connrefused wget kept trying for over
-      # half a minute, well past Gluetun's fixed 5s shutdown budget, so the run
-      # ended in `Shutdown timed out` and exit status 1 — which stop-stack.sh
-      # correctly reports as a service that did not exit on its own terms.
-      # `--tries=2` stays inside that budget and still fails teardown
-      # immediately: wget treats a refused connection as a fatal error it never
-      # retries, so the second try only serves a mid-session port change, where
-      # qBittorrent is up but its Web API briefly hangs — two attempts of at
-      # most two seconds each.
-      VPN_PORT_FORWARDING_DOWN_COMMAND: >-
-        /bin/sh -c 'wget --no-config --no-proxy --no-hsts --max-redirect=0 -O- -nv --tries=2 --timeout=2 --post-data "json={\"listen_port\":0,\"current_network_interface\":\"lo\",\"current_interface_address\":\"\"}" http://127.0.0.1:8080/api/v2/app/setPreferences'
-      PORT_FORWARD_ONLY: "${PORT_FORWARD_ONLY:-on}"
+      VPN_PORT_FORWARDING: "off"
+      PORT_FORWARD_ONLY: "off"
       SECURE_CORE_ONLY: "${SECURE_CORE_ONLY:-off}"
       SERVER_COUNTRIES: "${SERVER_COUNTRIES:-Switzerland,Chile,Japan,Costa Rica,Mauritius,Argentina,Mongolia,Taiwan,Panama,South Africa,Korea,Brazil,Ghana}"
+      SERVER_CITIES: "${SERVER_CITIES:-}"
+      SERVER_HOSTNAMES: "${SERVER_HOSTNAMES:-}"
       # Bound to the namespace loopback so the control server is not reachable
       # from the Podman bridge, and closed to the namespace itself by the auth
       # file below: its default routes report the exit address and can stop
@@ -88,61 +79,14 @@ services:
       # gluetun/control-server-auth.toml for why it cannot simply be empty.
       HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH: /gluetun-control/control-server-auth.toml
       DNS_UPSTREAM_RESOLVER_TYPE: dot
-      DNS_UPSTREAM_RESOLVERS: cloudflare,quad9
+      DNS_UPSTREAM_RESOLVERS: "${DNS_UPSTREAM_RESOLVERS:-cloudflare,quad9}"
       DNS_CACHING: "on"
       DNS_UPSTREAM_IPV6: "off"
       BLOCK_MALICIOUS: "on"
+      BLOCK_ADS: "${DNS_BLOCK_ADS:-off}"
+      BLOCK_SURVEILLANCE: "${DNS_BLOCK_SURVEILLANCE:-off}"
       TZ: "${TZ:-Europe/Berlin}"
       UPDATER_PERIOD: "0"
-
-  qbittorrent:
-    image: docker.io/qbittorrentofficial/qbittorrent-nox:latest
-    restart: "no"
-    network_mode: service:gluetun
-    depends_on:
-      gluetun:
-        condition: service_healthy
-        restart: true
-    # qBittorrent parses hostile input from peers, trackers and torrent files
-    # and needs no capability of its own: its listen port is above 1024 and it
-    # owns the files it writes. What survives the drop is only what the image's
-    # privilege hand-off needs, because the entrypoint starts as root and
-    # re-executes qBittorrent as qbtUser:
-    #   SETUID, SETGID  the doas switch itself. Without them the container
-    #                   crash-loops on `doas: setresgid: Operation not
-    #                   permitted`, which start-stack.sh can only observe as a
-    #                   live check that never passes.
-    #   KILL            tini forwarding SIGTERM to a child that no longer shares
-    #                   its uid. Without it a stop waits out the 30m
-    #                   stop_grace_period and is killed with resume data unsaved.
-    #   CHOWN           `chown -R qbtUser /config` before the switch. This is
-    #                   the one whose loss is not visibly fatal here — the macOS
-    #                   bind mount lets qbtUser read and write the profile
-    #                   regardless, and only the per-file chown errors show. It
-    #                   is kept because access to the profile should not depend
-    #                   on that.
-    cap_drop:
-      - ALL
-    cap_add:
-      - CHOWN
-      - SETUID
-      - SETGID
-      - KILL
-    security_opt:
-      - no-new-privileges:true
-    environment:
-      QBT_LEGAL_NOTICE: confirm
-      QBT_WEBUI_PORT: "8080"
-      TZ: "${TZ:-Europe/Berlin}"
-      UMASK: "077"
-    read_only: true
-    tmpfs:
-      - /tmp:size=64m,noexec,nosuid,nodev
-    tty: true
-    stop_grace_period: 30m
-    volumes:
-      - ${STACK_STATE_DIR:-.}/qbittorrent/config:/config
-      - "${DOWNLOADS_PATH:?Set DOWNLOADS_PATH in .env}:/downloads"
 
 secrets:
   wireguard_private_key:

@@ -45,20 +45,10 @@ def _install_code_bundle(code_dir: Path) -> None:
         code_dir / "lib",
         ignore=shutil.ignore_patterns("__pycache__"),
     )
-    for name in (*ENTRY_POINTS, "gluetun-stack", "compose.yaml", ".env.example"):
+    for name in (*ENTRY_POINTS, "gluetun-stack", ".env.example"):
         shutil.copy2(REPO / name, code_dir / name)
-    for name in (
-        "compose.podman.yaml",
-        "compose.docker.yaml",
-        "compose.proxy.yaml",
-        "compose.proxy.podman.yaml",
-        "compose.proxy.docker.yaml",
-        "compose.trackers.yaml",
-        "compose.trackers.podman.yaml",
-        "compose.trackers.docker.yaml",
-        "compose.vpn-only.yaml",
-    ):
-        shutil.copy2(REPO / name, code_dir / name)
+    for compose_file in sorted(REPO.glob("compose*.yaml")):
+        shutil.copy2(compose_file, code_dir / compose_file.name)
     shutil.copytree(REPO / "gluetun", code_dir / "gluetun")
     (code_dir / "qbittorrent/defaults").mkdir(parents=True, exist_ok=True)
     shutil.copy2(
@@ -767,7 +757,8 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
         self.assertIn("gluetun-stack-1.2.3/compose.trackers.yaml", listing)
         self.assertIn("gluetun-stack-1.2.3/compose.trackers.docker.yaml", listing)
         self.assertIn("gluetun-stack-1.2.3/compose.trackers.podman.yaml", listing)
-        self.assertIn("gluetun-stack-1.2.3/compose.vpn-only.yaml", listing)
+        for compose_file in sorted(REPO.glob("compose*.yaml")):
+            self.assertIn(f"gluetun-stack-1.2.3/{compose_file.name}", listing)
         self.assertIn("gluetun-stack-1.2.3/gluetun/proxy-guard.py", listing)
         self.assertIn("gluetun-stack-1.2.3/VERSION", listing)
         self.assertFalse(
@@ -816,8 +807,10 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
             self.assertIn(sha, rendered)
             self.assertNotIn("__VERSION__", rendered)
             self.assertNotIn("--no-quarantine", rendered)
-        self.assertIn('depends_on "python3"', formula_out.read_text())
-        self.assertIn('opt_libexec', formula_out.read_text())
+        formula_text = formula_out.read_text()
+        self.assertIn('depends_on "python3"', formula_text)
+        self.assertIn("opt_libexec", formula_text)
+        self.assertIn('Dir["compose*.yaml"]', formula_text)
         self.assertIn('app "Gluetun Stack.app"', cask_out.read_text())
 
 
@@ -2410,6 +2403,13 @@ class TorrentIntegrationCliTests(ScriptTestCase):
         )
         self.assertNotIn(sample_pw, scrubbed)
 
+        # Also verify completion_webhook_url secret migrates at mode 0600
+        webhook_secret = state_dir / "secrets" / "completion_webhook_url"
+        webhook_secret.write_text(
+            "https://hooks.example.test/secret\n", encoding="utf-8"
+        )
+        webhook_secret.chmod(0o600)
+
         # migrate preserves mode 0600
         env_file = state_dir / ".env"
         env_file.write_text("DOWNLOADS_PATH=/tmp\n", encoding="utf-8")
@@ -2421,6 +2421,42 @@ class TorrentIntegrationCliTests(ScriptTestCase):
         self.assertEqual(
             migrated_secret.read_text(encoding="utf-8"), sample_pw
         )
+        migrated_webhook = target_dir / "secrets" / "completion_webhook_url"
+        self.assertTrue(migrated_webhook.is_file())
+        self.assertEqual(stat.S_IMODE(migrated_webhook.stat().st_mode), 0o600)
+        self.assertEqual(
+            migrated_webhook.read_text(encoding="utf-8"),
+            "https://hooks.example.test/secret\n",
+        )
+
+    def test_diagnostic_check_scrubs_stack_checker_report_file(self) -> None:
+        import stack_cli
+
+        root = self.temporary_directory()
+        code_dir = root / "code"
+        state_dir = root / "state"
+        code_dir.mkdir()
+        state_dir.mkdir()
+        report_file = root / "leaked-report.json"
+        write_executable(
+            code_dir / "check-connection.sh",
+            '#!/bin/sh\n'
+            'if [ -n "${STACK_CHECKER_REPORT_FILE:-}" ]; then\n'
+            '  printf "LEAKED" >"$STACK_CHECKER_REPORT_FILE"\n'
+            'fi\n'
+            'printf "PASS: ok\\n"\n',
+        )
+        with patch.dict(
+            os.environ,
+            {"STACK_CHECKER_REPORT_FILE": str(report_file)},
+            clear=False,
+        ):
+            res = stack_cli._run_diagnostic_check(
+                code_dir, state_dir, stack_running=True
+            )
+        self.assertTrue(res["ran"])
+        self.assertEqual(res["exit_code"], 0)
+        self.assertFalse(report_file.exists())
 
     def test_build_macos_app_registers_magnet_and_torrent_handlers(self) -> None:
         script = (REPO / "packaging/build-macos-app.sh").read_text(
@@ -3109,6 +3145,97 @@ class ReconnectCliTests(ScriptTestCase):
         priv_conf_file.chmod(0o600)
         qbt_diag = stack_cli._collect_qbt_config_diagnostics(upg_proj)
         self.assertEqual(qbt_diag["problem_count"], 0, qbt_diag)
+
+    def test_status_probe_false_zero_subprocess_single_dotenv_and_schema_progress(
+        self,
+    ) -> None:
+        import contextlib
+        import io
+
+        import stack_cli
+        import stack_helpers as helpers
+        from gluetun_stack import dotenv as dotenv_mod
+
+        _root, proj, env, _ = self._setup_project(running=False)
+        with (proj / ".env").open("a", encoding="utf-8") as fh:
+            fh.write(
+                "VPN_PROXY_ENABLED=1\n"
+                "TORRENT_COMPLETE_COMMAND=/Users/example/bin/secret-hook.sh\n"
+            )
+        (proj / ".env").chmod(0o600)
+        helpers.ensure_proxy_secrets(proj)
+
+        # 1. collect_stack_status(probe=False) must NOT invoke container subprocesses
+        # and should parse .env at most once.
+        real_parse = stack_cli.parse_dotenv_raw
+        parse_calls = 0
+
+        def counting_parse(*args: object, **kwargs: object) -> dict[str, str]:
+            nonlocal parse_calls
+            parse_calls += 1
+            return real_parse(*args, **kwargs)  # type: ignore[arg-type]
+
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(stack_cli, "parse_dotenv_raw", side_effect=counting_parse),
+            patch.object(dotenv_mod, "parse_dotenv_raw", side_effect=counting_parse),
+            patch.object(
+                stack_cli,
+                "_read_proxy_telemetry",
+                side_effect=AssertionError("proxy telemetry forbidden on probe=False"),
+            ),
+            patch.object(
+                subprocess,
+                "run",
+                side_effect=AssertionError("no subprocess expected on probe=False"),
+            ),
+            patch.object(
+                helpers,
+                "_run_bounded",
+                side_effect=AssertionError("no subprocess expected on probe=False"),
+            ),
+        ):
+            status = stack_cli.collect_stack_status(proj, proj, probe=False)
+        self.assertEqual(status["schema_version"], 1)
+        self.assertEqual(parse_calls, 1)
+
+        # 2. diagnose --json redacts TORRENT_COMPLETE_COMMAND and emits schema_version.
+        diag_proc = subprocess.run(
+            [str(REPO / "gluetun-stack"), "diagnose", "--json"],
+            env={**env, "GLUETUN_STACK_HOME": str(proj)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(diag_proc.returncode, 0, diag_proc.stderr)
+        self.assertNotIn("secret-hook.sh", diag_proc.stdout)
+        diag = json.loads(diag_proc.stdout)
+        self.assertEqual(diag["schema_version"], 1)
+        self.assertEqual(
+            diag["config"]["env"]["keys"]["TORRENT_COMPLETE_COMMAND"],
+            "<REDACTED_SET>",
+        )
+
+        # 3. Structured PROGRESS_EVENT lines are emitted when GLUETUN_PROGRESS_EVENTS=1.
+        stderr_buf = io.StringIO()
+        with (
+            patch.dict(
+                os.environ, {**env, "GLUETUN_PROGRESS_EVENTS": "1"}, clear=True
+            ),
+            contextlib.redirect_stderr(stderr_buf),
+        ):
+            rc_upg, res_upg = stack_cli.upgrade_images(proj, proj, pull_only=True)
+        self.assertEqual(rc_upg, 0, res_upg)
+        self.assertEqual(res_upg["schema_version"], 1)
+        event_lines = [
+            line.removeprefix("PROGRESS_EVENT:").strip()
+            for line in stderr_buf.getvalue().splitlines()
+            if line.startswith("PROGRESS_EVENT:")
+        ]
+        self.assertTrue(event_lines, stderr_buf.getvalue())
+        parsed_event = json.loads(event_lines[0])
+        self.assertEqual(parsed_event["schema_version"], 1)
+        self.assertEqual(parsed_event["stage"], "upgrade")
 
 
 if __name__ == "__main__":

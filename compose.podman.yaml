@@ -1,14 +1,6 @@
-# Selected explicitly by stack-compose.sh.
+# Selected explicitly by stack-compose.sh for rootless Podman.
 services:
   gluetun:
-    restart: "no"
-    logging:
-      driver: k8s-file
-      options:
-        max-size: 10mb
-    security_opt:
-      - label=disable
-  qbittorrent:
     restart: "no"
     logging:
       driver: k8s-file

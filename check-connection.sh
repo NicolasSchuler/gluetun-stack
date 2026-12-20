@@ -14,7 +14,7 @@ project_dir=$code_dir
 . "$code_dir/stack-compose.sh"
 
 env_file=.env
-helpers="$code_dir/lib/stack_helpers.py"
+helpers=$(stack_helper_script)
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
@@ -306,7 +306,20 @@ check_prepare() {
 
   container_environment=$(stack_engine_bounded 10 65536 inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$gluetun_id" 2>/dev/null) ||
     unknown "could not inspect Gluetun's environment"
-  gluetun_report=$(printf '%s\n' "$container_environment" | helper gluetun-settings --proxy-enabled "$stack_proxy_enabled") ||
+  dns_cfg_out=$(helper stack-dns-config -- "$state_dir/.env" 2>/dev/null) ||
+    fail "invalid DNS_UPSTREAM_RESOLVERS, DNS_BLOCK_ADS, or DNS_BLOCK_SURVEILLANCE configuration"
+  {
+    IFS= read -r expected_dns_resolvers || expected_dns_resolvers='cloudflare,quad9'
+    IFS= read -r expected_dns_block_ads || expected_dns_block_ads='off'
+    IFS= read -r expected_dns_block_surveillance || expected_dns_block_surveillance='off'
+  } <<EOF
+$dns_cfg_out
+EOF
+  gluetun_report=$(printf '%s\n' "$container_environment" | helper gluetun-settings \
+    --proxy-enabled "$stack_proxy_enabled" \
+    --dns-resolvers "$expected_dns_resolvers" \
+    --dns-block-ads "$expected_dns_block_ads" \
+    --dns-block-surveillance "$expected_dns_block_surveillance") ||
     unknown "could not interpret Gluetun's environment"
   gluetun_violations=''
   {
@@ -333,6 +346,20 @@ EOF
   fi
   if [ -n "${VPN_MODE:-}" ] && [ "$VPN_MODE" != "$detected_vpn_mode" ]; then
     fail "Gluetun is running in $detected_vpn_mode mode, expected $VPN_MODE"
+  fi
+  if [ -n "${stack_wireguard_mtu:-}" ]; then
+    case "
+$container_environment
+" in
+      *"
+WIREGUARD_MTU=$stack_wireguard_mtu
+"*)
+        pass "Gluetun container is configured with WIREGUARD_MTU=$stack_wireguard_mtu"
+        ;;
+      *)
+        fail "Gluetun container environment is missing expected WIREGUARD_MTU=$stack_wireguard_mtu; recreate the stack with ./start-stack.sh"
+        ;;
+    esac
   fi
   pass "Gluetun is configured for $detected_vpn_mode mode with firewall and DNS-over-TLS containment"
   # A container that exists but is not running, or a Gluetun that is not healthy
@@ -460,12 +487,23 @@ EOF
   if [ "$stack_proxy_enabled" = "1" ] && [ "$proxy_running" = "true" ]; then
     proxy_ports=$(stack_engine_bounded 10 65536 port "$proxy_id" 2>/dev/null) ||
       unknown "could not inspect vpn-proxy's published ports"
-    expected_proxy_ports="8888/tcp -> 127.0.0.1:${stack_proxy_port}"
-    [ "$proxy_ports" = "$expected_proxy_ports" ] || {
-      printf 'FAIL: unexpected vpn-proxy published-port set:\n%s\n' "${proxy_ports:-  (none)}" >&2
-      fail "vpn-proxy is not published exclusively on 127.0.0.1:${stack_proxy_port}"
-    }
-    pass "shared VPN proxy is host-loopback only (127.0.0.1:${stack_proxy_port})"
+    if [ "$stack_socks5_enabled" = "1" ]; then
+      sorted_proxy_ports=$(printf '%s\n' "$proxy_ports" | LC_ALL=C sort)
+      expected_proxy_ports=$(printf '1080/tcp -> 127.0.0.1:%s\n8888/tcp -> 127.0.0.1:%s\n' \
+        "$stack_socks5_port" "$stack_proxy_port" | LC_ALL=C sort)
+      [ "$sorted_proxy_ports" = "$expected_proxy_ports" ] || {
+        printf 'FAIL: unexpected vpn-proxy published-port set:\n%s\n' "${proxy_ports:-  (none)}" >&2
+        fail "vpn-proxy is not published exclusively on 127.0.0.1:${stack_proxy_port} and 127.0.0.1:${stack_socks5_port}"
+      }
+      pass "shared VPN proxy is host-loopback only (HTTP 127.0.0.1:${stack_proxy_port}, SOCKS5h 127.0.0.1:${stack_socks5_port})"
+    else
+      expected_proxy_ports="8888/tcp -> 127.0.0.1:${stack_proxy_port}"
+      [ "$proxy_ports" = "$expected_proxy_ports" ] || {
+        printf 'FAIL: unexpected vpn-proxy published-port set:\n%s\n' "${proxy_ports:-  (none)}" >&2
+        fail "vpn-proxy is not published exclusively on 127.0.0.1:${stack_proxy_port}"
+      }
+      pass "shared VPN proxy is host-loopback only (127.0.0.1:${stack_proxy_port})"
+    fi
 
     # shellcheck disable=SC2016  # Go template variables, not shell expansion
     proxy_nets=$(stack_engine_bounded 10 65536 inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{println $k}}{{end}}' "$proxy_id" 2>/dev/null) ||
@@ -545,6 +583,8 @@ EOF
 
   proxy_unknown=0
   proxy_failed=0
+  socks5_unknown=0
+  socks5_failed=0
   if [ "$stack_proxy_enabled" = "1" ] && [ "$proxy_running" = "true" ]; then
     if [ "$curl_available" -eq 0 ]; then
       printf 'UNKNOWN: curl is not installed; the shared VPN proxy security probes were not made\n' >&2
@@ -622,6 +662,26 @@ EOF
         proxy_unknown=1
       fi
     fi
+
+    if [ "$stack_socks5_enabled" = "1" ]; then
+      socks5_probe_status=0
+      socks5_probe_out=$(helper socks5-probe -- "$state_dir" "$stack_socks5_port" 2>&1) ||
+        socks5_probe_status=$?
+      if [ -n "$socks5_probe_out" ]; then
+        printf '%s\n' "$socks5_probe_out" >&2
+      fi
+      case "$socks5_probe_status" in
+        0) ;;
+        1)
+          proxy_failed=1
+          socks5_failed=1
+          ;;
+        *)
+          proxy_unknown=1
+          socks5_unknown=1
+          ;;
+      esac
+    fi
   fi
 
   # GNU wget returns a nonzero status on 401. Capture just the headers on both
@@ -655,16 +715,35 @@ EOF
     pass "Gluetun refused the unauthenticated control request"
   fi
 
-  printf '%s\n' \
-    "$gluetun_id" "$qbt_id" "$sync_id" "$detected_vpn_mode" \
-    "$http_unknown" "$http_failed" "$configured_countries" \
-    "$stack_runtime_engine" "$stack_runtime_name" \
-    "$stack_runtime_endpoint_value" "$stack_runtime_json" "$stack_runtime_identity" \
-    "$qbt_running" "$prepare_not_ready" \
-    "$stack_profile" "$stack_proxy_enabled" "$stack_proxy_port" \
-    "${proxy_id:-}" "$proxy_running" "$proxy_unknown" "$proxy_failed" \
-    "$stack_tracker_mode" "$stack_trackers_sync_enabled" \
-    >"$STACK_CHECKER_STATE_FILE" ||
+  helper checker-state-write -- "$STACK_CHECKER_STATE_FILE" \
+    "gluetun_id=$gluetun_id" \
+    "qbt_id=$qbt_id" \
+    "sync_id=$sync_id" \
+    "detected_vpn_mode=$detected_vpn_mode" \
+    "http_unknown=$http_unknown" \
+    "http_failed=$http_failed" \
+    "configured_countries=$configured_countries" \
+    "stack_runtime_engine=$stack_runtime_engine" \
+    "stack_runtime_name=$stack_runtime_name" \
+    "stack_runtime_endpoint_value=$stack_runtime_endpoint_value" \
+    "stack_runtime_json=$stack_runtime_json" \
+    "stack_runtime_identity=$stack_runtime_identity" \
+    "qbt_running=$qbt_running" \
+    "prepare_not_ready=$prepare_not_ready" \
+    "stack_profile=$stack_profile" \
+    "stack_proxy_enabled=$stack_proxy_enabled" \
+    "stack_proxy_port=$stack_proxy_port" \
+    "proxy_id=${proxy_id:-}" \
+    "proxy_running=$proxy_running" \
+    "proxy_unknown=$proxy_unknown" \
+    "proxy_failed=$proxy_failed" \
+    "socks5_unknown=$socks5_unknown" \
+    "socks5_failed=$socks5_failed" \
+    "stack_tracker_mode=$stack_tracker_mode" \
+    "stack_trackers_sync_enabled=$stack_trackers_sync_enabled" \
+    "stack_wireguard_mtu=${stack_wireguard_mtu:-}" \
+    "stack_socks5_enabled=${stack_socks5_enabled:-0}" \
+    "stack_socks5_port=${stack_socks5_port:-1080}" ||
     unknown "could not write the checker state file"
 }
 
@@ -729,7 +808,7 @@ EOF
   if [ "$interface" = "tun0" ]; then
     case "$listen_port" in
       ''|*[!0-9]*|0*) fail "qBittorrent listen port is not a positive integer" ;;
-      8000|8080) fail "qBittorrent listen port collides with a reserved control or Web UI port" ;;
+      8000|8080|8889) fail "qBittorrent listen port collides with a reserved control, Web UI, or internal proxy port" ;;
     esac
     [ "$listen_port" -le 65535 ] ||
       fail "qBittorrent listen port is out of range (1-65535)"
@@ -738,7 +817,7 @@ EOF
     case "$listen_port" in
       0) ;;
       ''|*[!0-9]*|0*) fail "qBittorrent listen port is not a non-negative integer" ;;
-      8000|8080) fail "qBittorrent listen port collides with a reserved control or Web UI port" ;;
+      8000|8080|8889) fail "qBittorrent listen port collides with a reserved control, Web UI, or internal proxy port" ;;
       *)
         [ "$listen_port" -le 65535 ] ||
           fail "qBittorrent listen port is out of range (1-65535)"
@@ -885,6 +964,22 @@ EOF
     sleep "$listen_recheck_seconds"
   done
 
+  check_wireguard_mtu() {
+    [ -n "${STACK_CHECKER_WIREGUARD_MTU:-}" ] || return 0
+    tun0_link=$(stack_engine_bounded 10 4096 exec "$gluetun_id" ip -o link show dev tun0 2>/dev/null) || {
+      if [ "$listen_binding" = "no-tunnel-interface" ]; then
+        not_ready "tun0 does not exist in Gluetun's namespace, so WIREGUARD_MTU could not be verified"
+      fi
+      unknown "could not inspect tun0 link MTU inside Gluetun's namespace"
+    }
+    observed_mtu=$(printf '%s\n' "$tun0_link" | helper parse-link-mtu --interface tun0 2>/dev/null) ||
+      unknown "could not parse tun0 MTU from Gluetun's namespace"
+    if [ "$observed_mtu" != "$STACK_CHECKER_WIREGUARD_MTU" ]; then
+      fail "tun0 MTU is $observed_mtu, expected configured WIREGUARD_MTU ($STACK_CHECKER_WIREGUARD_MTU)"
+    fi
+    pass "tun0 MTU matches configured WIREGUARD_MTU ($observed_mtu)"
+  }
+
   if [ "${STACK_CHECKER_PROFILE:-full}" = "vpn-only" ]; then
     case "$containment_state" in
       ok|probe-ipv4) ;;
@@ -899,6 +994,7 @@ EOF
         unknown "could not confirm TCP and UDP service on 127.0.0.1:53 for wildcard DNS sockets"
     fi
     pass "Gluetun's firewall enforces default DROP with non-tunnel DNS blocked and local DNS-over-TLS active on 127.0.0.1:53"
+    check_wireguard_mtu
     return 0
   fi
 
@@ -961,6 +1057,7 @@ EOF
   fi
   pass "Gluetun's firewall enforces default DROP with non-tunnel DNS blocked and local DNS-over-TLS active on 127.0.0.1:53"
   pass "qBittorrent's listen port $listen_port is bound on tun0 (${listen_binding#bound }) in the namespace"
+  check_wireguard_mtu
 
   # The tracker list is availability in public mode, and strictly forbidden in
   # private mode (already enforced in evaluate_preferences above).
@@ -985,7 +1082,7 @@ set -e
     # reachability rather than open anything, so they are not ready, not wrong.
     case "$forwarded_port" in
       ''|*[!0-9]*|0*) not_ready "Gluetun has not been assigned a forwarded port yet" ;;
-      8000|8080) not_ready "Gluetun has not been assigned a valid forwarded port yet" ;;
+      8000|8080|8889) not_ready "Gluetun has not been assigned a valid forwarded port yet" ;;
     esac
     [ "$forwarded_port" -le 65535 ] ||
       not_ready "Gluetun has not been assigned a valid forwarded port yet"
@@ -1196,6 +1293,7 @@ check_ipv4_egress() {
   fi
   proxy_egress_unknown=0
   proxy_egress_ok=0
+  socks5_egress_ok=0
   if [ "${STACK_CHECKER_PROXY_ENABLED:-0}" = "1" ] &&
     [ "${STACK_CHECKER_PROXY_RUNNING:-false}" = "true" ]; then
     if [ "$curl_available" -eq 0 ]; then
@@ -1233,6 +1331,45 @@ check_ipv4_egress() {
       fi
       proxy_egress_ok=1
       pass "the shared VPN proxy routes HTTPS traffic through Gluetun's VPN exit"
+    fi
+
+    if [ "${STACK_CHECKER_SOCKS5_ENABLED:-0}" = "1" ]; then
+      if [ "$curl_available" -eq 0 ]; then
+        printf 'UNKNOWN: curl is not installed; the SOCKS5h egress check was not made\n' >&2
+        proxy_egress_unknown=1
+      elif ! socks5_curl_cfg=$(helper curl-proxy-config --scheme socks5h -- "$state_dir" "${STACK_CHECKER_SOCKS5_PORT:-1080}" 2>/dev/null); then
+        printf 'UNKNOWN: could not load SOCKS5h proxy credentials; SOCKS5h egress was not checked\n' >&2
+        proxy_egress_unknown=1
+      elif ! socks5_body=$(printf '%s' "$socks5_curl_cfg" | helper bounded-output 27 64 curl --disable --noproxy '' \
+        --config - -4 -fsS --proto '=https' --proto-redir '=https' --max-redirs 0 \
+        --connect-timeout 10 --max-time 20 -g -- "$ip_check_url"); then
+        printf 'UNKNOWN: could not complete the HTTPS IPv4 request through the SOCKS5h listener\n' >&2
+        proxy_egress_unknown=1
+      elif ! socks5_ip=$(helper canonical-ipv4 -- "$socks5_body"); then
+        printf 'UNKNOWN: %s did not answer through the SOCKS5h listener with an unambiguous IPv4 address\n' \
+          "$ip_check_url" >&2
+        proxy_egress_unknown=1
+      else
+        if [ "$host_unknown" -eq 0 ] && [ "$socks5_ip" = "$host_ip" ]; then
+          if [ "$show_ips" = "1" ]; then
+            emergency_shutdown "the SOCKS5h exit address equals the Mac's public address ($socks5_ip)"
+          else
+            emergency_shutdown "the SOCKS5h exit address equals the Mac's public address"
+          fi
+        fi
+        if [ "$engine_unknown" -eq 0 ] && [ "$socks5_ip" = "$engine_ip" ]; then
+          if [ "$show_ips" = "1" ]; then
+            emergency_shutdown "the SOCKS5h exit address equals the container VM's own public address ($socks5_ip)"
+          else
+            emergency_shutdown "the SOCKS5h exit address equals the container VM's own public address"
+          fi
+        fi
+        if [ "$socks5_ip" != "$vpn_ip" ]; then
+          fail "the SOCKS5h listener exited via a different public address than Gluetun"
+        fi
+        socks5_egress_ok=1
+        pass "the SOCKS5h listener routes HTTPS traffic through Gluetun's VPN exit"
+      fi
     fi
   fi
 
@@ -1292,13 +1429,16 @@ check_ipv4_egress() {
   geoip_json=''
   if [ ! -r "$geoip_db_path" ]; then
     printf 'Approx. location:  unavailable (no database; run ./update-geoip.sh)\n'
-  elif vpn_location=$("$stack_python" "$code_dir/lib/geoip-lookup.py" -- "$geoip_db_path" "$vpn_ip" 2>&1); then
+  elif geoip_both=$("$stack_python" "$code_dir/lib/geoip-lookup.py" --label-and-json -- "$geoip_db_path" "$vpn_ip" 2>&1); then
+    {
+      IFS= read -r vpn_location || vpn_location=''
+      IFS= read -r geoip_json || geoip_json=''
+    } <<EOF
+$geoip_both
+EOF
     printf 'Approx. location:  %s (DB-IP Lite)\n' "$vpn_location"
-    if [ -n "${STACK_CHECKER_IPV4_REPORT:-}" ]; then
-      geoip_json=$("$stack_python" "$code_dir/lib/geoip-lookup.py" --json -- "$geoip_db_path" "$vpn_ip" 2>/dev/null) || geoip_json=''
-    fi
   else
-    printf 'Approx. location:  unavailable (%s)\n' "$vpn_location"
+    printf 'Approx. location:  unavailable (%s)\n' "$geoip_both"
   fi
   if [ -n "${STACK_CHECKER_IPV4_REPORT:-}" ]; then
     helper write-checker-fragment -- "$STACK_CHECKER_IPV4_REPORT" \
@@ -1306,7 +1446,8 @@ check_ipv4_egress() {
       "proton_country=$proton_country" \
       "proton_server_name=$proton_server_name" \
       "geoip_json=$geoip_json" \
-      "proxy_reachable=$proxy_egress_ok" || :
+      "proxy_reachable=$proxy_egress_ok" \
+      "socks5_reachable=$socks5_egress_ok" || :
   fi
   if [ "$show_ips" = "1" ]; then
     printf 'Host public IP:    %s\n' "$host_ip"
@@ -1353,7 +1494,9 @@ finish_checker() {
       "${checker_ipv4_report_file:-}" "${http_failed:-0}" "${http_unknown:-0}" \
       "${STACK_CHECKER_PROFILE:-full}" "${STACK_CHECKER_PROXY_ENABLED:-0}" \
       "${STACK_CHECKER_PROXY_PORT:-8888}" "${proxy_failed:-0}" "${proxy_unknown:-0}" \
-      "${STACK_CHECKER_TRACKER_MODE:-public}" || :
+      "${STACK_CHECKER_TRACKER_MODE:-public}" \
+      "${STACK_CHECKER_SOCKS5_ENABLED:-0}" "${STACK_CHECKER_SOCKS5_PORT:-1080}" \
+      "${socks5_failed:-0}" "${socks5_unknown:-0}" || :
   fi
   exit "$finish_code"
 }
@@ -1382,6 +1525,15 @@ if [ "$prepare_status" -ne 0 ]; then
   finish_checker "$prepare_status"
 fi
 
+checker_state_lines=$(helper checker-state-read -- "$checker_state_file" \
+  gluetun_id qbt_id sync_id detected_vpn_mode http_unknown http_failed \
+  configured_countries stack_runtime_engine stack_runtime_name \
+  stack_runtime_endpoint_value stack_runtime_json stack_runtime_identity \
+  qbt_running prepare_not_ready stack_profile stack_proxy_enabled \
+  stack_proxy_port proxy_id proxy_running proxy_unknown proxy_failed \
+  socks5_unknown socks5_failed stack_tracker_mode stack_trackers_sync_enabled \
+  stack_wireguard_mtu stack_socks5_enabled stack_socks5_port) ||
+  unknown "could not read the checker state file"
 read_checker_state() {
   IFS= read -r gluetun_id || return 2
   IFS= read -r qbt_id || return 2
@@ -1404,10 +1556,17 @@ read_checker_state() {
   IFS= read -r STACK_CHECKER_PROXY_RUNNING || return 2
   IFS= read -r proxy_unknown || return 2
   IFS= read -r proxy_failed || proxy_failed=0
+  IFS= read -r socks5_unknown || socks5_unknown=0
+  IFS= read -r socks5_failed || socks5_failed=0
   IFS= read -r STACK_CHECKER_TRACKER_MODE || STACK_CHECKER_TRACKER_MODE=public
   IFS= read -r STACK_CHECKER_TRACKERS_SYNC_ENABLED || STACK_CHECKER_TRACKERS_SYNC_ENABLED=1
+  IFS= read -r STACK_CHECKER_WIREGUARD_MTU || STACK_CHECKER_WIREGUARD_MTU=''
+  IFS= read -r STACK_CHECKER_SOCKS5_ENABLED || STACK_CHECKER_SOCKS5_ENABLED=0
+  IFS= read -r STACK_CHECKER_SOCKS5_PORT || STACK_CHECKER_SOCKS5_PORT=1080
 }
-read_checker_state <"$checker_state_file" || unknown "could not read the checker state file"
+read_checker_state <<EOF || unknown "could not read the checker state file"
+$checker_state_lines
+EOF
 STACK_RUNTIME_TARGET=$stack_runtime_json
 STACK_RUNTIME_PROJECT=$state_dir
 rm -f "$checker_state_file" || unknown "could not remove the checker state file"
@@ -1418,7 +1577,8 @@ export gluetun_id qbt_id sync_id proxy_id detected_vpn_mode configured_countries
   STACK_RUNTIME_TARGET STACK_RUNTIME_PROJECT STACK_CHECKER_QBT_RUNNING \
   STACK_CHECKER_PROFILE STACK_CHECKER_PROXY_ENABLED STACK_CHECKER_PROXY_PORT \
   STACK_CHECKER_PROXY_RUNNING STACK_CHECKER_TRACKER_MODE \
-  STACK_CHECKER_TRACKERS_SYNC_ENABLED \
+  STACK_CHECKER_TRACKERS_SYNC_ENABLED STACK_CHECKER_WIREGUARD_MTU \
+  STACK_CHECKER_SOCKS5_ENABLED STACK_CHECKER_SOCKS5_PORT \
   STACK_CHECKER_VM_CIDFILE="$checker_vm_cid_file"
 
 qbt_status=0

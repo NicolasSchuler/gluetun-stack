@@ -33,10 +33,12 @@ class _FakeQbtServer:
         expected_cred: str = TEST_CRED,
         webapi_version: str = "2.11.0",
         ban_on_login: bool = False,
+        v53_auth: bool = False,
     ) -> None:
         self.expected_cred = expected_cred
         self.webapi_version = webapi_version
         self.ban_on_login = ban_on_login
+        self.v53_auth = v53_auth
         self.login_attempts = 0
         self.requests: list[dict[str, Any]] = []
         self.torrents: list[dict[str, Any]] = [
@@ -84,6 +86,33 @@ class _FakeQbtServer:
             "up_info_data": 1000,
             "connection_status": "connected",
         }
+        self.turtle_mode = False
+        self.preferences: dict[str, Any] = {
+            "dl_limit": 0,
+            "up_limit": 0,
+            "alt_dl_limit": 512 * 1024,
+            "alt_up_limit": 100 * 1024,
+            "scheduler_enabled": False,
+            "schedule_from_hour": 8,
+            "schedule_from_min": 0,
+            "schedule_to_hour": 20,
+            "schedule_to_min": 0,
+            "scheduler_days": 0,
+            "max_ratio_enabled": False,
+            "max_ratio": -1,
+            "max_seeding_time_enabled": False,
+            "max_seeding_time": -1,
+            "max_inactive_seeding_time_enabled": False,
+            "max_inactive_seeding_time": -1,
+            "max_ratio_act": 0,
+            "share_limits_mode": "MatchAny",
+        }
+        self.export_payload: bytes = (
+            b"d4:infod6:lengthi100e4:name11:private.iso"
+            b"12:piece lengthi16384e6:pieces20:01234567890123456789"
+            b"7:privatei1eee"
+        )
+        self.export_status = 200
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -119,6 +148,8 @@ class _FakeQbtServer:
 
             def _authed(self) -> bool:
                 cookie = self.headers.get("Cookie", "")
+                if outer.v53_auth:
+                    return f"QBT_SID_{outer.port}=test-v53-token" in cookie
                 return "SID=test-sid-token" in cookie
 
             def do_GET(self) -> None:
@@ -138,6 +169,14 @@ class _FakeQbtServer:
                     return
                 if self.path == "/api/v2/app/webapiVersion":
                     self._send(200, outer.webapi_version.encode("utf-8"))
+                elif self.path == "/api/v2/app/preferences":
+                    self._send(
+                        200,
+                        json.dumps(outer.preferences).encode("utf-8"),
+                        content_type="application/json",
+                    )
+                elif self.path == "/api/v2/transfer/speedLimitsMode":
+                    self._send(200, b"1" if outer.turtle_mode else b"0")
                 elif self.path == "/api/v2/transfer/info":
                     self._send(
                         200,
@@ -150,6 +189,15 @@ class _FakeQbtServer:
                         json.dumps(outer.torrents).encode("utf-8"),
                         content_type="application/json",
                     )
+                elif self.path.startswith("/api/v2/torrents/export"):
+                    if outer.export_status == 200:
+                        self._send(
+                            200,
+                            outer.export_payload,
+                            content_type="application/x-bittorrent",
+                        )
+                    else:
+                        self._send(outer.export_status, b"Metadata not available")
                 else:
                     self._send(404, b"Not found")
 
@@ -178,13 +226,27 @@ class _FakeQbtServer:
                     user = parsed.get("username", [""])[0]
                     pw = parsed.get("password", [""])[0]
                     if user == "admin" and pw == outer.expected_cred:
-                        self._send(
-                            200,
-                            b"Ok.",
-                            headers={
-                                "Set-Cookie": "SID=test-sid-token; HttpOnly; Path=/"
-                            },
-                        )
+                        if outer.v53_auth:
+                            self._send(
+                                204,
+                                b"",
+                                headers={
+                                    "Set-Cookie": (
+                                        f"QBT_SID_{outer.port}=test-v53-token; "
+                                        "HttpOnly; SameSite=Lax; path=/"
+                                    )
+                                },
+                            )
+                        else:
+                            self._send(
+                                200,
+                                b"Ok.",
+                                headers={
+                                    "Set-Cookie": "SID=test-sid-token; HttpOnly; Path=/"
+                                },
+                            )
+                    elif outer.v53_auth:
+                        self._send(401, b"Unauthorized")
                     else:
                         self._send(200, b"Fails.")
                     return
@@ -194,12 +256,39 @@ class _FakeQbtServer:
                     return
                 if self.path == "/api/v2/torrents/add":
                     self._send(200, b"Ok.")
+                elif self.path == "/api/v2/transfer/toggleSpeedLimitsMode":
+                    outer.turtle_mode = not outer.turtle_mode
+                    self._send(200, b"")
+                elif self.path == "/api/v2/app/setPreferences":
+                    parsed = parse_qs(raw_body.decode("utf-8"))
+                    patch_raw = parsed.get("json", ["{}"])[0]
+                    outer.preferences.update(json.loads(patch_raw))
+                    self._send(200, b"")
+                elif self.path in (
+                    "/api/v2/torrents/setDownloadLimit",
+                    "/api/v2/torrents/setUploadLimit",
+                ):
+                    parsed = parse_qs(raw_body.decode("utf-8"))
+                    target_hashes = set(parsed.get("hashes", [""])[0].split("|"))
+                    lim = int(parsed.get("limit", ["0"])[0])
+                    key = (
+                        "dl_limit"
+                        if self.path.endswith("DownloadLimit")
+                        else "up_limit"
+                    )
+                    for item in outer.torrents:
+                        if item["hash"] in target_hashes:
+                            item[key] = lim
+                    self._send(200, b"")
                 elif self.path in (
                     "/api/v2/torrents/pause",
                     "/api/v2/torrents/stop",
                     "/api/v2/torrents/resume",
                     "/api/v2/torrents/start",
                     "/api/v2/torrents/delete",
+                    "/api/v2/torrents/setShareLimits",
+                    "/api/v2/torrents/reannounce",
+                    "/api/v2/torrents/recheck",
                 ):
                     self._send(200, b"")
                 else:
@@ -644,6 +733,410 @@ class TorrentCLITests(ScriptTestCase):
 
     def test_torrent_is_private_handles_non_bytes_dict_key_cleanly(self) -> None:
         self.assertIsNone(STACK_CLI._torrent_is_private(b"di1e1:xe"))
+
+    def test_throttle_idempotent_and_toggle_and_status(self) -> None:
+        state = self._make_state()
+        with (
+            _FakeQbtServer() as srv,
+            mock.patch.object(
+                STACK_CLI,
+                "collect_stack_status",
+                return_value=self._running_status(),
+            ),
+            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+        ):
+            def run_json(*args: str) -> dict[str, Any]:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = STACK_CLI.manage_torrent(
+                        REPO, state, [*args, "--json"], qbt_port=srv.port
+                    )
+                self.assertEqual(rc, 0)
+                return json.loads(buf.getvalue())
+
+            st0 = run_json("throttle", "status")
+            self.assertFalse(st0["turtle_mode"])
+            self.assertFalse(st0["changed"])
+
+            on1 = run_json("throttle", "on")
+            self.assertTrue(on1["turtle_mode"])
+            self.assertTrue(on1["changed"])
+
+            # Idempotent: calling `on` again does not toggle.
+            on2 = run_json("throttle", "on")
+            self.assertTrue(on2["turtle_mode"])
+            self.assertFalse(on2["changed"])
+
+            tog = run_json("throttle", "toggle")
+            self.assertFalse(tog["turtle_mode"])
+            self.assertTrue(tog["changed"])
+
+            off_noop = run_json("throttle", "off")
+            self.assertFalse(off_noop["turtle_mode"])
+            self.assertFalse(off_noop["changed"])
+
+    def test_limit_global_alt_per_torrent_and_protected_pref_block(self) -> None:
+        state = self._make_state()
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            STACK_CLI.manage_torrent(
+                REPO, state, ["limit", "--alt", "--hash", "dead", "--down", "100"]
+            )
+
+        with (
+            _FakeQbtServer() as srv,
+            mock.patch.object(
+                STACK_CLI,
+                "collect_stack_status",
+                return_value=self._running_status(),
+            ),
+            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+        ):
+            # Protected QBT_SETTINGS key must always be refused by client.
+            client = STACK_CLI.QbtLoopbackClient(port=srv.port)
+            client.login(TEST_CRED)
+            with self.assertRaisesRegex(STACK_CLI.QbtClientError, "protected"):
+                client.set_preferences({"current_network_interface": "eth0"})
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                STACK_CLI.manage_torrent(
+                    REPO,
+                    state,
+                    ["limit", "--down", "2000", "--up", "500", "--json"],
+                    qbt_port=srv.port,
+                )
+            res = json.loads(buf.getvalue())
+            self.assertEqual(res["dl_limit_bytes"], 2000 * 1024)
+            self.assertEqual(res["up_limit_bytes"], 500 * 1024)
+
+            buf_alt = io.StringIO()
+            with contextlib.redirect_stdout(buf_alt):
+                STACK_CLI.manage_torrent(
+                    REPO,
+                    state,
+                    ["limit", "--alt", "--down", "300", "--up", "0", "--json"],
+                    qbt_port=srv.port,
+                )
+            res_alt = json.loads(buf_alt.getvalue())
+            self.assertEqual(res_alt["alt_dl_limit_bytes"], 300 * 1024)
+            self.assertEqual(res_alt["alt_up_limit_bytes"], 0)
+
+            buf_tor = io.StringIO()
+            with contextlib.redirect_stdout(buf_tor):
+                STACK_CLI.manage_torrent(
+                    REPO,
+                    state,
+                    ["limit", "--hash", "dead", "--down", "250", "--json"],
+                    qbt_port=srv.port,
+                )
+            res_tor = json.loads(buf_tor.getvalue())
+            self.assertEqual(res_tor["scope"], "torrent")
+            self.assertEqual(res_tor["torrents"][0]["dl_limit_bytes"], 250 * 1024)
+
+    def test_schedule_pairs_hour_and_minute_and_validates_inputs(self) -> None:
+        state = self._make_state()
+        (state / ".env").write_text(
+            (state / ".env").read_text() + "TZ=Europe/Zurich\n"
+        )
+        with self.assertRaisesRegex(ValueError, "HH:MM"):
+            STACK_CLI.manage_torrent(REPO, state, ["schedule", "--from", "bad"])
+        with self.assertRaisesRegex(ValueError, "24-hour time"):
+            STACK_CLI.manage_torrent(REPO, state, ["schedule", "--from", "25:00"])
+        with self.assertRaisesRegex(ValueError, "--days"):
+            STACK_CLI.manage_torrent(REPO, state, ["schedule", "--days", "martian"])
+
+        with (
+            _FakeQbtServer() as srv,
+            mock.patch.object(
+                STACK_CLI,
+                "collect_stack_status",
+                return_value=self._running_status(),
+            ),
+            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+        ):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = STACK_CLI.manage_torrent(
+                    REPO,
+                    state,
+                    [
+                        "schedule",
+                        "on",
+                        "--from",
+                        "22:30",
+                        "--to",
+                        "07:15",
+                        "--days",
+                        "weekdays",
+                        "--json",
+                    ],
+                    qbt_port=srv.port,
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertTrue(payload["enabled"])
+            self.assertEqual(payload["from"], "22:30")
+            self.assertEqual(payload["to"], "07:15")
+            self.assertEqual(payload["days"], "weekdays")
+            self.assertEqual(payload["tz"], "Europe/Zurich")
+
+            pref_reqs = [
+                r for r in srv.requests if r["path"] == "/api/v2/app/setPreferences"
+            ]
+            sent = json.loads(
+                parse_qs(pref_reqs[-1]["body"].decode("utf-8"))["json"][0]
+            )
+            self.assertEqual(sent["schedule_from_hour"], 22)
+            self.assertEqual(sent["schedule_from_min"], 30)
+            self.assertEqual(sent["schedule_to_hour"], 7)
+            self.assertEqual(sent["schedule_to_min"], 15)
+            self.assertEqual(sent["scheduler_days"], 1)
+
+    def test_share_limits_six_params_confirm_delete_and_private_warning(self) -> None:
+        state = self._make_state()
+        (state / ".env").write_text(
+            (state / ".env").read_text() + "TRACKER_MODE=private\n"
+        )
+        # Refuse destructive action without --confirm-delete.
+        with self.assertRaisesRegex(ValueError, "--confirm-delete"):
+            STACK_CLI.manage_torrent(
+                REPO,
+                state,
+                ["share-limits", "--action", "remove-with-content", "dead"],
+            )
+
+        with (
+            _FakeQbtServer() as srv,
+            mock.patch.object(
+                STACK_CLI,
+                "collect_stack_status",
+                return_value=self._running_status(),
+            ),
+            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+        ):
+            srv.torrents[2]["seeding_time_limit"] = 1440
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = STACK_CLI.manage_torrent(
+                    REPO,
+                    state,
+                    [
+                        "share-limits",
+                        "--ratio",
+                        "2.5",
+                        "--mode",
+                        "match-all",
+                        "--action",
+                        "remove-with-content",
+                        "--confirm-delete",
+                        "--json",
+                        "dead",
+                    ],
+                    qbt_port=srv.port,
+                )
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertTrue(out["updated"])
+            self.assertTrue(any("Hit-and-Run" in w for w in out["warnings"]))
+
+            req = [
+                r
+                for r in srv.requests
+                if r["path"] == "/api/v2/torrents/setShareLimits"
+            ][-1]
+            form = parse_qs(req["body"].decode("utf-8"))
+            self.assertEqual(form["hashes"], [HASH_C])
+            self.assertEqual(form["ratioLimit"], ["2.50"])
+            # Preserve existing seeding_time_limit on partial updates.
+            self.assertEqual(form["seedingTimeLimit"], ["1440"])
+            self.assertEqual(form["inactiveSeedingTimeLimit"], ["-2"])
+            self.assertEqual(form["shareLimitAction"], ["RemoveWithContent"])
+            self.assertEqual(form["shareLimitsMode"], ["MatchAll"])
+
+    def test_seeding_defaults_exact_max_ratio_act_and_confirm_delete(self) -> None:
+        state = self._make_state()
+        with self.assertRaisesRegex(ValueError, "--confirm-delete"):
+            STACK_CLI.manage_torrent(
+                REPO,
+                state,
+                ["seeding-defaults", "--action", "remove-with-content"],
+            )
+
+        with (
+            _FakeQbtServer() as srv,
+            mock.patch.object(
+                STACK_CLI,
+                "collect_stack_status",
+                return_value=self._running_status(),
+            ),
+            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+        ):
+            buf1 = io.StringIO()
+            with contextlib.redirect_stdout(buf1):
+                STACK_CLI.manage_torrent(
+                    REPO,
+                    state,
+                    [
+                        "seeding-defaults",
+                        "--ratio",
+                        "2.0",
+                        "--time",
+                        "4320",
+                        "--inactive-time",
+                        "off",
+                        "--action",
+                        "super-seeding",
+                        "--mode",
+                        "match-all",
+                        "--json",
+                    ],
+                    qbt_port=srv.port,
+                )
+            p1 = json.loads(buf1.getvalue())
+            self.assertEqual(p1["max_ratio_act"], 2)
+            self.assertEqual(p1["action"], "super-seeding")
+            self.assertEqual(p1["share_limits_mode"], "MatchAll")
+            self.assertTrue(p1["max_ratio_enabled"])
+            self.assertFalse(p1["max_inactive_seeding_time_enabled"])
+
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                STACK_CLI.manage_torrent(
+                    REPO,
+                    state,
+                    [
+                        "seeding-defaults",
+                        "--action",
+                        "remove-with-content",
+                        "--confirm-delete",
+                        "--json",
+                    ],
+                    qbt_port=srv.port,
+                )
+            p2 = json.loads(buf2.getvalue())
+            self.assertEqual(p2["max_ratio_act"], 3)
+            self.assertEqual(p2["action"], "remove-with-content")
+
+    def test_issues_filter_reannounce_recheck_and_safe_export(self) -> None:
+        state = self._make_state()
+        out_file = state.parent / "exported.torrent"
+        symlink_out = state.parent / "link.torrent"
+        symlink_out.symlink_to(state.parent / "target.torrent")
+
+        with self.assertRaisesRegex(ValueError, "symbolic link"):
+            STACK_CLI.manage_torrent(
+                REPO, state, ["export", "dead", "--output", str(symlink_out)]
+            )
+
+        with (
+            _FakeQbtServer() as srv,
+            mock.patch.object(
+                STACK_CLI,
+                "collect_stack_status",
+                return_value=self._running_status(),
+            ),
+            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+        ):
+            srv.torrents.append(
+                {
+                    "hash": "bbbb1111bbbb1111bbbb1111bbbb1111bbbb1111",
+                    "name": "Broken Transfer",
+                    "state": "error",
+                    "progress": 0.1,
+                    "size": 100,
+                    "dlspeed": 0,
+                    "upspeed": 0,
+                    "eta": 8640000,
+                    "save_path": "/downloads",
+                }
+            )
+            buf_issues = io.StringIO()
+            with contextlib.redirect_stdout(buf_issues):
+                STACK_CLI.manage_torrent(
+                    REPO,
+                    state,
+                    ["list", "--filter", "issues", "--json"],
+                    qbt_port=srv.port,
+                )
+            issues = json.loads(buf_issues.getvalue())
+            self.assertEqual(issues["count"], 1)
+            self.assertEqual(
+                issues["torrents"][0]["hash"],
+                "bbbb1111bbbb1111bbbb1111bbbb1111bbbb1111",
+            )
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                STACK_CLI.manage_torrent(
+                    REPO, state, ["reannounce", "--all"], qbt_port=srv.port
+                )
+                STACK_CLI.manage_torrent(
+                    REPO, state, ["recheck", "dead"], qbt_port=srv.port
+                )
+            paths = [r["path"] for r in srv.requests]
+            self.assertIn("/api/v2/torrents/reannounce", paths)
+            self.assertIn("/api/v2/torrents/recheck", paths)
+
+            # Export private torrent warns about passkey and writes mode 0600.
+            buf_exp = io.StringIO()
+            with contextlib.redirect_stdout(buf_exp):
+                rc = STACK_CLI.manage_torrent(
+                    REPO,
+                    state,
+                    ["export", "dead", "--output", str(out_file), "--json"],
+                    qbt_port=srv.port,
+                )
+            self.assertEqual(rc, 0)
+            exp = json.loads(buf_exp.getvalue())
+            self.assertTrue(exp["is_private"])
+            self.assertTrue(any("passkey" in w for w in exp["warnings"]))
+            self.assertEqual(out_file.read_bytes(), srv.export_payload)
+            self.assertEqual(out_file.stat().st_mode & 0o777, 0o600)
+
+            # Existing file refused without --force.
+            with self.assertRaisesRegex(ValueError, "--force"):
+                STACK_CLI.manage_torrent(
+                    REPO,
+                    state,
+                    ["export", "dead", "--output", str(out_file)],
+                    qbt_port=srv.port,
+                )
+
+            # 409 metadata unavailable returns friendly error.
+            srv.export_status = 409
+            with self.assertRaisesRegex(STACK_CLI.QbtClientError, "metadata"):
+                STACK_CLI.manage_torrent(
+                    REPO,
+                    state,
+                    ["export", "dead", "--output", str(out_file), "--force"],
+                    qbt_port=srv.port,
+                )
+
+
+    def test_v53_auth_204_port_scoped_cookie_and_401_failure(self) -> None:
+        state = self._make_state()
+        with (
+            _FakeQbtServer(webapi_version="2.16.2", v53_auth=True) as srv,
+            mock.patch.object(
+                STACK_CLI,
+                "collect_stack_status",
+                return_value=self._running_status(),
+            ),
+            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+        ):
+            client = STACK_CLI.QbtLoopbackClient(port=srv.port)
+            with self.assertRaisesRegex(
+                STACK_CLI.QbtClientError, "invalid qBittorrent password"
+            ):
+                client.login("wrong-pass")
+            self.assertEqual(srv.login_attempts, 1)
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = STACK_CLI.manage_torrent(
+                    REPO, state, ["throttle", "status", "--json"], qbt_port=srv.port
+                )
+            self.assertEqual(rc, 0)
+            self.assertFalse(json.loads(buf.getvalue())["turtle_mode"])
 
 
 if __name__ == "__main__":

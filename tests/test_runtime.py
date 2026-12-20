@@ -1214,6 +1214,35 @@ raise SystemExit(0)
         self.assertNotEqual(d_res.returncode, 0)
         self.assertFalse(d_log.exists())
 
+    def test_split_state_docker_start_ignores_stopped_unrelated_podman(self) -> None:
+        # Fresh split-state GLUETUN_STACK_HOME installs targeting Docker must not
+        # fail when an unrelated podman-machine-default exists and is stopped.
+        root, code_proj, env = self.prepare()
+        state_home = root / "split-state"
+        state_home.mkdir(mode=0o700)
+        dl_dir = state_home / "downloads"
+        dl_dir.mkdir()
+        (state_home / ".env").write_text(
+            f"DOWNLOADS_PATH={dl_dir}\nTZ=Europe/Berlin\n", encoding="utf-8"
+        )
+        (state_home / ".env").chmod(0o600)
+        shutil.copytree(code_proj / "secrets", state_home / "secrets")
+        (state_home / "secrets").chmod(0o700)
+        (state_home / "secrets/wireguard_private_key").chmod(0o600)
+        env["GLUETUN_STACK_HOME"] = str(state_home)
+        env["FAKE_RUNTIME_UNREACHABLE"] = "podman"
+        env["CHECK_ONLY"] = "1"
+        res = self.run_script(
+            code_proj,
+            env,
+            "start-stack.sh",
+            "--runtime",
+            "docker",
+            "--context",
+            "colima",
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

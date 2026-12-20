@@ -57,8 +57,16 @@ stack_py() {
   "$stack_python" "$@"
 }
 
+stack_helper_script() {
+  if [ -r "$code_dir/lib/stack_entry.py" ]; then
+    printf '%s/lib/stack_entry.py\n' "$code_dir"
+  else
+    printf '%s/lib/stack_helpers.py\n' "$code_dir"
+  fi
+}
+
 stack_runtime_helper() {
-  "$stack_python" "$code_dir/lib/stack_helpers.py" "$@"
+  "$stack_python" "$(stack_helper_script)" "$@"
 }
 
 # Read an allowlisted optional setting with shell > .env > default precedence.
@@ -141,7 +149,7 @@ stack_clean_env() {
 }
 
 stack_metadata_command() {
-  stack_clean_env "$stack_python" "$code_dir/lib/stack_helpers.py" bounded-output \
+  stack_clean_env "$stack_python" "$(stack_helper_script)" bounded-output \
     10 262144 "$@"
 }
 
@@ -321,7 +329,7 @@ stack_emergency_engine() {
       ;;
     *) stack_runtime_error 'no verified local endpoint for emergency operation'; return 2 ;;
   esac
-  stack_clean_env "$stack_python" "$code_dir/lib/stack_helpers.py" bounded-output 5 65536 "$@"
+  stack_clean_env "$stack_python" "$(stack_helper_script)" bounded-output 5 65536 "$@"
 }
 
 stack_stop_immediately() {
@@ -386,9 +394,11 @@ stack_runtime_assert_empty() (
 
 stack_runtime_check_switch() {
   stack_previous_target=$stack_runtime_previous
-  if [ -z "$stack_previous_target" ]; then
-    # Legacy installs used this named connection. An entirely new Docker
-    # installation does not need Podman or a running Podman VM.
+  if [ -z "$stack_previous_target" ] && [ "$state_dir" = "$code_dir" ]; then
+    # Legacy in-checkout installs used this named connection before .runtime.json
+    # existed. Fresh split-state GLUETUN_STACK_HOME installations never had a
+    # legacy in-checkout Podman state and should not fail if an unrelated Podman
+    # machine is stopped on the Mac.
     if [ "$stack_runtime_engine:$stack_runtime_name" = 'podman:podman-machine-default' ]; then
       return 0
     fi
@@ -425,10 +435,10 @@ stack_lifecycle_lock() {
   if [ "${STACK_LIFECYCLE_PID:-}" = "$$" ]; then
     stack_runtime_helper lifecycle-check "$state_dir"
   elif [ "$code_dir" = "$state_dir" ]; then
-    exec "$stack_python" "$code_dir/lib/stack_helpers.py" lifecycle-exec \
+    exec "$stack_python" "$(stack_helper_script)" lifecycle-exec \
       "$code_dir" "$code_dir/${0##*/}" "$@"
   else
-    exec "$stack_python" "$code_dir/lib/stack_helpers.py" lifecycle-exec \
+    exec "$stack_python" "$(stack_helper_script)" lifecycle-exec \
       --state-dir "$state_dir" "$code_dir" "$code_dir/${0##*/}" "$@"
   fi
 }

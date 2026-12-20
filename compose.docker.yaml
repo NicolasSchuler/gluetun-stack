@@ -1,4 +1,4 @@
-# Selected explicitly by stack-compose.sh.
+# Selected explicitly by stack-compose.sh for Docker Engine.
 #
 # `restart: "no"` throughout: Docker restores `unless-stopped` containers
 # whenever its daemon starts — `colima start`, Docker Desktop at login — if the
@@ -9,13 +9,6 @@
 # grace window passes.
 services:
   gluetun:
-    restart: "no"
-    logging:
-      driver: local
-      options:
-        max-size: "10m"
-        max-file: "3"
-  qbittorrent:
     restart: "no"
     logging:
       driver: local

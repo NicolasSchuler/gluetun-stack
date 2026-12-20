@@ -42,35 +42,42 @@ monitor_record_process() {
 }
 
 # Prints the pid only when FILES identify a live non-zombie process whose
-# command names EXPECTED. The start-time comparison prevents a recycled pid
-# from being mistaken for the monitor or its checker.
+# command names EXPECTED. Uses a single `ps` invocation for state, UTC lstart,
+# and command to keep polling cheap while preventing recycled-PID matches.
 monitor_process_holder() {
   monitor_holder=$(cat "$1" 2>/dev/null) || return 1
   case "$monitor_holder" in
     ''|*[!0-9]*|0*) return 1 ;;
   esac
   kill -0 "$monitor_holder" 2>/dev/null || return 1
-  case "$(ps -p "$monitor_holder" -o state= 2>/dev/null)" in
+  monitor_expected_started=$(cat "$2" 2>/dev/null) || return 1
+  [ -n "$monitor_expected_started" ] || return 1
+
+  monitor_ps_line=$(LC_ALL=C TZ=UTC ps -p "$monitor_holder" -o state=,lstart=,command= 2>/dev/null) || return 1
+  [ -n "$monitor_ps_line" ] || return 1
+  # lstart in C locale is always 5 whitespace-separated fields: Wdy Mon DD HH:MM:SS YYYY
+  read -r monitor_ps_state monitor_ls1 monitor_ls2 monitor_ls3 monitor_ls4 monitor_ls5 monitor_ps_cmd <<EOF
+$monitor_ps_line
+EOF
+  case "${monitor_ps_state:-}" in
     ''|Z*) return 1 ;;
   esac
-  case "$(ps -p "$monitor_holder" -o command= 2>/dev/null)" in
+  case "${monitor_ps_cmd:-}" in
     *"$3"*) ;;
     *) return 1 ;;
   esac
-  monitor_expected_started=$(cat "$2" 2>/dev/null) || return 1
-  [ -n "$monitor_expected_started" ] || return 1
+  monitor_utc_actual=$(printf '%s %s %s %s %s' "$monitor_ls1" "$monitor_ls2" "$monitor_ls3" "$monitor_ls4" "$monitor_ls5" | tr -s ' ' | sed 's/^ *//; s/ *$//')
+  [ -n "$monitor_utc_actual" ] || return 1
+
   case "$monitor_expected_started" in
     UTC:*)
-      monitor_actual_started=$(monitor_process_started "$monitor_holder")
-      [ -n "$monitor_actual_started" ] &&
-        [ "$monitor_actual_started" = "$monitor_expected_started" ] || return 1
+      [ "UTC:$monitor_utc_actual" = "$monitor_expected_started" ] || return 1
       ;;
     *)
-      monitor_utc_actual=$(monitor_process_started_utc "$monitor_holder")
-      monitor_local_actual=$(monitor_process_started_local "$monitor_holder")
-      if { [ -z "$monitor_utc_actual" ] || [ "$monitor_utc_actual" != "$monitor_expected_started" ]; } &&
-        { [ -z "$monitor_local_actual" ] || [ "$monitor_local_actual" != "$monitor_expected_started" ]; }; then
-        return 1
+      if [ "$monitor_utc_actual" != "$monitor_expected_started" ]; then
+        monitor_local_actual=$(monitor_process_started_local "$monitor_holder")
+        [ -n "$monitor_local_actual" ] &&
+          [ "$monitor_local_actual" = "$monitor_expected_started" ] || return 1
       fi
       ;;
   esac

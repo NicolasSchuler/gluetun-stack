@@ -52,6 +52,7 @@ public enum MenuBarIconLoader {
     private struct CacheKey: Hashable {
         let icon: MenuBarIcon
         let style: MenuBarIconStyle
+        let accessibilityDescription: String?
     }
 
     private static let lock = NSLock()
@@ -86,7 +87,8 @@ public enum MenuBarIconLoader {
         return image
     }
 
-    /// Returns a cached `NSImage` for the macOS menu bar in the requested style,
+    /// Returns a cached `NSImage` for the macOS menu bar in the requested style
+    /// and accessibility description without per-tick `NSImage.copy()` churn,
     /// falling back to the monochrome bundle or an SF Symbol only if bundled
     /// artwork is unavailable.
     public static func image(
@@ -94,33 +96,57 @@ public enum MenuBarIconLoader {
         style: MenuBarIconStyle = .monochrome,
         accessibilityDescription: String? = nil
     ) -> NSImage {
-        let key = CacheKey(icon: icon, style: style)
-        let base: NSImage
+        let fullKey = CacheKey(
+            icon: icon,
+            style: style,
+            accessibilityDescription: accessibilityDescription
+        )
         lock.lock()
-        if let cached = cache[key] {
-            base = cached
+        if let cached = cache[fullKey] {
             lock.unlock()
+            return cached
+        }
+        let baseKey = CacheKey(icon: icon, style: style, accessibilityDescription: nil)
+        let existingBase = cache[baseKey]
+        lock.unlock()
+
+        let base: NSImage
+        if let existingBase {
+            base = existingBase
         } else {
-            lock.unlock()
             let resolved = loadBundledImage(for: icon, style: style)
                 ?? (style == .colorized ? loadBundledImage(for: icon, style: .monochrome) : nil)
                 ?? fallbackSymbolImage(for: icon)
             lock.lock()
-            if let existing = cache[key] {
-                base = existing
+            if let raced = cache[baseKey] {
+                base = raced
             } else {
-                cache[key] = resolved
+                cache[baseKey] = resolved
                 base = resolved
             }
             lock.unlock()
         }
-        guard let accessibilityDescription else { return base }
+
+        guard let accessibilityDescription else {
+            return base
+        }
+
+        let labeled: NSImage
         if let copied = base.copy() as? NSImage {
             copied.isTemplate = base.isTemplate
             copied.accessibilityDescription = accessibilityDescription
-            return copied
+            labeled = copied
+        } else {
+            labeled = base
         }
-        return base
+        lock.lock()
+        if let raced = cache[fullKey] {
+            lock.unlock()
+            return raced
+        }
+        cache[fullKey] = labeled
+        lock.unlock()
+        return labeled
     }
 
     private static func fallbackSymbolImage(for icon: MenuBarIcon) -> NSImage {
@@ -313,16 +339,30 @@ public struct StatusIconBadge: View {
     }
 }
 
-public func formatAlertTimestamp(_ iso: String) -> String {
-    let isoParser = ISO8601DateFormatter()
-    isoParser.formatOptions = [.withInternetDateTime]
-    if let date = isoParser.date(from: iso) {
+private enum AlertTimestampFormatters {
+    private static let lock = NSLock()
+    private static let isoParser: ISO8601DateFormatter = {
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime]
+        return parser
+    }()
+    private static let displayFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateStyle = .medium
         formatter.timeStyle = .short
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    static func format(_ iso: String) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let date = isoParser.date(from: iso) else { return iso }
+        return displayFormatter.string(from: date)
     }
-    return iso
+}
+
+public func formatAlertTimestamp(_ iso: String) -> String {
+    AlertTimestampFormatters.format(iso)
 }
 
 public extension VpnModeOption {

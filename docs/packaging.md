@@ -26,15 +26,19 @@ gluetun-stack init            # Interactive or --non-interactive first-run setup
 gluetun-stack start           # Start and verify the stack
 gluetun-stack stop            # Ordered teardown and verification
 gluetun-stack check           # Run live verification (exit 0/1/2/3/4/5)
+gluetun-stack reconnect       # Rotate exit IP, switch country/city/mode, or apply settings live
 gluetun-stack status --json   # Fast local status snapshot (--probe for live engine check)
 gluetun-stack config get      # Inspect effective settings (use `config set`/`reset` to edit)
 gluetun-stack countries       # List compatible Proton countries with privacy tiers & counts
-gluetun-stack wireguard-key   # Check or replace WireGuard PrivateKey from a .conf file
+gluetun-stack wireguard-key   # Inspect, check, or replace WireGuard PrivateKey from a .conf file
 gluetun-stack runtime list    # Discover local Docker/Podman runtimes (`runtime select` to switch)
 gluetun-stack compose logs    # Pinned Compose wrapper
-gluetun-stack proxy status    # Inspect/export/rotate shared VPN proxy (`url`, `env`, `rotate-credentials`, `container-example`)
-gluetun-stack run -- CMD      # Run a host command fail-closed through the verified shared VPN proxy
+gluetun-stack proxy status    # Inspect/export/rotate/audit shared VPN proxy (`url`, `env`, `clients`, `rotate-credentials`, `container-example`)
+gluetun-stack run -- CMD      # Run a host command fail-closed through the verified shared VPN proxy (`--socks5` supported)
+gluetun-stack torrent list    # Manage torrents fail-closed (`add`, `pause`, `resume`, `remove`, `watch-events`, `test-hooks`)
 gluetun-stack qbt-password    # Set/rotate qBittorrent Web UI password (user: admin)
+gluetun-stack diagnose        # Collect a redacted diagnostic bundle (`--check` for live verification)
+gluetun-stack upgrade-images  # Guided container image pull, verification, and rollback
 gluetun-stack launchd install # Manage KeepAlive=false login monitor LaunchAgent
 gluetun-stack migrate OLD_DIR # Migrate state from an existing git checkout
 gluetun-stack update-geoip    # Refresh local DB-IP City Lite database
@@ -57,7 +61,12 @@ CHECK_ONLY=1 gluetun-stack start
 
 - **Independent host monitor:** `monitor-stack.sh` stays detached on macOS outside the GUI process. Quitting the app prompts whether to keep the VPN + monitor running in the background or stop them first.
 - **Native torrent handling & Transfer HUD:** `Gluetun Stack.app` registers `magnet:` and `.torrent` handlers, queues incoming torrents fail-closed in memory when the VPN is not verified running, provides drag-and-drop and contextual clipboard quick-add, and includes a loopback-only Transfer HUD (Dashboard + Menu Bar popover) with **Add Torrent**, **Torrent Details** (file selection, speed limits, sequential download), **Reveal in Finder**, and safe **Remove** confirmations. The qBittorrent `admin` password is stored in mode-`0600` `secrets/qbt_webui_password` so ad-hoc updates never trigger broken Keychain prompts while preserving the unauthenticated-host `403` check.
-- **Full 5-tab Settings window:** Manage **General** (downloads folder, IANA timezone, login items, monochrome or colorized menu bar icon style, torrent handling defaults/preferences, update checks), **VPN** (stack profile `Full`/`VPN-only`, opt-in Shared VPN Proxy toggle/port/credential rotation, VPN mode + searchable Exit Countries picker with privacy tiers, live server counts, and Secure Core compatibility warnings), **Security** (WireGuard key rotation, qBittorrent `admin` password, read-only summary of enforced kill-switch protections), **Runtime** (pinned local Docker/Colima/Podman switching), and **Advanced** (split IP check URLs, unforwarded port, startup/monitor tuning, GeoIP refresh)—all delegating to the validated `gluetun-stack` CLI under `lifecycle.guard`. When Shared VPN Proxy is enabled, the Dashboard and Menu Bar also provide one-click **Copy Proxy URL** and **Copy Env** actions.
+- **Power & Automation:** Opt-in idle-sleep prevention (`ProcessInfo.beginActivity(options: .idleSystemSleepDisabled)`) keeps container VM networking alive during active downloads (and optionally active uploads), paired with an IOKit **Battery Guard** (default 20% threshold) and a one-shot **"Stop VPN when done"** toggle with a cancellable 15-second grace countdown in the Menu Bar popover and Dashboard.
+- **macOS Shortcuts, App Intents & Focus Mode:** `Gluetun Stack.app` exposes fail-closed Shortcuts actions (`Start VPN`, `Stop VPN`, `Rotate VPN Exit IP`, `Switch VPN Country`, `Toggle Turtle Mode`, `Add Magnet or Torrent`, `Get VPN Status & Exit IP`) plus a **Focus Filter** (`SetFocusFilterIntent`) for enabling Turtle Mode, pausing active torrents, or stopping the VPN during a Focus Mode. Release DMGs built with Xcode bundle `Contents/Resources/Metadata.appintents` automatically; after moving an ad-hoc signed app into `/Applications`, refresh LaunchServices if Shortcuts does not list it immediately:
+  ```sh
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/Gluetun Stack.app"
+  ```
+- **Full 5-tab Settings window:** Manage **General** (downloads folder, IANA timezone, login items, monochrome or colorized menu bar icon style, torrent handling defaults/preferences, Power & Automation, update checks), **VPN** (stack profile `Full`/`VPN-only`, opt-in Shared VPN Proxy toggle/port/credential rotation, VPN mode + searchable Exit Countries picker with privacy tiers, live server counts, and Secure Core compatibility warnings), **Security** (WireGuard key rotation, qBittorrent `admin` password, read-only summary of enforced kill-switch protections), **Runtime** (pinned local Docker/Colima/Podman switching), and **Advanced** (split IP check URLs, unforwarded port, startup/monitor tuning, GeoIP refresh)—all delegating to the validated `gluetun-stack` CLI under `lifecycle.guard`. When Shared VPN Proxy is enabled, the Dashboard and Menu Bar also provide one-click **Copy Proxy URL** and **Copy Env** actions.
 - **Unsigned distribution & Gatekeeper (macOS 15+ Sequoia):** Releases are built unsigned (bottom-up ad-hoc signed, without an Apple Developer ID). After verifying the `.dmg` SHA-256 checksum and dragging `Gluetun Stack.app` to `/Applications`, if macOS Gatekeeper blocks opening the app or its embedded Python runtime, approve it in **System Settings → Privacy & Security → Open Anyway**, or clear the download quarantine attribute:
   ```sh
   xattr -dr com.apple.quarantine "/Applications/Gluetun Stack.app"
@@ -70,6 +79,6 @@ CHECK_ONLY=1 gluetun-stack start
 ## Maintainer Release & Packaging Scripts
 
 - `packaging/build-release-tarball.sh --version X.Y.Z` — builds a clean runtime-only `.tar.gz` + `.sha256` (excluding `.git`, local `.env`, `secrets/`, `state/`, and `tests/`).
-- `packaging/build-macos-app.sh --version X.Y.Z [--python-url URL --python-sha256 SHA]` — builds the `arm64` release binary, bundles scripts and verified standalone Python 3, bottom-up ad-hoc signs all Mach-O binaries, and creates `Gluetun-Stack-X.Y.Z-arm64.dmg` + `.sha256`.
+- `packaging/build-macos-app.sh --version X.Y.Z [--python-url URL --python-sha256 SHA] [--require-appintents-metadata]` — builds the `arm64` release binary, extracts `Metadata.appintents` when Xcode's `appintentsmetadataprocessor` is available (enforced in release CI via `--require-appintents-metadata`), bundles scripts and verified standalone Python 3, bottom-up ad-hoc signs all Mach-O binaries, and creates `Gluetun-Stack-X.Y.Z-arm64.dmg` + `.sha256`.
 - `packaging/render-homebrew.py formula|cask --version ... --url ... --sha256 ... --output ...` — renders `Formula/gluetun-stack.rb` and `Casks/gluetun-stack.rb` from `packaging/homebrew/*.tmpl`.
 - `.github/workflows/release.yml` — automated CI verification + artifact + GitHub Release pipeline on `v*` tags.

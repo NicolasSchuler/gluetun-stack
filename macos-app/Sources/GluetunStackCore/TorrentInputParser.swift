@@ -139,10 +139,9 @@ public enum TorrentInputParser {
             throw TorrentInputError.fileTooLarge
         }
 
-        let bytes = [UInt8](data)
-        var decoder = BencodeDecoder(bytes: bytes)
+        var decoder = BencodeDecoder(data: data)
         let root = try decoder.decodeValue()
-        guard decoder.cursor == bytes.count else {
+        guard decoder.cursor == data.endIndex else {
             throw TorrentInputError.invalidTorrent("unexpected trailing data")
         }
         guard case let .dict(rootDict) = root,
@@ -151,7 +150,7 @@ public enum TorrentInputParser {
             throw TorrentInputError.invalidTorrent("missing info dictionary")
         }
 
-        let infoSlice = bytes[infoRange]
+        let infoSlice = data[infoRange]
         let infoHash: String?
         if infoDict["pieces"] != nil {
             let digest = Insecure.SHA1.hash(data: infoSlice)
@@ -294,10 +293,15 @@ private enum BencodeValue {
 }
 
 private struct BencodeDecoder {
-    let bytes: [UInt8]
-    var cursor: Int = 0
+    let data: Data
+    var cursor: Data.Index
     var nodeCount: Int = 0
-    var infoValueRange: Range<Int>?
+    var infoValueRange: Range<Data.Index>?
+
+    init(data: Data) {
+        self.data = data
+        self.cursor = data.startIndex
+    }
 
     mutating func decodeValue(depth: Int = 0, captureInfoRange: Bool = false) throws -> BencodeValue {
         guard depth <= 32 else {
@@ -307,13 +311,13 @@ private struct BencodeDecoder {
         guard nodeCount <= 100_000 else {
             throw TorrentInputError.invalidTorrent("structure exceeds safety limit")
         }
-        guard cursor < bytes.count else {
+        guard cursor < data.endIndex else {
             throw TorrentInputError.invalidTorrent("unexpected end of data")
         }
 
         let start = cursor
         let value: BencodeValue
-        switch bytes[cursor] {
+        switch data[cursor] {
         case UInt8(ascii: "i"):
             value = try decodeInt()
         case UInt8(ascii: "l"):
@@ -332,63 +336,65 @@ private struct BencodeDecoder {
     }
 
     private mutating func decodeInt() throws -> BencodeValue {
-        cursor += 1 // skip 'i'
+        cursor = data.index(after: cursor) // skip 'i'
         let numStart = cursor
-        while cursor < bytes.count && bytes[cursor] != UInt8(ascii: "e") {
-            cursor += 1
+        while cursor < data.endIndex && data[cursor] != UInt8(ascii: "e") {
+            cursor = data.index(after: cursor)
         }
-        guard cursor < bytes.count else {
+        guard cursor < data.endIndex else {
             throw TorrentInputError.invalidTorrent("unterminated integer")
         }
-        guard let str = String(bytes: bytes[numStart..<cursor], encoding: .ascii),
+        guard let str = String(bytes: data[numStart..<cursor], encoding: .ascii),
               let number = Int64(str) else {
             throw TorrentInputError.invalidTorrent("invalid integer")
         }
-        cursor += 1 // skip 'e'
+        cursor = data.index(after: cursor) // skip 'e'
         return .int(number)
     }
 
     private mutating func decodeBytes() throws -> BencodeValue {
         let lenStart = cursor
-        while cursor < bytes.count && bytes[cursor] != UInt8(ascii: ":") {
-            let b = bytes[cursor]
+        while cursor < data.endIndex && data[cursor] != UInt8(ascii: ":") {
+            let b = data[cursor]
             guard b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9") else {
                 throw TorrentInputError.invalidTorrent("invalid string length")
             }
-            cursor += 1
+            cursor = data.index(after: cursor)
         }
-        guard cursor < bytes.count,
-              let lenStr = String(bytes: bytes[lenStart..<cursor], encoding: .ascii),
+        guard cursor < data.endIndex,
+              let lenStr = String(bytes: data[lenStart..<cursor], encoding: .ascii),
               let length = Int(lenStr),
               length >= 0 else {
             throw TorrentInputError.invalidTorrent("invalid byte string")
         }
-        cursor += 1 // skip ':'
-        guard cursor <= bytes.count - length else {
+        cursor = data.index(after: cursor) // skip ':'
+        let remaining = data.distance(from: cursor, to: data.endIndex)
+        guard length <= remaining else {
             throw TorrentInputError.invalidTorrent("truncated byte string")
         }
-        let slice = bytes[cursor..<(cursor + length)]
-        cursor += length
+        let end = data.index(cursor, offsetBy: length)
+        let slice = data[cursor..<end]
+        cursor = end
         return .bytes(Data(slice))
     }
 
     private mutating func decodeList(depth: Int) throws -> BencodeValue {
-        cursor += 1 // skip 'l'
+        cursor = data.index(after: cursor) // skip 'l'
         var items: [BencodeValue] = []
-        while cursor < bytes.count && bytes[cursor] != UInt8(ascii: "e") {
+        while cursor < data.endIndex && data[cursor] != UInt8(ascii: "e") {
             items.append(try decodeValue(depth: depth))
         }
-        guard cursor < bytes.count else {
+        guard cursor < data.endIndex else {
             throw TorrentInputError.invalidTorrent("unterminated list")
         }
-        cursor += 1 // skip 'e'
+        cursor = data.index(after: cursor) // skip 'e'
         return .list(items)
     }
 
     private mutating func decodeDict(depth: Int, captureTopLevelInfo: Bool) throws -> BencodeValue {
-        cursor += 1 // skip 'd'
+        cursor = data.index(after: cursor) // skip 'd'
         var dict: [String: BencodeValue] = [:]
-        while cursor < bytes.count && bytes[cursor] != UInt8(ascii: "e") {
+        while cursor < data.endIndex && data[cursor] != UInt8(ascii: "e") {
             guard case let .bytes(keyData) = try decodeBytes() else {
                 throw TorrentInputError.invalidTorrent("dictionary key must be bytes")
             }
@@ -397,10 +403,10 @@ private struct BencodeDecoder {
             let val = try decodeValue(depth: depth, captureInfoRange: isInfo)
             dict[key] = val
         }
-        guard cursor < bytes.count else {
+        guard cursor < data.endIndex else {
             throw TorrentInputError.invalidTorrent("unterminated dictionary")
         }
-        cursor += 1 // skip 'e'
+        cursor = data.index(after: cursor) // skip 'e'
         return .dict(dict)
     }
 }

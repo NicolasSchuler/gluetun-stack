@@ -331,7 +331,17 @@ struct TorrentTests {
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let manager = TorrentManager(stateDir: stateDir, defaults: defaults, previewMode: false)
+        let manager = TorrentManager(
+            stateDir: stateDir,
+            defaults: defaults,
+            services: PlatformServices(
+                clipboard: NoOpClipboardService(),
+                workspace: NoOpWorkspaceLauncher(),
+                notifications: NoOpNotificationService(),
+                loginItem: NoOpLoginItemService(),
+                isLiveEnvironment: true
+            )
+        )
         let magnet = TorrentInputParser.parseMagnetURI(
             "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Queued+ISO"
         )!
@@ -373,7 +383,13 @@ struct TorrentTests {
             stateDir: stateDir,
             client: client,
             defaults: defaults,
-            previewMode: false
+            services: PlatformServices(
+                clipboard: NoOpClipboardService(),
+                workspace: NoOpWorkspaceLauncher(),
+                notifications: NoOpNotificationService(),
+                loginItem: NoOpLoginItemService(),
+                isLiveEnvironment: true
+            )
         )
         let magnet = TorrentInputParser.parseMagnetURI(
             "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Queued+Flush"
@@ -382,7 +398,13 @@ struct TorrentTests {
         await manager.submitOrQueue(source: magnet, options: AddTorrentOptions(), startVpnIfNeeded: false)
         #expect(manager.queuedTorrents.count == 1)
 
-        manager.handleStackStatusChange(StackStatus(profile: .full, state: .running))
+        manager.handleStackStatusChange(
+            StackStatus(
+                profile: .full,
+                state: .running,
+                monitor: MonitorInfo(running: true, ready: true)
+            )
+        )
         for _ in 0..<40 {
             if manager.authState == .authenticated && manager.queuedTorrents.isEmpty {
                 break
@@ -404,11 +426,177 @@ struct TorrentTests {
         #expect(TorrentFormatters.formatPercent(0.642) == "64.2%")
         #expect(TorrentFormatters.formatPercent(1.0) == "100%")
     }
+
+    @Test("QbtSecretStore rejects symlinked or loose-mode secrets directory")
+    func secretStoreHardensParentDirectory() throws {
+        let stateDir = try makeTempDir()
+        let outsideDir = try makeTempDir()
+        defer {
+            try? FileManager.default.removeItem(at: stateDir)
+            try? FileManager.default.removeItem(at: outsideDir)
+        }
+
+        // Symlinked secrets/ directory must fail closed on read and write
+        let secretsDir = stateDir.appendingPathComponent("secrets")
+        try FileManager.default.createSymbolicLink(at: secretsDir, withDestinationURL: outsideDir)
+        #expect(throws: QbtSecretStoreError.self) {
+            try QbtSecretStore.writePassword("secret", stateDir: stateDir)
+        }
+        #expect(throws: QbtSecretStoreError.self) {
+            _ = try QbtSecretStore.readPassword(stateDir: stateDir)
+        }
+
+        // Loose mode (0755) on secrets/ directory is tightened to 0700 on write, and rejected fail-closed on read
+        try FileManager.default.removeItem(at: secretsDir)
+        try FileManager.default.createDirectory(at: secretsDir, withIntermediateDirectories: true)
+        chmod(secretsDir.path, 0o755)
+        try QbtSecretStore.writePassword("hardened-pass", stateDir: stateDir)
+        var st = stat()
+        #expect(stat(secretsDir.path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o700)
+        #expect(try QbtSecretStore.readPassword(stateDir: stateDir) == "hardened-pass")
+
+        chmod(secretsDir.path, 0o755)
+        #expect(throws: QbtSecretStoreError.self) {
+            _ = try QbtSecretStore.readPassword(stateDir: stateDir)
+        }
+        chmod(secretsDir.path, 0o700)
+        #expect(try QbtSecretStore.readPassword(stateDir: stateDir) == "hardened-pass")
+    }
+
+    @Test("QbtWebAPIClient rejects oversized responses before buffering and invalidates cleanly")
+    func webAPIClientRejectsOversizedResponses() async throws {
+        let server = try FakeQbtLoopbackServer(webapiVersion: "2.11.4")
+        defer { server.stop() }
+        // Exceed 20 MiB export cap via Content-Length
+        server.exportPayload = Data(repeating: 0x41, count: 21 * 1024 * 1024)
+
+        let client = try QbtWebAPIClient(baseURL: URL(string: "http://127.0.0.1:\(server.port)")!)
+        try await client.login(username: "admin", password: "good")
+        do {
+            _ = try await client.exportTorrent(hash: "abc")
+            Issue.record("Expected oversized response to throw")
+        } catch let QbtAPIError.badResponse(_, message) {
+            #expect(message.contains("safety limit"))
+        }
+        await client.invalidate()
+    }
+
+    @Test("TorrentManager stays fail-closed when monitor is unverified and avoids polling churn")
+    @MainActor
+    func torrentManagerFailClosedMonitorAndNoPollChurn() async throws {
+        let stateDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: stateDir) }
+        try QbtSecretStore.writePassword("good", stateDir: stateDir)
+
+        let suiteName = "gluetun-failclosed-poll-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let server = try FakeQbtLoopbackServer(webapiVersion: "2.11.4")
+        defer { server.stop() }
+        let client = try QbtWebAPIClient(baseURL: URL(string: "http://127.0.0.1:\(server.port)")!)
+
+        let liveTestServices = PlatformServices(
+            clipboard: NoOpClipboardService(),
+            workspace: NoOpWorkspaceLauncher(),
+            notifications: NoOpNotificationService(),
+            loginItem: NoOpLoginItemService(),
+            isLiveEnvironment: true
+        )
+        let manager = TorrentManager(
+            stateDir: stateDir,
+            client: client,
+            defaults: defaults,
+            services: liveTestServices
+        )
+        defer { manager.shutdown() }
+
+        let magnet = TorrentInputParser.parseMagnetURI(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=FailClosed"
+        )!
+        await manager.submitOrQueue(source: magnet, options: AddTorrentOptions(), startVpnIfNeeded: false)
+
+        // Running container with monitor.running == false MUST NOT authenticate or flush queue
+        manager.handleStackStatusChange(
+            StackStatus(
+                profile: .full,
+                state: .running,
+                monitor: MonitorInfo(running: false, ready: false)
+            )
+        )
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(!manager.isVPNReadyForTorrents)
+        #expect(manager.authState == .unknown)
+        #expect(manager.queuedTorrents.count == 1)
+        #expect(server.loginAttempts == 0)
+
+        // Running container with monitor.running == true but monitor.ready == false MUST stay fail-closed
+        manager.handleStackStatusChange(
+            StackStatus(
+                profile: .full,
+                state: .running,
+                monitor: MonitorInfo(running: true, ready: false)
+            )
+        )
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(!manager.isVPNReadyForTorrents)
+        #expect(server.loginAttempts == 0)
+
+        // Once monitor is both running AND ready, authentication and queue flush proceed
+        manager.handleStackStatusChange(
+            StackStatus(
+                profile: .full,
+                state: .running,
+                monitor: MonitorInfo(running: true, ready: true)
+            )
+        )
+        for _ in 0..<40 where manager.authState != .authenticated {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(manager.isVPNReadyForTorrents)
+        #expect(manager.authState == .authenticated)
+
+        // Repeated reschedulePolling() with unchanged cadence must NOT cancel/restart pollTask
+        manager.setDashboardVisible(true)
+        let countAfterVisible = manager.pollScheduleRestartCount
+        #expect(countAfterVisible >= 1)
+        manager.updatePollingSchedule()
+        manager.updatePollingSchedule()
+        manager.updatePollingSchedule()
+        #expect(manager.pollScheduleRestartCount == countAfterVisible)
+    }
+
+    @Test("TorrentItem.isIssue matches Python stalledDL zero-seed semantics")
+    func torrentItemIsIssueMatchesPythonSemantics() {
+        let stalledWithSeeds = TorrentItem(
+            hash: "aaaa", name: "Has Seeds", size: 100, progress: 0.2,
+            state: .stalledDL, numSeeds: 2, numComplete: 5
+        )
+        let stalledZeroSeeds = TorrentItem(
+            hash: "bbbb", name: "Dead Swarm", size: 100, progress: 0.2,
+            state: .stalledDL, numSeeds: 0, numComplete: 0
+        )
+        let missingFiles = TorrentItem(
+            hash: "cccc", name: "Missing", size: 100, progress: 0.5,
+            state: .missingFiles
+        )
+        #expect(!stalledWithSeeds.isIssue)
+        #expect(stalledZeroSeeds.isIssue)
+        #expect(missingFiles.isIssue)
+    }
 }
 
 // MARK: - Ephemeral Loopback Fake qBittorrent Server
 
-private final class FakeQbtLoopbackServer: @unchecked Sendable {
+struct RecordedQbtRequest: Sendable {
+    let method: String
+    let path: String
+    let query: String
+    let body: String
+}
+
+final class FakeQbtLoopbackServer: @unchecked Sendable {
     let port: UInt16
     private let listenFD: Int32
     private let webapiVersion: String
@@ -417,8 +605,46 @@ private final class FakeQbtLoopbackServer: @unchecked Sendable {
 
     private var _loginAttempts = 0
     private var _recordedPaths: [String] = []
+    private var _recordedRequests: [RecordedQbtRequest] = []
     private var _sawOriginHeader = false
     private var _sawRefererHeader = false
+    private var _turtleModeEnabled = false
+    private var _queueingEnabled = true
+    private var _maindataRid = 0
+    private var _peersRid = 0
+    private var _queuedMaindataResponses: [String] = []
+    private var _queuedPeersResponses: [String] = []
+    private var _preferencesJSON: String = """
+    {
+      "dl_limit": 0,
+      "up_limit": 0,
+      "alt_dl_limit": 512000,
+      "alt_up_limit": 102400,
+      "scheduler_enabled": false,
+      "schedule_from_hour": 8,
+      "schedule_from_min": 0,
+      "schedule_to_hour": 20,
+      "schedule_to_min": 0,
+      "scheduler_days": 0,
+      "max_ratio_enabled": false,
+      "max_ratio": 2.0,
+      "max_seeding_time_enabled": false,
+      "max_seeding_time": 1440,
+      "max_inactive_seeding_time_enabled": false,
+      "max_inactive_seeding_time": 10080,
+      "max_ratio_act": 0,
+      "share_limits_mode": "MatchAny",
+      "queueing_enabled": true,
+      "max_active_downloads": 3,
+      "max_active_uploads": 3,
+      "max_active_torrents": 5,
+      "dont_count_slow_torrents": false,
+      "preallocate_all": false
+    }
+    """
+    private var _exportPayload: Data? = Data("d4:infod4:name8:test.isoe".utf8)
+    private var _exportStatusCode: Int = 200
+    private var _v53AuthMode: Bool = false
     var knownHashes: Set<String> = ["abc"]
 
     var loginAttempts: Int {
@@ -429,6 +655,10 @@ private final class FakeQbtLoopbackServer: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return _recordedPaths
     }
+    var recordedRequests: [RecordedQbtRequest] {
+        lock.lock(); defer { lock.unlock() }
+        return _recordedRequests
+    }
     var sawOriginHeader: Bool {
         lock.lock(); defer { lock.unlock() }
         return _sawOriginHeader
@@ -436,6 +666,32 @@ private final class FakeQbtLoopbackServer: @unchecked Sendable {
     var sawRefererHeader: Bool {
         lock.lock(); defer { lock.unlock() }
         return _sawRefererHeader
+    }
+    var queueingEnabled: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _queueingEnabled }
+        set { lock.lock(); defer { lock.unlock() }; _queueingEnabled = newValue }
+    }
+    var exportStatusCode: Int {
+        get { lock.lock(); defer { lock.unlock() }; return _exportStatusCode }
+        set { lock.lock(); defer { lock.unlock() }; _exportStatusCode = newValue }
+    }
+    var exportPayload: Data? {
+        get { lock.lock(); defer { lock.unlock() }; return _exportPayload }
+        set { lock.lock(); defer { lock.unlock() }; _exportPayload = newValue }
+    }
+    var v53AuthMode: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _v53AuthMode }
+        set { lock.lock(); defer { lock.unlock() }; _v53AuthMode = newValue }
+    }
+
+    func enqueueMaindataResponse(_ json: String) {
+        lock.lock(); defer { lock.unlock() }
+        _queuedMaindataResponses.append(json)
+    }
+
+    func enqueuePeersResponse(_ json: String) {
+        lock.lock(); defer { lock.unlock() }
+        _queuedPeersResponses.append(json)
     }
 
     init(webapiVersion: String) throws {
@@ -510,6 +766,8 @@ private final class FakeQbtLoopbackServer: @unchecked Sendable {
     }
 
     private func handleClient(_ fd: Int32) {
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         var raw = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
         var headerEndRange: Range<Data.Index>?
@@ -527,10 +785,14 @@ private final class FakeQbtLoopbackServer: @unchecked Sendable {
         guard let requestLine = lines.first else { return }
         let parts = requestLine.split(separator: " ")
         guard parts.count >= 2 else { return }
+        let method = String(parts[0])
         let fullTarget = String(parts[1])
-        let pathOnly = fullTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? fullTarget
+        let targetSplit = fullTarget.split(separator: "?", maxSplits: 1)
+        let pathOnly = String(targetSplit[0])
+        let queryOnly = targetSplit.count > 1 ? String(targetSplit[1]) : ""
 
         var contentLength = 0
+        var cookieHeader = ""
         for line in lines.dropFirst() {
             let lower = line.lowercased()
             if lower.hasPrefix("content-length:") {
@@ -539,6 +801,8 @@ private final class FakeQbtLoopbackServer: @unchecked Sendable {
                 lock.lock(); _sawOriginHeader = true; lock.unlock()
             } else if lower.hasPrefix("referer: http://127.0.0.1:\(port)/") {
                 lock.lock(); _sawRefererHeader = true; lock.unlock()
+            } else if lower.hasPrefix("cookie:") {
+                cookieHeader = String(line.dropFirst("cookie:".count)).trimmingCharacters(in: .whitespaces)
             }
         }
 
@@ -552,45 +816,167 @@ private final class FakeQbtLoopbackServer: @unchecked Sendable {
 
         lock.lock()
         _recordedPaths.append(pathOnly)
+        _recordedRequests.append(
+            RecordedQbtRequest(method: method, path: pathOnly, query: queryOnly, body: bodyString)
+        )
         lock.unlock()
 
-        let response: (Int, String, String, [String])
+        lock.lock()
+        let useV53 = _v53AuthMode
+        lock.unlock()
+        let expectedCookie = useV53 ? "QBT_SID_\(port)=test-v53-sid" : "SID=test-sid"
+
+        let response: (Int, Data, String, [String])
+        if pathOnly != "/api/v2/auth/login" && !cookieHeader.contains(expectedCookie) {
+            response = (403, Data("Forbidden".utf8), "text/plain", [])
+        } else {
         switch pathOnly {
         case "/api/v2/auth/login":
             lock.lock(); _loginAttempts += 1; lock.unlock()
             if bodyString.contains("password=good") {
-                response = (200, "Ok.", "text/plain", ["Set-Cookie: SID=test-sid; HttpOnly; Path=/"])
+                if useV53 {
+                    response = (
+                        204,
+                        Data(),
+                        "text/plain",
+                        ["Set-Cookie: QBT_SID_\(port)=test-v53-sid; HttpOnly; SameSite=Lax; path=/"]
+                    )
+                } else {
+                    response = (200, Data("Ok.".utf8), "text/plain", ["Set-Cookie: SID=test-sid; HttpOnly; Path=/"])
+                }
+            } else if useV53 {
+                response = (401, Data("Unauthorized".utf8), "text/plain", [])
             } else {
-                response = (200, "Fails.", "text/plain", [])
+                response = (200, Data("Fails.".utf8), "text/plain", [])
             }
         case "/api/v2/app/webapiVersion":
-            response = (200, webapiVersion, "text/plain", [])
+            response = (200, Data(webapiVersion.utf8), "text/plain", [])
+        case "/api/v2/app/preferences":
+            lock.lock()
+            let prefs = _preferencesJSON
+            lock.unlock()
+            response = (200, Data(prefs.utf8), "application/json", [])
+        case "/api/v2/app/setPreferences":
+            response = (200, Data(), "text/plain", [])
         case "/api/v2/transfer/info":
             response = (
                 200,
-                #"{"dl_info_speed":1234,"up_info_speed":56,"dl_info_data":0,"up_info_data":0,"connection_status":"connected"}"#,
+                Data(#"{"dl_info_speed":1234,"up_info_speed":56,"dl_info_data":0,"up_info_data":0,"connection_status":"connected"}"#.utf8),
                 "application/json",
                 []
             )
+        case "/api/v2/transfer/speedLimitsMode":
+            lock.lock()
+            let enabled = _turtleModeEnabled
+            lock.unlock()
+            response = (200, Data((enabled ? "1" : "0").utf8), "text/plain", [])
+        case "/api/v2/transfer/toggleSpeedLimitsMode":
+            lock.lock()
+            _turtleModeEnabled.toggle()
+            lock.unlock()
+            response = (200, Data(), "text/plain", [])
+        case "/api/v2/sync/maindata":
+            lock.lock()
+            let scripted = _queuedMaindataResponses.isEmpty ? nil : _queuedMaindataResponses.removeFirst()
+            _maindataRid += 1
+            let rid = _maindataRid
+            let turtle = _turtleModeEnabled
+            let queueing = _queueingEnabled
+            let hashes = knownHashes
+            lock.unlock()
+            if let scripted {
+                response = (200, Data(scripted.utf8), "application/json", [])
+            } else {
+                // Note: upstream synccontroller.cpp omits "hash" inside torrent values.
+                let entries = hashes.sorted().map { hash in
+                    #"\"\#(hash)\":{\"name\":\"Sample\",\"size\":100,\"progress\":0.5,\"dlspeed\":100,\"upspeed\":0,\"eta\":10,\"state\":\"downloading\",\"ratio\":0.1,\"save_path\":\"/downloads\",\"num_seeds\":5,\"num_leechs\":2,\"num_complete\":20,\"num_incomplete\":10,\"priority\":1,\"force_start\":false,\"ratio_limit\":-2,\"seeding_time_limit\":-2,\"inactive_seeding_time_limit\":-2}"#
+                        .replacingOccurrences(of: "\\\"", with: "\"")
+                }.joined(separator: ",")
+                let payload = """
+                {"rid":\(rid),"full_update":true,"server_state":{"dl_info_speed":1234,"up_info_speed":56,"dl_info_data":4096,"up_info_data":1024,"alltime_dl":40960,"alltime_ul":51200,"global_ratio":"1.25","connection_status":"connected","use_alt_speed_limits":\(turtle ? "true" : "false"),"free_space_on_disk":53687091200,"dht_nodes":142,"queueing":\(queueing ? "true" : "false"),"dl_rate_limit":0,"up_rate_limit":0},"torrents":{\(entries)}}
+                """
+                response = (200, Data(payload.utf8), "application/json", [])
+            }
         case "/api/v2/torrents/info":
             let hashesJSON = knownHashes.map { hash in
                 #"{"hash":"\#(hash)","name":"Sample","size":100,"progress":0.5,"dlspeed":100,"upspeed":0,"eta":10,"state":"downloading","ratio":0.1,"save_path":"/downloads"}"#
             }.joined(separator: ",")
-            response = (200, "[\(hashesJSON)]", "application/json", [])
+            response = (200, Data("[\(hashesJSON)]".utf8), "application/json", [])
+        case "/api/v2/torrents/trackers":
+            let trackersJSON = """
+            [
+              {"url":"** [DHT] **","status":0,"tier":-1,"num_peers":0,"num_seeds":0,"num_leeches":0,"num_downloaded":0,"msg":"DHT is disabled","updating":false},
+              {"url":"https://tracker.example.org/announce","status":2,"tier":0,"num_peers":12,"num_seeds":8,"num_leeches":4,"num_downloaded":40,"msg":"","updating":false},
+              {"url":"https://tracker-err.example.org/announce","status":5,"tier":1,"num_peers":0,"num_seeds":0,"num_leeches":0,"num_downloaded":0,"msg":"Unregistered torrent","updating":false},
+              {"url":"udp://down.example.org:6969","status":6,"tier":2,"num_peers":0,"num_seeds":0,"num_leeches":0,"num_downloaded":0,"msg":"Timed out","updating":false}
+            ]
+            """
+            response = (200, Data(trackersJSON.utf8), "application/json", [])
+        case "/api/v2/sync/torrentPeers":
+            lock.lock()
+            let scripted = _queuedPeersResponses.isEmpty ? nil : _queuedPeersResponses.removeFirst()
+            _peersRid += 1
+            let rid = _peersRid
+            lock.unlock()
+            if let scripted {
+                response = (200, Data(scripted.utf8), "application/json", [])
+            } else {
+                let peersJSON = """
+                {"rid":\(rid),"full_update":true,"show_flags":true,"peers":{"198.51.100.10:51413":{"ip":"198.51.100.10","port":51413,"country":"Switzerland","country_code":"CH","client":"qBittorrent/5.1.0","connection":"uTP","flags":"u D E","flags_desc":"uTP, Downloading, Encrypted","progress":0.95,"dl_speed":524288,"up_speed":0,"downloaded":1048576,"uploaded":0,"relevance":0.8}}}
+                """
+                response = (200, Data(peersJSON.utf8), "application/json", [])
+            }
+        case "/api/v2/torrents/topPrio",
+             "/api/v2/torrents/increasePrio",
+             "/api/v2/torrents/decreasePrio",
+             "/api/v2/torrents/bottomPrio":
+            lock.lock()
+            let enabled = _queueingEnabled
+            lock.unlock()
+            if enabled {
+                response = (200, Data(), "text/plain", [])
+            } else {
+                response = (409, Data("Torrent queueing is not enabled".utf8), "text/plain", [])
+            }
+        case "/api/v2/torrents/export":
+            lock.lock()
+            let code = _exportStatusCode
+            let payload = _exportPayload ?? Data()
+            lock.unlock()
+            if code == 200 {
+                response = (200, payload, "application/x-bittorrent", [])
+            } else {
+                response = (code, Data("Metadata not available".utf8), "text/plain", [])
+            }
         default:
-            response = (200, "Ok.", "text/plain", [])
+            response = (200, Data("Ok.".utf8), "text/plain", [])
+        }
         }
 
-        var respText = "HTTP/1.1 \(response.0) OK\r\n"
-        respText += "Content-Type: \(response.2)\r\n"
-        respText += "Content-Length: \(response.1.utf8.count)\r\n"
-        for h in response.3 {
-            respText += "\(h)\r\n"
+        let statusText: String
+        switch response.0 {
+        case 204: statusText = "No Content"
+        case 401: statusText = "Unauthorized"
+        case 403: statusText = "Forbidden"
+        case 409: statusText = "Conflict"
+        default: statusText = "OK"
         }
-        respText += "Connection: close\r\n\r\n\(response.1)"
-        let bytes = Array(respText.utf8)
-        _ = bytes.withUnsafeBytes { rawBuf in
-            send(fd, rawBuf.baseAddress, rawBuf.count, 0)
+        var respHeader = "HTTP/1.1 \(response.0) \(statusText)\r\n"
+        respHeader += "Content-Type: \(response.2)\r\n"
+        respHeader += "Content-Length: \(response.1.count)\r\n"
+        for h in response.3 {
+            respHeader += "\(h)\r\n"
+        }
+        respHeader += "Connection: close\r\n\r\n"
+        var bytes = Data(respHeader.utf8)
+        bytes.append(response.1)
+        bytes.withUnsafeBytes { rawBuf in
+            var sent = 0
+            while sent < rawBuf.count {
+                let n = send(fd, rawBuf.baseAddress!.advanced(by: sent), rawBuf.count - sent, 0)
+                if n <= 0 { break }
+                sent += n
+            }
         }
     }
 }

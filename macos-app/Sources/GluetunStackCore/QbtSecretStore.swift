@@ -26,19 +26,73 @@ public enum QbtSecretStore {
         stateDir.appendingPathComponent("secrets").appendingPathComponent(secretFileName)
     }
 
-    public static func readPassword(stateDir: URL) throws -> String? {
+    private static func openVerifiedSecretsDir(
+        stateDir: URL,
+        createIfMissing: Bool
+    ) throws -> Int32? {
         let secretsDir = stateDir.appendingPathComponent("secrets")
-        var dirInfo = stat()
-        if lstat(secretsDir.path, &dirInfo) != 0 {
-            if errno == ENOENT { return nil }
-            throw QbtSecretStoreError.ioError(String(cString: strerror(errno)))
-        }
-        if (dirInfo.st_mode & S_IFMT) == S_IFLNK {
-            throw QbtSecretStoreError.unsafePermissions("secrets directory must not be a symlink")
+        var dirFd = open(secretsDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        if dirFd < 0 {
+            if errno == ENOENT {
+                if !createIfMissing {
+                    return nil
+                }
+                try FileManager.default.createDirectory(
+                    at: secretsDir,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+                dirFd = open(secretsDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                if dirFd < 0 {
+                    if errno == ELOOP {
+                        throw QbtSecretStoreError.unsafePermissions("secrets directory must not be a symlink")
+                    }
+                    throw QbtSecretStoreError.ioError(String(cString: strerror(errno)))
+                }
+            } else if errno == ELOOP || errno == ENOTDIR {
+                throw QbtSecretStoreError.unsafePermissions("secrets path must be a non-symlink directory")
+            } else {
+                throw QbtSecretStoreError.ioError(String(cString: strerror(errno)))
+            }
         }
 
-        let path = secretURL(stateDir: stateDir).path
-        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        var dirInfo = stat()
+        guard fstat(dirFd, &dirInfo) == 0 else {
+            let err = errno
+            close(dirFd)
+            throw QbtSecretStoreError.ioError(String(cString: strerror(err)))
+        }
+        guard (dirInfo.st_mode & S_IFMT) == S_IFDIR else {
+            close(dirFd)
+            throw QbtSecretStoreError.unsafePermissions("secrets path must be a directory")
+        }
+        guard dirInfo.st_uid == getuid() else {
+            close(dirFd)
+            throw QbtSecretStoreError.unsafePermissions("secrets directory must be owned by the current user")
+        }
+        let dirMode = dirInfo.st_mode & 0o777
+        if createIfMissing {
+            if dirMode != 0o700 {
+                guard fchmod(dirFd, 0o700) == 0 else {
+                    let err = errno
+                    close(dirFd)
+                    throw QbtSecretStoreError.ioError("could not set mode 0700 on secrets/: \(String(cString: strerror(err)))")
+                }
+            }
+        } else if dirMode != 0o700 {
+            close(dirFd)
+            throw QbtSecretStoreError.unsafePermissions("secrets directory must have mode 0700")
+        }
+        return dirFd
+    }
+
+    public static func readPassword(stateDir: URL) throws -> String? {
+        guard let dirFd = try openVerifiedSecretsDir(stateDir: stateDir, createIfMissing: false) else {
+            return nil
+        }
+        defer { close(dirFd) }
+
+        let fd = openat(dirFd, secretFileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         if fd < 0 {
             if errno == ENOENT { return nil }
             if errno == ELOOP {
@@ -107,28 +161,27 @@ public enum QbtSecretStore {
             throw QbtSecretStoreError.invalidPassword
         }
 
-        let fm = FileManager.default
-        let secretsDir = stateDir.appendingPathComponent("secrets")
-        var dirInfo = stat()
-        if lstat(secretsDir.path, &dirInfo) == 0 {
-            if (dirInfo.st_mode & S_IFMT) == S_IFLNK {
-                throw QbtSecretStoreError.unsafePermissions("secrets directory must not be a symlink")
-            }
-            if (dirInfo.st_mode & S_IFMT) != S_IFDIR {
-                throw QbtSecretStoreError.unsafePermissions("secrets path must be a directory")
-            }
-        } else {
-            try fm.createDirectory(at: secretsDir, withIntermediateDirectories: true)
+        guard let dirFd = try openVerifiedSecretsDir(stateDir: stateDir, createIfMissing: true) else {
+            throw QbtSecretStoreError.ioError("could not open secrets directory")
         }
-        guard chmod(secretsDir.path, 0o700) == 0 else {
-            throw QbtSecretStoreError.ioError("could not set mode 0700 on secrets/")
+        defer { close(dirFd) }
+
+        // Refuse to overwrite an existing symlink or foreign/hard-linked target.
+        var existingInfo = stat()
+        if fstatat(dirFd, secretFileName, &existingInfo, AT_SYMLINK_NOFOLLOW) == 0 {
+            if (existingInfo.st_mode & S_IFMT) == S_IFLNK {
+                throw QbtSecretStoreError.unsafePermissions("secret file must not be a symlink")
+            }
+            if (existingInfo.st_mode & S_IFMT) != S_IFREG {
+                throw QbtSecretStoreError.unsafePermissions("secret file must be a regular file")
+            }
+            if existingInfo.st_uid != getuid() {
+                throw QbtSecretStoreError.unsafePermissions("secret file must be owned by the current user")
+            }
         }
 
         let tempName = ".\(secretFileName).tmp-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-        let tempURL = secretsDir.appendingPathComponent(tempName)
-        let finalURL = secretURL(stateDir: stateDir)
-
-        let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        let fd = openat(dirFd, tempName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
         guard fd >= 0 else {
             throw QbtSecretStoreError.ioError(String(cString: strerror(errno)))
         }
@@ -137,7 +190,7 @@ public enum QbtSecretStore {
         defer {
             close(fd)
             if !moved {
-                unlink(tempURL.path)
+                unlinkat(dirFd, tempName, 0)
             }
         }
 
@@ -160,9 +213,10 @@ public enum QbtSecretStore {
         }
         _ = fsync(fd)
 
-        guard rename(tempURL.path, finalURL.path) == 0 else {
+        guard renameat(dirFd, tempName, dirFd, secretFileName) == 0 else {
             throw QbtSecretStoreError.ioError(String(cString: strerror(errno)))
         }
         moved = true
+        _ = fsync(dirFd)
     }
 }

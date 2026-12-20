@@ -10,8 +10,8 @@ public enum CountryFilterMode: String, CaseIterable, Identifiable, Sendable {
 }
 
 public struct CountryPickerSection: View {
-    @ObservedObject var controller: AppController
-    @ObservedObject var model: SettingsViewModel
+    var controller: AppController
+    @Bindable var model: SettingsViewModel
 
     private var catalog: CountryCatalogResponse {
         controller.countryCatalog ?? CountryCatalogResponse(

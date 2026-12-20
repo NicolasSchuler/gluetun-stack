@@ -243,7 +243,7 @@ func runAllSnapshots(outputDir: URL) throws {
     )
 
     // 1. Dashboard Connected
-    let connectedController = AppController(
+    let connectedController = AppController.makePreview(
         environment: env,
         initialStatus: StackStatus(
             codeVersion: "1.0.0",
@@ -256,22 +256,21 @@ func runAllSnapshots(outputDir: URL) throws {
             vpn: VpnInfo(mode: "port-forwarding", exitIp: "185.159.157.42", country: "Switzerland", city: "Zurich", forwardedPort: 51820),
             webui: WebUIInfo(url: "http://127.0.0.1:8080", username: "admin", reachable: true, passwordConfigured: true)
         ),
-        previewMode: true
+        configSnapshot: makeSampleConfigSnapshot(),
+        countryCatalog: makeSampleCountryCatalog(secureCore: false),
+        detectedRuntimes: [
+            DetectedRuntime(engine: "docker", name: "desktop-linux", label: "Docker Desktop", installed: true, running: true, saved: true),
+            DetectedRuntime(engine: "docker", name: "colima", label: "Colima (Docker)", installed: true, running: true, saved: false),
+            DetectedRuntime(engine: "podman", name: "podman-machine-default", label: "Rootless Podman", installed: true, running: false, saved: false),
+        ],
+        launchdStatus: LaunchdStatus(
+            label: "local.gluetun-stack.monitor",
+            plistPath: "/Users/alex/Library/LaunchAgents/local.gluetun-stack.monitor.plist",
+            installed: true,
+            loaded: true
+        ),
+        openAppAtLogin: true
     )
-    connectedController.launchdStatus = LaunchdStatus(
-        label: "local.gluetun-stack.monitor",
-        plistPath: "/Users/alex/Library/LaunchAgents/local.gluetun-stack.monitor.plist",
-        installed: true,
-        loaded: true
-    )
-    connectedController.openAppAtLogin = true
-    connectedController.configSnapshot = makeSampleConfigSnapshot()
-    connectedController.countryCatalog = makeSampleCountryCatalog(secureCore: false)
-    connectedController.detectedRuntimes = [
-        DetectedRuntime(engine: "docker", name: "desktop-linux", label: "Docker Desktop", installed: true, running: true, saved: true),
-        DetectedRuntime(engine: "docker", name: "colima", label: "Colima (Docker)", installed: true, running: true, saved: false),
-        DetectedRuntime(engine: "podman", name: "podman-machine-default", label: "Rootless Podman", installed: true, running: false, saved: false),
-    ]
     let sampleTorrents: [TorrentItem] = [
         TorrentItem(
             hash: "0123456789abcdef0123456789abcdef01234567",
@@ -311,17 +310,147 @@ func runAllSnapshots(outputDir: URL) throws {
             ratio: 0.0
         ),
     ]
-    connectedController.torrents.authState = .authenticated
-    connectedController.torrents.torrents = sampleTorrents
-    connectedController.torrents.transferInfo = GlobalTransferInfo(
+    let sampleTransferInfo = GlobalTransferInfo(
         dlInfoSpeed: 12_400_000,
         upInfoSpeed: 420_000,
-        connectionStatus: "connected"
+        dlInfoData: 4_850_000_000,
+        upInfoData: 1_210_000_000,
+        connectionStatus: "connected",
+        freeSpaceOnDisk: 52_400_000_000,
+        dhtNodes: 142,
+        useAltSpeedLimits: false,
+        dlRateLimit: 15_000_000,
+        upRateLimit: 0,
+        alltimeDl: 280_000_000_000,
+        alltimeUl: 398_000_000_000,
+        globalRatio: "1.42",
+        queueing: true
     )
-    connectedController.torrents.clipboardMagnet = .magnet(
-        uri: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Arch+Linux+ISO",
-        displayName: "Arch Linux ISO",
-        infoHash: "0123456789abcdef0123456789abcdef01234567"
+    let sampleQbtPreferences = QbtPreferencesSnapshot(
+        dlLimitBytesPerSec: 15_000_000,
+        upLimitBytesPerSec: 0,
+        altDlLimitBytesPerSec: 1_024_000,
+        altUpLimitBytesPerSec: 256_000,
+        schedulerEnabled: true,
+        scheduleFromHour: 9,
+        scheduleFromMin: 0,
+        scheduleToHour: 18,
+        scheduleToMin: 0,
+        schedulerDays: 1,
+        maxRatioEnabled: true,
+        maxRatio: 2.0,
+        maxSeedingTimeEnabled: true,
+        maxSeedingTime: 4_320,
+        maxInactiveSeedingTimeEnabled: false,
+        maxInactiveSeedingTime: -1,
+        maxRatioAct: 0,
+        shareLimitsMode: "MatchAny",
+        queueingEnabled: true,
+        maxActiveDownloads: 3,
+        maxActiveUploads: 3,
+        maxActiveTorrents: 5,
+        preallocateAll: false
+    )
+    var sampleHistory = SpeedHistoryBuffer(capacity: 150)
+    let sampleDlCurve: [Int64] = [
+        2_100_000, 3_400_000, 5_800_000, 7_200_000, 9_500_000, 11_800_000,
+        13_100_000, 12_600_000, 10_900_000, 11_400_000, 12_900_000, 14_200_000,
+        13_700_000, 12_200_000, 11_900_000, 12_800_000, 13_500_000, 12_400_000,
+        11_600_000, 12_100_000, 12_900_000, 13_400_000, 12_800_000, 12_400_000,
+    ]
+    for (idx, dl) in sampleDlCurve.enumerated() {
+        sampleHistory.append(
+            downloadBytesPerSec: dl,
+            uploadBytesPerSec: Int64(320_000 + (idx % 5) * 45_000)
+        )
+    }
+    connectedController.torrents.applyPreviewFixture(
+        authState: .authenticated,
+        torrents: sampleTorrents,
+        transferInfo: sampleTransferInfo,
+        speedHistory: sampleHistory,
+        qbtPreferences: sampleQbtPreferences,
+        clipboardMagnet: .magnet(
+            uri: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Arch+Linux+ISO",
+            displayName: "Arch Linux ISO",
+            infoHash: "0123456789abcdef0123456789abcdef01234567"
+        )
+    )
+
+    let sampleTrackers: [TorrentTrackerItem] = [
+        TorrentTrackerItem(
+            url: "** [DHT] **", status: .working, updating: false, tier: -1,
+            numPeers: 34, numSeeds: 20, numLeeches: 14, numDownloaded: 0, msg: ""
+        ),
+        TorrentTrackerItem(
+            url: "https://torrent.ubuntu.com/announce", status: .working, updating: false, tier: 0,
+            numPeers: 28, numSeeds: 19, numLeeches: 9, numDownloaded: 840, msg: ""
+        ),
+        TorrentTrackerItem(
+            url: "udp://tracker.opentrackr.org:1337/announce", status: .unreachable, updating: false, tier: 1,
+            numPeers: 0, numSeeds: 0, numLeeches: 0, numDownloaded: 0, msg: "Connection timed out"
+        ),
+    ]
+    let samplePeers: [TorrentPeerItem] = [
+        TorrentPeerItem(
+            id: "198.51.100.14:51413", ip: "198.51.100.14", port: 51413,
+            client: "qBittorrent/5.1.0", connection: "uTP",
+            country: "Switzerland", countryCode: "CH",
+            flags: "u D E", flagsDesc: "uTP, Downloading, Encrypted",
+            progress: 1.0, dlSpeed: 4_800_000, upSpeed: 0, downloaded: 1_200_000_000, uploaded: 0
+        ),
+        TorrentPeerItem(
+            id: "203.0.113.42:49210", ip: "203.0.113.42", port: 49210,
+            client: "Transmission 4.0.6", connection: "BT",
+            country: "Iceland", countryCode: "IS",
+            flags: "D E", flagsDesc: "Downloading, Encrypted",
+            progress: 0.92, dlSpeed: 2_600_000, upSpeed: 120_000, downloaded: 540_000_000, uploaded: 12_000_000
+        ),
+        TorrentPeerItem(
+            id: "192.0.2.88:6881", ip: "192.0.2.88", port: 6881,
+            client: "libtorrent/2.0.10", connection: "uTP",
+            country: "Norway", countryCode: "NO",
+            flags: "u U E", flagsDesc: "uTP, Uploading, Encrypted",
+            progress: 0.45, dlSpeed: 0, upSpeed: 300_000, downloaded: 0, uploaded: 45_000_000
+        ),
+    ]
+
+    let multiSelectController = AppController.makePreview(
+        environment: env,
+        initialStatus: connectedController.status,
+        configSnapshot: connectedController.configSnapshot,
+        countryCatalog: connectedController.countryCatalog
+    )
+    multiSelectController.torrents.applyPreviewFixture(
+        authState: .authenticated,
+        torrents: sampleTorrents,
+        transferInfo: connectedController.torrents.transferInfo,
+        speedHistory: sampleHistory
+    )
+    multiSelectController.torrents.selectTorrent(
+        hash: sampleTorrents[0].hash,
+        modifier: .single,
+        visibleOrder: sampleTorrents
+    )
+    multiSelectController.torrents.selectTorrent(
+        hash: sampleTorrents[1].hash,
+        modifier: .toggle,
+        visibleOrder: sampleTorrents
+    )
+
+    let singleInspectorTorrents = TorrentManager(
+        stateDir: env.stateDir,
+        services: .preview
+    )
+    singleInspectorTorrents.applyPreviewFixture(
+        authState: .authenticated,
+        torrents: sampleTorrents,
+        transferInfo: connectedController.torrents.transferInfo
+    )
+    singleInspectorTorrents.selectTorrent(
+        hash: sampleTorrents[0].hash,
+        modifier: .single,
+        visibleOrder: sampleTorrents
     )
     let sampleAddSource: IncomingTorrentSource = .torrentFile(
         filename: "ubuntu-24.04.2.torrent",
@@ -337,7 +466,7 @@ func runAllSnapshots(outputDir: URL) throws {
         TorrentFileItem(index: 0, name: "ubuntu-24.04.2-desktop-amd64.iso", size: 5_800_000_000, progress: 0.642, priority: 1),
         TorrentFileItem(index: 1, name: "SHA256SUMS", size: 1_240, progress: 1.0, priority: 1),
     ]
-    let queuedController = AppController(
+    let queuedController = AppController.makePreview(
         environment: env,
         initialStatus: StackStatus(
             codeVersion: "1.0.0",
@@ -348,22 +477,24 @@ func runAllSnapshots(outputDir: URL) throws {
             config: configSummary,
             vpn: VpnInfo(mode: "port-forwarding"),
             webui: WebUIInfo(url: "http://127.0.0.1:8080", username: "admin", reachable: false, passwordConfigured: true)
-        ),
-        previewMode: true
+        )
     )
-    queuedController.torrents.queuedTorrents = [
-        QueuedTorrentItem(source: sampleAddSource),
-        QueuedTorrentItem(
-            source: .magnet(
-                uri: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&dn=Fedora+Workstation+41",
-                displayName: "Fedora Workstation 41",
-                infoHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            )
-        ),
-    ]
+    queuedController.torrents.applyPreviewFixture(
+        authState: .unknown,
+        queuedTorrents: [
+            QueuedTorrentItem(source: sampleAddSource),
+            QueuedTorrentItem(
+                source: .magnet(
+                    uri: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&dn=Fedora+Workstation+41",
+                    displayName: "Fedora Workstation 41",
+                    infoHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                )
+            ),
+        ]
+    )
 
     // 2. Dashboard Stopped
-    let stoppedController = AppController(
+    let stoppedController = AppController.makePreview(
         environment: env,
         initialStatus: StackStatus(
             codeVersion: "1.0.0",
@@ -374,12 +505,11 @@ func runAllSnapshots(outputDir: URL) throws {
             config: configSummary,
             vpn: VpnInfo(mode: "port-forwarding"),
             webui: WebUIInfo(url: "http://127.0.0.1:8080", username: "admin", reachable: false, passwordConfigured: true)
-        ),
-        previewMode: true
+        )
     )
 
     // 2b. Dashboard Stopped with Unavailable VM (Auto-Wake banner)
-    let stoppedVMController = AppController(
+    let stoppedVMController = AppController.makePreview(
         environment: env,
         initialStatus: StackStatus(
             codeVersion: "1.0.0",
@@ -391,12 +521,11 @@ func runAllSnapshots(outputDir: URL) throws {
             vpn: VpnInfo(mode: "port-forwarding"),
             webui: WebUIInfo(url: "http://127.0.0.1:8080", username: "admin", reachable: false, passwordConfigured: true)
         ),
-        previewMode: true
+        configSnapshot: makeSampleConfigSnapshot()
     )
-    stoppedVMController.configSnapshot = makeSampleConfigSnapshot()
 
     // 3. Dashboard Starting / Busy with Activity Log
-    let startingController = AppController(
+    let startingController = AppController.makePreview(
         environment: env,
         initialStatus: StackStatus(
             codeVersion: "1.0.0",
@@ -408,28 +537,33 @@ func runAllSnapshots(outputDir: URL) throws {
             vpn: VpnInfo(mode: "port-forwarding"),
             webui: WebUIInfo(url: "http://127.0.0.1:8080", username: "admin", reachable: false, passwordConfigured: true)
         ),
-        previewMode: true
+        busyOperation: .starting,
+        liveLogLines: [
+            "PASS: local secret permissions are restricted",
+            "PASS: qBittorrent privacy and port-sync prerequisites are present",
+            "Waiting for Gluetun to report healthy...",
+            "PASS: Gluetun reports healthy",
+            "Waiting for qBittorrent to apply forwarded port...",
+        ]
     )
-    startingController.busyOperation = .starting
-    startingController.liveLogLines = [
-        "PASS: local secret permissions are restricted",
-        "PASS: qBittorrent privacy and port-sync prerequisites are present",
-        "Waiting for Gluetun to report healthy...",
-        "PASS: Gluetun reports healthy",
-        "Running the live connection check...",
-    ]
+    startingController.operationProgress.begin(
+        operation: .starting,
+        vpnMode: .portForwarding,
+        profile: .full
+    )
+    startingController.operationProgress.consumeLine("Waiting for Gluetun to report healthy...")
+    startingController.operationProgress.consumeLine("PASS: Gluetun reports healthy")
 
     // 4. Secure Core mismatch preview controller (VPN tab)
-    let scMismatchController = AppController(
+    let scMismatchController = AppController.makePreview(
         environment: env,
         initialStatus: connectedController.status,
-        previewMode: true
+        configSnapshot: makeSampleConfigSnapshot(mode: "port-forwarding"),
+        countryCatalog: makeSampleCountryCatalog(secureCore: true)
     )
-    scMismatchController.configSnapshot = makeSampleConfigSnapshot(mode: "port-forwarding")
-    scMismatchController.countryCatalog = makeSampleCountryCatalog(secureCore: true)
 
     // 5. Podman runtime controller (Runtime tab showing Podman Compose Provider)
-    let podmanController = AppController(
+    let podmanController = AppController.makePreview(
         environment: env,
         initialStatus: StackStatus(
             codeVersion: "1.0.0",
@@ -438,16 +572,15 @@ func runAllSnapshots(outputDir: URL) throws {
             runtime: RuntimeInfo(engine: "podman", name: "podman-machine-default", available: true, runningContainerCount: 0),
             config: configSummary
         ),
-        previewMode: true
+        configSnapshot: makeSampleConfigSnapshot(),
+        detectedRuntimes: [
+            DetectedRuntime(engine: "podman", name: "podman-machine-default", label: "Rootless Podman", installed: true, running: true, saved: true),
+            DetectedRuntime(engine: "docker", name: "desktop-linux", label: "Docker Desktop", installed: true, running: false, saved: false),
+        ]
     )
-    podmanController.configSnapshot = makeSampleConfigSnapshot()
-    podmanController.detectedRuntimes = [
-        DetectedRuntime(engine: "podman", name: "podman-machine-default", label: "Rootless Podman", installed: true, running: true, saved: true),
-        DetectedRuntime(engine: "docker", name: "desktop-linux", label: "Docker Desktop", installed: true, running: false, saved: false),
-    ]
 
     // 6. Dashboard Not Ready
-    let notReadyController = AppController(
+    let notReadyController = AppController.makePreview(
         environment: env,
         initialStatus: StackStatus(
             codeVersion: "1.0.0",
@@ -459,12 +592,11 @@ func runAllSnapshots(outputDir: URL) throws {
             config: configSummary,
             vpn: VpnInfo(mode: "port-forwarding"),
             webui: WebUIInfo(url: "http://127.0.0.1:8080", username: "admin", reachable: false, passwordConfigured: true)
-        ),
-        previewMode: true
+        )
     )
 
     // 7. Dashboard Leak Alert + Update Banner
-    let leakController = AppController(
+    let leakController = AppController.makePreview(
         environment: env,
         initialStatus: StackStatus(
             codeVersion: "1.0.0",
@@ -482,22 +614,22 @@ func runAllSnapshots(outputDir: URL) throws {
                 message: "LEAK: the live check detected a leak and stopped the stack (exit 3)"
             )
         ),
-        previewMode: true
-    )
-    leakController.acknowledgedAlertId = 0
-    leakController.availableUpdate = UpdateRelease(
-        version: "1.1.0",
-        releaseURL: URL(string: "https://github.com/NicolasSchuler/gluetun-stack/releases/tag/v1.1.0")!
+        availableUpdate: UpdateRelease(
+            version: "1.1.0",
+            releaseURL: URL(string: "https://github.com/NicolasSchuler/gluetun-stack/releases/tag/v1.1.0")!
+        ),
+        acknowledgedAlertId: 0
     )
 
     // 8. Setup Wizard controllers
-    let wizardController = AppController(environment: env, previewMode: true)
-    wizardController.detectedRuntimes = [
-        DetectedRuntime(engine: "docker", name: "desktop-linux", label: "Docker Desktop", installed: true, running: true),
-        DetectedRuntime(engine: "podman", name: "podman-machine-default", label: "Rootless Podman", installed: true, running: false),
-    ]
-    let wizardNoRuntimeController = AppController(environment: env, previewMode: true)
-    wizardNoRuntimeController.detectedRuntimes = []
+    let wizardController = AppController.makePreview(
+        environment: env,
+        detectedRuntimes: [
+            DetectedRuntime(engine: "docker", name: "desktop-linux", label: "Docker Desktop", installed: true, running: true),
+            DetectedRuntime(engine: "podman", name: "podman-machine-default", label: "Rootless Podman", installed: true, running: false),
+        ]
+    )
+    let wizardNoRuntimeController = AppController.makePreview(environment: env)
 
     // Private Tracker Mode controller
     let privateConfigSummary = StackConfigSummary(
@@ -507,7 +639,7 @@ func runAllSnapshots(outputDir: URL) throws {
         serverCountries: "Switzerland,Iceland,Norway,Japan,Costa Rica",
         trackerMode: "private"
     )
-    let privateController = AppController(
+    let privateController = AppController.makePreview(
         environment: env,
         initialStatus: StackStatus(
             codeVersion: "1.0.0",
@@ -521,16 +653,17 @@ func runAllSnapshots(outputDir: URL) throws {
             vpn: VpnInfo(mode: "port-forwarding", exitIp: "203.0.113.42", country: "Switzerland", city: "Zurich", forwardedPort: 51820),
             webui: WebUIInfo(url: "http://127.0.0.1:8080", username: "admin", reachable: true, passwordConfigured: true)
         ),
-        previewMode: true
+        configSnapshot: makeSampleConfigSnapshot(trackerMode: "private"),
+        countryCatalog: makeSampleCountryCatalog(secureCore: false)
     )
-    privateController.configSnapshot = makeSampleConfigSnapshot(trackerMode: "private")
-    privateController.countryCatalog = makeSampleCountryCatalog(secureCore: false)
-    privateController.torrents.authState = .authenticated
-    privateController.torrents.torrents = sampleTorrents
-    privateController.torrents.transferInfo = GlobalTransferInfo(
-        dlInfoSpeed: 12_400_000,
-        upInfoSpeed: 420_000,
-        connectionStatus: "connected"
+    privateController.torrents.applyPreviewFixture(
+        authState: .authenticated,
+        torrents: sampleTorrents,
+        transferInfo: GlobalTransferInfo(
+            dlInfoSpeed: 12_400_000,
+            upInfoSpeed: 420_000,
+            connectionStatus: "connected"
+        )
     )
     let sampleMismatchMagnet: IncomingTorrentSource = .magnet(
         uri: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Arch+Linux+ISO",
@@ -542,8 +675,79 @@ func runAllSnapshots(outputDir: URL) throws {
     for (dark, suffix) in [(false, "light"), (true, "dark")] {
         try renderSnapshot(
             DashboardView(controller: connectedController),
-            width: 680, height: 620, dark: dark,
+            width: 780, height: 660, dark: dark,
             to: outputDir.appendingPathComponent("dashboard-connected-\(suffix).png")
+        )
+        try renderSnapshot(
+            DashboardView(controller: multiSelectController),
+            width: 780, height: 660, dark: dark,
+            to: outputDir.appendingPathComponent("dashboard-multiselect-\(suffix).png")
+        )
+        try renderSnapshot(
+            ZStack {
+                DashboardView(controller: connectedController)
+                FrostedDropOverlayView(stackProfile: .full, vpnReadyAndAuthed: true)
+            },
+            width: 780, height: 660, dark: dark,
+            to: outputDir.appendingPathComponent("dashboard-drop-overlay-\(suffix).png")
+        )
+        try renderSnapshot(
+            TorrentInspectorContentView(
+                torrents: singleInspectorTorrents,
+                trackerMode: .publicTrackers,
+                showCountryFlags: true,
+                initialTab: .general,
+                initialFiles: sampleInspectorFiles,
+                initialTrackers: sampleTrackers,
+                initialPeers: samplePeers,
+                onClose: {}
+            ),
+            width: 340, height: 660, dark: dark,
+            to: outputDir.appendingPathComponent("inspector-general-\(suffix).png")
+        )
+        try renderSnapshot(
+            TorrentInspectorContentView(
+                torrents: singleInspectorTorrents,
+                trackerMode: .publicTrackers,
+                showCountryFlags: true,
+                initialTab: .trackers,
+                initialFiles: sampleInspectorFiles,
+                initialTrackers: sampleTrackers,
+                initialPeers: samplePeers,
+                onClose: {}
+            ),
+            width: 340, height: 660, dark: dark,
+            to: outputDir.appendingPathComponent("inspector-trackers-\(suffix).png")
+        )
+        try renderSnapshot(
+            TorrentInspectorContentView(
+                torrents: singleInspectorTorrents,
+                trackerMode: .publicTrackers,
+                showCountryFlags: true,
+                initialTab: .swarm,
+                initialFiles: sampleInspectorFiles,
+                initialTrackers: sampleTrackers,
+                initialPeers: samplePeers,
+                onClose: {}
+            ),
+            width: 340, height: 660, dark: dark,
+            to: outputDir.appendingPathComponent("inspector-swarm-\(suffix).png")
+        )
+        try renderSnapshot(
+            TorrentInspectorContentView(
+                torrents: multiSelectController.torrents,
+                trackerMode: .publicTrackers,
+                showCountryFlags: true,
+                onClose: {}
+            ),
+            width: 340, height: 660, dark: dark,
+            to: outputDir.appendingPathComponent("inspector-multiselect-\(suffix).png")
+        )
+        let transfersModel = SettingsViewModel(selectedTab: .transfers, controller: connectedController)
+        try renderSnapshot(
+            SettingsView(controller: connectedController, model: transfersModel, onDismiss: {}),
+            width: 660, height: 780, dark: dark,
+            to: outputDir.appendingPathComponent("settings-transfers-\(suffix).png")
         )
         try renderSnapshot(
             MenuBarView(controller: connectedController, onOpenDashboard: {}, onQuit: {}),
@@ -561,16 +765,6 @@ func runAllSnapshots(outputDir: URL) throws {
             to: outputDir.appendingPathComponent("sheet-add-torrent-\(suffix).png")
         )
         try renderSnapshot(
-            TorrentDetailsSheetView(
-                item: sampleTorrents[0],
-                torrents: connectedController.torrents,
-                initialFiles: sampleInspectorFiles,
-                onDismiss: {}
-            ),
-            width: 460, height: 460, dark: dark,
-            to: outputDir.appendingPathComponent("sheet-torrent-details-\(suffix).png")
-        )
-        try renderSnapshot(
             DashboardView(controller: stoppedController),
             width: 580, height: 390, dark: dark,
             to: outputDir.appendingPathComponent("dashboard-stopped-\(suffix).png")
@@ -581,8 +775,8 @@ func runAllSnapshots(outputDir: URL) throws {
             to: outputDir.appendingPathComponent("dashboard-stopped-vm-\(suffix).png")
         )
         try renderSnapshot(
-            DashboardView(controller: startingController, initiallyShowLog: true),
-            width: 580, height: 540, dark: dark,
+            DashboardView(controller: startingController, initiallyShowLog: false),
+            width: 780, height: 540, dark: dark,
             to: outputDir.appendingPathComponent("dashboard-starting-\(suffix).png")
         )
         try renderSnapshot(
@@ -671,41 +865,43 @@ func runAllSnapshots(outputDir: URL) throws {
         let quickTorrentManager = TorrentManager(
             stateDir: env.stateDir,
             defaults: quickDefaults,
-            previewMode: true
+            services: .preview
         )
-        quickTorrentManager.authState = .authenticated
-        quickTorrentManager.transferInfo = GlobalTransferInfo(dlInfoSpeed: 14_889_779, upInfoSpeed: 1_153_433)
-        quickTorrentManager.torrents = [
-            TorrentItem(
-                hash: "1111111111111111111111111111111111111111",
-                name: "ubuntu-24.04-desktop.iso",
-                size: 5_900_000_000,
-                totalSize: 5_900_000_000,
-                progress: 0.64,
-                dlspeed: 14_889_779,
-                upspeed: 0,
-                eta: 135,
-                state: .downloading,
-                ratio: 0.12,
-                savePath: "/downloads",
-                contentPath: "/downloads/ubuntu-24.04-desktop.iso"
-            ),
-            TorrentItem(
-                hash: "2222222222222222222222222222222222222222",
-                name: "archlinux-2026.04.iso",
-                size: 1_200_000_000,
-                totalSize: 1_200_000_000,
-                progress: 1.0,
-                dlspeed: 0,
-                upspeed: 1_153_433,
-                eta: 0,
-                state: .uploading,
-                ratio: 1.85,
-                savePath: "/downloads",
-                contentPath: "/downloads/archlinux-2026.04.iso"
-            ),
-        ]
-        let quickController = AppController(
+        quickTorrentManager.applyPreviewFixture(
+            authState: .authenticated,
+            torrents: [
+                TorrentItem(
+                    hash: "1111111111111111111111111111111111111111",
+                    name: "ubuntu-24.04-desktop.iso",
+                    size: 5_900_000_000,
+                    totalSize: 5_900_000_000,
+                    progress: 0.64,
+                    dlspeed: 14_889_779,
+                    upspeed: 0,
+                    eta: 135,
+                    state: .downloading,
+                    ratio: 0.12,
+                    savePath: "/downloads",
+                    contentPath: "/downloads/ubuntu-24.04-desktop.iso"
+                ),
+                TorrentItem(
+                    hash: "2222222222222222222222222222222222222222",
+                    name: "archlinux-2026.04.iso",
+                    size: 1_200_000_000,
+                    totalSize: 1_200_000_000,
+                    progress: 1.0,
+                    dlspeed: 0,
+                    upspeed: 1_153_433,
+                    eta: 0,
+                    state: .uploading,
+                    ratio: 1.85,
+                    savePath: "/downloads",
+                    contentPath: "/downloads/archlinux-2026.04.iso"
+                ),
+            ],
+            transferInfo: GlobalTransferInfo(dlInfoSpeed: 14_889_779, upInfoSpeed: 1_153_433)
+        )
+        let quickController = AppController.makePreview(
             environment: env,
             defaults: quickDefaults,
             initialStatus: StackStatus(
@@ -735,21 +931,20 @@ func runAllSnapshots(outputDir: URL) throws {
                 webui: WebUIInfo(url: "http://127.0.0.1:8080", username: "admin", reachable: true, passwordConfigured: true, credentialsSaved: true),
                 proxy: ProxyInfo(enabled: true, port: 8888, urlRedacted: "http://127.0.0.1:8888", clientsNetwork: "gluetun-vpn-clients", reachable: true, credentialsConfigured: true)
             ),
-            previewMode: true,
+            configSnapshot: makeSampleConfigSnapshot(mode: "port-forwarding"),
+            countryCatalog: CountryCatalogResponse(
+                schemaVersion: 1,
+                mode: "port-forwarding",
+                catalogAvailable: true,
+                catalogTimestamp: 1_765_900_000,
+                selected: ["Switzerland"],
+                incompatibleSelected: [],
+                defaults: makeSampleCountryCatalog().defaults,
+                countries: makeSampleCountryCatalog().countries + [
+                    CountryEntry(name: "Brazil", compatible: true, selected: false, recommended: false, serverCount: 22, privacyRank: 18, privacyScore: 62, privacyTier: "C", routing: "mixed", smartRoutingVia: "United States")
+                ]
+            ),
             torrentManager: quickTorrentManager
-        )
-        quickController.configSnapshot = makeSampleConfigSnapshot(mode: "port-forwarding")
-        quickController.countryCatalog = CountryCatalogResponse(
-            schemaVersion: 1,
-            mode: "port-forwarding",
-            catalogAvailable: true,
-            catalogTimestamp: 1_765_900_000,
-            selected: ["Switzerland"],
-            incompatibleSelected: [],
-            defaults: makeSampleCountryCatalog().defaults,
-            countries: makeSampleCountryCatalog().countries + [
-                CountryEntry(name: "Brazil", compatible: true, selected: false, recommended: false, serverCount: 22, privacyRank: 18, privacyScore: 62, privacyTier: "C", routing: "mixed", smartRoutingVia: "United States")
-            ]
         )
         quickController.favoriteCountries = ["Switzerland"]
         quickController.recentCountries = ["Iceland", "Japan"]
@@ -872,7 +1067,7 @@ func runAllSnapshots(outputDir: URL) throws {
             width: 440, height: 420, dark: dark,
             to: outputDir.appendingPathComponent("sheet-add-torrent-mismatch-\(suffix).png")
         )
-        count += 36
+        count += 35
     }
     print("PASS: rendered \(count) snapshots to \(outputDir.path)")
 }

@@ -128,15 +128,21 @@ jobs:
 
   swift-test:
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Swift macOS app unit tests
+      - name: Swift macOS app unit, CLI contract & host integration tests
         run: |
           cd macos-app
           swift test
+      - name: Verify macOS app bundle, AppIntents metadata & codesign
+        run: |
+          out_dir="${RUNNER_TEMP}/macos-app-ci"
+          ./packaging/build-macos-app.sh --skip-dmg --require-appintents-metadata --output-dir "${out_dir}"
+          codesign --verify --deep --strict "${out_dir}/Gluetun Stack.app"
+          test -d "${out_dir}/Gluetun Stack.app/Contents/Resources/Metadata.appintents"
 
   test:
     runs-on: macos-latest
@@ -163,4 +169,6 @@ jobs:
           TEST_CONTAINER_ENGINE: docker
         run: >-
           python3 tests/run_tests.py -v test_checker test_lifecycle test_monitor
-          test_compose test_runtime.ProductionHelperTests test_packaging_cli test_proxy_guard test_torrent_cli
+          test_compose test_runtime.ProductionHelperTests test_packaging_cli
+          test_proxy_guard test_torrent_cli test_dns_and_socks5
+          test_wireguard_tuning test_completion_hooks

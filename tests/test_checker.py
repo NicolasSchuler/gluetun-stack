@@ -2046,6 +2046,79 @@ class SharedProxyCheckerTests(CheckerFixture):
         )
         self.assertIn("trackers-sync", run.result.stderr)
 
+    def test_socks5_enabled_passes_live_guard_probe_and_catches_egress_leak(
+        self,
+    ) -> None:
+        import importlib.util
+        import threading
+
+        spec = importlib.util.spec_from_file_location(
+            "proxy_guard_checker_test", REPO / "gluetun/proxy-guard.py"
+        )
+        assert spec and spec.loader
+        guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard)
+
+        # Start a real Socks5GuardServer on an ephemeral loopback port so
+        # check-connection.sh exercises `helper socks5-probe` end to end.
+        client_secret = "-".join(("cli", "fixture", "cred"))
+        s5_server = guard.Socks5GuardServer(
+            ("127.0.0.1", 0),
+            client_user="cliuser",
+            client_password=client_secret,
+            upstream_auth_header="Basic dXA6cHc=",
+            upstream_host="127.0.0.1",
+            upstream_port=1,
+        )
+        s5_port = s5_server.server_address[1]
+        s5_thread = threading.Thread(target=s5_server.serve_forever, daemon=True)
+        s5_thread.start()
+        try:
+            project, _ = self._make_proxy_project(
+                f"TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n"
+                f"VPN_SOCKS5_ENABLED=1\nVPN_SOCKS5_PORT={s5_port}\n"
+            )
+            (project / "secrets/proxy_client_user").write_text("cliuser\n")
+            (project / "secrets/proxy_client_user").chmod(0o600)
+            (project / "secrets/proxy_client_password").write_text(
+                f"{client_secret}\n"
+            )
+            (project / "secrets/proxy_client_password").chmod(0o600)
+
+            proxy_ports = (
+                f"8888/tcp -> 127.0.0.1:8888\n1080/tcp -> 127.0.0.1:{s5_port}"
+            )
+            ok_run = self.run_connection_checker(
+                "8080/tcp -> 127.0.0.1:8080",
+                project=project,
+                FAKE_GLUETUN_ENV=json.dumps(self.PROXY_GLUETUN_ENV),
+                FAKE_PROXY_PORTS=proxy_ports,
+            )
+            self.assertEqual(
+                ok_run.result.returncode,
+                0,
+                ok_run.result.stdout + ok_run.result.stderr,
+            )
+            self.assertIn("SOCKS5h listener routes HTTPS", ok_run.result.stdout)
+
+            leak_run = self.run_connection_checker(
+                "8080/tcp -> 127.0.0.1:8080",
+                project=project,
+                FAKE_GLUETUN_ENV=json.dumps(self.PROXY_GLUETUN_ENV),
+                FAKE_PROXY_PORTS=proxy_ports,
+                FAKE_SOCKS5_EXIT_IP="198.51.100.10",
+            )
+            self.assertEqual(
+                leak_run.result.returncode,
+                3,
+                leak_run.result.stdout + leak_run.result.stderr,
+            )
+            self.assertIn("LEAK", leak_run.result.stderr)
+        finally:
+            s5_server.shutdown()
+            s5_server.server_close()
+            s5_thread.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

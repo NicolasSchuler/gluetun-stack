@@ -63,14 +63,14 @@ case "$max_age_days" in
   ''|*[!0-9]*|0?*) fail "GEOIP_DB_MAX_AGE_DAYS must be a non-negative integer" ;;
 esac
 
-helpers="$code_dir/lib/stack_helpers.py"
+helpers=$(stack_helper_script)
 geoip_lookup="$code_dir/lib/geoip-lookup.py"
 
 require_regular_destination
 
 is_fresh=0
-if [ -r "$db_path" ] && "$stack_python" "$geoip_lookup" --validate -- "$db_path" &&
-  "$stack_python" "$helpers" geoip-fresh -- "$db_path" "$max_age_days"; then
+if [ -r "$db_path" ] && "$stack_python" "$helpers" geoip-fresh -- "$db_path" "$max_age_days" &&
+  "$stack_python" "$geoip_lookup" --validate -- "$db_path"; then
   is_fresh=1
 fi
 

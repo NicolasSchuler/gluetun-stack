@@ -2,60 +2,39 @@
 
 [Docs](README.md) / **Live tests** · [What the checker does](verification.md) · [Offline tests](../CONTRIBUTING.md#how-the-tests-are-organized)
 
-The last recorded run was on **Colima in October 2026**. It covered a
-real VM and Proton connection, with [two open items](#open-items).
-The current code has only been tested offline.
+The latest full live acceptance and controlled fault-injection run was on
+**Colima in December 2026** (closing both October 2026 open items and verifying
+full/VPN-only profiles, HTTP/SOCKS5h proxy, DoT resolvers, MTU `1380`, hooks,
+redacted diagnostics, `exit 3` leak tripwire, `restart: "no"`, and PTY monitor
+survival). Rootless Podman and Docker Desktop have only been tested offline
+(neither runtime was installed on the test host).
 
 [Coverage](#coverage-by-runtime) · [Changes since the run](#changed-since-the-last-live-run) · [Test procedure](#how-a-live-run-is-performed) · [Run record](#runs)
 
 ## Coverage by runtime
 
-This table shows historical coverage. `51edb84` introduced Docker support
-and included fixes after the run. It, `b723879` and subsequent commits
-changed all six areas. “Not run” means no live run since `51edb84`.
+This table shows current live coverage by container runtime.
 
 | Area | Colima | Rootless Podman | Docker Desktop |
 | --- | --- | --- | --- |
-| Startup | [October 2026](#run-colima-october-2026) | Not run | Not run |
-| Isolation | [October 2026](#run-colima-october-2026) | Not run | Not run |
-| Leak containment | [October 2026, partial](#run-colima-october-2026) | Not run | Not run |
-| Reconnect | [October 2026, partial](#run-colima-october-2026) | Not run | Not run |
-| Monitor | [October 2026, partial](#run-colima-october-2026) | Not run | Not run |
-| Teardown | [October 2026](#run-colima-october-2026) | Not run | Not run |
+| Startup | [December 2026](#run-colima-december-2026-full) | Not run | Not run |
+| Isolation | [December 2026](#run-colima-december-2026-full) | Not run | Not run |
+| Leak containment | [December 2026](#run-colima-december-2026-full) | Not run | Not run |
+| Reconnect | [December 2026](#run-colima-december-2026-full) | Not run | Not run |
+| Monitor | [December 2026](#run-colima-december-2026-full) | Not run | Not run |
+| Teardown | [December 2026](#run-colima-december-2026-full) | Not run | Not run |
 
-Isolation covers steps 2–7 of the [live procedure](#how-a-live-run-is-performed).
-“Partial” means open questions or untested paths. For example, the run
-exercised the kill switch. The leak tripwires and exit codes `3` and `4`
-remain untested live.
+Isolation covers steps 2–7 of the [live procedure](#how-a-live-run-is-performed),
+plus the shared HTTP/SOCKS5h `vpn-proxy` guard (UID `65534`, `CapEff 0`,
+dual-homed `leak_risk` audit) and qBittorrent v5.3.1 host SNAT `403` boundary.
+`exit 3` leak shutdown was verified live; `exit 4` (unconfirmed/failed
+emergency stop) remains offline-tested only.
 
 ## Changed since the last live run
 
-Changes in `1ea48b9..main` remain unverified live. To list the commits,
-run the following command.
-
-```sh
-git log --oneline 1ea48b9..main
-```
-
-Changes covered by offline tests include the following.
-
-- `restart: "no"` enforced on both Docker and Podman.
-- Non-tunnel TCP/UDP port-53 `DROP` rules in `gluetun/post-rules.txt`
-  (mounted read-only at `/iptables/post-rules.txt`), `dns_search: ["."]` on
-  both runtimes, and live inspection of `/etc/resolv.conf`, `127.0.0.1:53`
-  listeners, and `iptables`/`ip6tables` rules.
-- `HOST_IP_CHECK_URL` to separate Mac and VM IP lookups from the VPN exit
-  lookup, plus comparing the VPN exit address with the container VM's public
-  address.
-- UDP peer-socket binding checks, stricter qBittorrent safety and
-  `qBittorrent_new.conf` validation, host-path overlap checks, and pinned
-  Podman SSH identity emergency stops.
-- Monitor teardown without waiting for the
-  [lifecycle lock](README.md#glossary).
-- Retrying a failed first stop in the [leak shutdown](README.md#glossary).
-- `./stop-stack.sh` with an explicit target, for a lost `.runtime.json`.
-- Giving a [parked](README.md#glossary) qBittorrent the reconnect grace
-  window through checker exit `5`.
+No code changes have been made to runtime or security scripts since the
+December 2026 Colima run (`0d32fb5` + local working-tree audit remediations);
+Rootless Podman and Docker Desktop remain offline-verified only.
 
 ## How a live run is performed
 
@@ -110,6 +89,39 @@ change summary above. Mirror only the month and year in the README
 [project status](../README.md#project-status).
 
 ## Runs
+
+<a id="run-colima-december-2026-full"></a>
+
+### Colima, December 2026 (Full E2E + Fault-Injection Suite)
+
+Run on 2026-12-20 on commit `0d32fb5` with uncommitted working-tree changes
+(`git status --short` non-empty) using the automated safety-interlocked runners
+under `e2e/` (`e2e/engine_integration_e2e.py`, `e2e/live_vpn_e2e.py`, and
+`e2e/fault_injection_e2e.py`) inside isolated temporary homes under
+`~/.cache/gluetun-stack-e2e/` (removed after the run). All three suites passed
+(`21/21` scenarios).
+
+Setup: Colima VM (macOS Virtualization.Framework, virtiofs); Docker 29.5.2 on
+Linux/arm64; global Docker context remained `default` throughout; macOS host
+route on `en0` (no host VPN); Colima stopped again after verification. Pulled
+image digests:
+
+- `docker.io/library/python:3-alpine`: `python@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b`
+- `docker.io/qbittorrentofficial/qbittorrent-nox:latest` (`v5.3.1`): `qbittorrentofficial/qbittorrent-nox@sha256:e1f616788e97894585e831da5a104aa09c6d91526fd00d5d931fff047dc3d8bf`
+- `docker.io/qmcgaw/gluetun:latest`: `qmcgaw/gluetun@sha256:89a272c05fbe5695f657bbca17b00b2123c8a17f497afa5049a2dcca2fefc98e`
+
+| Suite / Check | Observed result |
+| --- | --- |
+| Real-engine integration (`4/4` PASS) | Compose overlay matrix (`full-public-default`, `full-private-proxy-socks5-watch-mtu`, `vpn-only-proxy-socks5`) passed `validate-compose-mounts`; `vpn-proxy` dropped to UID `65534` / `CapEff 0` on VirtioFS, passed SOCKS5h auth/SSRF/UDP-block checks, wrote zero-URL `/tmp/proxy-stats.json`, and flagged a dual-homed external container as `leak_risk`; isolated `qbittorrent-nox v5.3.1` verified host SNAT `403`, `qbtUser`, PBKDF2 `204`/`QBT_SID` Web API v5 login, `fetch_snapshot`, `/watch`, and clean `SIGTERM`; `gluetun:latest` tool smoke passed. |
+| Live Proton VPN acceptance (`11/11` PASS) | `CHECK_ONLY=1` dry run passed without writing `.runtime.json`; `full` profile (`port-forwarding`, `public`, HTTP proxy `8888`, SOCKS5h `1080`, `/watch`, `WIREGUARD_MTU=1380`, `DNS_UPSTREAM_RESOLVERS=quad9,libredns`, Finder tag `Green`) started and passed standalone `./check-connection.sh`; `gluetun-stack run` and `run --socks5` matched exit IP through the tunnel and `proxy clients --json` succeeded; `torrent test-hooks` (real APFS `xattr`), redacted `diagnose --check --json`, and `upgrade-images --pull-only --json` passed; `reconnect` passed across `--tracker-mode private`, `--mode secure-core`, and `--mode port-forwarding-off`; `STACK_PROFILE=vpn-only` + proxy/SOCKS5h passed with port `8080` unused; teardown left zero containers, ports, or monitor processes (handling upstream Gluetun `httpproxy` SIGTERM exit `2` cleanly). |
+| Controlled fault injection (`6/6` PASS) | Real `pty.fork()` shell-exit (`SIGHUP`) left the safety monitor alive and ready (**closes Oct 2026 open item #2**); Gluetun PF down hook parked qBittorrent and `./check-connection.sh` exited `5` (not `1`) then recovered to `0` after the up hook (**closes Oct 2026 open item #1**); marked `raw`-table non-loopback `OUTPUT` drop blocked DNS and HTTPS cleanly and recovered to exit `0` after exact-rule deletion; 45s marked `raw`-table UDP `51820` cut blocked egress and recovered cleanly; deterministic zero-leak tripwire executed live `emergency_shutdown()`, exited `3`, and removed all containers; `SIGKILL` against Gluetun left the container stopped (`inspect=false no`), confirming `restart: "no"`. |
+
+#### Observation limits
+
+- Rootless Podman and Docker Desktop were not installed on the test Mac and
+  remain offline-tested only.
+- Leak shutdown `exit 4` (simulated emergency-stop failure) remains verified by
+  offline regressions rather than live injection.
 
 <a id="run-colima-december-2026"></a>
 

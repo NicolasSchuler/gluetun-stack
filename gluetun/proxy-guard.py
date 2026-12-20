@@ -14,15 +14,21 @@ import base64
 import contextlib
 import hmac
 import ipaddress
+import json
 import os
 import re
 import selectors
 import signal
 import socket
 import socketserver
+import struct
 import sys
 import threading
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 MAX_HEADER_BYTES = 65536
@@ -30,8 +36,14 @@ MAX_HEADERS = 100
 MAX_UPSTREAM_HEADER_BYTES = 16384
 HEADER_TIMEOUT_SECONDS = 15.0
 UPSTREAM_CONNECT_TIMEOUT_SECONDS = 15.0
+UPSTREAM_DNS_CACHE_TTL_SECONDS = 5.0
 RELAY_IDLE_TIMEOUT_SECONDS = 300.0
+RELAY_CHUNK_BYTES = 65536
+RELAY_WRITE_BUFFER_LIMIT = 262144
+TELEMETRY_BATCH_BYTES = 262144
+TELEMETRY_BATCH_SECONDS = 0.5
 MAX_ACTIVE_CONNECTIONS = 128
+LISTEN_BACKLOG = 128
 
 ALLOWED_HTTP_METHODS = frozenset(
     {"GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"}
@@ -303,11 +315,16 @@ def _make_basic_auth_header(username: str, password: str) -> str:
 
 
 def _read_header_block(
-    sock: socket.socket, *, max_bytes: int, timeout: float
+    sock: socket.socket,
+    *,
+    max_bytes: int,
+    timeout: float,
+    on_first_byte: Callable[[], None] | None = None,
 ) -> tuple[bytes, bytes]:
     """Read until CRLFCRLF; return (header_bytes_without_terminator, leftover)."""
     sock.settimeout(timeout)
     buf = bytearray()
+    saw_bytes = False
     while True:
         marker = buf.find(b"\r\n\r\n")
         if marker != -1:
@@ -319,6 +336,10 @@ def _read_header_block(
             if not buf:
                 return b"", b""
             raise ProxyTargetError(400, "incomplete HTTP headers")
+        if not saw_bytes:
+            saw_bytes = True
+            if on_first_byte is not None:
+                on_first_byte()
         buf.extend(chunk)
 
 
@@ -370,6 +391,216 @@ def _send_error(
         sock.sendall(payload)
 
 
+DEFAULT_STATS_FILE = "/tmp/proxy-stats.json"  # noqa: S108 (container tmpfs)
+STATS_FLUSH_INTERVAL_SECONDS = 1.0
+
+
+class ProxyTelemetry:
+    """Thread-safe aggregate zero-URL traffic counters.
+
+    Never records destination hostnames, IP addresses, URLs, or credentials.
+    """
+
+    def __init__(
+        self,
+        *,
+        stats_path: Path | None = None,
+        socks5_enabled: bool = False,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._stats_path = stats_path
+        self._socks5_enabled = socks5_enabled
+        self._started_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._started_monotonic = time.monotonic()
+        self._active_http = 0
+        self._active_socks5 = 0
+        self._total_http = 0
+        self._total_socks5 = 0
+        self._bytes_sent = 0
+        self._bytes_received = 0
+        self._ssrf_blocked = 0
+        self._auth_failures = 0
+        self._upstream_errors = 0
+        self._dirty = True
+        self._stop_event = threading.Event()
+        self._flusher: threading.Thread | None = None
+
+    def start_flusher(self) -> None:
+        if self._stats_path is None:
+            return
+        self.flush(force=True)
+        self._flusher = threading.Thread(
+            target=self._flush_loop, name="proxy-stats-flusher", daemon=True
+        )
+        self._flusher.start()
+
+    def stop_flusher(self) -> None:
+        self._stop_event.set()
+        if self._flusher is not None:
+            self._flusher.join(timeout=2.0)
+        self.flush(force=True)
+
+    def _flush_loop(self) -> None:
+        while not self._stop_event.wait(STATS_FLUSH_INTERVAL_SECONDS):
+            self.flush(force=False)
+
+    def connection_opened(self, protocol: str) -> None:
+        with self._lock:
+            if protocol == "socks5":
+                self._active_socks5 += 1
+                self._total_socks5 += 1
+            else:
+                self._active_http += 1
+                self._total_http += 1
+            self._dirty = True
+
+    def connection_closed(self, protocol: str) -> None:
+        with self._lock:
+            if protocol == "socks5":
+                self._active_socks5 = max(0, self._active_socks5 - 1)
+            else:
+                self._active_http = max(0, self._active_http - 1)
+            self._dirty = True
+
+    def record_bytes(self, sent: int, received: int) -> None:
+        if sent <= 0 and received <= 0:
+            return
+        with self._lock:
+            if sent > 0:
+                self._bytes_sent += sent
+            if received > 0:
+                self._bytes_received += received
+            self._dirty = True
+
+    def record_ssrf_blocked(self) -> None:
+        with self._lock:
+            self._ssrf_blocked += 1
+            self._dirty = True
+
+    def record_auth_failure(self) -> None:
+        with self._lock:
+            self._auth_failures += 1
+            self._dirty = True
+
+    def record_upstream_error(self) -> None:
+        with self._lock:
+            self._upstream_errors += 1
+            self._dirty = True
+
+    def _build_payload_locked(self) -> dict[str, object]:
+        uptime = max(0, int(time.monotonic() - self._started_monotonic))
+        return {
+            "schema_version": 1,
+            "started_at": self._started_at,
+            "uptime_seconds": uptime,
+            "active_connections": self._active_http + self._active_socks5,
+            "active_http_connections": self._active_http,
+            "active_socks5_connections": self._active_socks5,
+            "total_connections": self._total_http + self._total_socks5,
+            "total_http_connections": self._total_http,
+            "total_socks5_connections": self._total_socks5,
+            "bytes_sent": self._bytes_sent,
+            "bytes_received": self._bytes_received,
+            "ssrf_blocked": self._ssrf_blocked,
+            "auth_failures": self._auth_failures,
+            "upstream_errors": self._upstream_errors,
+            "socks5_enabled": self._socks5_enabled,
+        }
+
+    def snapshot(self) -> dict[str, object]:
+        with self._lock:
+            return self._build_payload_locked()
+
+    def flush(self, *, force: bool = False) -> None:
+        if self._stats_path is None:
+            return
+        with self._lock:
+            if not force and not self._dirty:
+                return
+            self._dirty = False
+            payload = self._build_payload_locked()
+        data = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+        tmp_path = self._stats_path.with_name(f".{self._stats_path.name}.tmp")
+        with contextlib.suppress(OSError):
+            fd = os.open(
+                tmp_path,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                0o644,
+            )
+            try:
+                os.write(fd, data)
+            finally:
+                os.close(fd)
+            tmp_path.replace(self._stats_path)
+
+
+class _UpstreamConnector:
+    """Short-TTL DNS cache + TCP_NODELAY connector for Gluetun upstream."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        ttl_seconds: float = UPSTREAM_DNS_CACHE_TTL_SECONDS,
+    ) -> None:
+        self._host = host
+        self._port = port
+        self._ttl = ttl_seconds
+        self._lock = threading.Lock()
+        self._cached: list[tuple[Any, ...]] | None = None
+        self._expires_at = 0.0
+
+    def _resolve(self, *, force_refresh: bool = False) -> list[tuple[Any, ...]]:
+        now = time.monotonic()
+        if not force_refresh:
+            with self._lock:
+                if self._cached is not None and now < self._expires_at:
+                    return list(self._cached)
+        infos = socket.getaddrinfo(
+            self._host, self._port, 0, socket.SOCK_STREAM
+        )
+        with self._lock:
+            self._cached = list(infos)
+            self._expires_at = time.monotonic() + self._ttl
+        return infos
+
+    def connect(
+        self, timeout: float = UPSTREAM_CONNECT_TIMEOUT_SECONDS
+    ) -> socket.socket:
+        last_error: OSError | None = None
+        for attempt in range(2):
+            infos = self._resolve(force_refresh=(attempt == 1))
+            for af, socktype, proto, _canon, sa in infos:
+                sock: socket.socket | None = None
+                try:
+                    sock = socket.socket(af, socktype, proto)
+                    sock.settimeout(timeout)
+                    with contextlib.suppress(OSError):
+                        sock.setsockopt(
+                            socket.IPPROTO_TCP, socket.TCP_NODELAY, 1
+                        )
+                    sock.connect(sa)
+                except OSError as exc:
+                    last_error = exc
+                    if sock is not None:
+                        with contextlib.suppress(OSError):
+                            sock.close()
+                else:
+                    return sock
+            if attempt == 0:
+                with self._lock:
+                    self._cached = None
+        if last_error is not None:
+            raise last_error
+        raise OSError("could not resolve upstream address")
+
+
+def _enable_tcp_nodelay(sock: socket.socket) -> None:
+    with contextlib.suppress(OSError):
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
 def _relay_bidirectional(
     client_sock: socket.socket,
     upstream_sock: socket.socket,
@@ -377,57 +608,162 @@ def _relay_bidirectional(
     initial_to_client: bytes,
     *,
     idle_timeout: float = RELAY_IDLE_TIMEOUT_SECONDS,
+    on_bytes: Callable[[int, int], None] | None = None,
 ) -> None:
-    if initial_to_upstream:
-        upstream_sock.settimeout(HEADER_TIMEOUT_SECONDS)
-        upstream_sock.sendall(initial_to_upstream)
-    if initial_to_client:
-        client_sock.settimeout(HEADER_TIMEOUT_SECONDS)
-        client_sock.sendall(initial_to_client)
+    pending_sent = 0
+    pending_recv = 0
+    last_flush = time.monotonic()
+
+    def _flush_bytes(*, force: bool = False) -> None:
+        nonlocal pending_sent, pending_recv, last_flush
+        if on_bytes is None or (pending_sent == 0 and pending_recv == 0):
+            return
+        now = time.monotonic()
+        if (
+            force
+            or (pending_sent + pending_recv) >= TELEMETRY_BATCH_BYTES
+            or (now - last_flush) >= TELEMETRY_BATCH_SECONDS
+        ):
+            on_bytes(pending_sent, pending_recv)
+            pending_sent = 0
+            pending_recv = 0
+            last_flush = now
 
     client_sock.setblocking(False)
     upstream_sock.setblocking(False)
     selector = selectors.DefaultSelector()
     peers = {client_sock: upstream_sock, upstream_sock: client_sock}
-    open_readers = {client_sock, upstream_sock}
+    out_bufs = {
+        upstream_sock: bytearray(initial_to_upstream),
+        client_sock: bytearray(initial_to_client),
+    }
+    read_eof = {client_sock: False, upstream_sock: False}
+    write_shutdown = {client_sock: False, upstream_sock: False}
+    registered: dict[socket.socket, int] = {}
+
+    def _update_interest(sock: socket.socket) -> None:
+        peer = peers[sock]
+        events = 0
+        if not read_eof[sock] and len(out_bufs[peer]) < RELAY_WRITE_BUFFER_LIMIT:
+            events |= selectors.EVENT_READ
+        if out_bufs[sock]:
+            events |= selectors.EVENT_WRITE
+        prev = registered.get(sock, 0)
+        if events == prev:
+            return
+        if prev == 0 and events != 0:
+            selector.register(sock, events)
+        elif prev != 0 and events == 0:
+            selector.unregister(sock)
+        else:
+            selector.modify(sock, events)
+        registered[sock] = events
+
+    def _drain_write(dst: socket.socket) -> bool:
+        nonlocal pending_sent, pending_recv
+        buf = out_bufs[dst]
+        while buf:
+            try:
+                sent = dst.send(memoryview(buf)[:RELAY_CHUNK_BYTES])
+            except BlockingIOError:
+                break
+            except OSError:
+                return False
+            if sent == 0:
+                return False
+            del buf[:sent]
+            if dst is upstream_sock:
+                pending_sent += sent
+            else:
+                pending_recv += sent
+        if not buf and read_eof[peers[dst]] and not write_shutdown[dst]:
+            write_shutdown[dst] = True
+            with contextlib.suppress(OSError):
+                dst.shutdown(socket.SHUT_WR)
+        return True
+
     try:
-        selector.register(client_sock, selectors.EVENT_READ)
-        selector.register(upstream_sock, selectors.EVENT_READ)
-        while open_readers:
+        if out_bufs[upstream_sock] and not _drain_write(upstream_sock):
+            return
+        if out_bufs[client_sock] and not _drain_write(client_sock):
+            return
+        while True:
+            _update_interest(client_sock)
+            _update_interest(upstream_sock)
+            if not registered.get(client_sock, 0) and not registered.get(
+                upstream_sock, 0
+            ):
+                break
             events = selector.select(timeout=idle_timeout)
             if not events:
                 break
-            for key, _ in events:
-                src: socket.socket = key.fileobj  # type: ignore[assignment]
-                dst = peers[src]
-                try:
-                    data = src.recv(32768)
-                except BlockingIOError:
-                    continue
-                except OSError:
-                    data = b""
-                if not data:
-                    selector.unregister(src)
-                    open_readers.discard(src)
-                    with contextlib.suppress(OSError):
-                        dst.shutdown(socket.SHUT_WR)
-                    continue
-                dst.setblocking(True)
-                dst.settimeout(idle_timeout)
-                try:
-                    dst.sendall(data)
-                except OSError:
+            for key, mask in events:
+                sock: socket.socket = key.fileobj  # type: ignore[assignment]
+                peer = peers[sock]
+                if mask & selectors.EVENT_WRITE and not _drain_write(sock):
                     return
-                finally:
-                    dst.setblocking(False)
+                if mask & selectors.EVENT_READ:
+                    try:
+                        data = sock.recv(RELAY_CHUNK_BYTES)
+                    except BlockingIOError:
+                        data = None
+                    except OSError:
+                        data = b""
+                    if data is None:
+                        continue
+                    if not data:
+                        read_eof[sock] = True
+                        if not out_bufs[peer] and not write_shutdown[peer]:
+                            write_shutdown[peer] = True
+                            with contextlib.suppress(OSError):
+                                peer.shutdown(socket.SHUT_WR)
+                    else:
+                        out_bufs[peer].extend(data)
+                        if not _drain_write(peer):
+                            return
+            _flush_bytes(force=False)
     finally:
+        _flush_bytes(force=True)
         selector.close()
 
 
-class ProxyGuardServer(socketserver.ThreadingTCPServer):
+class _SlotLimitedThreadingTCPServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = LISTEN_BACKLOG
+    connection_slots: threading.BoundedSemaphore
+    upstream_connector: _UpstreamConnector
 
+    def _reject_over_capacity(self, request: socket.socket) -> None:
+        pass
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self.connection_slots.acquire(blocking=False):
+            self._reject_over_capacity(request)
+            self.shutdown_request(request)
+            return
+        try:
+            thread = threading.Thread(
+                target=self._run_slot_request,
+                args=(request, client_address),
+                daemon=self.daemon_threads,
+            )
+            thread.start()
+        except Exception:
+            self.connection_slots.release()
+            self.shutdown_request(request)
+            raise
+
+    def _run_slot_request(self, request: Any, client_address: Any) -> None:
+        try:
+            if isinstance(request, socket.socket):
+                _enable_tcp_nodelay(request)
+            self.process_request_thread(request, client_address)
+        finally:
+            self.connection_slots.release()
+
+
+class ProxyGuardServer(_SlotLimitedThreadingTCPServer):
     def __init__(
         self,
         server_address: tuple[str, int],
@@ -437,25 +773,52 @@ class ProxyGuardServer(socketserver.ThreadingTCPServer):
         upstream_host: str,
         upstream_port: int,
         max_connections: int = MAX_ACTIVE_CONNECTIONS,
+        connection_slots: threading.BoundedSemaphore | None = None,
+        telemetry: ProxyTelemetry | None = None,
+        upstream_connector: _UpstreamConnector | None = None,
     ) -> None:
         self.client_auth_header = client_auth_header
         self.upstream_auth_header = upstream_auth_header
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
-        self.connection_slots = threading.BoundedSemaphore(max_connections)
+        self.upstream_connector = (
+            upstream_connector
+            if upstream_connector is not None
+            else _UpstreamConnector(upstream_host, upstream_port)
+        )
+        self.connection_slots = (
+            connection_slots
+            if connection_slots is not None
+            else threading.BoundedSemaphore(max_connections)
+        )
+        self.telemetry = (
+            telemetry if telemetry is not None else ProxyTelemetry()
+        )
         super().__init__(server_address, ProxyGuardHandler)
+
+    def _reject_over_capacity(self, request: socket.socket) -> None:
+        with contextlib.suppress(OSError):
+            request.settimeout(1.0)
+        _send_error(request, 503, "Service Unavailable")
 
 
 class ProxyGuardHandler(socketserver.BaseRequestHandler):
     server: ProxyGuardServer
 
     def handle(self) -> None:
-        if not self.server.connection_slots.acquire(blocking=False):
-            _send_error(self.request, 503, "Service Unavailable")
-            return
+        counted = False
+
+        def mark_opened() -> None:
+            nonlocal counted
+            if not counted:
+                counted = True
+                self.server.telemetry.connection_opened("http")
+
         try:
-            self._handle_connection()
+            self._handle_connection(mark_opened)
         except ProxyTargetError as exc:
+            if exc.status == 403:
+                self.server.telemetry.record_ssrf_blocked()
             reason = {
                 400: "Bad Request",
                 403: "Forbidden",
@@ -467,19 +830,20 @@ class ProxyGuardHandler(socketserver.BaseRequestHandler):
         except OSError:
             pass
         finally:
-            self.server.connection_slots.release()
+            if counted:
+                self.server.telemetry.connection_closed("http")
 
     def _connect_upstream(self) -> socket.socket:
-        return socket.create_connection(
-            (self.server.upstream_host, self.server.upstream_port),
-            timeout=UPSTREAM_CONNECT_TIMEOUT_SECONDS,
+        return self.server.upstream_connector.connect(
+            timeout=UPSTREAM_CONNECT_TIMEOUT_SECONDS
         )
 
-    def _handle_connection(self) -> None:
+    def _handle_connection(self, on_first_byte: Callable[[], None]) -> None:
         header_block, leftover = _read_header_block(
             self.request,
             max_bytes=MAX_HEADER_BYTES,
             timeout=HEADER_TIMEOUT_SECONDS,
+            on_first_byte=on_first_byte,
         )
         if not header_block:
             return
@@ -502,6 +866,7 @@ class ProxyGuardHandler(socketserver.BaseRequestHandler):
         if len(auth_values) != 1 or not hmac.compare_digest(
             auth_values[0], self.server.client_auth_header
         ):
+            self.server.telemetry.record_auth_failure()
             _send_error(
                 self.request,
                 407,
@@ -532,6 +897,7 @@ class ProxyGuardHandler(socketserver.BaseRequestHandler):
         try:
             upstream = self._connect_upstream()
         except OSError:
+            self.server.telemetry.record_upstream_error()
             _send_error(self.request, 502, "Bad Gateway")
             return
 
@@ -569,7 +935,11 @@ class ProxyGuardHandler(socketserver.BaseRequestHandler):
             self.request.settimeout(HEADER_TIMEOUT_SECONDS)
             self.request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             _relay_bidirectional(
-                self.request, upstream, leftover, upstream_leftover
+                self.request,
+                upstream,
+                leftover,
+                upstream_leftover,
+                on_bytes=self.server.telemetry.record_bytes,
             )
         except OSError:
             pass
@@ -648,16 +1018,20 @@ class ProxyGuardHandler(socketserver.BaseRequestHandler):
         try:
             upstream = self._connect_upstream()
         except OSError:
+            self.server.telemetry.record_upstream_error()
             _send_error(self.request, 502, "Bad Gateway")
             return
 
         try:
             upstream.settimeout(HEADER_TIMEOUT_SECONDS)
             upstream.sendall(forwarded_head)
+            body_sent = 0
             if content_length is not None:
-                self._forward_fixed_body(upstream, leftover, content_length)
+                body_sent = self._forward_fixed_body(
+                    upstream, leftover, content_length
+                )
             elif te_headers:
-                self._forward_chunked_body(upstream, leftover)
+                body_sent = self._forward_chunked_body(upstream, leftover)
 
             try:
                 resp_headers_raw, upstream_leftover = _read_header_block(
@@ -685,15 +1059,29 @@ class ProxyGuardHandler(socketserver.BaseRequestHandler):
                 filtered_resp.append(raw_hdr)
             filtered_resp.append(b"Connection: close")
             self.request.settimeout(RELAY_IDLE_TIMEOUT_SECONDS)
-            self.request.sendall(b"\r\n".join(filtered_resp) + b"\r\n\r\n")
+            resp_head_bytes = b"\r\n".join(filtered_resp) + b"\r\n\r\n"
+            self.request.sendall(resp_head_bytes)
+            pending_recv = len(resp_head_bytes)
+            self.server.telemetry.record_bytes(
+                len(forwarded_head) + body_sent, 0
+            )
             if upstream_leftover:
                 self.request.sendall(upstream_leftover)
+                pending_recv += len(upstream_leftover)
             upstream.settimeout(RELAY_IDLE_TIMEOUT_SECONDS)
-            while True:
-                chunk = upstream.recv(32768)
-                if not chunk:
-                    break
-                self.request.sendall(chunk)
+            try:
+                while True:
+                    chunk = upstream.recv(RELAY_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    self.request.sendall(chunk)
+                    pending_recv += len(chunk)
+                    if pending_recv >= TELEMETRY_BATCH_BYTES:
+                        self.server.telemetry.record_bytes(0, pending_recv)
+                        pending_recv = 0
+            finally:
+                if pending_recv > 0:
+                    self.server.telemetry.record_bytes(0, pending_recv)
         except OSError:
             pass
         finally:
@@ -701,25 +1089,30 @@ class ProxyGuardHandler(socketserver.BaseRequestHandler):
 
     def _forward_fixed_body(
         self, upstream: socket.socket, initial: bytes, length: int
-    ) -> None:
+    ) -> int:
         if len(initial) > length:
             raise ProxyTargetError(400, "request body exceeds Content-Length")
         remaining = length
+        sent_total = 0
         if initial:
             upstream.sendall(initial)
             remaining -= len(initial)
+            sent_total += len(initial)
         self.request.settimeout(RELAY_IDLE_TIMEOUT_SECONDS)
         while remaining > 0:
-            chunk = self.request.recv(min(32768, remaining))
+            chunk = self.request.recv(min(RELAY_CHUNK_BYTES, remaining))
             if not chunk:
                 raise ProxyTargetError(400, "truncated request body")
             upstream.sendall(chunk)
             remaining -= len(chunk)
+            sent_total += len(chunk)
+        return sent_total
 
     def _forward_chunked_body(
         self, upstream: socket.socket, initial: bytes
-    ) -> None:
+    ) -> int:
         buf = bytearray(initial)
+        sent_total = 0
         self.request.settimeout(RELAY_IDLE_TIMEOUT_SECONDS)
 
         def read_line() -> bytes:
@@ -737,18 +1130,21 @@ class ProxyGuardHandler(socketserver.BaseRequestHandler):
                 buf.extend(data)
 
         def forward_exact(count: int) -> None:
+            nonlocal sent_total
             remaining = count
             if buf:
                 take = min(len(buf), remaining)
                 upstream.sendall(bytes(buf[:take]))
                 del buf[:take]
                 remaining -= take
+                sent_total += take
             while remaining > 0:
-                data = self.request.recv(min(32768, remaining))
+                data = self.request.recv(min(RELAY_CHUNK_BYTES, remaining))
                 if not data:
                     raise ProxyTargetError(400, "truncated chunk payload")
                 upstream.sendall(data)
                 remaining -= len(data)
+                sent_total += len(data)
 
         def read_exact(count: int) -> bytes:
             while len(buf) < count:
@@ -767,13 +1163,15 @@ class ProxyGuardHandler(socketserver.BaseRequestHandler):
                 raise ProxyTargetError(400, "invalid chunk size")
             chunk_size = int(size_token, 16)
             upstream.sendall(size_line)
+            sent_total += len(size_line)
             if chunk_size == 0:
                 trailer_count = 0
                 while True:
                     trailer = read_line()
                     upstream.sendall(trailer)
+                    sent_total += len(trailer)
                     if trailer == b"\r\n":
-                        return
+                        return sent_total
                     trailer_count += 1
                     if trailer_count > MAX_HEADERS:
                         raise ProxyTargetError(431, "too many chunk trailers")
@@ -782,6 +1180,248 @@ class ProxyGuardHandler(socketserver.BaseRequestHandler):
             if terminator != b"\r\n":
                 raise ProxyTargetError(400, "malformed chunk terminator")
             upstream.sendall(terminator)
+            sent_total += len(terminator)
+
+
+class _BufferedSocketReader:
+    """Coalesces small SOCKS5 handshake reads and signals on first byte."""
+
+    def __init__(
+        self,
+        sock: socket.socket,
+        *,
+        on_first_byte: Callable[[], None] | None = None,
+    ) -> None:
+        self._sock = sock
+        self._buf = bytearray()
+        self._on_first_byte = on_first_byte
+        self._saw_bytes = False
+
+    def read_exact(self, count: int) -> bytes:
+        while len(self._buf) < count:
+            chunk = self._sock.recv(max(512, count - len(self._buf)))
+            if not chunk:
+                raise EOFError("unexpected EOF")
+            if not self._saw_bytes:
+                self._saw_bytes = True
+                if self._on_first_byte is not None:
+                    self._on_first_byte()
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:count])
+        del self._buf[:count]
+        return out
+
+    def drain_remaining(self) -> bytes:
+        if not self._buf:
+            return b""
+        out = bytes(self._buf)
+        self._buf.clear()
+        return out
+
+
+def _send_socks5_reply(sock: socket.socket, rep: int) -> None:
+    payload = bytes([0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+    with contextlib.suppress(OSError):
+        sock.sendall(payload)
+
+
+class Socks5GuardServer(_SlotLimitedThreadingTCPServer):
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        *,
+        client_user: str,
+        client_password: str,
+        upstream_auth_header: str,
+        upstream_host: str,
+        upstream_port: int,
+        max_connections: int = MAX_ACTIVE_CONNECTIONS,
+        connection_slots: threading.BoundedSemaphore | None = None,
+        telemetry: ProxyTelemetry | None = None,
+        upstream_connector: _UpstreamConnector | None = None,
+    ) -> None:
+        user_bytes = client_user.encode("utf-8")
+        pass_bytes = client_password.encode("utf-8")
+        if not (1 <= len(user_bytes) <= 255 and 1 <= len(pass_bytes) <= 255):
+            raise ValueError(
+                "SOCKS5 RFC 1929 credentials must be 1 to 255 UTF-8 bytes"
+            )
+        self.client_user_bytes = user_bytes
+        self.client_pass_bytes = pass_bytes
+        self.upstream_auth_header = upstream_auth_header
+        self.upstream_host = upstream_host
+        self.upstream_port = upstream_port
+        self.upstream_connector = (
+            upstream_connector
+            if upstream_connector is not None
+            else _UpstreamConnector(upstream_host, upstream_port)
+        )
+        self.connection_slots = (
+            connection_slots
+            if connection_slots is not None
+            else threading.BoundedSemaphore(max_connections)
+        )
+        self.telemetry = (
+            telemetry
+            if telemetry is not None
+            else ProxyTelemetry(socks5_enabled=True)
+        )
+        super().__init__(server_address, Socks5GuardHandler)
+
+
+class Socks5GuardHandler(socketserver.BaseRequestHandler):
+    server: Socks5GuardServer
+
+    def handle(self) -> None:
+        counted = False
+
+        def mark_opened() -> None:
+            nonlocal counted
+            if not counted:
+                counted = True
+                self.server.telemetry.connection_opened("socks5")
+
+        try:
+            self._handle_socks5(mark_opened)
+        except (EOFError, TimeoutError, OSError):
+            pass
+        finally:
+            if counted:
+                self.server.telemetry.connection_closed("socks5")
+
+    def _handle_socks5(self, on_first_byte: Callable[[], None]) -> None:
+        sock = self.request
+        sock.settimeout(HEADER_TIMEOUT_SECONDS)
+        reader = _BufferedSocketReader(sock, on_first_byte=on_first_byte)
+
+        # 1. RFC 1928 greeting: VER(1) NMETHODS(1) METHODS(1..255)
+        ver, nmethods = reader.read_exact(2)
+        if ver != 0x05 or nmethods == 0:
+            return
+        methods = reader.read_exact(nmethods)
+        if 0x02 not in methods:
+            sock.sendall(b"\x05\xff")
+            return
+        sock.sendall(b"\x05\x02")
+
+        # 2. RFC 1929 username/password subnegotiation
+        auth_ver, ulen = reader.read_exact(2)
+        if auth_ver != 0x01 or ulen == 0:
+            self.server.telemetry.record_auth_failure()
+            sock.sendall(b"\x01\x01")
+            return
+        raw_user = reader.read_exact(ulen)
+        (plen,) = reader.read_exact(1)
+        if plen == 0:
+            self.server.telemetry.record_auth_failure()
+            sock.sendall(b"\x01\x01")
+            return
+        raw_pass = reader.read_exact(plen)
+        user_ok = hmac.compare_digest(raw_user, self.server.client_user_bytes)
+        pass_ok = hmac.compare_digest(raw_pass, self.server.client_pass_bytes)
+        if not (user_ok and pass_ok):
+            self.server.telemetry.record_auth_failure()
+            sock.sendall(b"\x01\x01")
+            return
+        sock.sendall(b"\x01\x00")
+
+        # 3. RFC 1928 request: VER(1) CMD(1) RSV(1) ATYP(1) DST.ADDR DST.PORT(2)
+        req_ver, cmd, rsv, atyp = reader.read_exact(4)
+        if req_ver != 0x05 or rsv != 0x00:
+            _send_socks5_reply(sock, 0x01)
+            return
+        if cmd != 0x01:
+            # Reject BIND (0x02), UDP ASSOCIATE (0x03), and unknown commands.
+            _send_socks5_reply(sock, 0x07)
+            return
+
+        if atyp == 0x01:
+            addr_bytes = reader.read_exact(4)
+            raw_host = str(ipaddress.IPv4Address(addr_bytes))
+        elif atyp == 0x03:
+            (dlen,) = reader.read_exact(1)
+            if dlen == 0:
+                _send_socks5_reply(sock, 0x02)
+                return
+            raw_domain = reader.read_exact(dlen)
+            try:
+                raw_host = raw_domain.decode("ascii")
+            except UnicodeDecodeError:
+                _send_socks5_reply(sock, 0x02)
+                return
+        elif atyp == 0x04:
+            addr_bytes = reader.read_exact(16)
+            raw_host = f"[{ipaddress.IPv6Address(addr_bytes).compressed}]"
+        else:
+            _send_socks5_reply(sock, 0x08)
+            return
+
+        (port,) = struct.unpack("!H", reader.read_exact(2))
+        try:
+            host, canonical_port = validate_proxy_target(raw_host, port)
+        except ProxyTargetError as exc:
+            if exc.status == 403:
+                self.server.telemetry.record_ssrf_blocked()
+            _send_socks5_reply(sock, 0x02)
+            return
+
+        authority = f"{host}:{canonical_port}"
+        try:
+            upstream = self.server.upstream_connector.connect(
+                timeout=UPSTREAM_CONNECT_TIMEOUT_SECONDS
+            )
+        except OSError:
+            self.server.telemetry.record_upstream_error()
+            _send_socks5_reply(sock, 0x05)
+            return
+
+        try:
+            connect_req = (
+                f"CONNECT {authority} HTTP/1.1\r\n"
+                f"Host: {authority}\r\n"
+                f"Proxy-Authorization: {self.server.upstream_auth_header}\r\n"
+                "\r\n"
+            ).encode("ascii")
+            upstream.settimeout(HEADER_TIMEOUT_SECONDS)
+            upstream.sendall(connect_req)
+            try:
+                resp_headers_raw, upstream_leftover = _read_header_block(
+                    upstream,
+                    max_bytes=MAX_UPSTREAM_HEADER_BYTES,
+                    timeout=HEADER_TIMEOUT_SECONDS,
+                )
+            except ProxyTargetError:
+                self.server.telemetry.record_upstream_error()
+                _send_socks5_reply(sock, 0x04)
+                return
+            if not resp_headers_raw:
+                self.server.telemetry.record_upstream_error()
+                _send_socks5_reply(sock, 0x04)
+                return
+            status_parts = (
+                resp_headers_raw.split(b"\r\n", 1)[0].decode("latin-1").split(" ", 2)
+            )
+            if (
+                len(status_parts) < 2
+                or not status_parts[1].isdigit()
+                or int(status_parts[1]) != 200
+            ):
+                self.server.telemetry.record_upstream_error()
+                _send_socks5_reply(sock, 0x04)
+                return
+
+            _send_socks5_reply(sock, 0x00)
+            _relay_bidirectional(
+                sock,
+                upstream,
+                reader.drain_remaining(),
+                upstream_leftover,
+                on_bytes=self.server.telemetry.record_bytes,
+            )
+        except OSError:
+            pass
+        finally:
+            upstream.close()
 
 
 def _drop_privileges_if_root() -> None:
@@ -839,34 +1479,86 @@ def main() -> int:
     listen_host, listen_port = _parse_listen_address(
         os.environ.get("PROXY_LISTEN_ADDRESS", "127.0.0.1:8888")
     )
+    socks5_raw = os.environ.get("PROXY_SOCKS5_LISTEN_ADDRESS", "").strip()
+    socks5_addr: tuple[str, int] | None = (
+        _parse_listen_address(socks5_raw) if socks5_raw else None
+    )
     upstream_host = os.environ.get("PROXY_UPSTREAM_HOST", "gluetun").strip()
     upstream_port = _parse_port(os.environ.get("PROXY_UPSTREAM_PORT", "8889"))
     if not upstream_host:
         raise ValueError("PROXY_UPSTREAM_HOST must not be empty")
 
+    stats_file_raw = os.environ.get("PROXY_STATS_FILE", DEFAULT_STATS_FILE).strip()
+    stats_path = Path(stats_file_raw) if stats_file_raw else None
+    telemetry = ProxyTelemetry(
+        stats_path=stats_path, socks5_enabled=socks5_addr is not None
+    )
+    shared_slots = threading.BoundedSemaphore(MAX_ACTIVE_CONNECTIONS)
+    shared_connector = _UpstreamConnector(upstream_host, upstream_port)
+    upstream_auth = _make_basic_auth_header(upstream_user, upstream_pass)
+
     server = ProxyGuardServer(
         (listen_host, listen_port),
         client_auth_header=_make_basic_auth_header(client_user, client_pass),
-        upstream_auth_header=_make_basic_auth_header(upstream_user, upstream_pass),
+        upstream_auth_header=upstream_auth,
         upstream_host=upstream_host,
         upstream_port=upstream_port,
+        connection_slots=shared_slots,
+        telemetry=telemetry,
+        upstream_connector=shared_connector,
     )
+    socks5_server: Socks5GuardServer | None = None
+    socks5_thread: threading.Thread | None = None
+    if socks5_addr is not None:
+        socks5_server = Socks5GuardServer(
+            socks5_addr,
+            client_user=client_user,
+            client_password=client_pass,
+            upstream_auth_header=upstream_auth,
+            upstream_host=upstream_host,
+            upstream_port=upstream_port,
+            connection_slots=shared_slots,
+            telemetry=telemetry,
+            upstream_connector=shared_connector,
+        )
 
     def _handle_shutdown(_signum: int, _frame: object) -> None:
         threading.Thread(target=server.shutdown, daemon=True).start()
+        if socks5_server is not None:
+            threading.Thread(target=socks5_server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _handle_shutdown)
     signal.signal(signal.SIGINT, _handle_shutdown)
 
-    sys.stdout.write(
-        f"vpn-proxy: listening on {listen_host}:{listen_port} "
-        f"(upstream {upstream_host}:{upstream_port}, uid={os.geteuid()})\n"
-    )
+    telemetry.start_flusher()
+    if socks5_server is not None and socks5_addr is not None:
+        socks5_thread = threading.Thread(
+            target=socks5_server.serve_forever,
+            name="vpn-proxy-socks5",
+            daemon=True,
+        )
+        socks5_thread.start()
+        sys.stdout.write(
+            f"vpn-proxy: listening on http {listen_host}:{listen_port} and "
+            f"socks5h {socks5_addr[0]}:{socks5_addr[1]} "
+            f"(upstream {upstream_host}:{upstream_port}, uid={os.geteuid()})\n"
+        )
+    else:
+        sys.stdout.write(
+            f"vpn-proxy: listening on {listen_host}:{listen_port} "
+            f"(upstream {upstream_host}:{upstream_port}, uid={os.geteuid()})\n"
+        )
     sys.stdout.flush()
     try:
         server.serve_forever()
     finally:
         server.server_close()
+        if socks5_server is not None:
+            socks5_server.shutdown()
+            socks5_server.server_close()
+        if socks5_thread is not None:
+            socks5_thread.join(timeout=2.0)
+        telemetry.stop_flusher()
     return 0
 
 

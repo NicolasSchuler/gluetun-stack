@@ -1,0 +1,63 @@
+# Selected explicitly by stack-compose.sh when STACK_PROFILE=full.
+#
+# Publishes the qBittorrent Web UI strictly on loopback, enables Gluetun's
+# port-forwarding hooks targeting qBittorrent inside the shared namespace, and
+# runs qbittorrent-nox inside service:gluetun.
+services:
+  gluetun:
+    ports:
+      - 127.0.0.1:8080:8080/tcp
+    environment:
+      VPN_PORT_FORWARDING: "${VPN_PORT_FORWARDING:-on}"
+      # Retries here are wanted: Gluetun can hold a forwarded port before
+      # qBittorrent's Web API is listening, and this is the call that keeps the
+      # two agreeing on the port.
+      VPN_PORT_FORWARDING_UP_COMMAND: >-
+        /bin/sh -c 'wget --no-config --no-proxy --no-hsts --max-redirect=0 --timeout=5 --tries=10 --waitretry=3 -O- -nv --retry-connrefused --post-data "json={\"listen_port\":{{PORT}},\"current_network_interface\":\"{{VPN_INTERFACE}}\",\"current_interface_address\":\"\",\"random_port\":false,\"upnp\":false}" http://127.0.0.1:8080/api/v2/app/setPreferences'
+      # The reverse call must not retry a refused connection. A teardown stops
+      # qBittorrent before Gluetun, so at shutdown this command's target is
+      # always already gone and every retry is spent on a connection that
+      # cannot come back. `--tries=2` with `--timeout=2` stays inside Gluetun's
+      # fixed 5s shutdown budget while still handling a brief mid-session hang.
+      VPN_PORT_FORWARDING_DOWN_COMMAND: >-
+        /bin/sh -c 'wget --no-config --no-proxy --no-hsts --max-redirect=0 -O- -nv --tries=2 --timeout=2 --post-data "json={\"listen_port\":0,\"current_network_interface\":\"lo\",\"current_interface_address\":\"\"}" http://127.0.0.1:8080/api/v2/app/setPreferences'
+      PORT_FORWARD_ONLY: "${PORT_FORWARD_ONLY:-on}"
+
+  qbittorrent:
+    image: docker.io/qbittorrentofficial/qbittorrent-nox:latest
+    restart: "no"
+    network_mode: service:gluetun
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+    # qBittorrent parses hostile input from peers, trackers and torrent files
+    # and needs no capability of its own: its listen port is above 1024 and it
+    # owns the files it writes. What survives the drop is only what the image's
+    # privilege hand-off needs, because the entrypoint starts as root and
+    # re-executes qBittorrent as qbtUser:
+    #   SETUID, SETGID  the doas switch itself.
+    #   KILL            tini forwarding SIGTERM across the uid boundary.
+    #   CHOWN           `chown -R qbtUser /config` before the switch.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - KILL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      QBT_LEGAL_NOTICE: confirm
+      QBT_WEBUI_PORT: "8080"
+      TZ: "${TZ:-Europe/Berlin}"
+      UMASK: "077"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    tty: true
+    stop_grace_period: 30m
+    volumes:
+      - ${STACK_STATE_DIR:-.}/qbittorrent/config:/config
+      - "${DOWNLOADS_PATH:?Set DOWNLOADS_PATH in .env}:/downloads"

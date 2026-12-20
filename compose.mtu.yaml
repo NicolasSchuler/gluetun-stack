@@ -1,0 +1,6 @@
+# Opt-in WireGuard MTU overlay (selected by stack-compose.sh when
+# WIREGUARD_MTU is set in .env).
+services:
+  gluetun:
+    environment:
+      WIREGUARD_MTU: "${WIREGUARD_MTU:?Set WIREGUARD_MTU in .env}"

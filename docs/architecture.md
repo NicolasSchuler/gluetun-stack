@@ -32,7 +32,8 @@ contributor guide.
   `internal: true` bridge.
 - **Local access** · Gluetun publishes `127.0.0.1:8080/tcp` in the `full`
   profile and no host ports in `vpn-only`. When `VPN_PROXY_ENABLED=1`,
-  `vpn-proxy` publishes exclusively `127.0.0.1:${VPN_PROXY_PORT:-8888}/tcp`.
+  `vpn-proxy` publishes exclusively `127.0.0.1:${VPN_PROXY_PORT:-8888}/tcp`
+  (plus `127.0.0.1:${VPN_SOCKS5_PORT:-1080}/tcp` when `VPN_SOCKS5_ENABLED=1`).
   Gluetun’s control server uses namespace loopback and denies all routes.
 - **Verified startup** · A start commits only after a passing live check.
   Checker exit `1` requires an observed problem. An unmade check is `2`.
@@ -131,15 +132,23 @@ transport error is inconclusive. The health check uses a separate server.
 
 When `VPN_PROXY_ENABLED=1` (or `STACK_PROFILE=vpn-only`), `stack-compose.sh`
 layers [`compose.proxy.yaml`](../compose.proxy.yaml) and the matching
-`compose.proxy.<engine>.yaml` overlay (plus [`compose.vpn-only.yaml`](../compose.vpn-only.yaml)
-as the base file instead of `compose.yaml` when `STACK_PROFILE=vpn-only`).
+`compose.proxy.<engine>.yaml` overlay. Under `STACK_PROFILE=vpn-only`,
+`compose.qbittorrent.yaml` and `compose.qbittorrent.<engine>.yaml` are omitted
+so only `gluetun` (from [`compose.yaml`](../compose.yaml)) and `vpn-proxy` run.
 
 - **Isolated proxy guard:** Gluetun’s built-in HTTP proxy runs inside
   Gluetun’s network namespace with no loopback or private-IP filter and logs
   rejected passwords. Therefore Gluetun’s proxy is never published to the
-  host. Instead, Gluetun listens on `:8889` over an `internal: true` bridge
-  (`proxy-upstream`) with `HTTPPROXY_STEALTH=on`, `HTTPPROXY_LOG=off`, and
+  host. Instead, Gluetun listens on `:8889` and exposes the network-scoped
+  alias `gluetun-proxy-upstream` exclusively on an `internal: true` bridge
+  (`proxy-upstream`), with `HTTPPROXY_STEALTH=on`, `HTTPPROXY_LOG=off`, and
   dedicated upstream Compose secrets (`proxy_upstream_{user,password}`).
+  Because `vpn-proxy` must attach to `default` to publish loopback ports on
+  the host, `vpn-proxy` relies on application-layer containment (least
+  privilege, read-only root, strict SSRF filtering, and forwarding solely to
+  `gluetun-proxy-upstream:8889`) rather than Gluetun’s kernel netns kill
+  switch, whereas external client containers attached only to
+  `gluetun-vpn-clients` retain a container-network kill switch.
 - **SSRF & header filtering:** [`gluetun/proxy-guard.py`](../gluetun/proxy-guard.py)
   runs in `vpn-proxy` (`docker.io/library/python:3-alpine`) **outside**
   Gluetun’s namespace, starts with only `DAC_OVERRIDE`, `SETGID`, `SETUID`
@@ -153,6 +162,18 @@ as the base file instead of `compose.yaml` when `STACK_PROFILE=vpn-only`).
   on plain HTTP. Gluetun’s DoT resolver keeps DNS rebinding protection active
   (`DNS_REBINDING_PROTECTION_EXEMPT_HOSTNAMES` and `DNS_PUBLIC_NAMES_AS_LOCAL`
   must stay empty) so public domains resolving to internal IPs are also blocked.
+- **Opt-in guarded SOCKS5h & zero-URL telemetry:** When `VPN_SOCKS5_ENABLED=1`,
+  `stack-compose.sh` also layers [`compose.socks5.yaml`](../compose.socks5.yaml),
+  starting an RFC 1929 username/password-authenticated SOCKS5h (`CONNECT`-only)
+  listener inside `vpn-proxy` (`127.0.0.1:${VPN_SOCKS5_PORT:-1080}` and
+  `vpn-proxy:1080`). It enforces the exact same SSRF blocklist, rejects `BIND`
+  and `UDP ASSOCIATE` (`0x07`), and tunnels upstream over `CONNECT` to Gluetun's
+  internal `:8889` HTTP proxy—keeping Gluetun's `SOCKS5_ENABLED=off` and DoT
+  DNS-rebinding protection untouched. `vpn-proxy` also flushes strictly
+  aggregate zero-URL counters (`active_connections`, `bytes_sent`,
+  `bytes_received`, `ssrf_blocked`, `auth_failures`) to `/tmp/proxy-stats.json`
+  on its private tmpfs, and `gluetun-stack proxy clients` audits containers
+  attached to `gluetun-vpn-clients` for non-internal network leak paths.
 - **External container kill switch:** `vpn-proxy` attaches to an
   `internal: true` network named `gluetun-vpn-clients` (no default internet
   route). `gluetun` never attaches to `gluetun-vpn-clients`, so external
@@ -222,9 +243,12 @@ rewrite of `/etc/resolv.conf` and trigger local DNS forwarding.
 
 Avoid `DNS_UPSTREAM_PLAIN_ADDRESSES` and LAN entries in
 `FIREWALL_OUTBOUND_SUBNETS`. They can expose DNS or overlap Proton’s
-WireGuard and NAT-PMP route. Keep `cloudflare` first for bootstrap.
-Ad and surveillance blocklists stay off for tracker and web seed
-compatibility.
+WireGuard and NAT-PMP route. `DNS_UPSTREAM_RESOLVERS` accepts allowlisted
+Gluetun DoT provider presets (default `cloudflare,quad9`), while
+`DNS_BLOCK_ADS` and `DNS_BLOCK_SURVEILLANCE` default to `off` for tracker and
+web seed compatibility and can be opted into via `.env` or `gluetun-stack config`.
+DoT (`DNS_UPSTREAM_RESOLVER_TYPE=dot`), `DNS_UPSTREAM_IPV6=off`,
+`BLOCK_MALICIOUS=on`, and DNS-rebinding protection remain mandatory.
 
 ### Other external requests
 
@@ -542,15 +566,23 @@ the script allows up to five five-second probes.
 
 ### Other tracked files
 
-- [`compose.yaml`](../compose.yaml) defines [shared settings](configuration.md#settings-fixed-in-composeyaml);
+- [`compose.yaml`](../compose.yaml) defines the base `gluetun` service and
+  [shared settings](configuration.md#settings-fixed-in-composeyaml);
+  [`compose.qbittorrent.yaml`](../compose.qbittorrent.yaml) and
+  `compose.qbittorrent.{docker,podman}.yaml` layer `qbittorrent` plus Gluetun's
+  loopback Web UI port (`127.0.0.1:8080`) and port-forwarding hooks when
+  `STACK_PROFILE=full` (omitted when `STACK_PROFILE=vpn-only`);
   [`compose.trackers.yaml`](../compose.trackers.yaml) and
   `compose.trackers.{docker,podman}.yaml` add `trackers-sync` when
   `STACK_PROFILE=full` and `TRACKER_MODE=public` (omitted in `private` mode);
-  [`compose.vpn-only.yaml`](../compose.vpn-only.yaml) provides the `STACK_PROFILE=vpn-only`
-  base without qBittorrent; [`compose.proxy.yaml`](../compose.proxy.yaml) and
-  `compose.proxy.{docker,podman}.yaml` add the opt-in shared VPN proxy guard.
+  [`compose.proxy.yaml`](../compose.proxy.yaml),
+  `compose.proxy.{docker,podman}.yaml`, and opt-in
+  [`compose.socks5.yaml`](../compose.socks5.yaml) add the shared VPN proxy
+  guard and optional SOCKS5h listener.
   [`compose.watch.yaml`](../compose.watch.yaml) adds the opt-in `/watch` bind
-  mount when `STACK_PROFILE=full` and `TORRENT_WATCH_PATH` is set.
+  mount when `STACK_PROFILE=full` and `TORRENT_WATCH_PATH` is set;
+  [`compose.mtu.yaml`](../compose.mtu.yaml) injects opt-in validated
+  `WIREGUARD_MTU` (`1280`–`1420`) when configured.
   The [runtime overlays](#runtime-overlays) select logging and security options.
 - [`gluetun/`](../gluetun/) contains the control policy, DNS firewall rules,
   and [`proxy-guard.py`](../gluetun/proxy-guard.py).

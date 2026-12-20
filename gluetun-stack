@@ -94,65 +94,17 @@ case "$cmd" in
     }
     stack_init_state_dir || exit 1
     case "$cmd" in
-      status)
-        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
-          stack-status -- "$code_dir" "$state_dir" "$@"
+      init|launchd)
+        exec "$stack_python" "$code_dir/lib/cli_main.py" \
+          "$cmd" -- "$code_dir" "$state_dir" "$stack_python" "$@"
         ;;
-      qbt-password)
-        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
-          qbt-password -- "$code_dir" "$state_dir" "$@"
+      countries|wireguard-key)
+        exec "$stack_python" "$code_dir/lib/cli_main.py" \
+          "$cmd" -- "$state_dir" "$@"
         ;;
-      init)
-        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
-          cli-init -- "$code_dir" "$state_dir" "$stack_python" "$@"
-        ;;
-      launchd)
-        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
-          cli-launchd -- "$code_dir" "$state_dir" "$stack_python" "$@"
-        ;;
-      migrate)
-        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
-          cli-migrate -- "$code_dir" "$state_dir" "$@"
-        ;;
-      config)
-        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
-          cli-config -- "$code_dir" "$state_dir" "$@"
-        ;;
-      countries)
-        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
-          cli-countries -- "$state_dir" "$@"
-        ;;
-      wireguard-key)
-        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
-          cli-wireguard-key -- "$state_dir" "$@"
-        ;;
-      runtime)
-        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
-          cli-runtime -- "$code_dir" "$state_dir" "$@"
-        ;;
-      proxy)
-        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
-          cli-proxy -- "$code_dir" "$state_dir" "$@"
-        ;;
-      run)
-        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
-          cli-run -- "$code_dir" "$state_dir" "$@"
-        ;;
-      torrent)
-        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
-          cli-torrent -- "$code_dir" "$state_dir" "$@"
-        ;;
-      upgrade-images)
-        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
-          cli-upgrade-images -- "$code_dir" "$state_dir" "$@"
-        ;;
-      reconnect)
-        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
-          cli-reconnect -- "$code_dir" "$state_dir" "$@"
-        ;;
-      diagnose)
-        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
-          cli-diagnose -- "$code_dir" "$state_dir" "$@"
+      *)
+        exec "$stack_python" "$code_dir/lib/cli_main.py" \
+          "$cmd" -- "$code_dir" "$state_dir" "$@"
         ;;
     esac
     ;;

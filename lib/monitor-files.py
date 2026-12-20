@@ -5,12 +5,12 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
-import stat
-import struct
 import sys
 import time
 from contextlib import suppress
+from pathlib import Path
 
 if sys.version_info < (3, 11):  # noqa: UP036 - guards macOS /usr/bin/python3 3.9
     sys.stderr.write(
@@ -20,154 +20,38 @@ if sys.version_info < (3, 11):  # noqa: UP036 - guards macOS /usr/bin/python3 3.
     )
     raise SystemExit(1)
 
+_LIB_DIR = str(Path(__file__).resolve().parent)
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+from gluetun_stack import monitor_state as _ms  # noqa: E402
+
+check_lock = _ms.check_lock_files
+clear_lock = _ms.clear_lock_files
+open_directory = _ms.open_monitor_directory
+open_file = _ms.open_monitor_file
+_query_posix_write_lock = _ms.query_posix_write_lock
+rotate_log = _ms.rotate_log_fd
+write_status_json_bytes = _ms.write_status_json_bytes
+
 MONITOR_GUARD_FD = 8
 LIFECYCLE_GUARD_FD = 9
 
 
-def check_owner(descriptor: int, *, regular: bool = False) -> None:
-    info = os.fstat(descriptor)
-    if info.st_uid != os.getuid():
-        raise ValueError("monitor state must belong to the current user")
-    if regular and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
-        raise ValueError("monitor files must be regular, unshared files")
-
-
-def open_directory(path: str, *, parent: int | None = None) -> int:
-    descriptor = os.open(
-        path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
-    )
-    try:
-        check_owner(descriptor)
-        os.fchmod(descriptor, 0o700)
-    except (OSError, ValueError):
-        os.close(descriptor)
-        raise
-    return descriptor
-
-
-def open_file(
-    directory: int, name: str, *, create: bool = False, append: bool = False
-) -> int:
-    # NONBLOCK also prevents a planted FIFO from hanging startup/teardown.
-    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
-    if create:
-        flags |= os.O_CREAT
-    if append:
-        flags |= os.O_APPEND
-    descriptor = os.open(name, flags, 0o600, dir_fd=directory)
-    try:
-        check_owner(descriptor, regular=True)
-        os.fchmod(descriptor, 0o600)
-    except (OSError, ValueError):
-        os.close(descriptor)
-        raise
-    return descriptor
-
-
-def check_lock(directory: int) -> None:
-    try:
-        lock = open_directory("lock", parent=directory)
-    except FileNotFoundError:
-        return
-    try:
-        for name in ("pid", "started", "checker-pid", "checker-started", "ready"):
-            try:
-                descriptor = open_file(lock, name)
-            except FileNotFoundError:
-                continue
-            os.close(descriptor)
-    finally:
-        os.close(lock)
-
-
-def clear_lock(directory: int) -> None:
-    try:
-        lock = open_directory("lock", parent=directory)
-    except FileNotFoundError:
-        return
-    try:
-        with os.scandir(lock) as entries:
-            for entry in entries:
-                os.unlink(entry.name, dir_fd=lock)
-    finally:
-        os.close(lock)
-    with suppress(FileNotFoundError):
-        os.rmdir("lock", dir_fd=directory)
-
-
-def rotate_log(descriptor: int) -> None:
-    # Keep the inode used by the running monitor's O_APPEND descriptor. Bound
-    # bytes as well as lines, and never open a predictable temporary filename.
-    with os.fdopen(os.dup(descriptor), "r+b") as handle:
-        size = os.fstat(descriptor).st_size
-        handle.seek(max(0, size - 1024 * 1024))
-        content = handle.read(1024 * 1024)
-        if size <= len(content) and content.count(b"\n") <= 2000:
-            return
-        retained = b"\n".join(content.split(b"\n")[-1001:])[-512 * 1024 :]
-        handle.seek(0)
-        handle.write(retained)
-        handle.truncate()
-
-
 def write_status_json(directory: int, payload: bytes) -> None:
     """Atomically write mode-0600 status.json inside the private monitor dir."""
-    import json
-    import secrets
-
     parsed = json.loads(payload.decode("utf-8"))
     if not isinstance(parsed, dict):
         raise TypeError("status.json payload must be a JSON object")
     encoded = (json.dumps(parsed, indent=2, sort_keys=True) + "\n").encode("utf-8")
     if len(encoded) > 65536:
         raise ValueError("status.json exceeds 64 KiB limit")
-    # Refuse replacing a symlink or hard-linked status.json.
-    try:
-        existing = os.open(
-            "status.json",
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-            dir_fd=directory,
-        )
-    except FileNotFoundError:
-        pass
-    else:
-        try:
-            check_owner(existing, regular=True)
-        finally:
-            os.close(existing)
-    temp_name = f".status.tmp-{secrets.token_hex(12)}"
-    fd = os.open(
-        temp_name,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-        0o600,
-        dir_fd=directory,
-    )
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            os.fchmod(handle.fileno(), 0o600)
-            handle.write(encoded)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_name, "status.json", src_dir_fd=directory, dst_dir_fd=directory)
-        os.fsync(directory)
-    finally:
-        with suppress(FileNotFoundError):
-            os.unlink(temp_name, dir_fd=directory)
+    write_status_json_bytes(directory, encoded)
 
 
 def _is_posix_write_locked(descriptor: int) -> bool:
-    if sys.platform == "darwin":
-        query = struct.pack("qqihh", 0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
-        res = fcntl.fcntl(descriptor, fcntl.F_GETLK, query)
-        _, _, _, ltype, _ = struct.unpack("qqihh", res)
-        return ltype != fcntl.F_UNLCK
-    try:
-        fcntl.lockf(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return True
-    else:
-        fcntl.lockf(descriptor, fcntl.LOCK_UN)
-        return False
+    locked, _ = _query_posix_write_lock(descriptor)
+    return locked
 
 
 def _acquire_posix_write_lock(descriptor: int) -> bool:

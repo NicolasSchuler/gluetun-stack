@@ -32,17 +32,18 @@ class ComposeTests(ScriptTestCase):
             )
             self.assertNotIn("dns", gluetun_overlay)
             self.assertNotIn("dns_search", gluetun_overlay)
-            for service in ("qbittorrent", "trackers-sync"):
-                base_file = (
-                    "compose.trackers.yaml"
-                    if service == "trackers-sync"
-                    else "compose.yaml"
-                )
-                overlay_file = (
-                    f"compose.trackers.{engine}.yaml"
-                    if service == "trackers-sync"
-                    else f"compose.{engine}.yaml"
-                )
+            for service, base_file, overlay_file in (
+                (
+                    "qbittorrent",
+                    "compose.qbittorrent.yaml",
+                    f"compose.qbittorrent.{engine}.yaml",
+                ),
+                (
+                    "trackers-sync",
+                    "compose.trackers.yaml",
+                    f"compose.trackers.{engine}.yaml",
+                ),
+            ):
                 common = compose_service(REPO / base_file, service)
                 overlay = compose_service(REPO / overlay_file, service)
                 self.assertNotIn("dns", common)
@@ -54,21 +55,38 @@ class ComposeTests(ScriptTestCase):
         # Neither Docker (`colima start`, Docker Desktop at login) nor Podman
         # (`podman-restart.service`) may restore containers automatically
         # without start-stack.sh's verification and the host monitor.
-        for name in ("gluetun", "qbittorrent", "trackers-sync"):
+        service_files = (
+            (
+                "gluetun",
+                ("compose.yaml", "compose.podman.yaml", "compose.docker.yaml"),
+            ),
+            (
+                "qbittorrent",
+                (
+                    "compose.qbittorrent.yaml",
+                    "compose.qbittorrent.podman.yaml",
+                    "compose.qbittorrent.docker.yaml",
+                ),
+            ),
+            (
+                "trackers-sync",
+                (
+                    "compose.trackers.yaml",
+                    "compose.trackers.podman.yaml",
+                    "compose.trackers.docker.yaml",
+                ),
+            ),
+            (
+                "vpn-proxy",
+                (
+                    "compose.proxy.yaml",
+                    "compose.proxy.podman.yaml",
+                    "compose.proxy.docker.yaml",
+                ),
+            ),
+        )
+        for name, compose_files in service_files:
             with self.subTest(service=name):
-                compose_files = (
-                    (
-                        "compose.trackers.yaml",
-                        "compose.trackers.podman.yaml",
-                        "compose.trackers.docker.yaml",
-                    )
-                    if name == "trackers-sync"
-                    else (
-                        "compose.yaml",
-                        "compose.podman.yaml",
-                        "compose.docker.yaml",
-                    )
-                )
                 for compose_file in compose_files:
                     svc = compose_service(REPO / compose_file, name)
                     self.assertEqual(svc["restart"], '"no"', compose_file)
@@ -91,7 +109,7 @@ class ComposeTests(ScriptTestCase):
         # Operation not permitted`, which surfaced only as a live connection
         # check that never passed. Tightening this set is a deliberate act, so
         # it is pinned exactly rather than as a lower bound.
-        qbittorrent = compose_service(REPO / "compose.yaml", "qbittorrent")
+        qbittorrent = compose_service(REPO / "compose.qbittorrent.yaml", "qbittorrent")
         self.assertEqual(qbittorrent["cap_drop"], ["ALL"])
         self.assertEqual(
             sorted(qbittorrent["cap_add"]), ["CHOWN", "KILL", "SETGID", "SETUID"]
@@ -103,7 +121,7 @@ class ComposeTests(ScriptTestCase):
     def test_the_port_forwarding_hooks_retry_only_where_one_can_succeed(
         self,
     ) -> None:
-        environment = compose_environment(REPO / "compose.yaml", "gluetun")
+        environment = compose_environment(REPO / "compose.qbittorrent.yaml", "gluetun")
         # The down command runs during teardown, and stop-stack.sh stops
         # qBittorrent before Gluetun, so its target is already gone every time.
         # `--retry-connrefused` spent over half a minute on a connection that
@@ -174,6 +192,10 @@ class ComposeTests(ScriptTestCase):
                 "--file",
                 str(project / f"compose.{engine}.yaml"),
                 "--file",
+                str(project / "compose.qbittorrent.yaml"),
+                "--file",
+                str(project / f"compose.qbittorrent.{engine}.yaml"),
+                "--file",
                 str(project / "compose.trackers.yaml"),
                 "--file",
                 str(project / f"compose.trackers.{engine}.yaml"),
@@ -203,23 +225,29 @@ class ComposeTests(ScriptTestCase):
             self.assertEqual(call["routing_env"]["CONTAINER_CONNECTION"], name)
 
     def test_engine_overlays_keep_logging_and_selinux_options_scoped(self):
-        for name in ("gluetun", "qbittorrent", "trackers-sync"):
+        service_layers = (
+            ("gluetun", "compose.yaml", "compose.podman.yaml", "compose.docker.yaml"),
+            (
+                "qbittorrent",
+                "compose.qbittorrent.yaml",
+                "compose.qbittorrent.podman.yaml",
+                "compose.qbittorrent.docker.yaml",
+            ),
+            (
+                "trackers-sync",
+                "compose.trackers.yaml",
+                "compose.trackers.podman.yaml",
+                "compose.trackers.docker.yaml",
+            ),
+            (
+                "vpn-proxy",
+                "compose.proxy.yaml",
+                "compose.proxy.podman.yaml",
+                "compose.proxy.docker.yaml",
+            ),
+        )
+        for name, base_file, podman_file, docker_file in service_layers:
             with self.subTest(service=name):
-                base_file = (
-                    "compose.trackers.yaml"
-                    if name == "trackers-sync"
-                    else "compose.yaml"
-                )
-                podman_file = (
-                    "compose.trackers.podman.yaml"
-                    if name == "trackers-sync"
-                    else "compose.podman.yaml"
-                )
-                docker_file = (
-                    "compose.trackers.docker.yaml"
-                    if name == "trackers-sync"
-                    else "compose.docker.yaml"
-                )
                 common = compose_service(REPO / base_file, name)
                 self.assertIn("no-new-privileges:true", common["security_opt"])
                 self.assertNotIn("label=disable", common["security_opt"])
@@ -274,13 +302,15 @@ class ComposeTests(ScriptTestCase):
 
     def test_compose_security_and_hardening_invariants(self) -> None:
         gluetun = compose_service(REPO / "compose.yaml", "gluetun")
-        qbt = compose_service(REPO / "compose.yaml", "qbittorrent")
+        qbt_gluetun = compose_service(REPO / "compose.qbittorrent.yaml", "gluetun")
+        qbt = compose_service(REPO / "compose.qbittorrent.yaml", "qbittorrent")
         sync = compose_service(REPO / "compose.trackers.yaml", "trackers-sync")
         self.assertEqual(
             sync["image"], "docker.io/qmcgaw/gluetun:latest"
         )
 
-        self.assertEqual(gluetun["ports"], ["127.0.0.1:8080:8080/tcp"])
+        self.assertNotIn("ports", gluetun)
+        self.assertEqual(qbt_gluetun["ports"], ["127.0.0.1:8080:8080/tcp"])
         self.assertIn("wireguard_private_key", gluetun["secrets"])
         self.assertEqual(qbt["network_mode"], "service:gluetun")
         self.assertEqual(sync["network_mode"], "service:gluetun")
@@ -293,10 +323,13 @@ class ComposeTests(ScriptTestCase):
         self.assertIn("noexec,nosuid,nodev", sync["tmpfs"][0])
         self.assertIn("size=1m", sync["tmpfs"][0])
 
-        qbt_env = compose_environment(REPO / "compose.yaml", "qbittorrent")
+        qbt_env = compose_environment(REPO / "compose.qbittorrent.yaml", "qbittorrent")
         self.assertEqual(qbt_env["UMASK"], '"077"')
 
         gluetun_env = compose_environment(REPO / "compose.yaml", "gluetun")
+        gluetun_qbt_env = compose_environment(
+            REPO / "compose.qbittorrent.yaml", "gluetun"
+        )
         self.assertEqual(gluetun_env["HTTPPROXY"], '"off"')
         self.assertEqual(gluetun_env["SHADOWSOCKS"], '"off"')
         self.assertEqual(gluetun_env["SOCKS5_ENABLED"], '"off"')
@@ -305,13 +338,15 @@ class ComposeTests(ScriptTestCase):
             "VPN_PORT_FORWARDING_UP_COMMAND",
             "VPN_PORT_FORWARDING_DOWN_COMMAND",
         ):
-            self.assertIn("--no-config", gluetun_env[key])
-            self.assertIn("--no-proxy", gluetun_env[key])
-            self.assertIn("--max-redirect=0", gluetun_env[key])
+            self.assertIn("--no-config", gluetun_qbt_env[key])
+            self.assertIn("--no-proxy", gluetun_qbt_env[key])
+            self.assertIn("--max-redirect=0", gluetun_qbt_env[key])
             self.assertIn(
-                '\\"current_interface_address\\":\\"\\"', gluetun_env[key]
+                '\\"current_interface_address\\":\\"\\"', gluetun_qbt_env[key]
             )
-        self.assertIn("--timeout=5", gluetun_env["VPN_PORT_FORWARDING_UP_COMMAND"])
+        self.assertIn(
+            "--timeout=5", gluetun_qbt_env["VPN_PORT_FORWARDING_UP_COMMAND"]
+        )
         self.assertIn(
             "${STACK_ASSETS_DIR:-.}/gluetun/post-rules.txt:/iptables/post-rules.txt:ro",
             gluetun["volumes"],
@@ -359,60 +394,42 @@ class ComposeTests(ScriptTestCase):
         )
 
         compose_text = (REPO / "compose.yaml").read_text()
-        self.assertEqual(
-            gluetun["image"], "&gluetun-image docker.io/qmcgaw/gluetun:latest"
-        )
+        self.assertEqual(gluetun["image"], "docker.io/qmcgaw/gluetun:latest")
         self.assertEqual(
             qbt["image"],
             "docker.io/qbittorrentofficial/qbittorrent-nox:latest",
         )
         self.assertIn("wireguard_private_key", compose_text)
 
-    def test_vpn_only_gluetun_maintains_exact_security_parity_with_compose_yaml(
+    def test_base_compose_is_service_atomic_for_vpn_only_and_full_profiles(
         self,
     ) -> None:
-        full_gluetun = compose_service(REPO / "compose.yaml", "gluetun")
-        vpn_only_gluetun = compose_service(REPO / "compose.vpn-only.yaml", "gluetun")
-        self.assertEqual(
-            full_gluetun["image"].removeprefix("&gluetun-image "),
-            vpn_only_gluetun["image"],
+        # compose.yaml defines only Gluetun (no ports, no qBittorrent, no PF
+        # hooks) so vpn-only shares the single authoritative Gluetun definition
+        # without duplicating compose.vpn-only.yaml.
+        self.assertFalse((REPO / "compose.vpn-only.yaml").exists())
+        base_text = (REPO / "compose.yaml").read_text()
+        self.assertNotIn("qbittorrent:", base_text)
+        self.assertNotIn("trackers-sync:", base_text)
+        base_gluetun = compose_service(REPO / "compose.yaml", "gluetun")
+        self.assertNotIn("ports", base_gluetun)
+        base_env = compose_environment(REPO / "compose.yaml", "gluetun")
+        self.assertEqual(base_env["VPN_PORT_FORWARDING"], '"off"')
+        self.assertEqual(base_env["PORT_FORWARD_ONLY"], '"off"')
+        self.assertNotIn("VPN_PORT_FORWARDING_UP_COMMAND", base_env)
+        self.assertNotIn("VPN_PORT_FORWARDING_DOWN_COMMAND", base_env)
+
+        qbt_gluetun_env = compose_environment(
+            REPO / "compose.qbittorrent.yaml", "gluetun"
         )
-        for field in (
-            "restart",
-            "cap_drop",
-            "cap_add",
-            "security_opt",
-            "devices",
-            "dns",
-            "dns_search",
-            "volumes",
-            "secrets",
-            "healthcheck",
-        ):
-            with self.subTest(field=field):
-                self.assertEqual(vpn_only_gluetun[field], full_gluetun[field])
-
-        self.assertNotIn("ports", vpn_only_gluetun)
-        vpn_only_text = (REPO / "compose.vpn-only.yaml").read_text()
-        self.assertNotIn("qbittorrent:", vpn_only_text)
-        self.assertNotIn("trackers-sync:", vpn_only_text)
-
-        full_env = compose_environment(REPO / "compose.yaml", "gluetun")
-        vpn_only_env = compose_environment(REPO / "compose.vpn-only.yaml", "gluetun")
-        self.assertEqual(vpn_only_env["VPN_PORT_FORWARDING"], '"off"')
-        self.assertEqual(vpn_only_env["PORT_FORWARD_ONLY"], '"off"')
-        self.assertNotIn("VPN_PORT_FORWARDING_UP_COMMAND", vpn_only_env)
-        self.assertNotIn("VPN_PORT_FORWARDING_DOWN_COMMAND", vpn_only_env)
-        pf_only_keys = {
-            "VPN_PORT_FORWARDING",
-            "PORT_FORWARD_ONLY",
-            "VPN_PORT_FORWARDING_UP_COMMAND",
-            "VPN_PORT_FORWARDING_DOWN_COMMAND",
-        }
-        self.assertEqual(set(vpn_only_env) - pf_only_keys, set(full_env) - pf_only_keys)
-        for key in sorted(set(full_env) - pf_only_keys):
-            with self.subTest(env_key=key):
-                self.assertEqual(vpn_only_env[key], full_env[key])
+        self.assertEqual(
+            qbt_gluetun_env["VPN_PORT_FORWARDING"], '"${VPN_PORT_FORWARDING:-on}"'
+        )
+        self.assertEqual(
+            qbt_gluetun_env["PORT_FORWARD_ONLY"], '"${PORT_FORWARD_ONLY:-on}"'
+        )
+        self.assertIn("VPN_PORT_FORWARDING_UP_COMMAND", qbt_gluetun_env)
+        self.assertIn("VPN_PORT_FORWARDING_DOWN_COMMAND", qbt_gluetun_env)
 
     def test_proxy_overlays_enforce_isolation_and_engine_scoping(self) -> None:
         proxy_file = REPO / "compose.proxy.yaml"
@@ -440,6 +457,17 @@ class ComposeTests(ScriptTestCase):
         )
         self.assertEqual(proxy_gluetun["networks"], ["default", "proxy-upstream"])
         self.assertNotIn("vpn-clients", proxy_gluetun["networks"])
+        proxy_guard_env = compose_environment(proxy_file, "vpn-proxy")
+        self.assertEqual(
+            proxy_guard_env["PROXY_UPSTREAM_HOST"], "gluetun-proxy-upstream"
+        )
+        proxy_file_text = proxy_file.read_text()
+        self.assertIn("- gluetun-proxy-upstream", proxy_file_text)
+        self.assertIn('"nc", "-z"', proxy_file_text)
+        self.assertNotIn("socket.create_connection", proxy_file_text)
+        socks5_text = (REPO / "compose.socks5.yaml").read_text()
+        self.assertIn("nc -z -w 2 127.0.0.1 8888", socks5_text)
+        self.assertNotIn("socket.create_connection", socks5_text)
         self.assertEqual(
             proxy_guard["volumes"],
             ["${STACK_ASSETS_DIR:-.}/gluetun/proxy-guard.py:/usr/local/bin/proxy-guard.py:ro"],
@@ -481,7 +509,7 @@ class ComposeTests(ScriptTestCase):
             proxy_text,
         )
 
-        for name in ("gluetun", "vpn-proxy"):
+        for name in ("vpn-proxy",):
             with self.subTest(service=name):
                 podman_svc = compose_service(REPO / "compose.proxy.podman.yaml", name)
                 docker_svc = compose_service(REPO / "compose.proxy.docker.yaml", name)
@@ -498,6 +526,9 @@ class ComposeTests(ScriptTestCase):
                 self.assertIn("driver: local", docker)
                 self.assertNotIn("label=disable", docker)
                 self.assertNotIn("security_opt:", docker)
+        # Engine-level Gluetun settings live once in compose.<engine>.yaml.
+        for overlay in ("compose.proxy.podman.yaml", "compose.proxy.docker.yaml"):
+            self.assertNotIn("  gluetun:", (REPO / overlay).read_text())
 
     def test_compose_wrapper_selects_expected_overlay_chains_for_profiles(
         self,
@@ -509,6 +540,8 @@ class ComposeTests(ScriptTestCase):
                 [
                     "compose.yaml",
                     f"compose.{engine}.yaml",
+                    "compose.qbittorrent.yaml",
+                    f"compose.qbittorrent.{engine}.yaml",
                     "compose.trackers.yaml",
                     f"compose.trackers.{engine}.yaml",
                     "compose.proxy.yaml",
@@ -520,12 +553,15 @@ class ComposeTests(ScriptTestCase):
                 [
                     "compose.yaml",
                     f"compose.{engine}.yaml",
+                    "compose.qbittorrent.yaml",
+                    f"compose.qbittorrent.{engine}.yaml",
                 ],
             ),
             (
                 "TZ=Europe/Berlin\nSTACK_PROFILE=vpn-only\n",
                 [
-                    "compose.vpn-only.yaml",
+                    "compose.yaml",
+                    f"compose.{engine}.yaml",
                     "compose.proxy.yaml",
                     f"compose.proxy.{engine}.yaml",
                 ],

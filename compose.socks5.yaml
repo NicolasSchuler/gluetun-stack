@@ -1,0 +1,22 @@
+# Opt-in guarded SOCKS5h listener overlay for vpn-proxy (selected by
+# stack-compose.sh when VPN_PROXY_ENABLED=1 and VPN_SOCKS5_ENABLED=1).
+#
+# Runs inside the isolated vpn-proxy container outside Gluetun's namespace with
+# mandatory RFC 1929 username/password auth, the same SSRF blocklist as HTTP
+# CONNECT, and upstream tunneling over Gluetun's internal :8889 HTTP proxy.
+# Gluetun's own SOCKS5_ENABLED remains strictly "off".
+
+services:
+  vpn-proxy:
+    ports:
+      - "127.0.0.1:${VPN_SOCKS5_PORT:-1080}:1080/tcp"
+    environment:
+      PROXY_SOCKS5_LISTEN_ADDRESS: "0.0.0.0:1080"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "nc -z -w 2 127.0.0.1 8888 && nc -z -w 2 127.0.0.1 1080"
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 3

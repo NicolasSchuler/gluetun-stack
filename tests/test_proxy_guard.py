@@ -8,6 +8,7 @@ import socket
 import socketserver
 import threading
 import unittest
+from pathlib import Path
 
 from support import REPO
 
@@ -351,6 +352,288 @@ class ProxyGuardServerTests(unittest.TestCase):
             b"Transfer-Encoding: chunked", self.upstream.received_requests[0]
         )
         self.assertEqual(self.upstream.received_bodies, [b"5\r\nhello\r\n0\r\n\r\n"])
+
+
+class Socks5GuardAndTelemetryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.upstream_auth = _basic_auth("upuser", "upsecret")
+        self.upstream = _RecordingUpstreamServer()
+        self.upstream_thread = threading.Thread(
+            target=self.upstream.serve_forever, daemon=True
+        )
+        self.upstream_thread.start()
+
+        import tempfile
+
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.stats_path = Path(self.tmp_dir.name) / "proxy-stats.json"
+        self.telemetry = GUARD.ProxyTelemetry(
+            stats_path=self.stats_path, socks5_enabled=True
+        )
+        self.telemetry.start_flusher()
+
+        self.client_user = "cliuser"
+        self.client_token = "clisecret"  # noqa: S105
+        self.socks5 = GUARD.Socks5GuardServer(
+            ("127.0.0.1", 0),
+            client_user=self.client_user,
+            client_password=self.client_token,
+            upstream_auth_header=self.upstream_auth,
+            upstream_host="127.0.0.1",
+            upstream_port=self.upstream.server_address[1],
+            telemetry=self.telemetry,
+        )
+        self.port = self.socks5.server_address[1]
+        self.socks5_thread = threading.Thread(
+            target=self.socks5.serve_forever, daemon=True
+        )
+        self.socks5_thread.start()
+
+    def tearDown(self) -> None:
+        self.socks5.shutdown()
+        self.socks5.server_close()
+        self.telemetry.stop_flusher()
+        self.upstream.shutdown()
+        self.upstream.server_close()
+        self.tmp_dir.cleanup()
+
+    def _connect_and_auth(
+        self, user: str | None = None, auth_val: str | None = None
+    ) -> socket.socket:
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        sock.settimeout(5)
+        sock.sendall(b"\x05\x01\x02")
+        self.assertEqual(sock.recv(2), b"\x05\x02")
+        ub = (self.client_user if user is None else user).encode("utf-8")
+        pb = (self.client_token if auth_val is None else auth_val).encode("utf-8")
+        sock.sendall(bytes([0x01, len(ub)]) + ub + bytes([len(pb)]) + pb)
+        return sock
+
+    def test_rejects_no_auth_greeting(self) -> None:
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+            s.settimeout(5)
+            s.sendall(b"\x05\x01\x00")
+            self.assertEqual(s.recv(2), b"\x05\xff")
+        self.assertEqual(self.upstream.received_requests, [])
+
+    def test_rejects_bad_rfc1929_credentials(self) -> None:
+        with self._connect_and_auth(auth_val="wrong-cred") as s:
+            self.assertEqual(s.recv(2), b"\x01\x01")
+        snap = self.telemetry.snapshot()
+        self.assertGreaterEqual(snap["auth_failures"], 1)
+
+    def test_blocks_ssrf_targets_and_records_zero_url_telemetry(self) -> None:
+        import ipaddress
+        import struct
+
+        forbidden_packets = [
+            b"\x05\x01\x00\x01"
+            + ipaddress.IPv4Address("127.0.0.1").packed
+            + struct.pack("!H", 8080),
+            b"\x05\x01\x00\x01"
+            + ipaddress.IPv4Address("10.0.0.1").packed
+            + struct.pack("!H", 80),
+            b"\x05\x01\x00\x04"
+            + ipaddress.IPv6Address("::1").packed
+            + struct.pack("!H", 8080),
+            b"\x05\x01\x00\x03\x07gluetun" + struct.pack("!H", 8889),
+            b"\x05\x01\x00\x03\x09localhost" + struct.pack("!H", 80),
+            b"\x05\x01\x00\x03\x0csecret.local" + struct.pack("!H", 443),
+        ]
+        for pkt in forbidden_packets:
+            with self._connect_and_auth() as s:
+                self.assertEqual(s.recv(2), b"\x01\x00")
+                s.sendall(pkt)
+                resp = s.recv(10)
+                self.assertEqual(resp[:2], b"\x05\x02")
+
+        self.assertEqual(self.upstream.received_requests, [])
+        self.telemetry.flush(force=True)
+        raw_stats = self.stats_path.read_text(encoding="utf-8")
+        # Zero-URL guarantee: never leak hostnames, IPs, or credentials
+        for forbidden_str in (
+            "gluetun",
+            "localhost",
+            "secret.local",
+            "127.0.0.1",
+            "cliuser",
+            "clisecret",
+        ):
+            self.assertNotIn(forbidden_str, raw_stats)
+        snap = self.telemetry.snapshot()
+        self.assertEqual(snap["ssrf_blocked"], len(forbidden_packets))
+
+    def test_rejects_bind_and_udp_associate(self) -> None:
+        for cmd in (0x02, 0x03):
+            with self._connect_and_auth() as s:
+                self.assertEqual(s.recv(2), b"\x01\x00")
+                s.sendall(bytes([0x05, cmd, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
+                resp = s.recv(10)
+                self.assertEqual(resp[:2], b"\x05\x07")
+
+    def test_allows_public_domain_connect_and_counts_bytes(self) -> None:
+        import struct
+
+        domain = b"irc.libera.chat"
+        pkt = (
+            b"\x05\x01\x00\x03"
+            + bytes([len(domain)])
+            + domain
+            + struct.pack("!H", 6697)
+        )
+        with self._connect_and_auth() as s:
+            self.assertEqual(s.recv(2), b"\x01\x00")
+            s.sendall(pkt)
+            resp = s.recv(10)
+            self.assertEqual(resp[:2], b"\x05\x00")
+            s.sendall(b"PING :hello\r\n")
+            echoed = s.recv(64)
+            self.assertEqual(echoed, b"TUNNELED:PING :hello\r\n")
+
+        self.assertEqual(len(self.upstream.received_requests), 1)
+        self.assertIn(
+            b"CONNECT irc.libera.chat:6697 HTTP/1.1",
+            self.upstream.received_requests[0],
+        )
+        self.telemetry.flush(force=True)
+        raw_stats = self.stats_path.read_text(encoding="utf-8")
+        self.assertNotIn("irc.libera.chat", raw_stats)
+        snap = self.telemetry.snapshot()
+        self.assertGreater(snap["bytes_sent"], 0)
+        self.assertGreater(snap["bytes_received"], 0)
+        self.assertGreaterEqual(snap["total_socks5_connections"], 1)
+
+    def test_probe_socks5_guard_helper_passes_live_listener(self) -> None:
+        import sys
+
+        sys.path.insert(0, str(REPO / "lib"))
+        import stack_helpers
+
+        state_dir = Path(self.tmp_dir.name) / "state"
+        secrets_dir = state_dir / "secrets"
+        secrets_dir.mkdir(mode=0o700, parents=True)
+        (secrets_dir / "proxy_client_user").write_text("cliuser\n")
+        (secrets_dir / "proxy_client_user").chmod(0o600)
+        (secrets_dir / "proxy_client_password").write_text("clisecret\n")
+        (secrets_dir / "proxy_client_password").chmod(0o600)
+
+        rc, messages = stack_helpers.probe_socks5_guard(state_dir, self.port)
+        self.assertEqual(rc, 0, "\n".join(messages))
+
+    def test_zero_byte_healthcheck_probes_do_not_inflate_telemetry(self) -> None:
+        # Flush initial state, then perform empty TCP connect-and-close probes.
+        self.telemetry.flush(force=True)
+        before = self.telemetry.snapshot()
+        for _ in range(5):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5):
+                pass
+        # Give server threads a moment to close cleanly
+        import time
+
+        time.sleep(0.05)
+        after = self.telemetry.snapshot()
+        self.assertEqual(
+            after["total_socks5_connections"], before["total_socks5_connections"]
+        )
+        self.assertEqual(after["active_socks5_connections"], 0)
+        self.assertEqual(self.socks5.request_queue_size, GUARD.LISTEN_BACKLOG)
+
+    def test_http_healthcheck_probe_and_bidirectional_nonblocking_relay(self) -> None:
+        import time
+
+        http_tel = GUARD.ProxyTelemetry(stats_path=self.stats_path)
+        http_srv = GUARD.ProxyGuardServer(
+            ("127.0.0.1", 0),
+            client_auth_header=_basic_auth("cliuser", "clisecret"),
+            upstream_auth_header=_basic_auth("upuser", "uppass"),
+            upstream_host="127.0.0.1",
+            upstream_port=self.upstream.server_address[1],
+            telemetry=http_tel,
+        )
+        t = threading.Thread(target=http_srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            http_port = http_srv.server_address[1]
+            self.assertEqual(http_srv.request_queue_size, GUARD.LISTEN_BACKLOG)
+            http_tel.flush(force=True)
+            for _ in range(5):
+                with socket.create_connection(("127.0.0.1", http_port), timeout=5):
+                    pass
+            time.sleep(0.05)
+            snap = http_tel.snapshot()
+            self.assertEqual(snap["total_http_connections"], 0)
+            self.assertEqual(snap["active_http_connections"], 0)
+
+            # Verify HTTP POST body bytes are recorded in bytes_sent.
+            body = b"hello-world-body" * 64
+            req = (
+                f"POST http://example.org/upload HTTP/1.1\r\n"
+                f"Host: example.org\r\n"
+                f"Proxy-Authorization: {_basic_auth('cliuser', 'clisecret')}\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "\r\n"
+            ).encode("ascii") + body
+            resp = _send_raw_http(http_port, req)
+            self.assertIn(b"200 OK", resp)
+            snap2 = http_tel.snapshot()
+            self.assertEqual(snap2["total_http_connections"], 1)
+            self.assertGreaterEqual(snap2["bytes_sent"], len(body))
+        finally:
+            http_srv.shutdown()
+            http_srv.server_close()
+            t.join(timeout=2)
+
+        # Verify full-duplex non-blocking _relay_bidirectional with concurrent
+        # large writes in both directions over socketpair without deadlock.
+        c1, p1 = socket.socketpair()
+        c2, p2 = socket.socketpair()
+        recorded = [0, 0]
+
+        def on_bytes(s: int, r: int) -> None:
+            recorded[0] += s
+            recorded[1] += r
+
+        relay_thread = threading.Thread(
+            target=GUARD._relay_bidirectional,
+            args=(p1, p2, b"init-up", b"init-down"),
+            kwargs={"idle_timeout": 5.0, "on_bytes": on_bytes},
+            daemon=True,
+        )
+        relay_thread.start()
+        payload_up = b"U" * 400_000
+        payload_down = b"D" * 400_000
+        got_up = bytearray()
+        got_down = bytearray()
+
+        def pump(
+            sock: socket.socket, to_send: bytes, sink: bytearray
+        ) -> None:
+            def writer() -> None:
+                sock.sendall(to_send)
+                sock.shutdown(socket.SHUT_WR)
+
+            wt = threading.Thread(target=writer, daemon=True)
+            wt.start()
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                sink.extend(chunk)
+            wt.join(timeout=5)
+
+        t1 = threading.Thread(target=pump, args=(c1, payload_up, got_down))
+        t2 = threading.Thread(target=pump, args=(c2, payload_down, got_up))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+        relay_thread.join(timeout=10)
+        for s in (c1, p1, c2, p2):
+            s.close()
+        self.assertEqual(bytes(got_up), b"init-up" + payload_up)
+        self.assertEqual(bytes(got_down), b"init-down" + payload_down)
+        self.assertEqual(recorded[0], len(b"init-up") + len(payload_up))
+        self.assertEqual(recorded[1], len(b"init-down") + len(payload_down))
 
 
 if __name__ == "__main__":

@@ -20,24 +20,40 @@ fi
 stack_profile=full
 stack_proxy_enabled=0
 stack_proxy_port=8888
+stack_socks5_enabled=0
+stack_socks5_port=1080
 stack_watch_enabled=0
 stack_tracker_mode=public
 stack_trackers_sync_enabled=1
+stack_mtu_enabled=0
+stack_wireguard_mtu=''
 stack_active_services='gluetun qbittorrent trackers-sync'
 
 stack_resolve_topology() {
   stack_topo_env=${1:-$state_dir/.env}
   stack_topo_out=$(stack_runtime_helper stack-topology -- "$stack_topo_env") || return 1
   {
-    IFS= read -r stack_profile || stack_profile='full'
-    IFS= read -r stack_proxy_enabled || stack_proxy_enabled='0'
     # shellcheck disable=SC2034  # used by scripts sourcing stack-compose.sh
+    IFS= read -r stack_profile || stack_profile='full'
+    # shellcheck disable=SC2034
+    IFS= read -r stack_proxy_enabled || stack_proxy_enabled='0'
+    # shellcheck disable=SC2034
     IFS= read -r stack_proxy_port || stack_proxy_port='8888'
     IFS= read -r stack_active_services || stack_active_services='gluetun qbittorrent trackers-sync'
+    # shellcheck disable=SC2034
     IFS= read -r stack_watch_enabled || stack_watch_enabled='0'
-    # shellcheck disable=SC2034  # used by scripts sourcing stack-compose.sh
+    # shellcheck disable=SC2034
     IFS= read -r stack_tracker_mode || stack_tracker_mode='public'
+    # shellcheck disable=SC2034
     IFS= read -r stack_trackers_sync_enabled || stack_trackers_sync_enabled='1'
+    # shellcheck disable=SC2034
+    IFS= read -r stack_mtu_enabled || stack_mtu_enabled='0'
+    # shellcheck disable=SC2034
+    IFS= read -r stack_wireguard_mtu || stack_wireguard_mtu=''
+    # shellcheck disable=SC2034
+    IFS= read -r stack_socks5_enabled || stack_socks5_enabled='0'
+    # shellcheck disable=SC2034
+    IFS= read -r stack_socks5_port || stack_socks5_port='1080'
   } <<EOF
 $stack_topo_out
 EOF
@@ -50,45 +66,27 @@ stack_compose_run() {
 
   stack_compose_ready || return 1
   stack_runtime_verify_endpoint || return 2
-  stack_resolve_topology "$stack_compose_env_file" || return 1
-  if [ "$stack_profile" = "vpn-only" ]; then
-    set -- --project-name "$stack_project_name" \
-      --project-directory "$state_dir" \
-      --file "$code_dir/compose.vpn-only.yaml" \
-      --file "$code_dir/compose.proxy.yaml" \
-      --file "$code_dir/compose.proxy.$stack_runtime_engine.yaml" \
-      --env-file "$stack_compose_env_file" "$@"
-  else
-    # Append the ordered Compose overlay flags after the caller's arguments,
-    # then rotate the caller's arguments back to the end to preserve quoting
-    # even when paths contain spaces.
-    stack_orig_count=$#
-    set -- "$@" \
-      --project-name "$stack_project_name" \
-      --project-directory "$state_dir" \
-      --file "$code_dir/compose.yaml" \
-      --file "$code_dir/compose.$stack_runtime_engine.yaml"
-    if [ "$stack_trackers_sync_enabled" = "1" ]; then
-      set -- "$@" \
-        --file "$code_dir/compose.trackers.yaml" \
-        --file "$code_dir/compose.trackers.$stack_runtime_engine.yaml"
-    fi
-    if [ "$stack_proxy_enabled" = "1" ]; then
-      set -- "$@" \
-        --file "$code_dir/compose.proxy.yaml" \
-        --file "$code_dir/compose.proxy.$stack_runtime_engine.yaml"
-    fi
-    if [ "$stack_watch_enabled" = "1" ]; then
-      set -- "$@" --file "$code_dir/compose.watch.yaml"
-    fi
-    set -- "$@" --env-file "$stack_compose_env_file"
-    stack_rot_idx=0
-    while [ "$stack_rot_idx" -lt "$stack_orig_count" ]; do
-      set -- "$@" "$1"
-      shift
-      stack_rot_idx=$((stack_rot_idx + 1))
-    done
-  fi
+  stack_compose_file_list=$(stack_runtime_helper compose-files -- \
+    "$code_dir" "$stack_runtime_engine" "$stack_compose_env_file") || return 1
+  # Append project and ordered Compose --file flags after the caller's
+  # arguments, then rotate the caller's arguments back to the end to preserve
+  # quoting even when paths contain spaces.
+  stack_orig_count=$#
+  set -- "$@" \
+    --project-name "$stack_project_name" \
+    --project-directory "$state_dir"
+  while IFS= read -r stack_compose_file; do
+    [ -z "$stack_compose_file" ] || set -- "$@" --file "$stack_compose_file"
+  done <<EOF
+$stack_compose_file_list
+EOF
+  set -- "$@" --env-file "$stack_compose_env_file"
+  stack_rot_idx=0
+  while [ "$stack_rot_idx" -lt "$stack_orig_count" ]; do
+    set -- "$@" "$1"
+    shift
+    stack_rot_idx=$((stack_rot_idx + 1))
+  done
   case "$stack_compose_provider" in
     podman)
       stack_podman_compose_target || return 2

@@ -58,10 +58,8 @@ the stack keeps qBittorrent’s listening port in sync with Proton’s forwarded
 
 ## Project status
 
-The last full fault-injection live test used Colima in October 2026; a focused
-Colima live run in December 2026 verified `TRACKER_MODE=private|public`
-startup, live checks, reconnect round-trip, and teardown. Rootless Podman and
-Docker Desktop have only been tested offline.
+The last full live acceptance and fault-injection test used Colima in December
+2026. Rootless Podman and Docker Desktop have only been tested offline.
 [Live results](docs/live-test-results.md) · [Offline CI](https://github.com/NicolasSchuler/gluetun-stack/actions/workflows/ci.yml) · [Limits of verification](docs/verification.md#what-it-cannot-do)
 
 [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [Artwork](docs/artwork.md) · [LLM guide](llms.txt) · [MIT license](LICENSE)

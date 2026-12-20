@@ -1,0 +1,9 @@
+# Selected explicitly by stack-compose.sh when STACK_PROFILE=full on Docker.
+services:
+  qbittorrent:
+    restart: "no"
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"

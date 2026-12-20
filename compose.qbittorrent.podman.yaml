@@ -1,0 +1,10 @@
+# Selected explicitly by stack-compose.sh when STACK_PROFILE=full on Podman.
+services:
+  qbittorrent:
+    restart: "no"
+    logging:
+      driver: k8s-file
+      options:
+        max-size: 10mb
+    security_opt:
+      - label=disable

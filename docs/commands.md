@@ -11,7 +11,7 @@
 | Restore a missing monitor | [`./monitor-stack.sh`](#monitor-stacksh) |
 | Update the location database | [`./update-geoip.sh`](#update-geoipsh) |
 | Share the VPN via proxy or run a command through it | [`gluetun-stack proxy` & `run`](#shared-vpn-proxy-commands) |
-| Add, list, pause, resume, or remove torrents | [`gluetun-stack torrent`](clients.md#cli-torrent-controls-gluetun-stack-torrent) |
+| Add, list, throttle, seed-govern, repair, export, or manage torrents | [`gluetun-stack torrent`](clients.md#cli-torrent-controls-gluetun-stack-torrent) |
 
 ## Conventions
 

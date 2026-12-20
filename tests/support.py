@@ -65,19 +65,12 @@ def copy_project_files(project: Path, *names: str) -> None:
     shutil.copytree(LIB, project / "lib", ignore=shutil.ignore_patterns("__pycache__"))
     for name in names:
         shutil.copy2(REPO / name, project / name)
-    for name in (
-        "compose.podman.yaml",
-        "compose.docker.yaml",
-        "compose.proxy.yaml",
-        "compose.proxy.podman.yaml",
-        "compose.proxy.docker.yaml",
-        "compose.trackers.yaml",
-        "compose.trackers.podman.yaml",
-        "compose.trackers.docker.yaml",
-        "compose.vpn-only.yaml",
-        "compose.watch.yaml",
-    ):
-        shutil.copy2(REPO / name, project / name)
+    for compose_src in sorted(REPO.glob("compose*.yaml")):
+        if compose_src.name == "compose.yaml" and "compose.yaml" in names:
+            continue
+        if compose_src.name == "compose.yaml":
+            continue
+        shutil.copy2(compose_src, project / compose_src.name)
     if os.environ.get("TEST_CONTAINER_ENGINE") == "docker":
         record = project / ".runtime.json"
         record.write_text(
@@ -151,6 +144,13 @@ def compose_service(path: Path, name: str) -> dict[str, object]:
                 items = []
                 service[key] = items
             items.append(stripped[2:].strip())
+        elif indent == 6 and key == "networks" and ":" in stripped:
+            net_name = stripped.partition(":")[0].strip()
+            items = service.get(key)
+            if not isinstance(items, list):
+                items = []
+                service[key] = items
+            items.append(net_name)
     return service
 
 
@@ -200,6 +200,9 @@ GLUETUN_IMAGE_DEFAULTS = {
     "DNS_UPSTREAM_RESOLVERS": "cloudflare",
     "DNS_UPSTREAM_PLAIN_ADDRESSES": "",
     "DNS_UPSTREAM_IPV6": "off",
+    "BLOCK_MALICIOUS": "on",
+    "BLOCK_ADS": "off",
+    "BLOCK_SURVEILLANCE": "off",
     "HTTPPROXY": "",
     "SHADOWSOCKS": "off",
     "SOCKS5_ENABLED": "off",
@@ -211,10 +214,18 @@ GLUETUN_IMAGE_DEFAULTS = {
 }
 
 
+def _resolve_compose_default(raw: str) -> str:
+    val = raw.strip('"')
+    if val.startswith("${") and val.endswith("}") and ":-" in val:
+        return val.split(":-", 1)[1][:-1]
+    return val
+
+
 def gluetun_environment() -> dict[str, str]:
     overrides = compose_environment(REPO / "compose.yaml", "gluetun")
+    overrides.update(compose_environment(REPO / "compose.qbittorrent.yaml", "gluetun"))
     return {
-        key: overrides.get(key, value).strip('"')
+        key: _resolve_compose_default(overrides.get(key, value))
         for key, value in GLUETUN_IMAGE_DEFAULTS.items()
     }
 
@@ -767,8 +778,8 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                     if os.path.isabs(raw_state)
                     else os.path.normpath(os.path.join(state_root_str, raw_state))
                 )
-                is_vpn_only = any(
-                    a.endswith("compose.vpn-only.yaml") for a in args
+                is_vpn_only = not any(
+                    a.endswith("compose.qbittorrent.yaml") for a in args
                 )
                 is_proxy = any(
                     a.endswith("compose.proxy.yaml") for a in args
@@ -979,7 +990,49 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
             out_print(f"Error: no such container: {args[-1]}", file=stderr)
             return 1
         if "--format" not in args:
-            out_print("{}")
+            targets = args[args.index("--") + 1:] if "--" in args else args[1:]
+            if not targets:
+                out_print("[]")
+                return 0
+            items = []
+            for cid in targets:
+                state = inspect_state(cid)
+                ports_obj = {}
+                if cid == "gluetun-id":
+                    pub = env.get("FAKE_PUBLISHED_PORT", "8080/tcp -> 127.0.0.1:8080")
+                    for line in pub.splitlines():
+                        if "->" in line:
+                            cport, host_part = [p.strip() for p in line.split("->", 1)]
+                            h_ip, _, h_port = host_part.rpartition(":")
+                            ports_obj.setdefault(cport, []).append(
+                                {"HostIp": h_ip, "HostPort": h_port}
+                            )
+                elif cid == "proxy-id":
+                    pub = env.get(
+                        "FAKE_PROXY_PUBLISHED_PORT",
+                        "8888/tcp -> 127.0.0.1:8888",
+                    )
+                    for line in pub.splitlines():
+                        if "->" in line:
+                            cport, host_part = [p.strip() for p in line.split("->", 1)]
+                            h_ip, _, h_port = host_part.rpartition(":")
+                            ports_obj.setdefault(cport, []).append(
+                                {"HostIp": h_ip, "HostPort": h_port}
+                            )
+                items.append(
+                    {
+                        "Id": cid,
+                        "RestartCount": state["restart_count"],
+                        "State": {
+                            "Running": state["running"],
+                            "Status": "running" if state["running"] else "exited",
+                            "StartedAt": state["started_at"],
+                            "Health": {"Status": state["health"]},
+                        },
+                        "NetworkSettings": {"Ports": ports_obj},
+                    }
+                )
+            out_print(json.dumps(items))
             return 0
         template = args[args.index("--format") + 1]
         if "com.docker.compose.oneoff" in template:
@@ -994,19 +1047,28 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
         elif template == "{{.Image}}":
             out_print(env.get("FAKE_GLUETUN_IMAGE", "sha256:fake-gluetun"))
         elif ".State.Status" in template and ".RestartCount" in template:
-            state = inspect_state(args[-1])
+            targets = (
+                args[args.index("--") + 1:]
+                if "--" in args
+                else args[args.index("--format") + 2:]
+            )
+            include_id = "{{.Id}}" in template
             img_override = env.get("FAKE_CONTAINER_IMAGE_ID")
             cid_img_map = json.loads(env.get("FAKE_CONTAINER_IMAGES", "{}"))
-            img_id = cid_img_map.get(
-                args[-1],
-                img_override or env.get("FAKE_GLUETUN_IMAGE", "sha256:fake-gluetun"),
-            )
-            status_str = "running" if state["running"] else "exited"
-            exit_str = "0" if state["running"] else "1"
-            out_print(
-                f"{status_str}\t{str(state['running']).lower()}\t{exit_str}"
-                f"\t0\t{img_id}\t{state['health']}"
-            )
+            for cid in targets:
+                state = inspect_state(cid)
+                img_id = cid_img_map.get(
+                    cid,
+                    img_override
+                    or env.get("FAKE_GLUETUN_IMAGE", "sha256:fake-gluetun"),
+                )
+                status_str = "running" if state["running"] else "exited"
+                exit_str = "0" if state["running"] else "1"
+                prefix = f"{cid}\t" if include_id else ""
+                out_print(
+                    f"{prefix}{status_str}\t{str(state['running']).lower()}\t{exit_str}"
+                    f"\t0\t{img_id}\t{state['health']}"
+                )
         elif "range .HostConfig.Dns" in template:
             if env.get("FAKE_DNS_INSPECT_EXIT"):
                 return int(env["FAKE_DNS_INSPECT_EXIT"])
@@ -1054,6 +1116,11 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
             out_print("|".join(fields))
         elif ".State.Health.Status" in template:
             out_print(inspect_state(args[-1])["health"])
+        elif ".State.Status" in template and ".Config.StopTimeout" in template:
+            st = env.get("FAKE_CONTAINER_STATUS", "running")
+            ec = env.get("FAKE_CONTAINER_EXIT_CODE", "0")
+            tm = env.get("FAKE_STOP_TIMEOUT", "10")
+            out_print(f"{st}|{ec}|{tm}")
         elif ".Config.StopTimeout" in template:
             out_print(env.get("FAKE_STOP_TIMEOUT", "10"))
         elif ".State.Status" in template:
@@ -1491,12 +1558,34 @@ def _start_fake_engine_server(cache: Path, impl_module) -> tuple[Path, Path]:
             ):
                 return 2
             env_path = Path(efile) if efile and efile != "/dev/null" else None
-            topo_profile, topo_proxy, _ = HELPERS.resolve_stack_topology(
+            topo_profile, topo_proxy, topo_proxy_port = HELPERS.resolve_stack_topology(
                 env_path, environ=env_dict
+            )
+            topo_socks5, _ = HELPERS.resolve_socks5_config(
+                env_path,
+                proxy_enabled=topo_proxy,
+                proxy_port=topo_proxy_port,
+                environ=env_dict,
+            )
+            topo_watch = HELPERS.resolve_watch_enabled(
+                env_path, profile=topo_profile, environ=env_dict
+            )
+            topo_trackers = HELPERS.resolve_trackers_sync_enabled(
+                env_path, profile=topo_profile, environ=env_dict
+            )
+            topo_mtu = (
+                HELPERS.resolve_wireguard_mtu(env_path, environ=env_dict) is not None
             )
             file_args: list[str] = []
             for compose_file in HELPERS.compose_file_paths(
-                Path(pdir), engine, profile=topo_profile, proxy_enabled=topo_proxy
+                Path(pdir),
+                engine,
+                profile=topo_profile,
+                proxy_enabled=topo_proxy,
+                watch_enabled=topo_watch,
+                trackers_sync_enabled=topo_trackers,
+                mtu_enabled=topo_mtu,
+                socks5_enabled=topo_socks5,
             ):
                 file_args.extend(["--file", compose_file])
             base_args = [
@@ -1883,12 +1972,12 @@ def _ensure_cached_fake_engine() -> Path:
     py_wrapper = cache / "fake-python3.sh"
     piped_cmds = (
         "gluetun-settings|qbt-preferences|namespace-snapshot|listen-binding|"
-        "ipv6-global-routes|compose-needs-labels|compose-settings|"
+        "ipv6-global-routes|compose-settings|monitor-inspect-batch|"
         "compose-countries|runtime-fields|control-status|sanitize-lines"
     )
     arg_only_cmds = (
         "canonical-ipv4|canonical-ipv6|validate-https-url|validate-countries|"
-        "runtime-record|docker-loopback-version|env-value"
+        "runtime-record|docker-loopback-version|env-value|compose-files"
     )
     skip_fast = (
         "${TEST_PRODUCTION_HELPERS:-}"
@@ -1929,11 +2018,11 @@ def _ensure_cached_fake_engine() -> Path:
         f"""
         #!/bin/sh
         case "${{1:-}}" in
-          */lib/stack_helpers.py)
+          */lib/stack_helpers.py|*/lib/stack_entry.py)
             {fast_py_block}
             exec {sys.executable} -S "$@"
             ;;
-          */lib/monitor-files.py|*/lib/geoip-lookup.py|*/lib/select-countries.py)
+          */lib/cli_main.py|*/lib/monitor-files.py|*/lib/geoip-lookup.py|*/lib/select-countries.py)
             exec {sys.executable} -S "$@"
             ;;
         esac
@@ -2077,6 +2166,13 @@ if [ "$has_config" -eq 1 ] && [ "$has_w" -eq 1 ]; then
   exit "${FAKE_PROXY_SSRF_EXIT:-0}"
 fi
 if [ "$has_config" -eq 1 ]; then
+  cfg_stdin=$(cat 2>/dev/null || true)
+  case "$cfg_stdin" in
+    *socks5h://*)
+      printf '%s\n' "${FAKE_SOCKS5_EXIT_IP:-${FAKE_VPN_IP:-203.0.113.20}}"
+      exit "${FAKE_SOCKS5_EGRESS_EXIT:-0}"
+      ;;
+  esac
   printf '%s\n' "${FAKE_PROXY_EXIT_IP:-${FAKE_VPN_IP:-203.0.113.20}}"
   exit "${FAKE_PROXY_EGRESS_EXIT:-0}"
 fi

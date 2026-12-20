@@ -1440,7 +1440,8 @@ class SmallHelperTests(ScriptTestCase):
             "VPN_INTERFACE=wg0",
             "EXTRA_SUBNETS=10.0.0.0/8",
             "DNS_UPSTREAM_PLAIN_ADDRESSES=1.1.1.1:53",
-            "DNS_UPSTREAM_RESOLVERS=google",
+            "DNS_UPSTREAM_RESOLVERS=quad9 unsecured",
+            "BLOCK_MALICIOUS=off",
         ):
             _, env_v = HELPERS.gluetun_env_settings(valid_env + "\n" + extra_bad)
             self.assertTrue(env_v, extra_bad)
@@ -2259,6 +2260,33 @@ class SharedProxyHelperTests(ScriptTestCase):
                 missing_prefs.pop(required_key)
                 with self.assertRaises(HELPERS.PreferencesError):
                     HELPERS.evaluate_preferences(missing_prefs, tracker_mode="private")
+
+        # Reserved internal port 8889 (Gluetun internal proxy) is rejected in
+        # both live preferences and saved qBittorrent.conf validation.
+        _, v8889 = HELPERS.evaluate_preferences(
+            {**base_priv, "listen_port": 8889}, tracker_mode="private"
+        )
+        self.assertTrue(any("listen_port" in msg for msg in v8889), v8889)
+        seed_text = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
+        bad_conf = seed_text.replace("Session\\Port=0", "Session\\Port=8889", 1)
+        problems = HELPERS.qbt_config_problems(bad_conf)
+        self.assertTrue(any("Session\\Port" in msg for msg in problems), problems)
+
+    def test_stage_assets_skips_rewriting_unchanged_verified_files(self) -> None:
+        state_dir = self.temporary_directory() / "split-state"
+        state_dir.mkdir(mode=0o700)
+        assets_dir = HELPERS.stage_assets(REPO, state_dir)
+        auth_file = assets_dir / "gluetun/control-server-auth.toml"
+        first_ino = auth_file.stat().st_ino
+
+        # Repeating stage_assets with identical verified content preserves inodes.
+        HELPERS.stage_assets(REPO, state_dir)
+        self.assertEqual(auth_file.stat().st_ino, first_ino)
+
+        # Tampering mode or content forces atomic replacement.
+        auth_file.chmod(0o644)
+        HELPERS.stage_assets(REPO, state_dir)
+        self.assertEqual(auth_file.stat().st_mode & 0o777, 0o444)
 
 
 if __name__ == "__main__":

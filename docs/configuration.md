@@ -81,6 +81,14 @@ VPN_PROXY_PORT=8888
 - **`VPN_PROXY_PORT`** (default `8888`) · Loopback port on `127.0.0.1` for
   `vpn-proxy`. Accepts `1024` through `65535`, excluding reserved internal
   ports (`8000`, `8080`, `8889`) and `QBT_UNFORWARDED_PORT`.
+- **Host-side completion webhooks (`TORRENT_COMPLETE_WEBHOOK_*`)** · By default,
+  host completion webhooks send the torrent name and infohash directly from
+  your Mac’s network interface (ignoring ambient host proxies). If you want to
+  avoid exposing your Mac’s real IP alongside torrent metadata to an external
+  webhook receiver, enable `VPN_PROXY_ENABLED=1` and set
+  `TORRENT_COMPLETE_WEBHOOK_VIA_PROXY=1` (or `gluetun-stack config set
+  --complete-webhook-via-proxy on`) to route non-loopback webhooks fail-closed
+  through the verified local `vpn-proxy`.
 
 You can also configure these via `gluetun-stack config set --profile ... --proxy on|off --proxy-port ...`
 or in `Gluetun Stack.app` (**Settings → VPN**).

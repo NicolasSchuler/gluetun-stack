@@ -20,6 +20,8 @@ Options:
   --python-url URL          HTTPS URL to download standalone Python archive
   --python-sha256 SHA256    Required SHA-256 when using --python-url or --python-tarball
   --skip-dmg                Assemble .app only without creating a .dmg
+  --require-appintents-metadata
+                            Fail if Xcode appintentsmetadataprocessor is unavailable
   -h, --help                Show this help message
 EOF
 }
@@ -30,6 +32,7 @@ python_tarball=''
 python_url=''
 python_sha256=''
 skip_dmg=0
+require_appintents_metadata=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -64,6 +67,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --skip-dmg)
       skip_dmg=1
+      shift
+      ;;
+    --require-appintents-metadata)
+      require_appintents_metadata=1
       shift
       ;;
     *)
@@ -226,6 +233,88 @@ cat >"$app_dir/Contents/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
+
+# Extract AppIntents metadata bundle (Metadata.appintents) for Shortcuts.app and Focus Filters
+# when Xcode's appintentsmetadataprocessor is available.
+metadata_tool=$(xcrun --find appintentsmetadataprocessor 2>/dev/null || true)
+if [ -z "$metadata_tool" ]; then
+  for candidate in \
+    /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/appintentsmetadataprocessor \
+    /Applications/Xcode.app/Contents/Developer/usr/bin/appintentsmetadataprocessor; do
+    if [ -x "$candidate" ]; then
+      metadata_tool=$candidate
+      break
+    fi
+  done
+fi
+
+if [ -n "$metadata_tool" ]; then
+  printf 'Extracting AppIntents metadata with %s...\n' "$metadata_tool"
+  dev_dir=$(xcode-select -p 2>/dev/null || printf '/Applications/Xcode.app/Contents/Developer')
+  toolchain_dir="$dev_dir/Toolchains/XcodeDefault.xctoolchain"
+  if [ ! -d "$toolchain_dir" ] && [ -d /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain ]; then
+    toolchain_dir=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain
+  fi
+  sdk_root=$(xcrun --show-sdk-path)
+  const_list=$(find "$repo_dir/macos-app/.build" -type f -name '*.swiftconstvalues' \
+    \( -path '*Release*' -o -path '*release*' \) 2>/dev/null || true)
+  const_tmp="$tmp_dir/swiftconstvalues.list"
+  : >"$const_tmp"
+  if [ -n "$const_list" ]; then
+    printf '%s\n' "$const_list" >"$const_tmp"
+  fi
+  if "$metadata_tool" --help 2>&1 | grep -q -- '--xcode-version'; then
+    xcode_build_ver=$(xcodebuild -version 2>/dev/null | awk '/Build version/ { print $3; exit }' || true)
+    [ -n "$xcode_build_ver" ] || xcode_build_ver='16A242d'
+    src_tmp="$tmp_dir/source-files.list"
+    : >"$src_tmp"
+    for src_file in "$repo_dir/macos-app/Sources/GluetunStack/"*.swift; do
+      [ -f "$src_file" ] || continue
+      printf '%s\n' "$src_file" >>"$src_tmp"
+    done
+    "$metadata_tool" \
+      --output "$app_dir/Contents/Resources" \
+      --toolchain-dir "$toolchain_dir" \
+      --module-name GluetunStack \
+      --sdk-root "$sdk_root" \
+      --xcode-version "$xcode_build_ver" \
+      --platform-family macOS \
+      --deployment-target 14.0 \
+      --target-triple arm64-apple-macos14.0 \
+      --source-file-list "$src_tmp" \
+      --swift-const-vals-list "$const_tmp" \
+      --force \
+      --no-app-shortcuts-localization
+  else
+    set -- \
+      --output "$app_dir/Contents/Resources" \
+      --binary-file "$binary" \
+      --module-name GluetunStack \
+      --toolchain-dir "$toolchain_dir" \
+      --sdk-root "$sdk_root" \
+      --target-triple arm64-apple-macos14.0
+    for src_file in "$repo_dir/macos-app/Sources/GluetunStack/"*.swift; do
+      [ -f "$src_file" ] || continue
+      set -- "$@" --source-files "$src_file"
+    done
+    if [ -s "$const_tmp" ]; then
+      while IFS= read -r const_file; do
+        [ -f "$const_file" ] || continue
+        set -- "$@" --swift-const-vals "$const_file"
+      done <"$const_tmp"
+    fi
+    "$metadata_tool" "$@"
+  fi
+  if [ ! -d "$app_dir/Contents/Resources/Metadata.appintents" ]; then
+    printf 'FAIL: appintentsmetadataprocessor did not produce Metadata.appintents\n' >&2
+    exit 1
+  fi
+elif [ "$require_appintents_metadata" -eq 1 ]; then
+  printf 'FAIL: appintentsmetadataprocessor not found (Xcode is required with --require-appintents-metadata)\n' >&2
+  exit 1
+else
+  printf 'WARN: appintentsmetadataprocessor not found (install Xcode for Shortcuts.app / Focus discovery); continuing without Metadata.appintents\n' >&2
+fi
 
 # Generate the macOS app icon from the documentation artwork
 icon_source="$repo_dir/docs/assets/tunnel-crab.png"

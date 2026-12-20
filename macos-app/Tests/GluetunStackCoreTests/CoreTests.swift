@@ -69,6 +69,55 @@ struct CoreTests {
         #expect(status.webui.username == "admin")
         #expect(status.profile == .full)
         #expect(!status.proxy.enabled)
+        #expect(!status.proxy.socks5Enabled)
+        #expect(status.proxy.telemetry == nil)
+    }
+
+    @Test("Decodes ProxyInfo with SOCKS5h and zero-URL telemetry plus DNS presets")
+    func decodesProxySocks5TelemetryAndDnsPresets() throws {
+        let json = """
+        {
+          "enabled": true,
+          "port": 8888,
+          "url_redacted": "http://127.0.0.1:8888",
+          "socks5_enabled": true,
+          "socks5_port": 1081,
+          "socks5_url_redacted": "socks5h://127.0.0.1:1081",
+          "clients_network": "gluetun-vpn-clients",
+          "reachable": true,
+          "socks5_reachable": true,
+          "credentials_configured": true,
+          "telemetry": {
+            "schema_version": 1,
+            "started_at": "2026-12-20T18:00:00Z",
+            "uptime_seconds": 120,
+            "active_connections": 3,
+            "active_http_connections": 1,
+            "active_socks5_connections": 2,
+            "total_connections": 15,
+            "total_http_connections": 10,
+            "total_socks5_connections": 5,
+            "bytes_sent": 4096,
+            "bytes_received": 16384,
+            "ssrf_blocked": 2,
+            "auth_failures": 1,
+            "upstream_errors": 0,
+            "socks5_enabled": true
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(ProxyInfo.self, from: Data(json.utf8))
+        #expect(decoded.enabled)
+        #expect(decoded.socks5Enabled)
+        #expect(decoded.socks5Port == 1081)
+        #expect(decoded.socks5UrlRedacted == "socks5h://127.0.0.1:1081")
+        #expect(decoded.telemetry?.activeConnections == 3)
+        #expect(decoded.telemetry?.bytesReceived == 16384)
+        #expect(decoded.telemetry?.ssrfBlocked == 2)
+
+        #expect(DnsResolverPreset.from(resolvers: "cloudflare, quad9") == .balanced)
+        #expect(DnsResolverPreset.from(resolvers: "quad9,libredns") == .privacy)
+        #expect(DnsResolverPreset.from(resolvers: "cira private") == .custom)
     }
 
     @Test("Decodes VPN-only profile and shared proxy status contract")
@@ -378,8 +427,8 @@ struct CoreTests {
         )
         let controller = AppController(
             environment: env,
-            defaults: defaults,
-            previewMode: true
+            services: .preview,
+            defaults: defaults
         )
         #expect(!controller.autoUpdateChecksEnabled)
         #expect(controller.menuBarIconStyle == .monochrome)
@@ -389,8 +438,8 @@ struct CoreTests {
         controller.menuBarIconStyle = .colorized
         let reloaded = AppController(
             environment: env,
-            defaults: defaults,
-            previewMode: true
+            services: .preview,
+            defaults: defaults
         )
         #expect(reloaded.menuBarIconStyle == .colorized)
     }
@@ -418,6 +467,70 @@ struct CoreTests {
         #expect(!RuntimeInfo(engine: nil, name: nil).supportsAutoWake)
     }
 
+    @Test("Decodes WireGuard preflight, completion hooks, cities, and MTU fields")
+    func decodesWireGuardPreflightAndCompletionHooks() throws {
+        let preflightJSON = """
+        {
+          "valid_private_key": true,
+          "vpn_mode": "port-forwarding",
+          "metadata": {
+            "is_proton_conf": true,
+            "nat_pmp": false,
+            "moderate_nat": true,
+            "netshield": 1,
+            "vpn_accelerator": true,
+            "bouncing": 0
+          },
+          "warnings": [
+            {
+              "severity": "warn",
+              "code": "nat_pmp_disabled",
+              "message": "NAT-PMP is off"
+            }
+          ]
+        }
+        """
+        let preflight = try JSONDecoder().decode(
+            WireGuardPreflightReport.self, from: Data(preflightJSON.utf8)
+        )
+        #expect(preflight.validPrivateKey)
+        #expect(preflight.metadata.natPmp == false)
+        #expect(preflight.metadata.netshield == 1)
+        #expect(preflight.warnings.first?.code == "nat_pmp_disabled")
+
+        let cfgJSON = """
+        {
+          "downloads_path": "/Users/test/Torrents",
+          "server_countries": "Switzerland",
+          "server_cities": "Zurich",
+          "server_hostnames": "ch-01.protonvpn.net",
+          "wireguard_mtu": "1320"
+        }
+        """
+        let cfg = try JSONDecoder().decode(StackConfigSummary.self, from: Data(cfgJSON.utf8))
+        #expect(cfg.serverCities == "Zurich")
+        #expect(cfg.serverHostnames == "ch-01.protonvpn.net")
+        #expect(cfg.wireguardMtu == "1320")
+
+        let hooksJSON = """
+        {
+          "any_enabled": true,
+          "finder_tag": "Green",
+          "webhook_enabled": true,
+          "webhook_format": "ntfy",
+          "webhook_url_configured": true,
+          "command_configured": false,
+          "timeout_seconds": 30
+        }
+        """
+        let hooksSummary = try JSONDecoder().decode(
+            CompletionHooksSummary.self, from: Data(hooksJSON.utf8)
+        )
+        #expect(hooksSummary.anyEnabled)
+        #expect(hooksSummary.finderTag == "Green")
+        #expect(hooksSummary.webhookFormat == "ntfy")
+    }
+
     @MainActor
     @Test("NSWorkspace.didWakeNotification triggers wake handler")
     func didWakeNotificationTriggersWakeHandler() async throws {
@@ -435,8 +548,8 @@ struct CoreTests {
         )
         let controller = AppController(
             environment: env,
+            services: .preview,
             defaults: defaults,
-            previewMode: true,
             workspaceNotificationCenter: center,
             wakeRefreshDelayNanoseconds: 0
         )
@@ -552,13 +665,27 @@ struct CoreTests {
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let controller = AppController(
+        let defaultsList = ["Switzerland", "Iceland", "Norway"]
+        let catalog = CountryCatalogResponse(
+            mode: "port-forwarding",
+            catalogAvailable: true,
+            selected: ["Switzerland", "Japan"],
+            defaults: defaultsList,
+            countries: [
+                CountryEntry(name: "Switzerland"),
+                CountryEntry(name: "Iceland"),
+                CountryEntry(name: "Norway"),
+                CountryEntry(name: "Japan"),
+            ]
+        )
+        let controller = AppController.makePreview(
             defaults: defaults,
             initialStatus: StackStatus(
                 state: .running,
+                monitor: MonitorInfo(running: true, ready: true),
                 vpn: VpnInfo(mode: "port-forwarding", exitIp: "185.159.157.42", country: "Switzerland", city: "Zurich")
             ),
-            previewMode: true
+            countryCatalog: catalog
         )
 
         // Favorites toggle + persistence
@@ -577,19 +704,6 @@ struct CoreTests {
         #expect(controller.recentCountries == ["Japan", "Iceland", "Argentina", "Chile"])
 
         // Saved pool preservation & summary label
-        let defaultsList = ["Switzerland", "Iceland", "Norway"]
-        controller.countryCatalog = CountryCatalogResponse(
-            mode: "port-forwarding",
-            catalogAvailable: true,
-            selected: ["Switzerland", "Japan"],
-            defaults: defaultsList,
-            countries: [
-                CountryEntry(name: "Switzerland"),
-                CountryEntry(name: "Iceland"),
-                CountryEntry(name: "Norway"),
-                CountryEntry(name: "Japan"),
-            ]
-        )
         controller.rememberCustomPoolIfNeeded(currentSelection: ["Switzerland", "Japan"], defaults: defaultsList)
         #expect(controller.savedCountryPool == ["Switzerland", "Japan"])
         #expect(controller.hasDistinctSavedPool)
@@ -626,5 +740,357 @@ struct CoreTests {
         let ok = controller.copyExitIP { copied = $0 }
         #expect(ok)
         #expect(copied == "185.159.157.42")
+    }
+
+    // MARK: - Security, Process Runner & Orchestration Regressions
+
+    @Test("StackEnvironment allowlists child env, blocks unsafe bundle paths, and isolates defaults suite")
+    func childEnvironmentAllowlistAndPathHardening() throws {
+        let baseEnv: [String: String] = [
+            "HOME": "/Users/alice",
+            "USER": "alice",
+            "LANG": "en_US.UTF-8",
+            "LC_CTYPE": "UTF-8",
+            "MONITOR_DISABLE": "1",
+            "CHECK_ONLY": "1",
+            "VPN_MODE": "secure-core",
+            "PYTHONPATH": "/tmp/evil",
+            "SHOW_IPS": "1",
+            "HTTP_PROXY": "http://127.0.0.1:9999",
+            "ALL_PROXY": "socks5://127.0.0.1:9999",
+            "GLUETUN_STACK_DEFAULTS_SUITE": "local.gluetun.e2e.suite",
+        ]
+        let env = StackEnvironment.resolve(
+            bundleURL: URL(fileURLWithPath: "/Applications/Gluetun Stack.app"),
+            resourceURL: nil,
+            processEnvironment: baseEnv
+        )
+        #expect(env.defaultsSuiteName == "local.gluetun.e2e.suite")
+
+        let child = env.childEnvironment(baseEnvironment: baseEnv)
+        #expect(child["MONITOR_DISABLE"] == nil)
+        #expect(child["CHECK_ONLY"] == nil)
+        #expect(child["VPN_MODE"] == nil)
+        #expect(child["PYTHONPATH"] == nil)
+        #expect(child["SHOW_IPS"] == nil)
+        #expect(child["HTTP_PROXY"] == nil)
+        #expect(child["ALL_PROXY"] == nil)
+        #expect(child["PYTHONNOUSERSITE"] == "1")
+        #expect(child["PYTHONSAFEPATH"] == "1")
+        #expect(child["GLUETUN_PROGRESS_EVENTS"] == "1")
+        #expect(child["HOME"] == "/Users/alice")
+        #expect(child["LC_CTYPE"] == "UTF-8")
+
+        // Untrusted shared/temp directories
+        let fakeHome = URL(fileURLWithPath: "/Users/alice")
+        #expect(StackEnvironment.isUntrustedBundlePath("/tmp/Gluetun Stack.app", home: fakeHome))
+        #expect(StackEnvironment.isUntrustedBundlePath("/private/tmp/Gluetun Stack.app", home: fakeHome))
+        #expect(StackEnvironment.isUntrustedBundlePath("/Users/Shared/Gluetun Stack.app", home: fakeHome))
+
+        // Symlinked parent directory is rejected
+        let fm = FileManager.default
+        let tempBase = fm.temporaryDirectory.appendingPathComponent(
+            "gluetun-symlink-bundle-\(UUID().uuidString)"
+        )
+        try fm.createDirectory(at: tempBase, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempBase) }
+        let realTarget = tempBase.appendingPathComponent("real-dir")
+        try fm.createDirectory(at: realTarget, withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: realTarget.path)
+        let linkDir = tempBase.appendingPathComponent("link-dir")
+        try fm.createSymbolicLink(at: linkDir, withDestinationURL: realTarget)
+        #expect(
+            StackEnvironment.isUntrustedBundlePath(
+                linkDir.appendingPathComponent("Gluetun Stack.app").path,
+                home: fakeHome
+            )
+        )
+
+        // Bundled .app refuses GLUETUN_STACK_CODE_DIR override
+        let bundled = StackEnvironment.resolve(
+            bundleURL: URL(fileURLWithPath: "/Applications/Gluetun Stack.app"),
+            resourceURL: nil,
+            processEnvironment: ["GLUETUN_STACK_CODE_DIR": "/tmp/attacker-checkout"]
+        )
+        #expect(
+            bundled.codeDir.path
+                == "/Applications/Gluetun Stack.app/Contents/Resources/stack"
+        )
+    }
+
+    @Test("StackConfigSummary decodes all 19 fields and schema validator rejects unsupported schema_version")
+    func stackConfigSummaryDecodesAll19FieldsAndRejectsFutureSchema() throws {
+        let fullConfigJSON = """
+        {
+          "downloads_path": "/Users/test/Torrents",
+          "torrent_watch_path": "/Users/test/Watch",
+          "tz": "Europe/Berlin",
+          "vpn_mode": "port-forwarding",
+          "server_countries": "Switzerland,Iceland",
+          "server_cities": "Zurich",
+          "server_hostnames": "ch-01.protonvpn.net",
+          "wireguard_mtu": "1380",
+          "qbt_unforwarded_port": "6881",
+          "auto_start_vm": "1",
+          "stack_profile": "full",
+          "tracker_mode": "private",
+          "vpn_proxy_enabled": "1",
+          "vpn_proxy_port": "8888",
+          "vpn_socks5_enabled": "1",
+          "vpn_socks5_port": "1080",
+          "dns_upstream_resolvers": "quad9,libredns",
+          "dns_block_ads": "on",
+          "dns_block_surveillance": "on"
+        }
+        """
+        let summary = try JSONDecoder().decode(StackConfigSummary.self, from: Data(fullConfigJSON.utf8))
+        #expect(summary.downloadsPath == "/Users/test/Torrents")
+        #expect(summary.torrentWatchPath == "/Users/test/Watch")
+        #expect(summary.vpnSocks5Enabled == "1")
+        #expect(summary.vpnSocks5Port == "1080")
+        #expect(summary.dnsUpstreamResolvers == "quad9,libredns")
+        #expect(summary.dnsBlockAds == "on")
+        #expect(summary.dnsBlockSurveillance == "on")
+
+        // Future schema_version is rejected cleanly
+        let futureStatus = Data(#"{"schema_version":99,"code_dir":"","state_dir":"","code_version":"9.0.0","state":"stopped","configured":{"env":false,"wireguard_key":false,"runtime_saved":false,"qbt_password_set":false},"lifecycle_lock":{"active":false},"monitor":{"running":false,"ready":false},"runtime":{},"config":{},"vpn":{},"webui":{"url":"http://127.0.0.1:8080","username":"admin","password_configured":false}}"#.utf8)
+        #expect(throws: DecodingError.self) {
+            _ = try JSONDecoder().decode(StackStatus.self, from: futureStatus)
+        }
+        let futureConfig = Data(#"{"schema_version":99,"state_dir":"","local_tz":"UTC","geoip":{"exists":false,"fresh":false},"settings":{}}"#.utf8)
+        #expect(throws: DecodingError.self) {
+            _ = try JSONDecoder().decode(ConfigSnapshot.self, from: futureConfig)
+        }
+        let futureCountries = Data(#"{"schema_version":99,"mode":"port-forwarding","catalog_available":false,"selected":[],"incompatible_selected":[],"defaults":[],"countries":[]}"#.utf8)
+        #expect(throws: DecodingError.self) {
+            _ = try JSONDecoder().decode(CountryCatalogResponse.self, from: futureCountries)
+        }
+        let futureRuntimes = Data(#"{"schema_version":99,"runtimes":[]}"#.utf8)
+        #expect(throws: DecodingError.self) {
+            _ = try JSONDecoder().decode(RuntimeListResponse.self, from: futureRuntimes)
+        }
+    }
+
+    @Test("StackProcessRunner enforces streamStdout=false, output cap, timeouts, and process-group cancellation")
+    func stackProcessRunnerProcessGroupTimeoutCapAndStreamToggle() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent(
+            "gluetun-proc-runner-\(UUID().uuidString)"
+        )
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let fakeCLI = tempDir.appendingPathComponent("gluetun-stack")
+        let script = """
+        #!/bin/sh
+        set -eu
+        case "${1:-}" in
+          echo-both)
+            printf '{"ok":true}\\n'
+            printf 'err-line\\n' >&2
+            ;;
+          flood)
+            i=0
+            while [ "$i" -lt 400 ]; do
+              printf '0123456789abcdef0123456789abcdef\\n'
+              i=$((i + 1))
+            done
+            ;;
+          hang-group)
+            pidfile="$2"
+            sleep 30 &
+            child=$!
+            printf '%s\\n' "$child" > "$pidfile"
+            wait "$child"
+            ;;
+        esac
+        """
+        try script.write(to: fakeCLI, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCLI.path)
+
+        let env = StackEnvironment(
+            codeDir: tempDir,
+            stateDir: tempDir,
+            pythonExecutable: "/usr/bin/python3",
+            bundlePath: "/Applications/Gluetun Stack.app",
+            runtimePath: "/usr/bin:/bin"
+        )
+        let runner = StackProcessRunner(environment: env, maxOutputBytes: 2048)
+
+        // 1. streamStdout: false suppresses stdout callback lines while still capturing stdout & streaming stderr
+        final class LineRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var lines: [String] = []
+            func append(_ line: String) {
+                lock.lock(); defer { lock.unlock() }
+                lines.append(line)
+            }
+        }
+        let recorder = LineRecorder()
+        let echoRes = try await runner.run(
+            arguments: ["echo-both"],
+            streamStdout: false,
+            onOutputLine: { recorder.append($0) }
+        )
+        #expect(echoRes.exitCode == 0)
+        #expect(echoRes.stdout.contains(#"{"ok":true}"#))
+        #expect(!recorder.lines.contains(where: { $0.contains(#"{"ok":true}"#) }))
+        #expect(recorder.lines.contains("err-line"))
+
+        // 2. Output cap bounds oversized stdout cleanly
+        let floodRes = try await runner.run(arguments: ["flood"], streamStdout: false)
+        #expect(floodRes.exitCode == 0)
+        #expect(floodRes.stdout.utf8.count <= 2048)
+
+        // 3. Timeout kills entire process group including grandchild sleeper
+        let pidFile = tempDir.appendingPathComponent("grandchild.pid")
+        do {
+            _ = try await runner.run(
+                arguments: ["hang-group", pidFile.path],
+                cancellable: true,
+                timeoutSeconds: 0.6
+            )
+            Issue.record("Expected StackProcessError.timedOut")
+        } catch let StackProcessError.timedOut(secs) {
+            #expect(secs < 1.0)
+        }
+        if let pidText = try? String(contentsOf: pidFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           let grandchildPid = pid_t(pidText) {
+            var exited = false
+            for _ in 0..<40 {
+                if kill(grandchildPid, 0) != 0 && errno == ESRCH {
+                    exited = true
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            #expect(exited)
+        }
+    }
+
+    @MainActor
+    @Test("AppController coalesces overlapping status probes, guards webhook mutations, and builds typed config updates")
+    func appControllerOrchestrationCoalescingAndMutationGuards() async throws {
+        final class MockCLIRunner: StackCLIExecuting, @unchecked Sendable {
+            private let lock = NSLock()
+            var calls: [[String]] = []
+            var delayNonProbeNanoseconds: UInt64 = 120_000_000
+            var configSetResponse = #"{"schema_version":1,"updated":["DNS_UPSTREAM_RESOLVERS"],"requires_restart":false,"warnings":[]}"#
+            var statusResponse = """
+            {
+              "schema_version": 1,
+              "code_dir": "/Applications/Gluetun Stack.app/Contents/Resources/stack",
+              "state_dir": "/Users/test/.local/share/gluetun-stack",
+              "code_version": "1.5.0",
+              "state": "running",
+              "configured": {"env": true, "wireguard_key": true, "runtime_saved": true, "qbt_password_set": true},
+              "lifecycle_lock": {"active": false},
+              "monitor": {"running": true, "ready": true},
+              "runtime": {"engine": "docker", "name": "desktop-linux", "available": true},
+              "config": {"vpn_mode": "port-forwarding"},
+              "vpn": {"mode": "port-forwarding", "exit_ip": "198.51.100.77"},
+              "webui": {"url": "http://127.0.0.1:8080", "username": "admin", "password_configured": true}
+            }
+            """
+
+            func run(
+                arguments: [String],
+                stdinText: String?,
+                extraEnv: [String: String],
+                cancellable: Bool,
+                timeoutSeconds: TimeInterval?,
+                streamStdout: Bool,
+                onOutputLine: (@Sendable (String) -> Void)?
+            ) async throws -> ProcessResult {
+                let (delay, statusJSON, cfgSetJSON): (UInt64, String, String) = lock.withLock {
+                    calls.append(arguments)
+                    let d = arguments.contains("--probe") ? 0 : delayNonProbeNanoseconds
+                    return (d, statusResponse, configSetResponse)
+                }
+
+                if arguments.first == "status" {
+                    if delay > 0 {
+                        try? await Task.sleep(nanoseconds: delay)
+                    }
+                    return ProcessResult(exitCode: 0, stdout: statusJSON, stderr: "")
+                }
+                if arguments.prefix(2) == ["config", "set"] {
+                    return ProcessResult(exitCode: 0, stdout: cfgSetJSON, stderr: "")
+                }
+                return ProcessResult(exitCode: 0, stdout: #"{"schema_version":1}"#, stderr: "")
+            }
+
+            func cancelActive() {}
+        }
+
+        let suiteName = "local.gluetun.orch.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let mockRunner = MockCLIRunner()
+        let liveNoOpServices = PlatformServices(
+            clipboard: NoOpClipboardService(),
+            workspace: NoOpWorkspaceLauncher(),
+            notifications: NoOpNotificationService(),
+            loginItem: NoOpLoginItemService(),
+            isLiveEnvironment: true
+        )
+        let trustedEnv = StackEnvironment(
+            codeDir: URL(fileURLWithPath: "/Applications/Gluetun Stack.app/Contents/Resources/stack"),
+            stateDir: URL(fileURLWithPath: "/Users/test/.local/share/gluetun-stack"),
+            pythonExecutable: "/usr/bin/python3",
+            bundlePath: "/Applications/Gluetun Stack.app",
+            runtimePath: "/usr/bin:/bin"
+        )
+        let controller = AppController(
+            environment: trustedEnv,
+            cliRunner: mockRunner,
+            services: liveNoOpServices,
+            defaults: defaults
+        )
+
+        // 1. Overlapping refreshStatus(probe: false) + refreshStatus(probe: true) runs the queued probe
+        async let first: Void = controller.refreshStatus(probe: false)
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        async let second: Void = controller.refreshStatus(probe: true)
+        _ = await (first, second)
+
+        #expect(controller.status.state == .running)
+        #expect(mockRunner.calls.contains(where: { $0.contains("--probe") }))
+
+        // 2. Typed StackConfigUpdate maps to exact CLI flags
+        var update = StackConfigUpdate()
+        update.set(.dnsUpstreamResolvers, "quad9,libredns")
+        update.setOnOff(.completeWebhookViaProxy, true)
+        let res = await controller.updateConfig(update)
+        #expect(res != nil)
+        let cfgSetCall = mockRunner.calls.first(where: { $0.prefix(2) == ["config", "set"] })
+        #expect(cfgSetCall?.contains("--dns-resolvers") == true)
+        #expect(cfgSetCall?.contains("quad9,libredns") == true)
+        #expect(cfgSetCall?.contains("--complete-webhook-via-proxy") == true)
+        #expect(cfgSetCall?.contains("on") == true)
+
+        // 3. Untrusted DMG bundle blocks webhook secret mutation via canMutateStack
+        let dmgEnv = StackEnvironment(
+            codeDir: URL(fileURLWithPath: "/Volumes/Gluetun Stack/Gluetun Stack.app/Contents/Resources/stack"),
+            stateDir: URL(fileURLWithPath: "/Users/test/.local/share/gluetun-stack"),
+            pythonExecutable: "/usr/bin/python3",
+            bundlePath: "/Volumes/Gluetun Stack/Gluetun Stack.app",
+            runtimePath: "/usr/bin:/bin"
+        )
+        let dmgController = AppController(
+            environment: dmgEnv,
+            cliRunner: mockRunner,
+            services: liveNoOpServices,
+            defaults: defaults
+        )
+        #expect(!dmgController.canMutateStack)
+        let savedWebhook = await dmgController.saveCompletionWebhookURL("https://ntfy.sh/test")
+        let clearedWebhook = await dmgController.clearCompletionWebhookURL()
+        #expect(!savedWebhook)
+        #expect(!clearedWebhook)
+        controller.shutdown()
+        dmgController.shutdown()
     }
 }
