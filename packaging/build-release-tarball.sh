@@ -74,6 +74,14 @@ for file in \
   compose.yaml \
   compose.docker.yaml \
   compose.podman.yaml \
+  compose.proxy.yaml \
+  compose.proxy.docker.yaml \
+  compose.proxy.podman.yaml \
+  compose.trackers.yaml \
+  compose.trackers.docker.yaml \
+  compose.trackers.podman.yaml \
+  compose.vpn-only.yaml \
+  compose.watch.yaml \
   gluetun-stack \
   start-stack.sh \
   stop-stack.sh \
@@ -110,6 +118,7 @@ done
 
 cp -p "$repo_dir/gluetun/control-server-auth.toml" "$stage_dir/gluetun/control-server-auth.toml"
 cp -p "$repo_dir/gluetun/post-rules.txt" "$stage_dir/gluetun/post-rules.txt"
+cp -p "$repo_dir/gluetun/proxy-guard.py" "$stage_dir/gluetun/proxy-guard.py"
 cp -p "$repo_dir/qbittorrent/sync-trackers.sh" "$stage_dir/qbittorrent/sync-trackers.sh"
 cp -p "$repo_dir/qbittorrent/defaults/qBittorrent.conf" "$stage_dir/qbittorrent/defaults/qBittorrent.conf"
 cp -p "$repo_dir/contrib/launchd/gluetun-stack-monitor.plist.example" \

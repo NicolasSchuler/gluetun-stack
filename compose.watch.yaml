@@ -1,0 +1,6 @@
+# Opt-in qBittorrent watch folder overlay (selected by stack-compose.sh when
+# STACK_PROFILE=full and TORRENT_WATCH_PATH is set).
+services:
+  qbittorrent:
+    volumes:
+      - "${TORRENT_WATCH_PATH:?Set TORRENT_WATCH_PATH in .env}:/watch"

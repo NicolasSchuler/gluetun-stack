@@ -19,6 +19,7 @@ import sys
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from datetime import date
     from pathlib import Path
     from typing import Any
@@ -266,10 +267,337 @@ def resolve_state_dir(raw: str, *, create: bool = False) -> Path:
 STAGE_ASSET_FILES: tuple[tuple[str, str], ...] = (
     ("gluetun", "control-server-auth.toml"),
     ("gluetun", "post-rules.txt"),
+    ("gluetun", "proxy-guard.py"),
     ("qbittorrent", "sync-trackers.sh"),
 )
 MAX_STAGED_ASSET_BYTES = 262144
 DENY_ALL_POLICY = {"roles": [{"name": "deny-all", "auth": "none", "routes": []}]}
+
+STACK_PROFILES: tuple[str, ...] = ("full", "vpn-only")
+DEFAULT_VPN_PROXY_PORT = 8888
+RESERVED_INTERNAL_PORTS: tuple[int, ...] = (8000, 8080, 8889)
+PROXY_SECRET_FILES: tuple[str, ...] = (
+    "proxy_client_user",
+    "proxy_client_password",
+    "proxy_upstream_user",
+    "proxy_upstream_password",
+)
+ALL_STACK_SERVICES: tuple[str, ...] = (
+    "gluetun",
+    "qbittorrent",
+    "trackers-sync",
+    "vpn-proxy",
+)
+TRACKER_MODES: tuple[str, ...] = ("public", "private")
+DEFAULT_TRACKER_MODE = "public"
+ADDITIONAL_TRACKERS_URL_CACHE_REL = "qBittorrent/data/additional_trackers_from_url.txt"
+
+
+def parse_proxy_port(raw: str) -> int:
+    if not raw or not raw.isascii() or not raw.isdigit() or raw.startswith("0"):
+        raise ValueError(
+            "VPN_PROXY_PORT must be an integer from 1024 to 65535"
+        )
+    port = int(raw)
+    if not 1024 <= port <= 65535:
+        raise ValueError(
+            "VPN_PROXY_PORT must be an integer from 1024 to 65535"
+        )
+    if port in RESERVED_INTERNAL_PORTS:
+        raise ValueError(
+            "VPN_PROXY_PORT must not use reserved internal ports (8000, 8080, 8889)"
+        )
+    return port
+
+
+def _lookup_setting(
+    env_path: Path | None,
+    key: str,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    source_env = os.environ if environ is None else environ
+    if key in source_env:
+        val = source_env[key]
+        return val if val != "" else None
+    if env_path is not None and env_path.name != "null" and env_path.is_file():
+        val = dotenv_value(env_path, key)
+        if val is not None and val != "":
+            return val
+    return None
+
+
+def resolve_stack_topology(
+    env_path: Path | None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, bool, int]:
+    """Resolve (stack_profile, vpn_proxy_enabled, vpn_proxy_port) strictly."""
+    raw_profile = _lookup_setting(env_path, "STACK_PROFILE", environ=environ) or "full"
+    if raw_profile not in STACK_PROFILES:
+        raise ValueError("STACK_PROFILE must be 'full' or 'vpn-only'")
+
+    raw_proxy = _lookup_setting(env_path, "VPN_PROXY_ENABLED", environ=environ)
+    if raw_proxy is None:
+        proxy_enabled = raw_profile == "vpn-only"
+    elif raw_proxy in ("0", "1"):
+        proxy_enabled = raw_proxy == "1"
+    else:
+        raise ValueError("VPN_PROXY_ENABLED must be 0 or 1")
+
+    if raw_profile == "vpn-only" and not proxy_enabled:
+        raise ValueError("STACK_PROFILE=vpn-only requires VPN_PROXY_ENABLED=1")
+
+    raw_port = _lookup_setting(env_path, "VPN_PROXY_PORT", environ=environ)
+    proxy_port = (
+        DEFAULT_VPN_PROXY_PORT if raw_port is None else parse_proxy_port(raw_port)
+    )
+    return raw_profile, proxy_enabled, proxy_port
+
+
+def resolve_watch_enabled(
+    env_path: Path | None,
+    *,
+    profile: str = "full",
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when the opt-in /watch overlay should be active."""
+    if profile != "full":
+        return False
+    raw = _lookup_setting(env_path, "TORRENT_WATCH_PATH", environ=environ)
+    return bool(raw and raw.strip())
+
+
+def resolve_tracker_mode(
+    env_path: Path | None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve TRACKER_MODE ('public' or 'private'), defaulting to 'public'."""
+    raw = _lookup_setting(env_path, "TRACKER_MODE", environ=environ)
+    mode = DEFAULT_TRACKER_MODE if raw is None else raw.strip()
+    if mode not in TRACKER_MODES:
+        raise ValueError("TRACKER_MODE must be 'public' or 'private'")
+    return mode
+
+
+def resolve_trackers_sync_enabled(
+    env_path: Path | None,
+    *,
+    profile: str = "full",
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when the trackers-sync overlay should be active."""
+    tracker_mode = resolve_tracker_mode(env_path, environ=environ)
+    return profile == "full" and tracker_mode == "public"
+
+
+def compose_file_paths(
+    code_dir: Path,
+    engine: str,
+    *,
+    profile: str,
+    proxy_enabled: bool,
+    watch_enabled: bool = False,
+    trackers_sync_enabled: bool = True,
+) -> list[str]:
+    if profile == "vpn-only":
+        return [
+            f"{code_dir}/compose.vpn-only.yaml",
+            f"{code_dir}/compose.proxy.yaml",
+            f"{code_dir}/compose.proxy.{engine}.yaml",
+        ]
+    files = [
+        f"{code_dir}/compose.yaml",
+        f"{code_dir}/compose.{engine}.yaml",
+    ]
+    if trackers_sync_enabled:
+        files.extend(
+            [
+                f"{code_dir}/compose.trackers.yaml",
+                f"{code_dir}/compose.trackers.{engine}.yaml",
+            ]
+        )
+    if proxy_enabled:
+        files.extend(
+            [
+                f"{code_dir}/compose.proxy.yaml",
+                f"{code_dir}/compose.proxy.{engine}.yaml",
+            ]
+        )
+    if watch_enabled:
+        files.append(f"{code_dir}/compose.watch.yaml")
+    return files
+
+
+def active_stack_services(
+    *,
+    profile: str,
+    proxy_enabled: bool,
+    trackers_sync_enabled: bool = True,
+) -> tuple[str, ...]:
+    if profile == "vpn-only":
+        return ("gluetun", "vpn-proxy") if proxy_enabled else ("gluetun",)
+    services: list[str] = ["gluetun", "qbittorrent"]
+    if trackers_sync_enabled:
+        services.append("trackers-sync")
+    if proxy_enabled:
+        services.append("vpn-proxy")
+    return tuple(services)
+
+
+def _write_secret_atomically(
+    secrets_fd: int, filename: str, value: str
+) -> None:
+    import secrets
+    from contextlib import suppress
+
+    tmp_name = f".{filename}.tmp-{secrets.token_hex(12)}"
+    fd = os.open(
+        tmp_name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+        dir_fd=secrets_fd,
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write((value + "\n").encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, filename, src_dir_fd=secrets_fd, dst_dir_fd=secrets_fd)
+        os.fsync(secrets_fd)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(tmp_name, dir_fd=secrets_fd)
+
+
+def ensure_proxy_secrets(state_dir: Path, *, rotate: bool = False) -> bool:
+    """Create or rotate the four mode-600 proxy secret files under state_dir/secrets.
+
+    Returns True if files were created/rotated, False if all four already existed
+    and passed validation.
+    """
+    import secrets
+    import stat
+
+    state_root = state_dir.resolve(strict=False)
+    state_fd = _open_dir_fd(state_root)
+    try:
+        secrets_fd = _ensure_owned_subdir(state_fd, "secrets", 0o700)
+    finally:
+        os.close(state_fd)
+
+    try:
+        existing: list[str] = []
+        missing: list[str] = []
+        for name in PROXY_SECRET_FILES:
+            try:
+                info = os.lstat(name, dir_fd=secrets_fd)
+            except FileNotFoundError:
+                missing.append(name)
+            else:
+                if stat.S_ISLNK(info.st_mode):
+                    raise ValueError(
+                        f"secrets/{name} must not be a symbolic link"
+                    )
+                check_private_owner(info, regular=True)
+                if not rotate and stat.S_IMODE(info.st_mode) != 0o600:
+                    raise ValueError(f"secrets/{name} must have mode 600")
+                existing.append(name)
+
+        if not rotate:
+            if not missing:
+                for name in PROXY_SECRET_FILES:
+                    fd = os.open(
+                        name,
+                        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                        dir_fd=secrets_fd,
+                    )
+                    with os.fdopen(fd, "rb") as handle:
+                        if not handle.read(4096).strip():
+                            raise ValueError(f"secrets/{name} is missing or empty")
+                return False
+            if existing:
+                raise ValueError(
+                    "proxy secret files are incomplete; run "
+                    "`gluetun-stack proxy rotate-credentials` to regenerate them"
+                )
+
+        generated = {
+            "proxy_client_user": f"proxy-{secrets.token_hex(6)}",
+            "proxy_client_password": secrets.token_urlsafe(32),
+            "proxy_upstream_user": f"gluetun-{secrets.token_hex(6)}",
+            "proxy_upstream_password": secrets.token_urlsafe(32),
+        }
+        for name, value in generated.items():
+            _write_secret_atomically(secrets_fd, name, value)
+        return True
+    finally:
+        os.close(secrets_fd)
+
+
+def read_proxy_client_credentials(state_dir: Path) -> tuple[str, str]:
+    """Read and validate secrets/proxy_client_{user,password} strictly."""
+    import stat
+
+    secrets_dir = state_dir / "secrets"
+    secrets_fd = _open_dir_fd(secrets_dir)
+    try:
+        dir_info = os.fstat(secrets_fd)
+        if stat.S_IMODE(dir_info.st_mode) != 0o700:
+            raise ValueError("secrets must have mode 700")
+        values: list[str] = []
+        for name in ("proxy_client_user", "proxy_client_password"):
+            fd = os.open(
+                name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=secrets_fd,
+            )
+            with os.fdopen(fd, "rb") as handle:
+                info = os.fstat(handle.fileno())
+                check_private_owner(info, regular=True)
+                if stat.S_IMODE(info.st_mode) != 0o600:
+                    raise ValueError(f"secrets/{name} must have mode 600")
+                raw = handle.read(4097)
+            if len(raw) > 4096:
+                raise ValueError(f"secrets/{name} exceeds maximum size")
+            val = raw.decode("utf-8").rstrip("\r\n")
+            if not val or any(ch in val for ch in ("\r", "\n", "\x00")):
+                raise ValueError(f"secrets/{name} is empty or invalid")
+            if name == "proxy_client_user" and ":" in val:
+                raise ValueError("secrets/proxy_client_user must not contain ':'")
+            values.append(val)
+        return values[0], values[1]
+    finally:
+        os.close(secrets_fd)
+
+
+def curl_proxy_config(state_dir: Path, port: int) -> str:
+    """Render a curl --config stdin payload so credentials never appear in argv."""
+    user, password = read_proxy_client_credentials(state_dir)
+    escaped_cred = f"{user}:{password}".replace("\\", "\\\\").replace('"', '\\"')
+    return (
+        f'proxy = "http://127.0.0.1:{port}"\n'
+        f'proxy-user = "{escaped_cred}"\n'
+    )
+
+
+def validate_network_internal(raw_json: str) -> bool:
+    """Return True when a docker/podman network inspect payload has Internal=true."""
+    parsed = json.loads(raw_json)
+    if isinstance(parsed, list):
+        if len(parsed) != 1 or not isinstance(parsed[0], dict):
+            return False
+        obj = parsed[0]
+    elif isinstance(parsed, dict):
+        obj = parsed
+    else:
+        return False
+    for key in ("Internal", "internal"):
+        if key in obj:
+            return obj[key] is True
+    return False
 
 
 def _ensure_owned_subdir(parent_fd: int, name: str, mode: int) -> int:
@@ -530,8 +858,13 @@ ENV_BANNER = (
 )
 
 
-def compose_settings(config: dict[str, Any]) -> list[str]:
-    """The Gluetun selection and the downloads bind source, one per line."""
+def compose_settings(
+    config: dict[str, Any],
+    *,
+    profile: str = "full",
+    watch_enabled: bool | None = None,
+) -> list[str]:
+    """The Gluetun selection and the downloads (and optional watch) bind source."""
     services = config["services"]
     environment = services["gluetun"]["environment"]
     lines = [
@@ -540,14 +873,29 @@ def compose_settings(config: dict[str, Any]) -> list[str]:
     ]
     countries = environment.get("SERVER_COUNTRIES")
     lines.append(str("" if countries is None else countries))
-    downloads = [
-        volume["source"]
-        for volume in services["qbittorrent"]["volumes"]
-        if volume.get("type") == "bind" and volume.get("target") == "/downloads"
-    ]
-    if len(downloads) != 1 or "\n" in downloads[0]:
-        raise ValueError("expected one line-oriented downloads bind mount")
-    lines.append(downloads[0])
+    if profile == "vpn-only":
+        lines.append("")
+    else:
+        downloads = [
+            volume["source"]
+            for volume in services["qbittorrent"]["volumes"]
+            if volume.get("type") == "bind" and volume.get("target") == "/downloads"
+        ]
+        if len(downloads) != 1 or "\n" in downloads[0]:
+            raise ValueError("expected one line-oriented downloads bind mount")
+        lines.append(downloads[0])
+    if watch_enabled is not None:
+        if profile == "vpn-only" or not watch_enabled:
+            lines.append("")
+        else:
+            watches = [
+                volume["source"]
+                for volume in services["qbittorrent"]["volumes"]
+                if volume.get("type") == "bind" and volume.get("target") == "/watch"
+            ]
+            if len(watches) != 1 or "\n" in watches[0]:
+                raise ValueError("expected one line-oriented watch bind mount")
+            lines.append(watches[0])
     if any("\n" in line for line in lines):
         raise ValueError("a resolved Gluetun setting spans several lines")
     return lines
@@ -557,9 +905,16 @@ STACK_SERVICES = ("gluetun", "qbittorrent", "trackers-sync")
 
 
 def validate_compose_mounts(
-    config: dict[str, Any], *, state_dir: Path, assets_dir: Path
+    config: dict[str, Any],
+    *,
+    state_dir: Path,
+    assets_dir: Path,
+    profile: str = "full",
+    proxy_enabled: bool = False,
+    watch_enabled: bool = False,
+    trackers_sync_enabled: bool = True,
 ) -> None:
-    """Verify resolved Compose bind mounts and secret path against expected roots."""
+    """Verify resolved Compose bind mounts and secret paths against expected roots."""
     from pathlib import Path as _Path
 
     state_root = state_dir.resolve(strict=False)
@@ -574,7 +929,7 @@ def validate_compose_mounts(
             candidate = state_root / candidate
         return candidate.resolve(strict=False)
 
-    expected_mounts: tuple[tuple[str, str, Path, bool], ...] = (
+    expected_mounts: list[tuple[str, str, Path, bool]] = [
         ("gluetun", "/gluetun", (state_root / "state").resolve(strict=False), False),
         (
             "gluetun",
@@ -588,19 +943,47 @@ def validate_compose_mounts(
             (assets_root / "gluetun/post-rules.txt").resolve(strict=False),
             True,
         ),
-        (
-            "qbittorrent",
-            "/config",
-            (state_root / "qbittorrent/config").resolve(strict=False),
-            False,
-        ),
-        (
-            "trackers-sync",
-            "/usr/local/bin/sync-qbittorrent-trackers.sh",
-            (assets_root / "qbittorrent/sync-trackers.sh").resolve(strict=False),
-            True,
-        ),
-    )
+    ]
+    if profile == "full":
+        expected_mounts.append(
+            (
+                "qbittorrent",
+                "/config",
+                (state_root / "qbittorrent/config").resolve(strict=False),
+                False,
+            )
+        )
+        if trackers_sync_enabled:
+            expected_mounts.append(
+                (
+                    "trackers-sync",
+                    "/usr/local/bin/sync-qbittorrent-trackers.sh",
+                    (assets_root / "qbittorrent/sync-trackers.sh").resolve(
+                        strict=False
+                    ),
+                    True,
+                )
+            )
+        elif "trackers-sync" in services:
+            raise ValueError(
+                "service trackers-sync must be omitted when TRACKER_MODE=private"
+            )
+    elif profile == "vpn-only":
+        for forbidden_svc in ("qbittorrent", "trackers-sync"):
+            if forbidden_svc in services:
+                raise ValueError(
+                    f"service {forbidden_svc} must be omitted when "
+                    "STACK_PROFILE=vpn-only"
+                )
+    if proxy_enabled:
+        expected_mounts.append(
+            (
+                "vpn-proxy",
+                "/usr/local/bin/proxy-guard.py",
+                (assets_root / "gluetun/proxy-guard.py").resolve(strict=False),
+                True,
+            )
+        )
 
     for service_name, target, expected_source, require_ro in expected_mounts:
         service = services.get(service_name)
@@ -629,41 +1012,80 @@ def validate_compose_mounts(
         if require_ro and mount.get("read_only") is not True:
             raise ValueError(f"service {service_name} mount {target} must be read-only")
 
+    if profile == "full":
+        qbt_service = services.get("qbittorrent")
+        if isinstance(qbt_service, dict) and isinstance(
+            qbt_service.get("volumes"), list
+        ):
+            watch_matches = [
+                vol
+                for vol in qbt_service["volumes"]
+                if isinstance(vol, dict)
+                and vol.get("type") == "bind"
+                and vol.get("target") == "/watch"
+            ]
+            if watch_enabled:
+                if len(watch_matches) != 1:
+                    raise ValueError(
+                        "service qbittorrent must define one bind mount for /watch"
+                    )
+                watch_mount = watch_matches[0]
+                watch_src = watch_mount.get("source")
+                if not isinstance(watch_src, str) or not watch_src.strip():
+                    raise ValueError(
+                        "service qbittorrent mount /watch must use a host directory"
+                    )
+                if watch_mount.get("read_only") is True:
+                    raise ValueError(
+                        "service qbittorrent mount /watch must be read-write"
+                    )
+            elif watch_matches:
+                raise ValueError(
+                    "service qbittorrent must not mount /watch when "
+                    "TORRENT_WATCH_PATH is unset"
+                )
+
     secrets_cfg = config.get("secrets")
     if not isinstance(secrets_cfg, dict):
         raise TypeError("Compose configuration is missing secrets")
-    wg_secret = secrets_cfg.get("wireguard_private_key")
-    if not isinstance(wg_secret, dict) or not isinstance(wg_secret.get("file"), str):
-        raise TypeError("Compose secret wireguard_private_key must use a host file")
-    expected_secret = (state_root / "secrets/wireguard_private_key").resolve(
-        strict=False
-    )
-    if _resolve_src(wg_secret["file"]) != expected_secret:
-        raise ValueError("Compose secret wireguard_private_key escapes state_dir")
+    required_secrets = ["wireguard_private_key"]
+    if proxy_enabled:
+        required_secrets.extend(PROXY_SECRET_FILES)
+    for secret_name in required_secrets:
+        secret_obj = secrets_cfg.get(secret_name)
+        if not isinstance(secret_obj, dict) or not isinstance(
+            secret_obj.get("file"), str
+        ):
+            raise TypeError(f"Compose secret {secret_name} must use a host file")
+        expected_secret = (state_root / "secrets" / secret_name).resolve(strict=False)
+        if _resolve_src(secret_obj["file"]) != expected_secret:
+            raise ValueError(f"Compose secret {secret_name} escapes state_dir")
+
+    if proxy_enabled:
+        networks_cfg = config.get("networks")
+        if not isinstance(networks_cfg, dict):
+            raise TypeError("Compose configuration is missing proxy networks")
+        for net_name in ("proxy-upstream", "vpn-clients"):
+            net_obj = networks_cfg.get(net_name)
+            if not isinstance(net_obj, dict) or net_obj.get("internal") is not True:
+                raise ValueError(
+                    f"Compose network {net_name} must set internal: true"
+                )
 
 
-def validate_host_paths(
-    downloads: Path,
+def _validate_bind_directory(
+    target: Path,
+    label: str,
     *,
-    code_dir: Path | None = None,
-    state_dir: Path | None = None,
-    auth_file: Path | None = None,
-) -> None:
-    """Keep the /downloads bind separate from host code, credentials and state."""
-    import tomllib
-    from pathlib import Path as _Path
-
-    _reject_unsafe_path_chars(str(downloads), "DOWNLOADS_PATH")
-    state_root = (_Path.cwd() if state_dir is None else state_dir).resolve(strict=True)
-    code_root = (state_root if code_dir is None else code_dir).resolve(strict=True)
-    _reject_unsafe_path_chars(str(state_root), "GLUETUN_STACK_HOME")
-    downloads = downloads.resolve(strict=True)
-    if not downloads.is_dir():
-        raise ValueError("DOWNLOADS_PATH must be a directory")
-    roots = [state_root] if code_root == state_root else [state_root, code_root]
+    roots: list[Path],
+) -> Path:
+    _reject_unsafe_path_chars(str(target), label)
+    resolved = target.resolve(strict=True)
+    if not resolved.is_dir():
+        raise ValueError(f"{label} must be a directory")
     for root in roots:
-        if any(downloads.samefile(path) for path in (root, *root.parents)):
-            raise ValueError("DOWNLOADS_PATH must not contain stack code or state")
+        if any(resolved.samefile(path) for path in (root, *root.parents)):
+            raise ValueError(f"{label} must not contain stack code or state")
 
     # Compare identities as well as resolving symlinks. APFS can present the
     # same directory under differently capitalized names.
@@ -694,16 +1116,62 @@ def validate_host_paths(
             if not exists and not is_symlink:
                 continue
             overlaps = exists and any(
-                protected.samefile(path) for path in (downloads, *downloads.parents)
+                protected.samefile(path) for path in (resolved, *resolved.parents)
             )
             if not overlaps and is_symlink:
-                target = protected.resolve(strict=False)
+                link_target = protected.resolve(strict=False)
                 overlaps = any(
-                    path.exists() and downloads.samefile(path)
-                    for path in (target, *target.parents)
+                    path.exists() and resolved.samefile(path)
+                    for path in (link_target, *link_target.parents)
                 )
             if overlaps:
-                raise ValueError(f"DOWNLOADS_PATH overlaps protected directory {name}")
+                raise ValueError(f"{label} overlaps protected directory {name}")
+    return resolved
+
+
+def validate_host_paths(
+    downloads: Path | None,
+    *,
+    watch: Path | None = None,
+    code_dir: Path | None = None,
+    state_dir: Path | None = None,
+    auth_file: Path | None = None,
+    require_downloads: bool = True,
+) -> None:
+    """Keep host bind mounts separate from code, credentials, state, and each other."""
+    import tomllib
+    from pathlib import Path as _Path
+
+    state_root = (_Path.cwd() if state_dir is None else state_dir).resolve(strict=True)
+    code_root = (state_root if code_dir is None else code_dir).resolve(strict=True)
+    _reject_unsafe_path_chars(str(state_root), "GLUETUN_STACK_HOME")
+    roots = [state_root] if code_root == state_root else [state_root, code_root]
+
+    downloads_resolved: Path | None = None
+    if require_downloads:
+        if downloads is None:
+            raise ValueError("DOWNLOADS_PATH must be a directory")
+        downloads_resolved = _validate_bind_directory(
+            downloads, "DOWNLOADS_PATH", roots=roots
+        )
+
+    watch_resolved: Path | None = None
+    if watch is not None:
+        watch_resolved = _validate_bind_directory(
+            watch, "TORRENT_WATCH_PATH", roots=roots
+        )
+
+    if downloads_resolved is not None and watch_resolved is not None:
+        dl_overlaps = any(
+            watch_resolved.samefile(path)
+            for path in (downloads_resolved, *downloads_resolved.parents)
+        )
+        watch_overlaps = any(
+            downloads_resolved.samefile(path)
+            for path in (watch_resolved, *watch_resolved.parents)
+        )
+        if dl_overlaps or watch_overlaps:
+            raise ValueError("TORRENT_WATCH_PATH must not overlap DOWNLOADS_PATH")
 
     if auth_file is None:
         auth_path = (
@@ -788,16 +1256,20 @@ def _lookup_oneoff(
 
 
 def compose_inventory(
-    text: str, extra_oneoff: dict[str, bool] | None = None
+    text: str,
+    extra_oneoff: dict[str, bool] | None = None,
+    *,
+    include_proxy: bool = False,
 ) -> list[str]:
     """Extract one container ID per service from Compose JSON or JSON Lines."""
+    expected_services = ALL_STACK_SERVICES if include_proxy else STACK_SERVICES
     rows = _parse_compose_rows(text)
     ids: dict[str, str] = {}
     for row in rows:
         service = row["Service"]
         identifier = row["ID"]
         if (
-            service not in STACK_SERVICES
+            service not in expected_services
             or not isinstance(identifier, str)
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", identifier)
         ):
@@ -813,7 +1285,7 @@ def compose_inventory(
         if service in ids:
             raise ValueError("unexpected container inventory; expected one per service")
         ids[service] = identifier
-    return [ids.get(service, "-") for service in STACK_SERVICES]
+    return [ids.get(service, "-") for service in expected_services]
 
 
 def write_managed_env(env_path: Path, managed: dict[str, str]) -> None:
@@ -1147,7 +1619,18 @@ def qbt_password_configured(config_text: str) -> bool:
     return value.startswith("@ByteArray(") and value.endswith(")")
 
 
-def qbt_config_problems(config_text: str) -> list[str]:
+def _is_empty_qbt_string(raw: str) -> bool:
+    stripped = raw.strip()
+    return stripped in ("", '""')
+
+
+def qbt_config_problems(
+    config_text: str, *, tracker_mode: str = DEFAULT_TRACKER_MODE
+) -> list[str]:
+    if tracker_mode not in TRACKER_MODES:
+        raise ValueError("TRACKER_MODE must be 'public' or 'private'")
+    is_private = tracker_mode == "private"
+
     normalized, error = _parse_qbt_config(config_text)
     if error is not None or normalized is None:
         return [error or "qBittorrent configuration contains malformed settings"]
@@ -1167,6 +1650,20 @@ def qbt_config_problems(config_text: str) -> list[str]:
             # qBittorrent 5.3+ (MigrationVersion >= 9) deletes the legacy
             # Preferences/Connection/UPnP key and relies on
             # [Network] PortForwardingEnabled=false, checked below.
+            continue
+        if is_private and key == "Session\\AnonymousModeEnabled":
+            expected = "false"
+        if is_private and key == "Session\\Encryption":
+            entry = normalized.get(("bittorrent", key.lower()))
+            if (
+                entry is None
+                or entry[0] != key
+                or entry[1].strip() not in ("0", "1")
+            ):
+                problems.append(
+                    "required qBittorrent setting must be 0 or 1 in private mode: "
+                    "[BitTorrent] Session\\Encryption"
+                )
             continue
         if key.startswith("Session\\"):
             section, expected_key = "BitTorrent", key
@@ -1196,6 +1693,39 @@ def qbt_config_problems(config_text: str) -> list[str]:
                     f"unsafe qBittorrent setting must be {expected}: "
                     f"[{alt_section}] {alt_key}"
                 )
+    if is_private:
+        for req_key in (
+            "Session\\DHTEnabled",
+            "Session\\PeXEnabled",
+            "Session\\AddTrackersEnabled",
+        ):
+            entry = normalized.get(("bittorrent", req_key.lower()))
+            if entry is None or entry[0] != req_key or entry[1] != "false":
+                problems.append(
+                    f"required qBittorrent setting is missing: "
+                    f"[BitTorrent] {req_key}=false"
+                )
+        for empty_key in (
+            "Session\\AdditionalTrackers",
+            "Session\\AdditionalTrackersURL",
+        ):
+            entry = normalized.get(("bittorrent", empty_key.lower()))
+            if entry is not None and (
+                entry[0] != empty_key or not _is_empty_qbt_string(entry[1])
+            ):
+                problems.append(
+                    f"unsafe qBittorrent setting must be empty in private mode: "
+                    f"[BitTorrent] {empty_key}"
+                )
+        legacy_trackers = normalized.get(("preferences", "bittorrent\\trackerslist"))
+        if legacy_trackers is not None and (
+            legacy_trackers[0] != "Bittorrent\\TrackersList"
+            or not _is_empty_qbt_string(legacy_trackers[1])
+        ):
+            problems.append(
+                "unsafe qBittorrent setting must be empty in private mode: "
+                "[Preferences] Bittorrent\\TrackersList"
+            )
     pf_entry = normalized.get(("network", "portforwardingenabled"))
     if (
         pf_entry is None
@@ -1238,12 +1768,16 @@ def qbt_config_problems(config_text: str) -> list[str]:
                 "unsafe qBittorrent listen port setting: [BitTorrent] Session\\Port"
             )
     legacy_enc = normalized.get(("preferences", "bittorrent\\encryption"))
-    if legacy_enc is not None and (
-        legacy_enc[0] != "Bittorrent\\Encryption" or legacy_enc[1].strip() != "1"
-    ):
-        problems.append(
-            "unsafe qBittorrent setting must be 1: [Preferences] Bittorrent\\Encryption"
-        )
+    if legacy_enc is not None:
+        allowed_legacy_enc = ("0", "1") if is_private else ("1",)
+        if legacy_enc[0] != "Bittorrent\\Encryption" or (
+            legacy_enc[1].strip() not in allowed_legacy_enc
+        ):
+            expected_desc = "0 or 1" if is_private else "1"
+            problems.append(
+                f"unsafe qBittorrent setting must be {expected_desc}: "
+                "[Preferences] Bittorrent\\Encryption"
+            )
     unsafe_false_keys: list[tuple[str, str]] = [
         ("WebUI", "UseUPnP"),
         ("WebUI", "ReverseProxySupportEnabled"),
@@ -1257,7 +1791,17 @@ def qbt_config_problems(config_text: str) -> list[str]:
         ("AutoRun", "OnTorrentFinished\\Enabled"),
         ("Preferences", "Connection\\ResolvePeerHostNames"),
         ("Preferences", "Bittorrent\\LSD"),
+        ("BitTorrent", "Session\\AddTrackersFromURLEnabled"),
     ]
+    if is_private:
+        unsafe_false_keys.extend(
+            [
+                ("Preferences", "Bittorrent\\DHT"),
+                ("Preferences", "Bittorrent\\PeX"),
+                ("Preferences", "Bittorrent\\AddTrackers"),
+                ("Preferences", "Advanced\\AnonymousMode"),
+            ]
+        )
     if legacy_upnp_removed:
         unsafe_false_keys.append(("Preferences", "Connection\\UPnP"))
     for section, key in unsafe_false_keys:
@@ -1279,12 +1823,14 @@ def qbt_config_problems(config_text: str) -> list[str]:
             problems.append(
                 f"unsafe qBittorrent setting must be empty: [{section}] {key}"
             )
-    for section, key in (
+    unsafe_true_keys: list[tuple[str, str]] = [
         ("BitTorrent", "Session\\SSRFMitigation"),
         ("BitTorrent", "Session\\ValidateHTTPSTrackerCertificate"),
         ("BitTorrent", "Session\\BlockPeersOnPrivilegedPorts"),
-        ("Preferences", "Advanced\\AnonymousMode"),
-    ):
+    ]
+    if not is_private:
+        unsafe_true_keys.append(("Preferences", "Advanced\\AnonymousMode"))
+    for section, key in unsafe_true_keys:
         entry = normalized.get((section.lower(), key.lower()))
         if entry is not None and (
             entry[0] != key or entry[1].strip().lower() != "true"
@@ -1445,17 +1991,301 @@ def _atomic_replace_qbt_config(directory: int, leaf: str, payload: bytes) -> Non
             os.unlink(temp_name, dir_fd=directory)
 
 
+QBT_TRACKER_MODE_LEGACY_KEYS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("preferences", "bittorrent\\dht"),
+        ("preferences", "bittorrent\\pex"),
+        ("preferences", "bittorrent\\addtrackers"),
+        ("preferences", "bittorrent\\trackerslist"),
+        ("preferences", "advanced\\anonymousmode"),
+        ("preferences", "bittorrent\\encryption"),
+    }
+)
+
+
+def qbt_tracker_mode_settings(tracker_mode: str) -> list[tuple[str, str]]:
+    """Return ordered [BitTorrent] key/value pairs owned by tracker_mode."""
+    if tracker_mode not in TRACKER_MODES:
+        raise ValueError("TRACKER_MODE must be 'public' or 'private'")
+    if tracker_mode == "private":
+        return [
+            ("Session\\AddTrackersEnabled", "false"),
+            ("Session\\AddTrackersFromURLEnabled", "false"),
+            ("Session\\AdditionalTrackers", ""),
+            ("Session\\AdditionalTrackersURL", ""),
+            ("Session\\AnonymousModeEnabled", "false"),
+            ("Session\\DHTEnabled", "false"),
+            ("Session\\Encryption", "0"),
+            ("Session\\LSDEnabled", "false"),
+            ("Session\\PeXEnabled", "false"),
+        ]
+    return [
+        ("Session\\AddTrackersEnabled", "false"),
+        ("Session\\AddTrackersFromURLEnabled", "false"),
+        ("Session\\AdditionalTrackers", ""),
+        ("Session\\AdditionalTrackersURL", ""),
+        ("Session\\AnonymousModeEnabled", "true"),
+        ("Session\\DHTEnabled", "true"),
+        ("Session\\Encryption", "1"),
+        ("Session\\LSDEnabled", "false"),
+        ("Session\\PeXEnabled", "true"),
+    ]
+
+
+def qbt_apply_tracker_mode_text(
+    config_text: str, tracker_mode: str
+) -> tuple[str, bool]:
+    """Rewrite mode-owned keys in qBittorrent.conf text and drop legacy conflicts."""
+    target_items = qbt_tracker_mode_settings(tracker_mode)
+    target_map = {key.lower(): (key, value) for key, value in target_items}
+
+    lines = config_text.splitlines()
+    output: list[str] = []
+    pending_blanks: list[str] = []
+    current_section: str | None = None
+    seen_bt_keys: set[str] = set()
+    wrote_bt_section = False
+    changed = False
+
+    def _flush_missing_bt(section_name: str | None) -> None:
+        nonlocal changed, wrote_bt_section
+        if section_name is None or section_name.lower() != "bittorrent":
+            return
+        wrote_bt_section = True
+        for key, value in target_items:
+            if key.lower() not in seen_bt_keys:
+                output.append(f"{key}={value}")
+                seen_bt_keys.add(key.lower())
+                changed = True
+
+    for raw in lines:
+        stripped = raw.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            _flush_missing_bt(current_section)
+            output.extend(pending_blanks)
+            pending_blanks.clear()
+            current_section = stripped[1:-1]
+            output.append(raw)
+            continue
+        if not stripped:
+            pending_blanks.append(raw)
+            continue
+        if (
+            current_section is not None
+            and not stripped.startswith((";", "#"))
+            and "=" in raw
+        ):
+            raw_key, _ = raw.split("=", 1)
+            sec_norm = current_section.lower()
+            try:
+                key_norm = _qt_unescape_ini_key(raw_key).strip().lower()
+            except ValueError:
+                key_norm = raw_key.strip().lower()
+            if (sec_norm, key_norm) in QBT_TRACKER_MODE_LEGACY_KEYS:
+                changed = True
+                continue
+            if sec_norm == "bittorrent" and key_norm in target_map:
+                if key_norm in seen_bt_keys:
+                    changed = True
+                    continue
+                canonical_key, target_val = target_map[key_norm]
+                seen_bt_keys.add(key_norm)
+                new_line = f"{canonical_key}={target_val}"
+                if raw != new_line:
+                    changed = True
+                output.extend(pending_blanks)
+                pending_blanks.clear()
+                output.append(new_line)
+                continue
+        output.extend(pending_blanks)
+        pending_blanks.clear()
+        output.append(raw)
+
+    _flush_missing_bt(current_section)
+    output.extend(pending_blanks)
+    pending_blanks.clear()
+
+    if not wrote_bt_section:
+        if output and output[-1] != "":
+            output.append("")
+        output.append("[BitTorrent]")
+        for key, value in target_items:
+            output.append(f"{key}={value}")
+        changed = True
+
+    updated = "\n".join(output) + "\n"
+    if not changed and config_text == updated:
+        return config_text, False
+    post_problems = qbt_config_problems(updated, tracker_mode=tracker_mode)
+    if post_problems:
+        raise ValueError(
+            f"updating qBittorrent tracker mode to {tracker_mode} failed validation: "
+            + "; ".join(post_problems)
+        )
+    return updated, changed
+
+
+def qbt_url_trackers_cache_problem(config_root: Path) -> str | None:
+    """Return an error if additional_trackers_from_url.txt is non-empty or unsafe."""
+    from pathlib import Path as _Path
+
+    rel = _Path(ADDITIONAL_TRACKERS_URL_CACHE_REL)
+    parent_parts = rel.parts[:-1]
+    leaf = rel.name
+    try:
+        current = _open_dir_fd(config_root)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"could not inspect {ADDITIONAL_TRACKERS_URL_CACHE_REL}: {exc}"
+    try:
+        for part in parent_parts:
+            try:
+                nxt = _open_dir_fd(part, parent=current)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                return f"could not inspect {ADDITIONAL_TRACKERS_URL_CACHE_REL}: {exc}"
+            os.close(current)
+            current = nxt
+        try:
+            descriptor = os.open(
+                leaf,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=current,
+            )
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            return f"unsafe {ADDITIONAL_TRACKERS_URL_CACHE_REL}: {exc}"
+        with os.fdopen(descriptor, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            try:
+                check_private_owner(info, regular=True)
+            except (OSError, ValueError) as exc:
+                return f"unsafe {ADDITIONAL_TRACKERS_URL_CACHE_REL}: {exc}"
+            content = handle.read(64)
+            if content.strip():
+                return (
+                    f"stale tracker URL cache file must be removed in private mode: "
+                    f"{ADDITIONAL_TRACKERS_URL_CACHE_REL}"
+                )
+        return None
+    finally:
+        os.close(current)
+
+
+def _remove_url_trackers_cache(config_root: Path) -> bool:
+    """Unlink additional_trackers_from_url.txt if present; return True if removed."""
+    from contextlib import suppress
+    from pathlib import Path as _Path
+
+    rel = _Path(ADDITIONAL_TRACKERS_URL_CACHE_REL)
+    parent_parts = rel.parts[:-1]
+    leaf = rel.name
+    try:
+        current = _open_dir_fd(config_root)
+    except FileNotFoundError:
+        return False
+    try:
+        for part in parent_parts:
+            try:
+                nxt = _open_dir_fd(part, parent=current)
+            except FileNotFoundError:
+                return False
+            os.close(current)
+            current = nxt
+        try:
+            os.unlink(leaf, dir_fd=current)
+        except FileNotFoundError:
+            return False
+        else:
+            with suppress(OSError):
+                os.fsync(current)
+            return True
+    finally:
+        os.close(current)
+
+
+def qbt_sync_tracker_mode(config_root: Path, tracker_mode: str) -> str:
+    """Atomically reconcile qBittorrent.conf (and _new.conf) to tracker_mode.
+
+    Must only be called while qBittorrent is stopped.
+    """
+    from pathlib import Path as _Path
+
+    if tracker_mode not in TRACKER_MODES:
+        raise ValueError("TRACKER_MODE must be 'public' or 'private'")
+
+    rel_dir = _Path("qBittorrent/config")
+    updated_any = False
+    found_any = False
+    try:
+        current = _open_dir_fd(config_root)
+    except FileNotFoundError:
+        if tracker_mode == "private":
+            _remove_url_trackers_cache(config_root)
+        return "missing"
+    try:
+        for part in rel_dir.parts:
+            try:
+                nxt = _open_dir_fd(part, parent=current)
+            except FileNotFoundError:
+                if tracker_mode == "private":
+                    _remove_url_trackers_cache(config_root)
+                return "missing"
+            os.close(current)
+            current = nxt
+
+        for leaf, allow_empty in (
+            ("qBittorrent.conf", False),
+            ("qBittorrent_new.conf", True),
+        ):
+            try:
+                descriptor = os.open(
+                    leaf,
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=current,
+                )
+            except FileNotFoundError:
+                continue
+            raw = _read_qbt_config_fd(current, leaf, descriptor)
+            if allow_empty and not raw.strip():
+                continue
+            found_any = True
+            text = raw.decode("utf-8")
+            updated_text, changed = qbt_apply_tracker_mode_text(text, tracker_mode)
+            if changed:
+                _atomic_replace_qbt_config(
+                    current, leaf, updated_text.encode("utf-8")
+                )
+                updated_any = True
+    finally:
+        os.close(current)
+
+    if tracker_mode == "private" and _remove_url_trackers_cache(config_root):
+        updated_any = True
+
+    if not found_any:
+        return "updated" if updated_any else "missing"
+    return "updated" if updated_any else "unchanged"
+
+
 def _qbt_prepare_config_impl(
     root: Path,
     relative_path: Path,
     seed: Path,
     *,
     backfill_missing: bool = False,
+    tracker_mode: str = DEFAULT_TRACKER_MODE,
 ) -> tuple[str, list[str]]:
     """Safely install seed if missing, enforce 0600, and validate settings."""
     import secrets
     from contextlib import suppress
     from pathlib import Path as _Path
+
+    if tracker_mode not in TRACKER_MODES:
+        raise ValueError("TRACKER_MODE must be 'public' or 'private'")
 
     if (
         relative_path.is_absolute()
@@ -1509,7 +2339,13 @@ def _qbt_prepare_config_impl(
             )
         except FileNotFoundError:
             seed_bytes = read_safe_code_bytes(seed, max_bytes=MAX_QBT_CONFIG_BYTES)
-            seed_problems = qbt_config_problems(seed_bytes.decode("utf-8"))
+            seed_text = seed_bytes.decode("utf-8")
+            if tracker_mode == "private":
+                seed_text, _ = qbt_apply_tracker_mode_text(seed_text, "private")
+                seed_bytes = seed_text.encode("utf-8")
+            seed_problems = qbt_config_problems(
+                seed_text, tracker_mode=tracker_mode
+            )
             if seed_problems:
                 return "", seed_problems
             temp_name = f".{leaf}.tmp-{secrets.token_hex(16)}"
@@ -1540,7 +2376,7 @@ def _qbt_prepare_config_impl(
             )
         raw = _read_qbt_config_fd(current, leaf, descriptor)
         config_text = raw.decode("utf-8")
-        problems = qbt_config_problems(config_text)
+        problems = qbt_config_problems(config_text, tracker_mode=tracker_mode)
 
         new_leaf = f"{_Path(leaf).stem}_new{_Path(leaf).suffix}"
         new_text: str | None = None
@@ -1560,8 +2396,15 @@ def _qbt_prepare_config_impl(
                         f"{new_leaf}: configuration is not valid UTF-8: {exc}"
                     )
                 else:
-                    for problem in qbt_config_problems(new_text):
+                    for problem in qbt_config_problems(
+                        new_text, tracker_mode=tracker_mode
+                    ):
                         problems.append(f"{new_leaf}: {problem}")
+
+        if tracker_mode == "private":
+            cache_problem = qbt_url_trackers_cache_problem(root)
+            if cache_problem is not None:
+                problems.append(cache_problem)
 
         migrated = False
         if backfill_missing and not problems and not installed:
@@ -1589,12 +2432,100 @@ def qbt_prepare_config(
     seed: Path,
     *,
     backfill_missing: bool = False,
+    tracker_mode: str = DEFAULT_TRACKER_MODE,
 ) -> tuple[bool, list[str]]:
     """Safely install seed if missing, enforce 0600, and validate settings."""
     action, problems = _qbt_prepare_config_impl(
-        root, relative_path, seed, backfill_missing=backfill_missing
+        root,
+        relative_path,
+        seed,
+        backfill_missing=backfill_missing,
+        tracker_mode=tracker_mode,
     )
     return action == "installed", problems
+
+
+WATCHED_FOLDERS_MAX_BYTES = 262144
+WATCHED_FOLDERS_KEY = "/watch"
+WATCHED_FOLDERS_ENTRY: dict[str, object] = {
+    "add_torrent_params": {
+        "save_path": "/downloads",
+        "use_auto_tmm": False,
+    },
+    "recursive": False,
+}
+
+
+def qbt_sync_watched_folders(config_root: Path, enabled: bool) -> str:
+    """Safely upsert or remove /watch in qBittorrent's watched_folders.json.
+
+    Must only be called while qBittorrent is stopped so shutdown does not
+    overwrite the updated file.
+    """
+    from pathlib import Path as _Path
+
+    rel = _Path("qBittorrent/config/watched_folders.json")
+    parent_parts = rel.parts[:-1]
+    leaf = rel.name
+
+    current = _open_dir_fd(config_root)
+    try:
+        for part in parent_parts:
+            try:
+                nxt = _open_dir_fd(part, parent=current)
+            except FileNotFoundError:
+                if not enabled:
+                    return "unchanged"
+                os.mkdir(part, 0o700, dir_fd=current)
+                nxt = _open_dir_fd(part, parent=current)
+            os.close(current)
+            current = nxt
+
+        try:
+            descriptor = os.open(
+                leaf,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=current,
+            )
+        except FileNotFoundError:
+            if not enabled:
+                return "unchanged"
+            data: dict[str, object] = {}
+        else:
+            with os.fdopen(descriptor, "rb") as handle:
+                check_private_owner(os.fstat(handle.fileno()), regular=True)
+                raw = handle.read(WATCHED_FOLDERS_MAX_BYTES + 1)
+            if len(raw) > WATCHED_FOLDERS_MAX_BYTES:
+                raise ValueError("watched_folders.json exceeds size limit")
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise ValueError(
+                    f"watched_folders.json is not valid JSON: {exc}"
+                ) from exc
+            if not isinstance(parsed, dict):
+                raise TypeError("watched_folders.json must be a JSON object")
+            data = parsed
+
+        if enabled:
+            existing = data.get(WATCHED_FOLDERS_KEY)
+            if existing == WATCHED_FOLDERS_ENTRY:
+                return "unchanged"
+            data[WATCHED_FOLDERS_KEY] = WATCHED_FOLDERS_ENTRY
+            payload = (json.dumps(data, indent=4, sort_keys=True) + "\n").encode(
+                "utf-8"
+            )
+            _atomic_replace_qbt_config(current, leaf, payload)
+            return "updated"
+
+        if WATCHED_FOLDERS_KEY not in data:
+            return "unchanged"
+        data.pop(WATCHED_FOLDERS_KEY, None)
+        payload = (json.dumps(data, indent=4, sort_keys=True) + "\n").encode("utf-8")
+        _atomic_replace_qbt_config(current, leaf, payload)
+        return "removed"
+    finally:
+        os.close(current)
 
 
 def same_value(actual: object, expected: object) -> bool:
@@ -1606,12 +2537,18 @@ class PreferencesError(ValueError):
     """The preferences document could not be interpreted."""
 
 
-def evaluate_preferences(preferences: object) -> tuple[list[str], list[str]]:
+def evaluate_preferences(
+    preferences: object, *, tracker_mode: str = DEFAULT_TRACKER_MODE
+) -> tuple[list[str], list[str]]:
     """Returns (fields, violations) for the running qBittorrent.
 
     fields: interface, listen port, tracker addition enabled, tracker count.
-    violations: one line per safety setting that differs from QBT_SETTINGS.
+    violations: one line per safety setting that differs from QBT_SETTINGS
+    and tracker_mode policy.
     """
+    if tracker_mode not in TRACKER_MODES:
+        raise ValueError("TRACKER_MODE must be 'public' or 'private'")
+    is_private = tracker_mode == "private"
     if not isinstance(preferences, dict):
         raise PreferencesError("preferences are not a JSON object")
     violations: list[str] = []
@@ -1637,6 +2574,16 @@ def evaluate_preferences(preferences: object) -> tuple[list[str], list[str]]:
         if key not in preferences:
             missing.append(key)
             continue
+        if is_private and key == "anonymous_mode":
+            expected = False
+        if is_private and key == "encryption":
+            actual_enc = preferences[key]
+            if not (same_value(actual_enc, 0) or same_value(actual_enc, 1)):
+                violations.append(
+                    "qBittorrent preference encryption has an unsafe value in "
+                    "private mode, expected 0 or 1"
+                )
+            continue
         if key == "random_port":
             if definitely_parked:
                 continue
@@ -1651,6 +2598,34 @@ def evaluate_preferences(preferences: object) -> tuple[list[str], list[str]]:
                 f"qBittorrent preference {key} has an unsafe value, "
                 f"expected {json.dumps(expected)}"
             )
+    if is_private:
+        for priv_false_key in ("dht", "pex", "add_trackers_enabled"):
+            if priv_false_key not in preferences:
+                missing.append(priv_false_key)
+                continue
+            if not same_value(preferences[priv_false_key], False):
+                violations.append(
+                    f"qBittorrent preference {priv_false_key} has an unsafe value "
+                    "in private mode, expected false"
+                )
+        if "add_trackers" not in preferences:
+            missing.append("add_trackers")
+        elif (
+            not isinstance(preferences["add_trackers"], str)
+            or preferences["add_trackers"].strip() != ""
+        ):
+            violations.append(
+                "qBittorrent preference add_trackers must be empty in private mode"
+            )
+        for priv_empty_opt_key in ("add_trackers_url", "add_trackers_url_list"):
+            if priv_empty_opt_key in preferences and (
+                not isinstance(preferences[priv_empty_opt_key], str)
+                or preferences[priv_empty_opt_key].strip() != ""
+            ):
+                violations.append(
+                    f"qBittorrent preference {priv_empty_opt_key} must be empty "
+                    "in private mode"
+                )
     for optional_true_key in (
         "ssrf_mitigation",
         "validate_https_tracker_certificate",
@@ -1666,6 +2641,7 @@ def evaluate_preferences(preferences: object) -> tuple[list[str], list[str]]:
     for optional_false_key in (
         "resolve_peer_hostnames",
         "autorun_on_torrent_finished_enabled",
+        "add_trackers_from_url_enabled",
     ):
         if optional_false_key in preferences and not same_value(
             preferences[optional_false_key], False
@@ -1996,7 +2972,9 @@ def listen_binding(
     return "unassigned " + listed
 
 
-def gluetun_env_settings(env_text: str) -> tuple[list[str], list[str]]:
+def gluetun_env_settings(
+    env_text: str, *, proxy_enabled: bool = False
+) -> tuple[list[str], list[str]]:
     """Extract Gluetun VPN mode/country env vars and check containment settings."""
     env: dict[str, str] = {}
     for line in env_text.splitlines():
@@ -2030,6 +3008,8 @@ def gluetun_env_settings(env_text: str) -> tuple[list[str], list[str]]:
         "FIREWALL_VPN_INPUT_PORTS",
         "EXTRA_SUBNETS",
         "DNS_UPSTREAM_PLAIN_ADDRESSES",
+        "DNS_REBINDING_PROTECTION_EXEMPT_HOSTNAMES",
+        "DNS_PUBLIC_NAMES_AS_LOCAL",
     ):
         if env.get(empty_key, "").strip():
             violations.append(f"Gluetun {empty_key} must be empty")
@@ -2056,11 +3036,47 @@ def gluetun_env_settings(env_text: str) -> tuple[list[str], list[str]]:
     for ipv6_key in ("DNS_UPSTREAM_IPV6", "DOT_IPV6"):
         if env.get(ipv6_key, "off") != "off":
             violations.append(f"Gluetun {ipv6_key} must be 'off'")
-    # The image leaves HTTPPROXY empty when disabled; check every alias
-    # independently so HTTPPROXY=off cannot mask PROXY=on or TINYPROXY=on.
-    for proxy_key in ("HTTPPROXY", "PROXY", "TINYPROXY"):
-        if (env.get(proxy_key) or "off") != "off":
-            violations.append(f"Gluetun {proxy_key} must be 'off'")
+    if proxy_enabled:
+        if env.get("HTTPPROXY") != "on":
+            violations.append(
+                "Gluetun HTTPPROXY must be 'on' when VPN_PROXY_ENABLED=1"
+            )
+        for retro_key in ("PROXY", "TINYPROXY"):
+            if (env.get(retro_key) or "off") != "off":
+                violations.append(f"Gluetun {retro_key} must be 'off'")
+        if env.get("HTTPPROXY_LISTENING_ADDRESS") != ":8889":
+            violations.append("Gluetun HTTPPROXY_LISTENING_ADDRESS must be ':8889'")
+        if env.get("HTTPPROXY_STEALTH") != "on":
+            violations.append("Gluetun HTTPPROXY_STEALTH must be 'on'")
+        if env.get("HTTPPROXY_LOG", "off") != "off":
+            violations.append("Gluetun HTTPPROXY_LOG must be 'off'")
+        for inline_cred in ("HTTPPROXY_USER", "HTTPPROXY_PASSWORD"):
+            if env.get(inline_cred, ""):
+                violations.append(
+                    f"Gluetun {inline_cred} must be empty (use secret files)"
+                )
+        if (
+            env.get("HTTPPROXY_USER_SECRETFILE")
+            != "/run/secrets/proxy_upstream_user"
+        ):
+            violations.append(
+                "Gluetun HTTPPROXY_USER_SECRETFILE must point to "
+                "/run/secrets/proxy_upstream_user"
+            )
+        if (
+            env.get("HTTPPROXY_PASSWORD_SECRETFILE")
+            != "/run/secrets/proxy_upstream_password"
+        ):
+            violations.append(
+                "Gluetun HTTPPROXY_PASSWORD_SECRETFILE must point to "
+                "/run/secrets/proxy_upstream_password"
+            )
+    else:
+        # The image leaves HTTPPROXY empty when disabled; check every alias
+        # independently so HTTPPROXY=off cannot mask PROXY=on or TINYPROXY=on.
+        for proxy_key in ("HTTPPROXY", "PROXY", "TINYPROXY"):
+            if (env.get(proxy_key) or "off") != "off":
+                violations.append(f"Gluetun {proxy_key} must be 'off'")
     if env.get("SHADOWSOCKS", "off") != "off":
         violations.append("Gluetun SHADOWSOCKS must be 'off'")
     if env.get("SOCKS5_ENABLED", "off") != "off":
@@ -2519,6 +3535,7 @@ def geoip_install(source: Path, destination: Path) -> None:
 
 
 RUNTIME_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+DEFAULT_VM_START_TIMEOUT_SECONDS = 120
 LIFECYCLE_DESCRIPTOR = 9
 LIFECYCLE_SCRIPTS = {"start-stack.sh", "stop-stack.sh", "stack-compose.sh"}
 
@@ -2881,10 +3898,11 @@ def bounded_output(
     byte_limit: int,
     *,
     env: dict[str, str] | None = None,
+    always_output: bool = False,
 ) -> int:
     """Capture a subprocess's complete stdout within time and size limits."""
     status, output = _run_bounded(command, seconds, byte_limit, env=env)
-    if status == 0:
+    if status == 0 or always_output:
         sys.stdout.buffer.write(output)
     return status
 
@@ -2988,6 +4006,340 @@ def _verify_podman_machine_rootless(machine: str) -> int:
             "socket; verify the machine Rootful setting before using Compose"
         )
     return 0
+
+
+def _colima_profile_for_context(name: str) -> str | None:
+    if name == "colima":
+        return "default"
+    if name.startswith("colima-"):
+        profile = name[len("colima-") :]
+        if profile and RUNTIME_NAME.fullmatch(profile) is not None:
+            return profile
+    return None
+
+
+def _parse_colima_profiles(raw_text: str) -> list[dict[str, Any]]:
+    stripped = raw_text.strip()
+    if not stripped:
+        return []
+    try:
+        if stripped.startswith("["):
+            parsed = json.loads(stripped)
+        else:
+            parsed = [
+                json.loads(line) for line in stripped.splitlines() if line.strip()
+            ]
+    except ValueError:
+        raise ValueError("invalid Colima profile metadata") from None
+    if not isinstance(parsed, list) or any(
+        not isinstance(row, dict) for row in parsed
+    ):
+        raise ValueError("invalid Colima profile metadata")
+    return parsed
+
+
+def _cmd_runtime_wake_vm(
+    engine: str,
+    name: str,
+    expected_endpoint: str,
+    timeout_seconds: float,
+) -> int:
+    import math
+    import shutil
+    import subprocess
+    import time
+
+    if engine not in ("docker", "podman"):
+        return _runtime_error("runtime must be podman or docker")
+    if RUNTIME_NAME.fullmatch(name) is None:
+        return _runtime_error("invalid runtime target name")
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        return _runtime_error("VM_START_TIMEOUT_SECONDS must be a positive integer")
+
+    colima_profile = _colima_profile_for_context(name) if engine == "docker" else None
+    if colima_profile is not None:
+        # `colima stop` removes its Docker context metadata file while stopped;
+        # allow waking an existing profile as long as no drifted context exists.
+        ep_status, ep_current, _ = _resolve_live_endpoint(
+            engine, name, stderr=subprocess.DEVNULL
+        )
+        if ep_status == 0 and ep_current != expected_endpoint:
+            return _endpoint_changed()
+    else:
+        verify_status = _verify_live_endpoint(engine, name, expected_endpoint)
+        if verify_status != 0:
+            return verify_status
+
+    deadline = time.monotonic() + timeout_seconds
+    clean_env = _clean_routing_env()
+    podman_machine = ""
+
+    def _remaining() -> float:
+        return max(0.0, deadline - time.monotonic())
+
+    if engine == "docker":
+        if colima_profile is not None:
+            if not shutil.which("colima"):
+                return _runtime_error("colima CLI is not installed or not on PATH")
+            remaining = _remaining()
+            if remaining <= 0:
+                return _runtime_error(
+                    f"timed out after {int(timeout_seconds)}s waiting for "
+                    f"docker runtime {name} to become ready"
+                )
+            try:
+                status, raw = _run_bounded(
+                    ["colima", "list", "--json"],
+                    min(10.0, remaining),
+                    262144,
+                    env=clean_env,
+                )
+            except _CommandTimeout as exc:
+                return fail(str(exc), 2)
+            except (OSError, ValueError) as exc:
+                return _runtime_error(f"could not list Colima profiles: {exc}")
+            if status != 0:
+                return _runtime_error("could not list Colima profiles")
+            try:
+                profiles = _parse_colima_profiles(
+                    raw.decode("utf-8", errors="replace")
+                )
+            except ValueError as exc:
+                return _runtime_error(str(exc))
+            matches = [row for row in profiles if row.get("name") == colima_profile]
+            if len(matches) != 1:
+                return _runtime_error(
+                    f"Colima profile '{colima_profile}' does not exist; "
+                    "create it manually before using AUTO_START_VM"
+                )
+            runtime_val = matches[0].get("runtime")
+            if (
+                isinstance(runtime_val, str)
+                and runtime_val
+                and runtime_val != "docker"
+            ):
+                return _runtime_error(
+                    f"Colima profile '{colima_profile}' does not use the docker runtime"
+                )
+            start_cmd = (
+                ["colima", "start", "--activate=false"]
+                if colima_profile == "default"
+                else [
+                    "colima",
+                    "start",
+                    "--profile",
+                    colima_profile,
+                    "--activate=false",
+                ]
+            )
+            remaining = _remaining()
+            if remaining <= 0:
+                return _runtime_error(
+                    f"timed out after {int(timeout_seconds)}s waiting for "
+                    f"docker runtime {name} to become ready"
+                )
+            try:
+                start_rc, _ = _run_bounded(
+                    start_cmd, remaining, 262144, env=clean_env
+                )
+            except _CommandTimeout as exc:
+                return fail(str(exc), 2)
+            except (OSError, ValueError) as exc:
+                return _runtime_error(
+                    f"could not start Colima profile '{colima_profile}': {exc}"
+                )
+            if start_rc != 0:
+                return _runtime_error(
+                    f"could not start Colima profile '{colima_profile}'"
+                )
+        elif name == "desktop-linux":
+            remaining = _remaining()
+            if remaining <= 0:
+                return _runtime_error(
+                    f"timed out after {int(timeout_seconds)}s waiting for "
+                    f"docker runtime {name} to become ready"
+                )
+            try:
+                open_rc, _ = _run_bounded(
+                    ["open", "-g", "-a", "/Applications/Docker.app"],
+                    min(15.0, remaining),
+                    65536,
+                    env=clean_env,
+                )
+            except (_CommandTimeout, OSError, ValueError):
+                return _runtime_error(
+                    "could not launch Docker Desktop (/Applications/Docker.app)"
+                )
+            if open_rc != 0:
+                return _runtime_error(
+                    "could not launch Docker Desktop (/Applications/Docker.app)"
+                )
+        else:
+            return _runtime_error(
+                f"automatic VM wake-up is not supported for docker target {name}; "
+                "start it manually"
+            )
+    else:
+        if not expected_endpoint.startswith("ssh://"):
+            return _runtime_error(
+                "cannot automatically start Podman endpoint without a "
+                "local machine SSH target"
+            )
+        remaining = _remaining()
+        if remaining <= 0:
+            return _runtime_error(
+                f"timed out after {int(timeout_seconds)}s waiting for "
+                f"podman runtime {name} to become ready"
+            )
+        try:
+            list_rc, list_raw = _run_bounded(
+                ["podman", "machine", "list", "--format", "json"],
+                min(10.0, remaining),
+                262144,
+                env=clean_env,
+            )
+        except _CommandTimeout as exc:
+            return fail(str(exc), 2)
+        except (OSError, ValueError):
+            return _runtime_error("could not list Podman machines")
+        if list_rc != 0:
+            return _runtime_error("could not list Podman machines")
+        try:
+            machines = json.loads(list_raw.decode("utf-8"))
+            podman_machine = podman_machine_name(expected_endpoint, machines)
+        except (UnicodeDecodeError, ValueError, TypeError) as exc:
+            detail = (
+                "invalid Podman machine metadata"
+                if isinstance(exc, (UnicodeDecodeError, json.JSONDecodeError))
+                else str(exc)
+            )
+            return _runtime_error(detail)
+        if _verify_podman_machine_rootless(podman_machine) != 0:
+            return 2
+        remaining = _remaining()
+        if remaining <= 0:
+            return _runtime_error(
+                f"timed out after {int(timeout_seconds)}s waiting for "
+                f"podman runtime {name} to become ready"
+            )
+        try:
+            start_rc, _ = _run_bounded(
+                ["podman", "machine", "start", podman_machine],
+                remaining,
+                262144,
+                env=clean_env,
+            )
+        except _CommandTimeout as exc:
+            return fail(str(exc), 2)
+        except (OSError, ValueError) as exc:
+            return _runtime_error(
+                f"could not start Podman machine '{podman_machine}': {exc}"
+            )
+        if start_rc != 0:
+            return _runtime_error(
+                f"could not start Podman machine '{podman_machine}'"
+            )
+
+    while True:
+        verify_status = _verify_live_endpoint(engine, name, expected_endpoint)
+        if verify_status != 0:
+            return verify_status
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return _runtime_error(
+                f"timed out after {int(timeout_seconds)}s waiting for "
+                f"{engine} runtime {name} to become ready"
+            )
+        probe_timeout = min(10.0, max(1.0, remaining))
+        try:
+            if engine == "docker":
+                rc, raw = _run_bounded(
+                    ["docker", "--context", name, "info", "--format", "{{.OSType}}"],
+                    probe_timeout,
+                    65536,
+                    env=clean_env,
+                    stderr=subprocess.DEVNULL,
+                )
+            else:
+                rc, raw = _run_bounded(
+                    [
+                        "podman",
+                        "--connection",
+                        name,
+                        "info",
+                        "--format",
+                        "{{.Host.Security.Rootless}}",
+                    ],
+                    probe_timeout,
+                    65536,
+                    env=clean_env,
+                    stderr=subprocess.DEVNULL,
+                )
+        except (_CommandTimeout, OSError, ValueError):
+            rc, raw = 1, b""
+        if rc == 0:
+            val = raw.decode("utf-8", errors="replace").strip()
+            if engine == "docker":
+                if val == "linux":
+                    print(f"PASS: woke docker runtime VM ({name})")
+                    return 0
+                if val:
+                    print(
+                        "FAIL: Docker must run Linux containers", file=sys.stderr
+                    )
+                    return 1
+            else:
+                if val == "false":
+                    print(
+                        "FAIL: selected Podman connection is rootful", file=sys.stderr
+                    )
+                    return 1
+                if val == "true":
+                    if _verify_podman_machine_rootless(podman_machine) != 0:
+                        return 2
+                    print(f"PASS: woke podman runtime VM ({name})")
+                    return 0
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return _runtime_error(
+                f"timed out after {int(timeout_seconds)}s waiting for "
+                f"{engine} runtime {name} to become ready"
+            )
+        time.sleep(min(1.0, remaining))
+
+
+def _cmd_runtime_wake_saved_colima(
+    project_dir: str,
+    requested_engine: str,
+    requested_name: str,
+    timeout_seconds: float,
+) -> int:
+    import subprocess
+    from pathlib import Path as _Path
+
+    saved = runtime_load(_Path(project_dir) / ".runtime.json")
+    if (
+        saved is None
+        or saved["engine"] != "docker"
+        or _colima_profile_for_context(saved["name"]) is None
+    ):
+        return 1
+    if requested_engine and (
+        requested_engine != "docker" or requested_name != saved["name"]
+    ):
+        return 1
+    ep_status, ep_current, _ = _resolve_live_endpoint(
+        "docker", saved["name"], stderr=subprocess.DEVNULL
+    )
+    if ep_status == 0 and ep_current != saved["endpoint"]:
+        return _endpoint_changed()
+    print(
+        f"Container runtime docker ({saved['name']}) context is absent; "
+        "attempting automatic Colima VM wake-up..."
+    )
+    return _cmd_runtime_wake_vm(
+        "docker", saved["name"], saved["endpoint"], timeout_seconds
+    )
 
 
 def _cmd_runtime_init(
@@ -3190,6 +4542,8 @@ def _cmd_verified_compose(
     state_dir: str | None = None,
     assets_dir: str | None = None,
 ) -> int:
+    from pathlib import Path as _Path
+
     if _verify_live_endpoint(engine, name, expected_endpoint) != 0:
         return 2
     effective_state = code_dir if state_dir is None else state_dir
@@ -3198,15 +4552,26 @@ def _cmd_verified_compose(
         if assets_dir is None and effective_state == code_dir
         else (f"{effective_state}/assets" if assets_dir is None else assets_dir)
     )
+    env_path = _Path(env_file) if env_file and env_file != "/dev/null" else None
+    profile, proxy_enabled, _ = resolve_stack_topology(env_path)
+    watch_enabled = resolve_watch_enabled(env_path, profile=profile)
+    trackers_sync_enabled = resolve_trackers_sync_enabled(env_path, profile=profile)
+    file_args: list[str] = []
+    for compose_file in compose_file_paths(
+        _Path(code_dir),
+        engine,
+        profile=profile,
+        proxy_enabled=proxy_enabled,
+        watch_enabled=watch_enabled,
+        trackers_sync_enabled=trackers_sync_enabled,
+    ):
+        file_args.extend(["--file", compose_file])
     base_args = [
         "--project-name",
         "gluetun-stack",
         "--project-directory",
         effective_state,
-        "--file",
-        f"{code_dir}/compose.yaml",
-        "--file",
-        f"{code_dir}/compose.{engine}.yaml",
+        *file_args,
         "--env-file",
         env_file,
         *arguments,
@@ -3493,6 +4858,16 @@ def _dispatch(command: str, raw: list[str]) -> int:
     elif command == "runtime-init":
         project_dir, req_engine, req_name = _expect_args(command, raw, 3)
         return _cmd_runtime_init(project_dir, req_engine, req_name)
+    elif command == "runtime-wake-vm":
+        engine, name, endpoint, timeout_arg = _expect_args(command, raw, 4)
+        timeout_val = float(timeout_arg)
+        return _cmd_runtime_wake_vm(engine, name, endpoint, timeout_val)
+    elif command == "runtime-wake-saved-colima":
+        project_dir, req_engine, req_name, timeout_arg = _expect_args(command, raw, 4)
+        timeout_val = float(timeout_arg)
+        return _cmd_runtime_wake_saved_colima(
+            project_dir, req_engine, req_name, timeout_val
+        )
     elif command == "compose-ready":
         engine, name, endpoint = _expect_args(command, raw, 3)
         return _cmd_compose_ready(engine, name, endpoint)
@@ -3591,10 +4966,17 @@ def _dispatch(command: str, raw: list[str]) -> int:
                 "for loopback-only publication"
             )
     elif command == "bounded-output":
-        clean = _strip_separator(raw)
+        clean = list(raw)
+        always_out = False
+        while clean and clean[0] == "--always-output":
+            always_out = True
+            clean.pop(0)
+        clean = _strip_separator(clean)
         if len(clean) < 2:
             raise ValueError("bounded-output requires seconds and byte_limit")
-        return bounded_output(clean[2:], float(clean[0]), int(clean[1]))
+        return bounded_output(
+            clean[2:], float(clean[0]), int(clean[1]), always_output=always_out
+        )
     elif command == "lifecycle-check":
         from pathlib import Path as _Path
 
@@ -3627,18 +5009,127 @@ def _dispatch(command: str, raw: list[str]) -> int:
 
         code_arg, state_arg = _expect_args(command, raw, 2)
         print(stage_assets(_Path(code_arg), _Path(state_arg)))
+    elif command == "stack-topology":
+        from pathlib import Path as _Path
+
+        (env_arg,) = _expect_args(command, raw, 1)
+        env_path = _Path(env_arg) if env_arg and env_arg != "/dev/null" else None
+        profile, proxy_enabled, proxy_port = resolve_stack_topology(env_path)
+        watch_enabled = resolve_watch_enabled(env_path, profile=profile)
+        tracker_mode = resolve_tracker_mode(env_path)
+        trackers_sync_enabled = profile == "full" and tracker_mode == "public"
+        print(profile)
+        print("1" if proxy_enabled else "0")
+        print(proxy_port)
+        services = active_stack_services(
+            profile=profile,
+            proxy_enabled=proxy_enabled,
+            trackers_sync_enabled=trackers_sync_enabled,
+        )
+        print(" ".join(services))
+        print("1" if watch_enabled else "0")
+        print(tracker_mode)
+        print("1" if trackers_sync_enabled else "0")
+    elif command == "ensure-proxy-secrets":
+        from pathlib import Path as _Path
+
+        clean = list(raw)
+        rotate = False
+        while clean and clean[0] == "--rotate":
+            rotate = True
+            clean.pop(0)
+        (state_arg,) = _expect_args(command, clean, 1)
+        changed = ensure_proxy_secrets(_Path(state_arg), rotate=rotate)
+        if changed:
+            print("rotated" if rotate else "created")
+    elif command == "curl-proxy-config":
+        from pathlib import Path as _Path
+
+        state_arg, port_arg = _expect_args(command, raw, 2)
+        sys.stdout.write(
+            curl_proxy_config(_Path(state_arg), parse_proxy_port(port_arg))
+        )
+    elif command == "validate-network-internal":
+        _expect_args(command, raw, 0)
+        return 0 if validate_network_internal(sys.stdin.read()) else 1
+    elif command == "check-python-syntax":
+        import ast
+        from pathlib import Path as _Path
+
+        clean = list(raw)
+        code_opt: Path | None = None
+        if clean[:1] == ["--code-dir"]:
+            if len(clean) < 2:
+                raise ValueError("--code-dir requires a path")
+            code_opt = _Path(clean[1])
+            clean = clean[2:]
+        (file_arg,) = _expect_args(command, clean, 1)
+        source = read_safe_code_text(
+            _Path(file_arg), max_bytes=MAX_STAGED_ASSET_BYTES, base_dir=code_opt
+        )
+        try:
+            ast.parse(source, filename=file_arg)
+        except SyntaxError as exc:
+            raise ValueError(f"invalid Python syntax in {file_arg}: {exc}") from None
     elif command == "validate-compose-mounts":
         from pathlib import Path as _Path
 
-        state_arg, assets_arg = _expect_args(command, raw, 2)
+        clean = list(raw)
+        profile_opt = "full"
+        proxy_opt = False
+        watch_opt = False
+        trackers_sync_opt = True
+        while clean and clean[0] in (
+            "--profile",
+            "--proxy",
+            "--watch",
+            "--trackers-sync",
+        ):
+            opt = clean.pop(0)
+            if not clean:
+                raise ValueError(f"{opt} requires a value")
+            val = clean.pop(0)
+            if opt == "--profile":
+                profile_opt = val
+            elif opt == "--proxy":
+                proxy_opt = val == "1"
+            elif opt == "--watch":
+                watch_opt = val == "1"
+            else:
+                trackers_sync_opt = val == "1"
+        state_arg, assets_arg = _expect_args(command, clean, 2)
         validate_compose_mounts(
             json.load(sys.stdin),
             state_dir=_Path(state_arg),
             assets_dir=_Path(assets_arg),
+            profile=profile_opt,
+            proxy_enabled=proxy_opt,
+            watch_enabled=watch_opt,
+            trackers_sync_enabled=trackers_sync_opt,
         )
     elif command == "compose-settings":
-        _expect_args(command, raw, 0)
-        print("\n".join(compose_settings(json.load(sys.stdin))))
+        clean = list(raw)
+        profile_opt = "full"
+        watch_opt: bool | None = None
+        while clean and clean[0] in ("--profile", "--watch"):
+            opt = clean.pop(0)
+            if not clean:
+                raise ValueError(f"{opt} requires a value")
+            val = clean.pop(0)
+            if opt == "--profile":
+                profile_opt = val
+            else:
+                watch_opt = val == "1"
+        _expect_args(command, clean, 0)
+        print(
+            "\n".join(
+                compose_settings(
+                    json.load(sys.stdin),
+                    profile=profile_opt,
+                    watch_enabled=watch_opt,
+                )
+            )
+        )
     elif command == "compose-countries":
         _expect_args(command, raw, 0)
         environment = json.load(sys.stdin)["services"]["gluetun"]["environment"]
@@ -3653,11 +5144,14 @@ def _dispatch(command: str, raw: list[str]) -> int:
     elif command == "compose-inventory":
         labels_file: str | None = None
         check_labels = False
+        include_proxy = False
         idx = 0
         while idx < len(raw):
             item = raw[idx]
             if item == "--check-labels":
                 check_labels = True
+            elif item == "--include-proxy":
+                include_proxy = True
             elif item == "--labels-file":
                 idx += 1
                 if idx >= len(raw):
@@ -3682,7 +5176,13 @@ def _dispatch(command: str, raw: list[str]) -> int:
                 cid, sep, value = line.partition("=")
                 if sep and cid.strip():
                     extra_oneoff[cid.strip()] = value.strip().lower() == "true"
-        print(" ".join(compose_inventory(raw_text, extra_oneoff)))
+        print(
+            " ".join(
+                compose_inventory(
+                    raw_text, extra_oneoff, include_proxy=include_proxy
+                )
+            )
+        )
     elif command == "validate-countries":
         (value,) = _expect_args(command, raw, 1)
         countries = [item.strip(" \t") for item in value.split(",")]
@@ -3732,8 +5232,19 @@ def _dispatch(command: str, raw: list[str]) -> int:
         code_opt: Path | None = None
         state_opt: Path | None = None
         auth_opt: Path | None = None
-        while clean and clean[0] in ("--code-dir", "--state-dir", "--auth-file"):
+        watch_path_opt: Path | None = None
+        no_downloads = False
+        while clean and clean[0] in (
+            "--code-dir",
+            "--state-dir",
+            "--auth-file",
+            "--watch-path",
+            "--no-downloads",
+        ):
             opt = clean.pop(0)
+            if opt == "--no-downloads":
+                no_downloads = True
+                continue
             if not clean:
                 raise ValueError(f"{opt} requires a path")
             val = _Path(clean.pop(0))
@@ -3741,15 +5252,29 @@ def _dispatch(command: str, raw: list[str]) -> int:
                 code_opt = val
             elif opt == "--state-dir":
                 state_opt = val
+            elif opt == "--watch-path":
+                watch_path_opt = val
             else:
                 auth_opt = val
-        (downloads,) = _expect_args(command, clean, 1)
-        validate_host_paths(
-            _Path(downloads),
-            code_dir=code_opt,
-            state_dir=state_opt,
-            auth_file=auth_opt,
-        )
+        if no_downloads:
+            _expect_args(command, clean, 0)
+            validate_host_paths(
+                None,
+                watch=watch_path_opt,
+                code_dir=code_opt,
+                state_dir=state_opt,
+                auth_file=auth_opt,
+                require_downloads=False,
+            )
+        else:
+            (downloads,) = _expect_args(command, clean, 1)
+            validate_host_paths(
+                _Path(downloads),
+                watch=watch_path_opt,
+                code_dir=code_opt,
+                state_dir=state_opt,
+                auth_file=auth_opt,
+            )
     elif command == "qbt-config":
         import errno
         from pathlib import Path as _Path
@@ -3757,12 +5282,27 @@ def _dispatch(command: str, raw: list[str]) -> int:
         clean = list(raw)
         optional = False
         allow_empty = False
-        while clean and clean[0] in ("--optional", "--allow-empty"):
+        tracker_mode = DEFAULT_TRACKER_MODE
+        config_root: Path | None = None
+        while clean and clean[0] in (
+            "--optional",
+            "--allow-empty",
+            "--tracker-mode",
+            "--config-root",
+        ):
             opt = clean.pop(0)
             if opt == "--optional":
                 optional = True
-            else:
+            elif opt == "--allow-empty":
                 allow_empty = True
+            elif opt == "--tracker-mode":
+                if not clean:
+                    raise ValueError("--tracker-mode requires a value")
+                tracker_mode = clean.pop(0)
+            else:
+                if not clean:
+                    raise ValueError("--config-root requires a path")
+                config_root = _Path(clean.pop(0))
         (file_arg,) = _expect_args(command, clean, 1)
         try:
             config_text = read_safe_text(
@@ -3770,6 +5310,11 @@ def _dispatch(command: str, raw: list[str]) -> int:
             )
         except FileNotFoundError:
             if optional:
+                if tracker_mode == "private" and config_root is not None:
+                    cache_problem = qbt_url_trackers_cache_problem(config_root)
+                    if cache_problem is not None:
+                        print(cache_problem, file=sys.stderr)
+                        return 1
                 return 0
             raise
         except UnicodeDecodeError as exc:
@@ -3780,7 +5325,11 @@ def _dispatch(command: str, raw: list[str]) -> int:
             raise
         if allow_empty and not config_text.strip():
             return 0
-        problems = qbt_config_problems(config_text)
+        problems = qbt_config_problems(config_text, tracker_mode=tracker_mode)
+        if tracker_mode == "private" and config_root is not None:
+            cache_problem = qbt_url_trackers_cache_problem(config_root)
+            if cache_problem is not None:
+                problems.append(cache_problem)
         for problem in problems:
             print(problem, file=sys.stderr)
         return 1 if problems else 0
@@ -3789,9 +5338,15 @@ def _dispatch(command: str, raw: list[str]) -> int:
 
         clean = list(raw)
         backfill_missing = False
-        while clean and clean[0] == "--backfill-missing":
-            clean.pop(0)
-            backfill_missing = True
+        tracker_mode = DEFAULT_TRACKER_MODE
+        while clean and clean[0] in ("--backfill-missing", "--tracker-mode"):
+            opt = clean.pop(0)
+            if opt == "--backfill-missing":
+                backfill_missing = True
+            else:
+                if not clean:
+                    raise ValueError("--tracker-mode requires a value")
+                tracker_mode = clean.pop(0)
         root_arg, rel_arg, seed_arg = _expect_args(command, clean, 3)
         try:
             action, problems = _qbt_prepare_config_impl(
@@ -3799,6 +5354,7 @@ def _dispatch(command: str, raw: list[str]) -> int:
                 _Path(rel_arg),
                 _Path(seed_arg),
                 backfill_missing=backfill_missing,
+                tracker_mode=tracker_mode,
             )
         except UnicodeDecodeError as exc:
             return fail(f"qBittorrent configuration is not valid UTF-8: {exc}")
@@ -3807,10 +5363,49 @@ def _dispatch(command: str, raw: list[str]) -> int:
         for problem in problems:
             print(problem, file=sys.stderr)
         return 1 if problems else 0
+    elif command == "qbt-sync-tracker-mode":
+        from pathlib import Path as _Path
+
+        clean = list(raw)
+        tracker_mode: str | None = None
+        while clean and clean[0] == "--mode":
+            clean.pop(0)
+            if not clean:
+                raise ValueError("--mode requires a value")
+            tracker_mode = clean.pop(0)
+        if tracker_mode not in TRACKER_MODES:
+            raise ValueError(
+                "qbt-sync-tracker-mode requires --mode public|private"
+            )
+        (root_arg,) = _expect_args(command, clean, 1)
+        print(qbt_sync_tracker_mode(_Path(root_arg), tracker_mode))
+    elif command == "qbt-sync-watched-folders":
+        from pathlib import Path as _Path
+
+        clean = list(raw)
+        watch_flag: bool | None = None
+        while clean and clean[0] in ("--enabled", "--disabled"):
+            opt = clean.pop(0)
+            watch_flag = opt == "--enabled"
+        if watch_flag is None:
+            raise ValueError(
+                "qbt-sync-watched-folders requires --enabled or --disabled"
+            )
+        (root_arg,) = _expect_args(command, clean, 1)
+        print(qbt_sync_watched_folders(_Path(root_arg), watch_flag))
     elif command == "qbt-preferences":
-        _expect_args(command, raw, 0)
+        clean = list(raw)
+        tracker_mode = DEFAULT_TRACKER_MODE
+        while clean and clean[0] == "--tracker-mode":
+            clean.pop(0)
+            if not clean:
+                raise ValueError("--tracker-mode requires a value")
+            tracker_mode = clean.pop(0)
+        _expect_args(command, clean, 0)
         try:
-            fields, violations = evaluate_preferences(json.load(sys.stdin))
+            fields, violations = evaluate_preferences(
+                json.load(sys.stdin), tracker_mode=tracker_mode
+            )
         except (PreferencesError, ValueError, RecursionError) as exc:
             return fail(str(exc), 2)
         print("\n".join(fields + violations))
@@ -3881,8 +5476,17 @@ def _dispatch(command: str, raw: list[str]) -> int:
             return 2
         print(status[1])
     elif command == "gluetun-settings":
-        _expect_args(command, raw, 0)
-        fields, violations = gluetun_env_settings(sys.stdin.read())
+        clean = list(raw)
+        proxy_opt = False
+        while clean and clean[0] == "--proxy-enabled":
+            clean.pop(0)
+            if not clean:
+                raise ValueError("--proxy-enabled requires 0 or 1")
+            proxy_opt = clean.pop(0) == "1"
+        _expect_args(command, clean, 0)
+        fields, violations = gluetun_env_settings(
+            sys.stdin.read(), proxy_enabled=proxy_opt
+        )
         print("\n".join(fields + violations))
     elif command == "listen-binding":
         (port_arg,) = _expect_args(command, raw, 1)
@@ -3985,6 +5589,9 @@ def _dispatch(command: str, raw: list[str]) -> int:
 
         import stack_cli
 
+        clean = _strip_separator(raw)
+        if len(clean) not in (7, 12, 13):
+            raise ValueError("write-checker-report expects 7, 12, or 13 arguments")
         (
             report_arg,
             exit_arg,
@@ -3993,7 +5600,8 @@ def _dispatch(command: str, raw: list[str]) -> int:
             ipv4_arg,
             http_failed_arg,
             http_unknown_arg,
-        ) = _expect_args(command, raw, 7)
+        ) = clean[:7]
+        extra = clean[7:]
         stack_cli.write_checker_report(
             _Path(report_arg),
             int(exit_arg),
@@ -4002,6 +5610,18 @@ def _dispatch(command: str, raw: list[str]) -> int:
             ipv4_arg,
             int(http_failed_arg),
             int(http_unknown_arg),
+            stack_profile=extra[0] if extra else "full",
+            proxy_enabled=(extra[1] == "1") if extra else False,
+            proxy_port=(
+                int(extra[2])
+                if extra and extra[2].isdigit()
+                else DEFAULT_VPN_PROXY_PORT
+            ),
+            proxy_failed=int(extra[3]) if extra else 0,
+            proxy_unknown=int(extra[4]) if extra else 0,
+            tracker_mode=(
+                extra[5] if len(extra) >= 6 and extra[5] else DEFAULT_TRACKER_MODE
+            ),
         )
     elif command == "build-monitor-status":
         from pathlib import Path as _Path
@@ -4018,6 +5638,7 @@ def _dispatch(command: str, raw: list[str]) -> int:
         code_arg, state_arg = _expect_args(command, clean, 2)
         pid_val = opts.get("pid", "")
         exit_val = opts.get("exit-code", "")
+        proxy_port_val = opts.get("proxy-port", "")
         status_obj = stack_cli.build_monitor_status(
             _Path(code_arg),
             _Path(state_arg),
@@ -4031,6 +5652,14 @@ def _dispatch(command: str, raw: list[str]) -> int:
             checker_report_path=opts.get("checker-report", ""),
             alert_severity=opts.get("alert-severity", ""),
             alert_message=opts.get("alert-message", ""),
+            stack_profile=opts.get("stack-profile", "full"),
+            proxy_enabled=opts.get("proxy-enabled", "0") == "1",
+            proxy_port=(
+                int(proxy_port_val)
+                if proxy_port_val.isdigit()
+                else DEFAULT_VPN_PROXY_PORT
+            ),
+            tracker_mode=opts.get("tracker-mode", DEFAULT_TRACKER_MODE),
         )
         print(json.dumps(status_obj, indent=2, sort_keys=True))
     elif command == "stack-status":
@@ -4192,6 +5821,66 @@ def _dispatch(command: str, raw: list[str]) -> int:
         if len(clean) < 2:
             raise ValueError("cli-runtime requires code_dir and state_dir")
         return stack_cli.manage_runtime(_Path(clean[0]), _Path(clean[1]), clean[2:])
+    elif command == "cli-proxy":
+        from pathlib import Path as _Path
+
+        import stack_cli
+
+        clean = _strip_separator(raw)
+        if len(clean) < 2:
+            raise ValueError("cli-proxy requires code_dir and state_dir")
+        return stack_cli.manage_proxy(_Path(clean[0]), _Path(clean[1]), clean[2:])
+    elif command == "cli-run":
+        from pathlib import Path as _Path
+
+        import stack_cli
+
+        clean = _strip_separator(raw)
+        if len(clean) < 2:
+            raise ValueError("cli-run requires code_dir and state_dir")
+        return stack_cli.run_via_proxy(_Path(clean[0]), _Path(clean[1]), clean[2:])
+    elif command == "cli-torrent":
+        from pathlib import Path as _Path
+
+        import stack_cli
+
+        clean = _strip_separator(raw)
+        if len(clean) < 2:
+            raise ValueError("cli-torrent requires code_dir and state_dir")
+        return stack_cli.manage_torrent(_Path(clean[0]), _Path(clean[1]), clean[2:])
+    elif command == "cli-upgrade-images":
+        from pathlib import Path as _Path
+
+        import stack_cli
+
+        clean = _strip_separator(raw)
+        if len(clean) < 2:
+            raise ValueError("cli-upgrade-images requires code_dir and state_dir")
+        return stack_cli.manage_upgrade_images(
+            _Path(clean[0]), _Path(clean[1]), clean[2:]
+        )
+    elif command == "cli-reconnect":
+        from pathlib import Path as _Path
+
+        import stack_cli
+
+        clean = _strip_separator(raw)
+        if len(clean) < 2:
+            raise ValueError("cli-reconnect requires code_dir and state_dir")
+        return stack_cli.manage_reconnect(
+            _Path(clean[0]), _Path(clean[1]), clean[2:]
+        )
+    elif command == "cli-diagnose":
+        from pathlib import Path as _Path
+
+        import stack_cli
+
+        clean = _strip_separator(raw)
+        if len(clean) < 2:
+            raise ValueError("cli-diagnose requires code_dir and state_dir")
+        return stack_cli.manage_diagnose(
+            _Path(clean[0]), _Path(clean[1]), clean[2:]
+        )
     else:
         return fail(f"unknown command: {command}", 2)
     return 0

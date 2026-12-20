@@ -1,6 +1,7 @@
 import AppKit
 import GluetunStackCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
     case general
@@ -38,8 +39,17 @@ public final class SettingsViewModel: ObservableObject {
 
     // General
     @Published public var downloadsPath: String = ""
+    @Published public var torrentWatchPath: String = ""
     @Published public var timezone: String = ""
+    @Published public var selectedProfile: StackProfile = .full
+    @Published public var selectedTrackerMode: TrackerMode = .publicTrackers
+    @Published public var pendingTrackerModeSwitch: TrackerMode?
+    @Published public var showTrackerModeConfirmation: Bool = false
+    @Published public var trackerModeSavedMessage: String?
+    @Published public var proxyEnabled: Bool = false
+    @Published public var proxyPort: String = "8888"
     @Published public var generalSavedMessage: String?
+    @Published public var proxySavedMessage: String?
 
     // VPN & Countries
     @Published public var selectedVpnMode: VpnModeOption = .portForwarding
@@ -53,11 +63,20 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var confirmPassword: String = ""
     @Published public var passwordSavedMessage: String?
     @Published public var keySavedMessage: String?
+    @Published public var proxyRotateMessage: String?
     @Published public var showEnforcedProtections: Bool = false
 
     // Runtime
     @Published public var podmanComposeProvider: String = ""
+    @Published public var autoStartVm: Bool = false
     @Published public var runtimeSavedMessage: String?
+    @Published public var imageUpgradeMessage: String?
+    @Published public var lastImageUpgradeResult: ImageUpgradeResult?
+    @Published public var showUpgradeRestartConfirmation: Bool = false
+
+    // Diagnostics
+    @Published public var diagnosticsIncludeCheck: Bool = false
+    @Published public var diagnosticsMessage: String?
 
     // Advanced
     @Published public var hostIpCheckUrl: String = ""
@@ -90,11 +109,22 @@ public final class SettingsViewModel: ObservableObject {
         if let snap = controller.configSnapshot, force || !hasSyncedSnapshot {
             hasSyncedSnapshot = true
             downloadsPath = snap.value(for: "DOWNLOADS_PATH", fallback: controller.status.config.downloadsPath ?? "")
+            torrentWatchPath = snap.value(for: "TORRENT_WATCH_PATH", fallback: controller.status.config.torrentWatchPath ?? "")
             timezone = snap.value(for: "TZ", fallback: snap.localTz)
+            if let profile = StackProfile(rawValue: snap.value(for: "STACK_PROFILE", fallback: "full")) {
+                selectedProfile = profile
+            }
+            if let trackerMode = TrackerMode(rawValue: snap.value(for: "TRACKER_MODE", fallback: "public")) {
+                selectedTrackerMode = trackerMode
+            }
+            proxyEnabled = snap.value(for: "VPN_PROXY_ENABLED", fallback: "0") == "1"
+                || selectedProfile == .vpnOnly
+            proxyPort = snap.value(for: "VPN_PROXY_PORT", fallback: "8888")
             if let mode = VpnModeOption(rawValue: snap.value(for: "VPN_MODE", fallback: "port-forwarding")) {
                 selectedVpnMode = mode
             }
             podmanComposeProvider = snap.value(for: "PODMAN_COMPOSE_PROVIDER")
+            autoStartVm = snap.value(for: "AUTO_START_VM", fallback: "0") == "1"
             hostIpCheckUrl = snap.value(for: "HOST_IP_CHECK_URL")
             ipCheckUrl = snap.value(for: "IP_CHECK_URL", fallback: "https://api.ipify.org")
             listenRecheckSeconds = snap.value(for: "LISTEN_RECHECK_SECONDS", fallback: "2")
@@ -113,7 +143,13 @@ public final class SettingsViewModel: ObservableObject {
             }
         } else if !hasSyncedSnapshot {
             downloadsPath = controller.status.config.downloadsPath ?? ""
+            torrentWatchPath = controller.status.config.torrentWatchPath ?? ""
             timezone = controller.status.config.tz ?? TimeZone.current.identifier
+            selectedProfile = controller.status.profile
+            selectedTrackerMode = controller.status.trackerMode
+            proxyEnabled = controller.status.proxy.enabled
+            proxyPort = String(controller.status.proxy.port)
+            autoStartVm = controller.status.config.autoStartVm == "1"
             if let rawMode = controller.status.config.vpnMode,
                let mode = VpnModeOption(rawValue: rawMode) {
                 selectedVpnMode = mode
@@ -290,6 +326,22 @@ public struct SettingsView: View {
         }
     }
 
+    private func defaultHandlerSubtitle(_ status: DefaultHandlerStatus) -> String {
+        guard status.isAppBundle else {
+            return "Available when running Gluetun Stack.app."
+        }
+        switch (status.magnetIsDefault, status.torrentFileIsDefault) {
+        case (true, true):
+            return "Default for magnet: links and .torrent files."
+        case (true, false):
+            return "Default for magnet: links (.torrent handled by another app)."
+        case (false, true):
+            return "Default for .torrent files (magnet: handled by another app)."
+        case (false, false):
+            return "Not yet default for magnet: links or .torrent files."
+        }
+    }
+
     private func stopFirstMessage(for tab: SettingsTab) -> String {
         switch tab {
         case .general:
@@ -297,7 +349,7 @@ public struct SettingsView: View {
         case .security:
             return "Replacing your WireGuard private key or qBittorrent password requires stopping the VPN first."
         case .runtime:
-            return "Switching container runtimes or Podman Compose provider requires stopping the VPN first."
+            return "Switching container runtimes or Podman Compose provider requires stopping the VPN first. Auto-Start VM and image updates work anytime."
         default:
             return "Stop the VPN first to modify locked host settings."
         }
@@ -308,10 +360,14 @@ public struct SettingsView: View {
     private var generalTab: some View {
         let savedDownloads = controller.configSnapshot?.value(for: "DOWNLOADS_PATH")
             ?? controller.status.config.downloadsPath ?? ""
+        let savedWatchPath = controller.configSnapshot?.value(for: "TORRENT_WATCH_PATH")
+            ?? controller.status.config.torrentWatchPath ?? ""
         let savedTz = controller.configSnapshot?.value(for: "TZ")
             ?? controller.status.config.tz ?? ""
         let localTz = controller.configSnapshot?.localTz ?? TimeZone.current.identifier
         let downloadsChanged = model.downloadsPath != savedDownloads && !model.downloadsPath.isEmpty
+        let watchTrimmed = model.torrentWatchPath.trimmingCharacters(in: .whitespaces)
+        let watchChanged = watchTrimmed != savedWatchPath
         let tzChanged = model.timezone.trimmingCharacters(in: .whitespaces) != savedTz
             && !model.timezone.trimmingCharacters(in: .whitespaces).isEmpty
 
@@ -362,6 +418,79 @@ public struct SettingsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
+                    LabeledContent("Watch Folder") {
+                        HStack(spacing: 6) {
+                            TextField(
+                                "",
+                                text: $model.torrentWatchPath,
+                                prompt: Text(verbatim: "/Users/you/Torrents-Watch")
+                            )
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .multilineTextAlignment(.leading)
+                            .frame(width: 240)
+                            .disabled(stackIsRunning || !controller.canMutateStack)
+                            Button("Choose…") {
+                                let panel = NSOpenPanel()
+                                panel.canChooseFiles = false
+                                panel.canChooseDirectories = true
+                                panel.canCreateDirectories = true
+                                panel.allowsMultipleSelection = false
+                                if panel.runModal() == .OK, let url = panel.url {
+                                    model.torrentWatchPath = url.path
+                                    model.generalSavedMessage = nil
+                                }
+                            }
+                            .frame(width: 78)
+                            .disabled(stackIsRunning || !controller.canMutateStack)
+                            Button("Save") {
+                                Task {
+                                    if watchTrimmed.isEmpty {
+                                        if await controller.resetConfig(
+                                            keys: ["TORRENT_WATCH_PATH"]
+                                        ) {
+                                            model.torrentWatchPath = ""
+                                            model.generalSavedMessage = "Watch folder cleared."
+                                        }
+                                    } else if await controller.updateConfig(
+                                        arguments: ["--watch-path", watchTrimmed]
+                                    ) != nil {
+                                        model.generalSavedMessage = "Watch folder updated."
+                                    }
+                                }
+                            }
+                            .frame(width: 54)
+                            .disabled(stackIsRunning || !controller.canMutateStack || !watchChanged)
+                        }
+                    }
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(
+                            model.selectedProfile == .vpnOnly
+                                ? "Optional folder mounted at /watch in full profile. qBittorrent deletes imported .torrent files. Ignored while VPN-only profile is selected."
+                                : "Optional folder mounted at /watch in full profile. qBittorrent deletes imported .torrent files."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        if !savedWatchPath.isEmpty {
+                            Spacer(minLength: 8)
+                            Button("Clear") {
+                                Task {
+                                    if await controller.resetConfig(
+                                        keys: ["TORRENT_WATCH_PATH"]
+                                    ) {
+                                        model.torrentWatchPath = ""
+                                        model.generalSavedMessage = "Watch folder cleared."
+                                    }
+                                }
+                            }
+                            .buttonStyle(.link)
+                            .controlSize(.small)
+                            .disabled(stackIsRunning || !controller.canMutateStack)
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
                     LabeledContent("Timezone") {
                         HStack(spacing: 6) {
                             TextField(
@@ -403,6 +532,205 @@ public struct SettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                }
+            }
+
+            Section("Stack Profile & Shared VPN Proxy") {
+                let savedProfile = StackProfile(
+                    rawValue: controller.configSnapshot?.value(for: "STACK_PROFILE", fallback: "full")
+                        ?? controller.status.profile.rawValue
+                ) ?? .full
+                let savedTrackerMode = TrackerMode(
+                    rawValue: controller.configSnapshot?.value(for: "TRACKER_MODE", fallback: "public")
+                        ?? controller.status.trackerMode.rawValue
+                ) ?? .publicTrackers
+                let savedProxyEnabled = (controller.configSnapshot?.value(for: "VPN_PROXY_ENABLED", fallback: "0") == "1")
+                    || savedProfile == .vpnOnly
+                let savedProxyPort = controller.configSnapshot?.value(for: "VPN_PROXY_PORT", fallback: "8888")
+                    ?? String(controller.status.proxy.port)
+                let effectiveProxyEnabled = model.selectedProfile == .vpnOnly ? true : model.proxyEnabled
+                let proxyChanged = model.selectedProfile != savedProfile
+                    || effectiveProxyEnabled != savedProxyEnabled
+                    || model.proxyPort.trimmingCharacters(in: .whitespaces) != savedProxyPort
+
+                Picker("Stack Profile", selection: $model.selectedProfile) {
+                    ForEach(StackProfile.allCases) { profile in
+                        Text(profile.title).tag(profile)
+                    }
+                }
+                .disabled(stackIsRunning || !controller.canMutateStack)
+                .onChange(of: model.selectedProfile) { _, newValue in
+                    if newValue == .vpnOnly {
+                        model.proxyEnabled = true
+                    }
+                    model.proxySavedMessage = nil
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Text("Tracker Mode")
+                        Spacer(minLength: 8)
+                        Picker("Tracker Mode", selection: $model.selectedTrackerMode) {
+                            ForEach(TrackerMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 240)
+                        .disabled(!controller.canMutateStack || model.selectedProfile == .vpnOnly)
+                        .onChange(of: model.selectedTrackerMode) { _, newMode in
+                            if newMode != savedTrackerMode {
+                                model.trackerModeSavedMessage = nil
+                            }
+                        }
+
+                        Button(stackIsRunning ? "Switch & Reconnect…" : "Switch Mode…") {
+                            let target: TrackerMode = (model.selectedTrackerMode != savedTrackerMode)
+                                ? model.selectedTrackerMode
+                                : (savedTrackerMode == .privateTrackers ? .publicTrackers : .privateTrackers)
+                            model.selectedTrackerMode = target
+                            model.pendingTrackerModeSwitch = target
+                            model.showTrackerModeConfirmation = true
+                        }
+                        .disabled(!controller.canMutateStack || model.selectedProfile == .vpnOnly)
+                    }
+                    if let msg = model.trackerModeSavedMessage {
+                        Text(msg)
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    } else if model.selectedProfile == .vpnOnly {
+                        Text("Ignored while VPN Only profile is selected.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Enforced: \(savedTrackerMode.enforcedSummary)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .sheet(isPresented: $model.showTrackerModeConfirmation) {
+                    let target = model.pendingTrackerModeSwitch ?? .privateTrackers
+                    let loadedCount = controller.torrents.torrents.count
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("Switch to \(target.title) Mode?")
+                            .font(.headline)
+                        Text(
+                            target == .privateTrackers
+                                ? (stackIsRunning
+                                    ? "Stops VPN cleanly, clears saved automatic trackers, disables DHT, PeX & Anonymous Mode, allows encrypted/plaintext peers (0 or 1), omits trackers-sync, and reconnects."
+                                    : "Updates qBittorrent.conf, clears saved automatic trackers, disables DHT, PeX & Anonymous Mode, allows encrypted/plaintext peers (0 or 1), and omits trackers-sync on next start.")
+                                : (stackIsRunning
+                                    ? "Stops VPN cleanly, re-enables trackers-sync, DHT, PeX & Anonymous Mode, requires peer encryption (1), and reconnects."
+                                    : "Updates qBittorrent.conf, re-enables trackers-sync, DHT, PeX & Anonymous Mode, and requires peer encryption (1) on next start.")
+                        )
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                        NoticeBanner(
+                            symbol: "exclamationmark.triangle.fill",
+                            tint: .orange,
+                            title: loadedCount > 0 ? "\(loadedCount) Torrent\(loadedCount == 1 ? "" : "s") Currently Loaded" : "Existing Torrents Note",
+                            message: target == .privateTrackers
+                                ? "Existing torrents keep their saved trackers; newly added torrents will not receive public trackers."
+                                : "Existing private torrents remain loaded while global DHT, PeX, and public tracker sync turn back on."
+                        )
+
+                        HStack {
+                            Spacer()
+                            Button("Cancel") {
+                                model.selectedTrackerMode = savedTrackerMode
+                                model.pendingTrackerModeSwitch = nil
+                                model.showTrackerModeConfirmation = false
+                            }
+                            .keyboardShortcut(.cancelAction)
+                            Button(stackIsRunning ? "Switch & Reconnect" : "Switch Mode") {
+                                model.showTrackerModeConfirmation = false
+                                let chosen = target
+                                model.pendingTrackerModeSwitch = nil
+                                Task {
+                                    let ok = await controller.switchTrackerMode(to: chosen)
+                                    if ok {
+                                        model.syncFromController(controller, force: true)
+                                        model.trackerModeSavedMessage = stackIsRunning
+                                            ? "Switched to \(chosen.title) and verified."
+                                            : "Switched to \(chosen.title)."
+                                    } else {
+                                        model.selectedTrackerMode = savedTrackerMode
+                                    }
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .keyboardShortcut(.defaultAction)
+                        }
+                    }
+                    .padding(20)
+                    .frame(width: 440)
+                }
+
+                Toggle(
+                    isOn: Binding(
+                        get: { model.selectedProfile == .vpnOnly ? true : model.proxyEnabled },
+                        set: { model.proxyEnabled = $0; model.proxySavedMessage = nil }
+                    )
+                ) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Enable Shared HTTP/HTTPS Proxy")
+                        Text("Runs an isolated proxy guard on 127.0.0.1 and an internal-only gluetun-vpn-clients container network.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(stackIsRunning || !controller.canMutateStack || model.selectedProfile == .vpnOnly)
+
+                if model.selectedProfile == .vpnOnly || model.proxyEnabled {
+                    LabeledContent("Proxy Port (127.0.0.1)") {
+                        TextField("", text: $model.proxyPort, prompt: Text(verbatim: "8888"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .multilineTextAlignment(.leading)
+                            .frame(width: 110)
+                            .disabled(stackIsRunning || !controller.canMutateStack)
+                    }
+                }
+
+                HStack {
+                    if let msg = model.proxySavedMessage {
+                        Text(msg)
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    } else if model.selectedProfile == .vpnOnly {
+                        Text("VPN Only omits qBittorrent and switches Port Forwarding off automatically.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Use `gluetun-stack run -- <cmd>` or Copy Proxy URL to tunnel other apps.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Save") {
+                        Task {
+                            let port = model.proxyPort.trimmingCharacters(in: .whitespaces)
+                            var args = [
+                                "--profile", model.selectedProfile.rawValue,
+                                "--proxy", effectiveProxyEnabled ? "on" : "off",
+                            ]
+                            if effectiveProxyEnabled {
+                                args.append(contentsOf: ["--proxy-port", port])
+                            }
+                            if let res = await controller.updateConfig(arguments: args) {
+                                model.syncFromController(controller, force: true)
+                                if let firstWarn = res.warnings.first {
+                                    model.proxySavedMessage = "Saved (\(firstWarn))."
+                                } else {
+                                    model.proxySavedMessage = "Profile and proxy settings saved."
+                                }
+                            }
+                        }
+                    }
+                    .disabled(stackIsRunning || !controller.canMutateStack || !proxyChanged)
                 }
             }
 
@@ -485,6 +813,68 @@ public struct SettingsView: View {
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
                     )
+                }
+            }
+
+            Section("Torrent Handling") {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Default Torrent Handler")
+                            .font(.callout)
+                        Text(defaultHandlerSubtitle(controller.torrents.defaultHandlerStatus))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(controller.torrents.defaultHandlerStatus.bothDefault ? "Default Active" : "Set as Default") {
+                        Task { await controller.torrents.setAsDefaultTorrentHandler() }
+                    }
+                    .disabled(
+                        !controller.torrents.defaultHandlerStatus.isAppBundle
+                            || controller.torrents.defaultHandlerStatus.bothDefault
+                    )
+                }
+
+                Toggle(
+                    isOn: Binding(
+                        get: { controller.torrents.skipAddConfirmation },
+                        set: { controller.torrents.skipAddConfirmation = $0 }
+                    )
+                ) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Skip Add Torrent Confirmation Sheet")
+                        Text("Adds magnet links and .torrent files immediately when the VPN is verified running.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Toggle(
+                    isOn: Binding(
+                        get: { controller.torrents.showSpeedInMenuBar },
+                        set: { controller.torrents.showSpeedInMenuBar = $0 }
+                    )
+                ) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Show Live Download Speed in Menu Bar")
+                        Text("Displays compact download speed beside the Tunnel Crab icon while actively downloading.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Toggle(
+                    isOn: Binding(
+                        get: { controller.torrents.notifyOnDownloadComplete },
+                        set: { controller.torrents.notifyOnDownloadComplete = $0 }
+                    )
+                ) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Notify When Download Completes")
+                        Text("Enables light background polling only while active downloads exist.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
 
@@ -687,6 +1077,9 @@ public struct SettingsView: View {
             }
 
             Section("qBittorrent Web UI Password (Username: admin)") {
+                Text("Updates both qBittorrent's PBKDF2 config hash and the local mode-600 Transfer HUD password secret.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 LabeledContent("New password") {
                     SecureField("", text: $model.newPassword, prompt: Text("Enter new password"))
                         .labelsHidden()
@@ -732,6 +1125,44 @@ public struct SettingsView: View {
                 }
             }
 
+            Section("Shared VPN Proxy Credentials") {
+                HStack {
+                    Image(
+                        systemName: controller.status.proxy.credentialsConfigured
+                            ? "checkmark.circle.fill"
+                            : "circle.dashed"
+                    )
+                    .foregroundStyle(
+                        controller.status.proxy.credentialsConfigured ? Color.green : Color.secondary
+                    )
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(
+                            controller.status.proxy.credentialsConfigured
+                                ? "Proxy Credentials Installed"
+                                : "Proxy Credentials Not Generated Yet"
+                        )
+                        .font(.callout.weight(.medium))
+                        Text("Separate mode-600 client and upstream secrets under secrets/; rotated credentials take effect on next start.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Rotate Credentials") {
+                        Task {
+                            if await controller.rotateProxyCredentials() {
+                                model.proxyRotateMessage = "Rotated shared VPN proxy credentials."
+                            }
+                        }
+                    }
+                    .disabled(stackIsRunning || !controller.canMutateStack)
+                }
+                if let msg = model.proxyRotateMessage {
+                    Text(msg)
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                }
+            }
+
             Section("Enforced Protections") {
                 DisclosureGroup(
                     "Hardened defaults locked for leak protection",
@@ -739,10 +1170,14 @@ public struct SettingsView: View {
                 ) {
                     VStack(alignment: .leading, spacing: 5) {
                         protectionRow("Kill switch & firewall", "Enabled inside Gluetun; outbound DNS and non-VPN egress blocked")
-                        protectionRow("Namespace isolation", "qBittorrent shares Gluetun's network namespace (service:gluetun)")
-                        protectionRow("Web UI binding", "Loopback only (127.0.0.1:8080)")
+                        protectionRow("Namespace isolation", "qBittorrent shares Gluetun's netns; vpn-proxy stays outside Gluetun's netns")
+                        protectionRow("Loopback bindings", "Web UI on 127.0.0.1:8080; optional proxy guard on 127.0.0.1:<port> with auth & SSRF blocks")
                         protectionRow("Control server", "Namespace loopback only; deny-all policy (401 on all routes)")
-                        protectionRow("IPv6 & restart policy", "IPv6 disabled; restart: \"no\" prevents unverified auto-recovery")
+                        protectionRow("DNS & IPv6", "DNS-over-TLS with rebinding protection; IPv6 disabled; restart: \"no\"")
+                        protectionRow(
+                            "Tracker mode (\(controller.status.trackerMode.shortTitle))",
+                            controller.status.trackerMode.enforcedSummary
+                        )
                     }
                     .padding(.vertical, 4)
                 }
@@ -866,6 +1301,136 @@ public struct SettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.green)
                     }
+                }
+            }
+
+            Section("Startup Behavior") {
+                Toggle(
+                    isOn: Binding(
+                        get: { model.autoStartVm },
+                        set: { newValue in
+                            let previous = model.autoStartVm
+                            model.autoStartVm = newValue
+                            model.runtimeSavedMessage = nil
+                            Task {
+                                if await controller.updateConfig(
+                                    arguments: ["--auto-start-vm", newValue ? "on" : "off"]
+                                ) != nil {
+                                    model.runtimeSavedMessage = newValue
+                                        ? "Auto-Start VM enabled."
+                                        : "Auto-Start VM disabled."
+                                } else {
+                                    model.autoStartVm = previous
+                                }
+                            }
+                        }
+                    )
+                ) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Automatically Start Stopped Container VM")
+                        Text("Wakes the pinned Colima, Docker Desktop, or rootless Podman machine on Start VPN without switching runtimes or changing global defaults.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(!controller.canMutateStack)
+            }
+
+            Section("Container Images") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Updates Gluetun, qBittorrent, and proxy images through the pinned runtime. Running stacks restart with live verification and automatic rollback on failure.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 8) {
+                        if controller.busyOperation == .upgradingImages {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Updating images & verifying…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if stackIsRunning {
+                            Button("Pull Only") {
+                                runImageUpgrade(pullOnly: true)
+                            }
+                            .disabled(
+                                !controller.canMutateStack
+                                    || !controller.status.configured.runtimeSaved
+                                    || controller.status.runtime.available == false
+                            )
+                            Button("Update & Restart") {
+                                model.showUpgradeRestartConfirmation = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(
+                                !controller.canMutateStack
+                                    || !controller.status.configured.runtimeSaved
+                                    || controller.status.runtime.available == false
+                            )
+                        } else {
+                            Button("Update Images") {
+                                runImageUpgrade(pullOnly: false)
+                            }
+                            .disabled(
+                                !controller.canMutateStack
+                                    || !controller.status.configured.runtimeSaved
+                                    || controller.status.runtime.available == false
+                            )
+                        }
+                    }
+
+                    if let msg = model.imageUpgradeMessage {
+                        Text(msg)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(
+                                msg.contains("rolled back") || msg.contains("failed")
+                                    ? Color.orange
+                                    : Color.green
+                            )
+                    }
+
+                    if let res = model.lastImageUpgradeResult {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(res.images, id: \.image) { img in
+                                let shortName = img.image.components(separatedBy: "/").last ?? img.image
+                                if img.changed {
+                                    Text(
+                                        "\(shortName): \(shortDigest(img.beforeDigest ?? img.beforeId)) → \(shortDigest(img.afterDigest ?? img.afterId))"
+                                    )
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.primary)
+                                } else {
+                                    Text("\(shortName): unchanged (\(shortDigest(img.afterDigest ?? img.afterId)))")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            if let hint = res.failure?.hint, !hint.isEmpty {
+                                Text(hint)
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                .confirmationDialog(
+                    "Update Container Images & Restart VPN?",
+                    isPresented: $model.showUpgradeRestartConfirmation,
+                    titleVisibility: .visible
+                ) {
+                    Button("Update & Restart") {
+                        runImageUpgrade(pullOnly: false)
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text(
+                        controller.status.profile == .full && controller.status.trackerMode == .privateTrackers
+                            ? "If newer images are pulled, active transfers and shared proxy connections will briefly stop while the stack restarts and re-verifies. Previous images and qBittorrent config are restored automatically if verification fails.\n\nPrivate tracker reminder: some trackers take days or weeks to whitelist a newly released qBittorrent version."
+                            : "If newer images are pulled, active transfers and shared proxy connections will briefly stop while the stack restarts and re-verifies. Previous images and qBittorrent config are restored automatically if verification fails."
+                    )
                 }
             }
 
@@ -1009,6 +1574,70 @@ public struct SettingsView: View {
                     }
                     numericRow("Max Database Age", binding: $model.geoipMaxAgeDays, unit: "days (default 35)")
                 }
+
+                Section("Troubleshooting & Diagnostics") {
+                    Toggle(isOn: $model.diagnosticsIncludeCheck) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Include Live Verification Check")
+                            Text("When the VPN is running, appends a redacted check-connection.sh summary (always hides host and VM IPs).")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Secrets, passwords, cookies, tokens, custom echo URLs, private paths, and public IPs are redacted automatically.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 10) {
+                            if controller.busyOperation == .exportingDiagnostics {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Collecting…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button {
+                                model.diagnosticsMessage = nil
+                                Task {
+                                    if await controller.copyDiagnosticsToClipboard(
+                                        includeCheck: model.diagnosticsIncludeCheck
+                                    ) {
+                                        model.diagnosticsMessage = "Redacted diagnostics copied to clipboard."
+                                    }
+                                }
+                            } label: {
+                                Label("Copy Report", systemImage: "doc.on.doc")
+                            }
+                            .disabled(controller.busyOperation != nil)
+                            Button {
+                                let panel = NSSavePanel()
+                                panel.allowedContentTypes = [.plainText]
+                                panel.nameFieldStringValue = Self.defaultDiagnosticsFilename()
+                                panel.canCreateDirectories = true
+                                if panel.runModal() == .OK, let url = panel.url {
+                                    model.diagnosticsMessage = nil
+                                    Task {
+                                        if await controller.exportDiagnostics(
+                                            to: url,
+                                            includeCheck: model.diagnosticsIncludeCheck
+                                        ) {
+                                            model.diagnosticsMessage = "Saved redacted diagnostics."
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Label("Export Report…", systemImage: "square.and.arrow.up")
+                            }
+                            .disabled(controller.busyOperation != nil)
+                        }
+                    }
+                    if let msg = model.diagnosticsMessage {
+                        Text(msg)
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    }
+                }
             }
             .formStyle(.grouped)
 
@@ -1063,6 +1692,46 @@ public struct SettingsView: View {
                     .frame(width: 173, alignment: .leading)
             }
         }
+    }
+
+    private func runImageUpgrade(pullOnly: Bool) {
+        model.imageUpgradeMessage = nil
+        model.lastImageUpgradeResult = nil
+        Task {
+            if let res = await controller.upgradeImages(pullOnly: pullOnly) {
+                model.lastImageUpgradeResult = res
+                let changedCount = res.images.filter(\.changed).count
+                switch res.status {
+                case "upgraded":
+                    model.imageUpgradeMessage = "Updated \(changedCount) image(s) and verified tunnel."
+                case "pulled":
+                    model.imageUpgradeMessage = res.wasRunning
+                        ? "Pulled \(changedCount) updated image(s). Restart VPN to apply."
+                        : "Pulled \(changedCount) updated image(s). Start VPN to apply."
+                case "up_to_date":
+                    model.imageUpgradeMessage = "All container images are already up to date."
+                case "rolled_back":
+                    model.imageUpgradeMessage = "Update rolled back to previous verified images."
+                case "failed":
+                    model.imageUpgradeMessage = "Image update failed."
+                default:
+                    model.imageUpgradeMessage = "Image update status: \(res.status)."
+                }
+            }
+        }
+    }
+
+    private func shortDigest(_ raw: String?) -> String {
+        guard let raw, !raw.isEmpty else { return "none" }
+        let stripped = raw.hasPrefix("sha256:") ? String(raw.dropFirst(7)) : raw
+        return String(stripped.prefix(12))
+    }
+
+    static func defaultDiagnosticsFilename() -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        return "gluetun-stack-diagnostics-\(formatter.string(from: Date())).txt"
     }
 
     private func geoipStatusTitle(_ geoip: GeoIPStatus?) -> String {

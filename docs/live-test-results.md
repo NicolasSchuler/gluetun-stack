@@ -111,6 +111,36 @@ change summary above. Mirror only the month and year in the README
 
 ## Runs
 
+<a id="run-colima-december-2026"></a>
+
+### Colima, December 2026
+
+Run on 2026-12-20 on commit `cea7034` with uncommitted local working-tree
+changes (`git status --short` non-empty). Focused live verification of
+`TRACKER_MODE=private` / `TRACKER_MODE=public` startup, live checks,
+`gluetun-stack reconnect` round-trip, and teardown. Fault-injection,
+leak-tripwire, Rootless Podman, and Docker Desktop runs were not performed.
+
+Setup: existing Colima 0.10.3 VM (macOS Virtualization.Framework, virtiofs);
+Docker 29.5.2 on Linux/arm64, Compose 5.8.1; Python 3.15.3 on macOS;
+`STACK_PROFILE=full`, `VPN_MODE=port-forwarding`. Pre-test stopped `public`
+state was restored afterwards via `gluetun-stack config reset TRACKER_MODE`.
+
+| Check | Observed result |
+| --- | --- |
+| Private-mode switch & dry run | `gluetun-stack config set --tracker-mode private` updated `.env` and `qBittorrent.conf` with transition warnings; `CHECK_ONLY=1 ./start-stack.sh` exited `0` with tracker sync disabled. |
+| Private-mode startup & live check | `./start-stack.sh` and standalone `./check-connection.sh` exited `0` with no `WARN`. Only `gluetun` and `qbittorrent` ran (`trackers-sync` omitted). Live Web API settings matched private-tracker mode (DHT/PeX/LSD off, auto-trackers disabled and cleared, anonymous mode off, encryption allowed). `tun0` listener and forwarded port matched; firewall default-DROP, non-tunnel DNS block, DoT on `127.0.0.1:53`, no global IPv6 route, host/VM/VPN exit separation, and monitor readiness all passed. |
+| Live reconnect to `public` | `gluetun-stack reconnect --tracker-mode public` exited `0`, stopped monitor/containers, updated `.env` and `qBittorrent.conf`, restarted all three services (`gluetun`, `qbittorrent`, `trackers-sync`), and passed live check. After initial sync, `./check-connection.sh` exited `0` with `20` synchronized automatic trackers and `status --json` reported `tracker_mode: "public"`. |
+| Live reconnect back to `private` | `gluetun-stack reconnect --tracker-mode private` exited `0`, removed `trackers-sync`, restarted `gluetun` + `qbittorrent`, reconciled the forwarded port on `tun0`, passed live check with no `WARN`, and restarted the monitor. Standalone `./check-connection.sh` exited `0`. |
+| Teardown & state restore | `./stop-stack.sh` exited `0` (monitor stopped, `qbittorrent` and `gluetun` exited `0`, containers/network removed, port `8080` released). `gluetun-stack config reset TRACKER_MODE` restored stopped `public` state (`config.tracker_mode: null`). |
+
+#### Observation limits
+
+- Focused on `TRACKER_MODE=private|public` lifecycle and checker invariants on
+  Colima; did not re-run the October 2026 fault-injection, parked-state, or
+  leak-tripwire checks.
+- No torrents were added during the live round-trip.
+
 <a id="run-colima-october-2026"></a>
 
 ### Colima, October 2026

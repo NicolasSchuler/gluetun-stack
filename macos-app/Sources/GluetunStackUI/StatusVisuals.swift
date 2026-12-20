@@ -177,8 +177,21 @@ public struct StatusAppearance {
 
     public static func forStatus(_ status: StackStatus, busy: BusyOperation?) -> StatusAppearance {
         if let busy {
+            let busyTitle: String
+            switch busy {
+            case .stopping:
+                busyTitle = "Stopping VPN…"
+            case .reconnecting:
+                busyTitle = "Reconnecting VPN…"
+            case .upgradingImages:
+                busyTitle = "Updating Images…"
+            case .exportingDiagnostics:
+                busyTitle = "Exporting Diagnostics…"
+            default:
+                busyTitle = "Verifying VPN…"
+            }
             return StatusAppearance(
-                title: busy == .stopping ? "Stopping VPN…" : "Verifying VPN…",
+                title: busyTitle,
                 subtitle: busy.label,
                 symbolName: "arrow.triangle.2.circlepath.circle.fill",
                 menuBarSymbol: "shield.lefthalf.filled",
@@ -313,9 +326,9 @@ public func formatAlertTimestamp(_ iso: String) -> String {
 }
 
 public extension VpnModeOption {
-    var shortTitle: String {
+    var menuBarShortTitle: String {
         switch self {
-        case .portForwarding: return "Port Forwarding"
+        case .portForwarding: return "Port Fwd"
         case .portForwardingOff: return "Standard"
         case .secureCore: return "Secure Core"
         }
@@ -431,6 +444,15 @@ public struct VpnModePickerList: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
         )
+    }
+}
+
+public func privacyTierColor(_ tier: String) -> Color {
+    switch tier.uppercased() {
+    case "A": return .green
+    case "B": return .accentColor
+    case "C": return .orange
+    default: return .secondary
     }
 }
 

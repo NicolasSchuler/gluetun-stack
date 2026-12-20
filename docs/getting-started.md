@@ -14,8 +14,11 @@ connection and a monitor watching for changes on your Mac.
   `brew install python`, open a new terminal and check again.
 - **Paid Proton VPN plan** with a WireGuard configuration. You’ll create
   one below. The default mode needs Proton’s port forwarding.
-- **Public torrents only.** A required service adds public trackers to new
-  torrents. [Private trackers are unsupported.](maintenance.md#tracker-synchronization)
+- **Public or private trackers.** By default (`TRACKER_MODE=public`),
+  `trackers-sync` adds public trackers to new torrents. For private trackers,
+  choose private mode during setup or run
+  `gluetun-stack config set --tracker-mode private`.
+  [Compare tracker modes.](maintenance.md#tracker-synchronization)
 - **Other VPN apps** can [block setup or trigger a leak warning](troubleshooting.md#vpn-app-on-mac).
   Disconnect them only if it’s safe for your other Mac apps to go without
   that VPN. If you need it, postpone setup.

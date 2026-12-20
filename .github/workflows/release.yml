@@ -50,7 +50,7 @@ jobs:
           python3 tests/run_tests.py
           PYTHONPATH=tests TEST_CONTAINER_ENGINE=docker python3 tests/run_tests.py \
             test_checker test_lifecycle test_monitor test_compose \
-            test_runtime.ProductionHelperTests test_packaging_cli
+            test_runtime.ProductionHelperTests test_packaging_cli test_proxy_guard test_torrent_cli
       - name: Run Swift macOS app unit tests
         run: |
           cd macos-app

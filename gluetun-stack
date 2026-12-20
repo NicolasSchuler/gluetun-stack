@@ -36,6 +36,12 @@ Commands:
   countries     List compatible Proton exit countries with privacy ranking
   wireguard-key Inspect or replace secrets/wireguard_private_key from .conf
   runtime       List local runtimes or switch saved runtime target
+  proxy         Inspect shared VPN proxy, export URL/env, or rotate secrets
+  run           Run a command through the verified shared VPN proxy
+  torrent       Add, list, pause, resume, or remove torrents fail-closed
+  upgrade-images Pull latest images, restart with verification, or roll back
+  reconnect     Rotate exit IP or switch mode/countries with verification
+  diagnose      Export a redacted troubleshooting report (--check, --json)
   compose       Run a Compose command with pinned project and runtime
   monitor       Run the host monitor
   qbt-password  Set or rotate the qBittorrent Web UI password (user: admin)
@@ -81,7 +87,7 @@ case "$cmd" in
     fi
     exit 0
     ;;
-  status|init|qbt-password|launchd|migrate|config|countries|wireguard-key|runtime)
+  status|init|qbt-password|launchd|migrate|config|countries|wireguard-key|runtime|proxy|run|torrent|upgrade-images|reconnect|diagnose)
     stack_require_python || {
       printf 'FAIL: python3 is not installed or is not on PATH\n' >&2
       exit 1
@@ -123,6 +129,30 @@ case "$cmd" in
       runtime)
         exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
           cli-runtime -- "$code_dir" "$state_dir" "$@"
+        ;;
+      proxy)
+        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
+          cli-proxy -- "$code_dir" "$state_dir" "$@"
+        ;;
+      run)
+        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
+          cli-run -- "$code_dir" "$state_dir" "$@"
+        ;;
+      torrent)
+        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
+          cli-torrent -- "$code_dir" "$state_dir" "$@"
+        ;;
+      upgrade-images)
+        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
+          cli-upgrade-images -- "$code_dir" "$state_dir" "$@"
+        ;;
+      reconnect)
+        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
+          cli-reconnect -- "$code_dir" "$state_dir" "$@"
+        ;;
+      diagnose)
+        exec "$stack_python" "$code_dir/lib/stack_helpers.py" \
+          cli-diagnose -- "$code_dir" "$state_dir" "$@"
         ;;
     esac
     ;;

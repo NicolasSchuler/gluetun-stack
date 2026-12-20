@@ -1,0 +1,16 @@
+# Selected explicitly by stack-compose.sh when VPN_PROXY_ENABLED=1 on Docker.
+services:
+  gluetun:
+    restart: "no"
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+  vpn-proxy:
+    restart: "no"
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"

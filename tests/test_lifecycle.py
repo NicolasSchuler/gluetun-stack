@@ -493,6 +493,39 @@ class PreflightTests(PreflightFixture):
             self.assertEqual(port_res.returncode, 1)
             self.assertIn("reserved", port_res.stderr)
 
+    def test_qbt_webui_password_secret_permissions_are_enforced(self) -> None:
+        project, fake_bin = self.prepared_project()
+        secret = project / "secrets/qbt_webui_password"
+
+        # Absent is allowed for backward compatibility with existing installs
+        absent_res = self.run_preflight(project, fake_bin)
+        self.assertEqual(absent_res.returncode, 0, absent_res.stderr)
+
+        # Bad mode (0644) is rejected
+        secret.write_text("hud-secret-pw\n", encoding="utf-8")
+        secret.chmod(0o644)
+        bad_mode_res = self.run_preflight(project, fake_bin)
+        self.assertEqual(bad_mode_res.returncode, 1)
+        self.assertIn("qbt_webui_password", bad_mode_res.stderr)
+        self.assertIn("600", bad_mode_res.stderr)
+
+        # Symlink is rejected
+        secret.unlink()
+        decoy = project / "decoy-qbt-pw"
+        decoy.write_text("hud-secret-pw\n", encoding="utf-8")
+        decoy.chmod(0o600)
+        secret.symlink_to(decoy)
+        symlink_res = self.run_preflight(project, fake_bin)
+        self.assertEqual(symlink_res.returncode, 1)
+        self.assertIn("symbolic link", symlink_res.stderr)
+
+        # Mode 0600 regular file passes
+        secret.unlink()
+        secret.write_text("hud-secret-pw\n", encoding="utf-8")
+        secret.chmod(0o600)
+        ok_res = self.run_preflight(project, fake_bin)
+        self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+
 
 class TeardownTests(MonitorFixture):
     def test_stop_stack_keeps_the_log_that_records_the_teardown(self) -> None:
@@ -1480,6 +1513,346 @@ class TeardownTests(MonitorFixture):
         )
         self.assertEqual(fail_res.returncode, 1)
         self.assertEqual(conf_path.read_text(), unsafe_conf)
+
+
+class SharedProxyLifecycleTests(MonitorFixture):
+    def test_start_stack_with_proxy_creates_secrets_and_rejects_port_conflicts(
+        self,
+    ) -> None:
+        root = self.temporary_directory()
+        project, env, _order = self.build_spawn_project(root, self.LIVE_MONITOR)
+        with (project / ".env").open("a", encoding="utf-8") as fh:
+            fh.write("VPN_PROXY_ENABLED=1\nVPN_PROXY_PORT=8892\n")
+        (project / ".env").chmod(0o600)
+
+        # Port collision with QBT_UNFORWARDED_PORT fails closed before Compose.
+        clash = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env={
+                **env,
+                "CHECK_ONLY": "1",
+                "VPN_MODE": "port-forwarding-off",
+                "QBT_UNFORWARDED_PORT": "8892",
+            },
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(clash.returncode, 1, clash.stdout + clash.stderr)
+        self.assertIn("VPN_PROXY_PORT", clash.stderr)
+
+        # CHECK_ONLY=1 with VPN_PROXY_ENABLED=1 auto-creates mode-600 secrets.
+        check_res = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env={**env, "CHECK_ONLY": "1"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(check_res.returncode, 0, check_res.stdout + check_res.stderr)
+        for name in (
+            "proxy_client_user",
+            "proxy_client_password",
+            "proxy_upstream_user",
+            "proxy_upstream_password",
+        ):
+            secret = project / "secrets" / name
+            self.assertTrue(secret.is_file(), name)
+            self.assertEqual(secret.stat().st_mode & 0o777, 0o600)
+
+        # Full startup succeeds, waits for vpn-proxy health, and passes proxy env
+        # to check-connection.sh.
+        env_dump = root / "checker-env.txt"
+        write_executable(
+            project / "check-connection.sh",
+            "#!/bin/sh\n"
+            f'printf "%s|%s|%s\\n" "${{STACK_PROFILE:-}}" '
+            f'"${{VPN_PROXY_ENABLED:-}}" "${{VPN_PROXY_PORT:-}}" > {str(env_dump)!r}\n'
+            "exit 0\n",
+        )
+        start_res = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(start_res.returncode, 0, start_res.stdout + start_res.stderr)
+        self.assertEqual(env_dump.read_text().strip(), "full|1|8892")
+
+        # An occupied loopback port fails closed before bringing up containers.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            busy_port = listener.getsockname()[1]
+            busy_root = self.temporary_directory()
+            busy_proj, busy_env, _ = self.build_spawn_project(
+                busy_root, self.LIVE_MONITOR
+            )
+            with (busy_proj / ".env").open("a", encoding="utf-8") as fh:
+                fh.write(f"VPN_PROXY_ENABLED=1\nVPN_PROXY_PORT={busy_port}\n")
+            (busy_proj / ".env").chmod(0o600)
+            busy_res = subprocess.run(
+                [str(busy_proj / "start-stack.sh")],
+                cwd=busy_proj,
+                env={**busy_env, "FAKE_PS_MISSING": "1"},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(busy_res.returncode, 1, busy_res.stdout + busy_res.stderr)
+        self.assertIn(f"127.0.0.1:{busy_port}", busy_res.stderr)
+
+    def test_start_stack_vpn_only_succeeds_without_downloads_and_rejects_pf(
+        self,
+    ) -> None:
+        root = self.temporary_directory()
+        project, env, _ = self.build_spawn_project(root, self.LIVE_MONITOR)
+        # Strip DOWNLOADS_PATH and remove downloads/ and qbittorrent/config/.
+        (project / ".env").write_text(
+            "TZ=Europe/Berlin\nSTACK_PROFILE=vpn-only\nVPN_PROXY_ENABLED=1\n"
+            "VPN_MODE=port-forwarding-off\n"
+        )
+        (project / ".env").chmod(0o600)
+        shutil.rmtree(project / "downloads", ignore_errors=True)
+        shutil.rmtree(project / "qbittorrent/config", ignore_errors=True)
+
+        # Rejects VPN_MODE=port-forwarding under STACK_PROFILE=vpn-only.
+        bad_pf = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env={**env, "CHECK_ONLY": "1", "VPN_MODE": "port-forwarding"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(bad_pf.returncode, 1, bad_pf.stdout + bad_pf.stderr)
+        self.assertIn("port-forwarding", bad_pf.stderr)
+
+        # Succeeds cleanly with VPN_MODE=port-forwarding-off and never creates
+        # qbittorrent/config/.
+        env["FAKE_COMPOSE_CONFIG"] = json.dumps(
+            {
+                "services": {
+                    "gluetun": {
+                        "environment": {
+                            "VPN_PORT_FORWARDING": "off",
+                            "PORT_FORWARD_ONLY": "off",
+                            "SECURE_CORE_ONLY": "off",
+                            "SERVER_COUNTRIES": "Switzerland",
+                        }
+                    }
+                }
+            }
+        )
+        ok_res = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
+        self.assertFalse((project / "qbittorrent/config").exists())
+
+    def test_stop_stack_stops_vpn_proxy_first_and_notes_vpn_clients_network(
+        self,
+    ) -> None:
+        root, project, env = self.prepare_stop()
+        with (project / ".env").open("a", encoding="utf-8") as fh:
+            fh.write("VPN_PROXY_ENABLED=1\nVPN_PROXY_PORT=8893\n")
+        (project / ".env").chmod(0o600)
+        # Keep gluetun-vpn-clients present after compose down to verify NOTE.
+        env["FAKE_PROJECT_NETWORKS"] = "gluetun-vpn-clients"
+        env.pop("FAKE_COMPOSE_DOWN_MARKER", None)
+        env["FAKE_COMPOSE_DOWN_REMOVE_IDS"] = "gluetun-id qbt-id sync-id proxy-id"
+        # Fake curl fails with exit 7 (port released) on both 8080 and 8893.
+        write_executable(root / "bin/curl", "#!/bin/sh\nexit 7\n")
+
+        res = subprocess.run(
+            [str(project / "stop-stack.sh"), "--timeout", "0"],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("nothing is listening on 127.0.0.1:8080", res.stdout)
+        self.assertIn("nothing is listening on 127.0.0.1:8893", res.stdout)
+        self.assertIn(
+            "NOTE: gluetun-vpn-clients is an internal-only network", res.stderr
+        )
+        calls = read_json_lines(root / "podman.jsonl")
+        stop_targets = [
+            c["argv"][-1] for c in calls if c["argv"] and c["argv"][0] == "stop"
+        ]
+        self.assertTrue(stop_targets, calls)
+        self.assertEqual(stop_targets[0], "proxy-id", stop_targets)
+
+    def test_start_stack_syncs_and_removes_watch_folder_and_rejects_overlap(
+        self,
+    ) -> None:
+        root = self.temporary_directory()
+        project, env, _ = self.build_spawn_project(root, self.LIVE_MONITOR)
+        watch_dir = root / "watch-folder"
+        watch_dir.mkdir()
+        downloads_dir = project / "downloads"
+        nested_watch = downloads_dir / "nested-watch"
+        nested_watch.mkdir(parents=True, exist_ok=True)
+        wf_json = project / "qbittorrent/config/qBittorrent/config/watched_folders.json"
+
+        # CHECK_ONLY=1 rejects TORRENT_WATCH_PATH overlapping DOWNLOADS_PATH.
+        for bad_watch in (downloads_dir, nested_watch):
+            with self.subTest(bad_watch=bad_watch):
+                (project / ".env").write_text(
+                    f"DOWNLOADS_PATH={downloads_dir}\n"
+                    f"TORRENT_WATCH_PATH={bad_watch}\n"
+                    "TZ=Europe/Berlin\n"
+                )
+                (project / ".env").chmod(0o600)
+                bad_res = subprocess.run(
+                    [str(project / "start-stack.sh")],
+                    cwd=project,
+                    env={**env, "CHECK_ONLY": "1", "FAKE_WATCH_PATH": str(bad_watch)},
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(bad_res.returncode, 1, bad_res.stdout + bad_res.stderr)
+                self.assertIn("TORRENT_WATCH_PATH", bad_res.stderr)
+                self.assertFalse(wf_json.exists())
+
+        # Valid sibling TORRENT_WATCH_PATH writes /watch entry at mode 0600.
+        (project / ".env").write_text(
+            f"DOWNLOADS_PATH={downloads_dir}\n"
+            f"TORRENT_WATCH_PATH={watch_dir}\n"
+            "TZ=Europe/Berlin\n"
+        )
+        (project / ".env").chmod(0o600)
+        ok_res = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env={**env, "FAKE_WATCH_PATH": str(watch_dir)},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
+        self.assertTrue(wf_json.is_file())
+        self.assertEqual(wf_json.stat().st_mode & 0o777, 0o600)
+        wf_data = json.loads(wf_json.read_text(encoding="utf-8"))
+        self.assertEqual(
+            wf_data["/watch"],
+            {
+                "add_torrent_params": {
+                    "save_path": "/downloads",
+                    "use_auto_tmm": False,
+                },
+                "recursive": False,
+            },
+        )
+
+        # Removing TORRENT_WATCH_PATH and restarting removes /watch entry.
+        (project / ".env").write_text(
+            f"DOWNLOADS_PATH={downloads_dir}\nTZ=Europe/Berlin\n"
+        )
+        (project / ".env").chmod(0o600)
+        clean_env = dict(env)
+        clean_env.pop("FAKE_WATCH_PATH", None)
+        off_res = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(off_res.returncode, 0, off_res.stdout + off_res.stderr)
+        wf_after = json.loads(wf_json.read_text(encoding="utf-8"))
+        self.assertNotIn("/watch", wf_after)
+
+    def test_start_stack_private_tracker_mode_seed_and_drift_refusal(self) -> None:
+        root = self.temporary_directory()
+        project, env, _ = self.build_spawn_project(root, self.LIVE_MONITOR)
+        downloads_dir = project / "downloads"
+        qbt_conf = project / "qbittorrent/config/qBittorrent/config/qBittorrent.conf"
+        qbt_conf.unlink(missing_ok=True)
+        (project / ".env").write_text(
+            f"DOWNLOADS_PATH={downloads_dir}\n"
+            "TZ=Europe/Berlin\n"
+            "TRACKER_MODE=private\n"
+        )
+        (project / ".env").chmod(0o600)
+
+        # Fresh seed install in private mode writes strict private settings.
+        seed_res = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env={**env, "CHECK_ONLY": "1"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(seed_res.returncode, 0, seed_res.stdout + seed_res.stderr)
+        self.assertTrue(qbt_conf.is_file())
+        seeded = qbt_conf.read_text(encoding="utf-8")
+        for expected in (
+            r"Session\DHTEnabled=false",
+            r"Session\PeXEnabled=false",
+            r"Session\LSDEnabled=false",
+            r"Session\AddTrackersEnabled=false",
+            r"Session\AddTrackersFromURLEnabled=false",
+            r"Session\AnonymousModeEnabled=false",
+            r"Session\Encryption=0",
+            r"Session\AdditionalTrackers=",
+        ):
+            self.assertIn(expected, seeded, seeded)
+
+        # Hand-edited .env drift fails closed without overwriting qBittorrent.conf.
+        public_conf = (
+            "[BitTorrent]\n"
+            "Session\\Interface=tun0\n"
+            "Session\\InterfaceName=tun0\n"
+            "Session\\DHTEnabled=true\n"
+            "Session\\PeXEnabled=true\n"
+            "Session\\LSDEnabled=false\n"
+            "Session\\AddTrackersEnabled=true\n"
+            "Session\\AdditionalTrackers=udp://tracker.example:6969/announce\n"
+            "Session\\AddTrackersFromURLEnabled=false\n"
+            "Session\\AdditionalTrackersURL=\n"
+            "Session\\AnonymousModeEnabled=true\n"
+            "Session\\Encryption=1\n"
+            "Session\\Port=6881\n"
+            "[Preferences]\n"
+            "WebUI\\LocalHostAuth=true\n"
+            "WebUI\\AuthSubnetWhitelistEnabled=false\n"
+            "WebUI\\CSRFProtection=true\n"
+            "WebUI\\ClickjackingProtection=true\n"
+            "WebUI\\HostHeaderValidation=true\n"
+            "WebUI\\UseUPnP=false\n"
+        )
+        qbt_conf.write_text(public_conf, encoding="utf-8")
+        qbt_conf.chmod(0o600)
+        drift_res = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env={**env, "CHECK_ONLY": "1"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(drift_res.returncode, 1, drift_res.stdout + drift_res.stderr)
+        self.assertIn(
+            "gluetun-stack config set --tracker-mode private",
+            drift_res.stderr,
+        )
+        self.assertEqual(qbt_conf.read_text(encoding="utf-8"), public_conf)
 
 
 if __name__ == "__main__":

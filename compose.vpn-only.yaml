@@ -1,0 +1,67 @@
+# Base Compose file for STACK_PROFILE=vpn-only (selected by stack-compose.sh
+# together with compose.proxy.yaml and compose.proxy.<engine>.yaml).
+#
+# Runs only Gluetun (plus vpn-proxy from compose.proxy.yaml) without
+# qBittorrent, tracker sync, DOWNLOADS_PATH, or published port 127.0.0.1:8080.
+# Security settings on `gluetun` are kept in exact parity with compose.yaml
+# (enforced by tests/test_compose.py).
+
+name: gluetun-stack
+
+services:
+  gluetun:
+    image: docker.io/qmcgaw/gluetun:latest
+    restart: "no"
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - NET_BIND_SERVICE
+      - CHOWN
+      - DAC_OVERRIDE
+    security_opt:
+      - no-new-privileges:true
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    dns:
+      - 1.1.1.1
+    dns_search:
+      - .
+    volumes:
+      - ${STACK_STATE_DIR:-.}/state:/gluetun
+      - ${STACK_ASSETS_DIR:-.}/gluetun:/gluetun-control:ro
+      - ${STACK_ASSETS_DIR:-.}/gluetun/post-rules.txt:/iptables/post-rules.txt:ro
+    secrets:
+      - wireguard_private_key
+    healthcheck:
+      test: ["CMD", "/gluetun-entrypoint", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+    environment:
+      FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT: "on"
+      VPN_SERVICE_PROVIDER: protonvpn
+      VPN_TYPE: wireguard
+      VPN_INTERFACE: tun0
+      HTTPPROXY: "off"
+      SHADOWSOCKS: "off"
+      SOCKS5_ENABLED: "off"
+      VERSION_INFORMATION: "off"
+      VPN_PORT_FORWARDING: "off"
+      PORT_FORWARD_ONLY: "off"
+      SECURE_CORE_ONLY: "${SECURE_CORE_ONLY:-off}"
+      SERVER_COUNTRIES: "${SERVER_COUNTRIES:-Switzerland,Chile,Japan,Costa Rica,Mauritius,Argentina,Mongolia,Taiwan,Panama,South Africa,Korea,Brazil,Ghana}"
+      HTTP_CONTROL_SERVER_ADDRESS: 127.0.0.1:8000
+      HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH: /gluetun-control/control-server-auth.toml
+      DNS_UPSTREAM_RESOLVER_TYPE: dot
+      DNS_UPSTREAM_RESOLVERS: cloudflare,quad9
+      DNS_CACHING: "on"
+      DNS_UPSTREAM_IPV6: "off"
+      BLOCK_MALICIOUS: "on"
+      TZ: "${TZ:-Europe/Berlin}"
+      UPDATER_PERIOD: "0"
+
+secrets:
+  wireguard_private_key:
+    file: ${STACK_STATE_DIR:-.}/secrets/wireguard_private_key

@@ -1,6 +1,6 @@
 # Documentation
 
-[**Set up**](getting-started.md) · [Packaging & Mac App](packaging.md) · [Commands](commands.md) · [Settings](configuration.md) · [Glossary](#glossary)
+[**Set up**](getting-started.md) · [Packaging & Mac App](packaging.md) · [Commands](commands.md) · [Settings](configuration.md) · [Clients & Automation](clients.md) · [Glossary](#glossary)
 
 ## Fix a problem
 
@@ -16,6 +16,7 @@
 - [Check the monitor](maintenance.md#check-that-the-monitor-is-running) or [start it at login](maintenance.md#monitor-at-login)
 - [Choose a VPN mode](vpn-modes.md#which-mode-should-i-use) or [exit countries](vpn-modes.md#change-exit-countries)
 - [Change the downloads folder](maintenance.md#change-the-downloads-folder)
+- [Manage torrents from CLI, Watch Folder & third-party clients](clients.md)
 - [Update](maintenance.md#update-to-a-new-version), [back up](maintenance.md#back-up-and-restore) or [switch runtimes](maintenance.md#switch-runtimes)
 - [All maintenance tasks](maintenance.md) · [All troubleshooting topics](troubleshooting.md)
 
@@ -24,7 +25,7 @@
 - [How the stack works](verification.md) and [what it cannot verify](verification.md#what-it-cannot-do)
 - [What each check result means](verification.md#what-the-results-mean)
 - [What a dry run changes](verification.md#dry-run-what-it-checks)
-- [Who sees your IP address](verification.md#trust-boundaries) and [why private trackers are unsupported](maintenance.md#tracker-synchronization)
+- [Who sees your IP address](verification.md#trust-boundaries) and [public vs. private tracker mode](maintenance.md#tracker-synchronization)
 - [What’s been tested live](live-test-results.md)
 - [Why these exit countries](proton-country-privacy-ranking.md)
 

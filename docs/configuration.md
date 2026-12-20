@@ -15,6 +15,8 @@ The default VPN mode handles port forwarding for you.
 | Give a slow start more time | [Identify which timeout expired](troubleshooting.md#start-timed-out) |
 | Change runtimes | [Switch safely](maintenance.md#switch-runtimes) |
 | Adjust the monitor or alerts | [Monitor settings](#monitor-stacksh) |
+| Share the VPN with other apps or run VPN-only | [Shared VPN proxy & stack profile](#shared-vpn-proxy--stack-profile) |
+| Add torrents via CLI, watch folder, or third-party clients | [Clients & Automation](clients.md) |
 
 **Advanced reference** · [Script settings](#script-settings) · [Tracker sync](#sync-trackerssh) · [Enforced qBittorrent settings](#qbittorrent-settings-the-stack-enforces) · [Compose settings](#settings-fixed-in-composeyaml)
 
@@ -29,13 +31,59 @@ DOWNLOADS_PATH=/Users/you/Torrents
 TZ=Europe/Berlin
 ```
 
-- **`DOWNLOADS_PATH` is required.** Replace the example with the absolute
-  path to an existing, writable folder shared with the VM. qBittorrent sees
-  it as `/downloads`. Use a dedicated folder outside the checkout. The
+- **`DOWNLOADS_PATH` is required in the default `full` profile** (not
+  required when `STACK_PROFILE=vpn-only`). Replace the example with the
+  absolute path to an existing, writable folder shared with the VM. qBittorrent
+  sees it as `/downloads`. Use a dedicated folder outside the checkout. The
   preflight rejects the checkout, its parents and protected locations such
   as `secrets/`, `.monitor/` and `qbittorrent/`, including aliases.
 - **`TZ`** sets the IANA time zone for Gluetun and qBittorrent. It defaults
   to `Europe/Berlin`. Another example is `America/New_York`.
+- **`TORRENT_WATCH_PATH`** (optional, `full` profile only) mounts an existing,
+  writable folder read-write at `/watch` via [`compose.watch.yaml`](../compose.watch.yaml)
+  and registers `/watch` in `watched_folders.json` on start. Must be separate
+  from `DOWNLOADS_PATH` and stack directories. qBittorrent deletes imported
+  `.torrent` files from `/watch`; see [Clients & Automation](clients.md#opt-in-watch-folder-torrent_watch_path).
+
+### Shared VPN proxy & stack profile
+
+These optional `.env` settings let other macOS apps, CLI tools, and external
+containers share Gluetun’s verified WireGuard tunnel through the isolated
+`vpn-proxy` HTTP/HTTPS `CONNECT` guard ([architecture details](architecture.md#shared-vpn-httphttps-connect-proxy-opt-in)):
+
+```dotenv
+STACK_PROFILE=full
+VPN_PROXY_ENABLED=1
+VPN_PROXY_PORT=8888
+```
+
+- **`STACK_PROFILE`** (default `full`) · Choose `full` (Gluetun + qBittorrent
+  + optional tracker sync + optional proxy) or `vpn-only` (Gluetun + `vpn-proxy`
+  only, omitting qBittorrent, tracker sync, `DOWNLOADS_PATH`, and port `8080`).
+  `vpn-only` requires `VPN_PROXY_ENABLED=1` (enabled automatically if unset)
+  and does not allow `VPN_MODE=port-forwarding` (use `port-forwarding-off` or
+  `secure-core`).
+- **`TRACKER_MODE`** (default `public`) · Choose `public` (runs `trackers-sync`
+  via `compose.trackers*.yaml` with DHT, PeX, Anonymous Mode on, and required
+  encryption `1`) or `private` (omits `trackers-sync`, forbids stray containers,
+  disables DHT/PeX/LSD/auto-trackers and Anonymous Mode, clears saved tracker
+  lists and `additional_trackers_from_url.txt`, and allows encryption `0` or `1`).
+  Switch safely with `gluetun-stack config set --tracker-mode <mode>` while
+  stopped or `gluetun-stack reconnect --tracker-mode <mode>` while running.
+- **`VPN_PROXY_ENABLED`** (default `0`, or `1` under `STACK_PROFILE=vpn-only`) ·
+  Set `1` to publish the authenticated HTTP/HTTPS `CONNECT` proxy guard on
+  `127.0.0.1:${VPN_PROXY_PORT}`. Startup automatically generates four random
+  mode-600 secret files under `secrets/` (`proxy_client_user`,
+  `proxy_client_password`, `proxy_upstream_user`, `proxy_upstream_password`).
+  Use `gluetun-stack proxy url`, `gluetun-stack proxy env`,
+  `gluetun-stack proxy rotate-credentials`, or `gluetun-stack run -- CMD`
+  to use and rotate credentials.
+- **`VPN_PROXY_PORT`** (default `8888`) · Loopback port on `127.0.0.1` for
+  `vpn-proxy`. Accepts `1024` through `65535`, excluding reserved internal
+  ports (`8000`, `8080`, `8889`) and `QBT_UNFORWARDED_PORT`.
+
+You can also configure these via `gluetun-stack config set --profile ... --proxy on|off --proxy-port ...`
+or in `Gluetun Stack.app` (**Settings → VPN**).
 
 An exported shell variable overrides the same setting in `.env`, which
 overrides the Compose default. Most script settings belong in your shell.
@@ -165,13 +213,25 @@ flags, `1` is on and `0` or empty is off.
   list of Gluetun names. Each starts with a letter or digit and may contain
   letters, digits, spaces and `.()'&-`, up to 80 characters.
 - `QBT_UNFORWARDED_PORT` (default `6881`) · qBittorrent’s listen port when
-  forwarding is off. Accepts `1` through `65535`.
+  forwarding is off. Accepts `1` through `65535`, excluding reserved internal
+  ports (`8000`, `8080`, `8889`) and `VPN_PROXY_PORT` when proxy is enabled.
+- `STACK_PROFILE`, `VPN_PROXY_ENABLED`, and `VPN_PROXY_PORT` ·
+  [Shared VPN proxy and stack profile](#shared-vpn-proxy--stack-profile).
 - `STARTUP_TIMEOUT_SECONDS` (default `180`) · Shared settling time after
   Compose starts the services. A blocking call can exceed this budget.
   [Gluetun’s initial health check](troubleshooting.md#dependency-unhealthy)
   has a separate time limit.
 - `MONITOR_DISABLE` (default `0`) · Set `1` to skip launching the monitor.
   The running stack then has no automatic rechecks.
+- `AUTO_START_VM` (default `0`) · Set `1` to automatically wake a stopped
+  pinned Colima VM (`colima start --activate=false`), Docker Desktop
+  (`open -g -a /Applications/Docker.app`), or verified rootless Podman
+  machine (`podman machine start`) when preflight finds the engine
+  unreachable. Disabled during `CHECK_ONLY=1` dry runs, never switches
+  runtimes, never mutates global defaults, and refuses policy violations
+  (such as rootful Podman or non-Docker Colima profiles).
+- `VM_START_TIMEOUT_SECONDS` (default `120`) · Maximum seconds to wait for
+  automatic VM wake-up and readiness verification.
 
 ### `check-connection.sh`
 
@@ -213,6 +273,15 @@ after changing a setting.
   Those results alone never trigger teardown.
 - `MONITOR_ALERT_COMMAND` (unset) · Replace macOS notifications with your
   own command. Alerts still go to `.monitor/monitor.log`.
+
+**Sleep/wake resilience:** Between ticks, a forward wall-clock jump of at
+least `max(60, 3 * MONITOR_TICK_SECONDS)` seconds is treated as a system
+wake event. On wake, the monitor resets `consecutive_unreadable`, queues a
+fresh live check (`the system woke from sleep`) once containers settle, and
+extends an active degraded or `not_ready` grace clock at most 3 times per
+episode (clearing the cap only after a passing live check exit `0`).
+Pending teardowns, observed safety failures (`1`), and leak verdicts
+(`3`/`4`) are never delayed or bypassed.
 
 <details>
 <summary>How a custom alert command receives the message</summary>
@@ -335,14 +404,19 @@ cannot override them.
 
 ### Keep these settings in place
 
-- Only publish `127.0.0.1:8080:8080/tcp`. It must match `QBT_WEBUI_PORT`.
+- Only publish `127.0.0.1:8080:8080/tcp` on `gluetun` in `full` (no host
+  ports on `gluetun` in `vpn-only`). When `VPN_PROXY_ENABLED=1`, only
+  `vpn-proxy` publishes `127.0.0.1:${VPN_PROXY_PORT:-8888}:8888/tcp`.
 - Keep `restart: "no"` on each service so [reboots require a verified start](maintenance.md#after-a-reboot-or-vm-restart).
 - Use `protonvpn`, `wireguard` and `tun0` for `VPN_SERVICE_PROVIDER`,
   `VPN_TYPE` and `VPN_INTERFACE`. Leave `QBT_TORRENTING_PORT` unset
   so it cannot overwrite the forwarded port.
-- The HTTP, Shadowsocks and SOCKS5 proxies are off, and Gluetun's startup
-  version check (`VERSION_INFORMATION`) is off. Gluetun’s control server
-  listens on `127.0.0.1:8000` in the namespace with the read-only
+- In default mode (`VPN_PROXY_ENABLED=0`), the HTTP, Shadowsocks and SOCKS5
+  proxies are off. When `VPN_PROXY_ENABLED=1`, Gluetun enables only its
+  internal `:8889` HTTP proxy (`HTTPPROXY_STEALTH=on`, `HTTPPROXY_LOG=off`,
+  secret-file auth) behind `vpn-proxy`; `SHADOWSOCKS`, `SOCKS5_ENABLED`, and
+  `VERSION_INFORMATION` stay off. Gluetun’s control server listens on
+  `127.0.0.1:8000` in the namespace with the read-only
   [deny-all policy](../gluetun/control-server-auth.toml).
 - Preserve [DNS and firewall containment](architecture.md#dns-and-privacy)
   and [service privileges](architecture.md#services-and-privileges).

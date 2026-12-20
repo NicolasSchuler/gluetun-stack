@@ -10,6 +10,8 @@
 | View containers or logs | [`./stack-compose.sh`](#stack-composesh) |
 | Restore a missing monitor | [`./monitor-stack.sh`](#monitor-stacksh) |
 | Update the location database | [`./update-geoip.sh`](#update-geoipsh) |
+| Share the VPN via proxy or run a command through it | [`gluetun-stack proxy` & `run`](#shared-vpn-proxy-commands) |
+| Add, list, pause, resume, or remove torrents | [`gluetun-stack torrent`](clients.md#cli-torrent-controls-gluetun-stack-torrent) |
 
 ## Conventions
 
@@ -110,8 +112,10 @@ IPv6 routes, database paths and listener retries.
 
 ## `stop-stack.sh`
 
-Stop the monitor, tracker sync, qBittorrent and Gluetun, then remove the
-containers and check that port 8080 is free. You can repeat a stop.
+Stop the monitor, `vpn-proxy` (when enabled), tracker sync, qBittorrent and
+Gluetun, then remove the containers and check that published ports (`8080`
+in `full` and `VPN_PROXY_PORT` when proxy is enabled) are free. You can repeat
+a stop.
 
 ```sh
 ./stop-stack.sh
@@ -226,6 +230,106 @@ The script accepts no arguments beyond help.
   after a download warning.
 - `1` means no usable copy remains, or a setting or argument is invalid.
   The stack can start without the location line.
+
+## Shared VPN proxy commands
+
+When `VPN_PROXY_ENABLED=1` (or `STACK_PROFILE=vpn-only`), the unified
+[`gluetun-stack`](packaging.md#unified-gluetun-stack-cli) CLI provides
+proxy management and fail-closed command execution:
+
+- `gluetun-stack proxy status [--json]` · Show proxy state, listen address,
+  and whether credentials exist (never prints passwords).
+- `gluetun-stack proxy url` · Print `http://<user>:<pass>@127.0.0.1:<port>`
+  for pasting into an app or tool. Keep this output private.
+- `gluetun-stack proxy env` · Print `export HTTP_PROXY=… HTTPS_PROXY=…
+  ALL_PROXY=… NO_PROXY=''` shell commands (lower- and uppercase).
+- `gluetun-stack proxy rotate-credentials` · Regenerate all four mode-600
+  proxy secret files (`secrets/proxy_{client,upstream}_{user,password}`).
+  Restart the stack afterwards to apply the new secrets.
+- `gluetun-stack proxy container-example` · Print a redacted Docker/Podman
+  Compose snippet attaching an external container to the `internal: true`
+  `gluetun-vpn-clients` network using `http://<client_user>:<client_pass>@vpn-proxy:8888`.
+- `gluetun-stack run [--check] [--] CMD [ARGS...]` · Verify fail-closed that
+  the stack is running, monitored, and ready with `vpn-proxy` listening on
+  `127.0.0.1:<port>` (pass `--check` to run a live `./check-connection.sh`
+  first), then `exec` `CMD` with `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`
+  (and lowercase variants) set and `NO_PROXY=""`.
+
+## `gluetun-stack torrent`
+
+Fail-closed CLI torrent management against the loopback-only
+`http://127.0.0.1:8080` Web API (requires `STACK_PROFILE=full`, live monitored
+`running`/`ready` state, and mode-`0600` `secrets/qbt_webui_password`):
+
+- `gluetun-stack torrent add [--paused] [--subfolder RELPATH] [--check] [--json] TARGET [TARGET...]` (supports `-` for stdin)
+- `gluetun-stack torrent list [--filter active|all|completed] [--check] [--json]`
+- `gluetun-stack torrent pause [--all] [--check] [--json] [HASH_OR_PREFIX...]`
+- `gluetun-stack torrent resume [--all] [--check] [--json] [HASH_OR_PREFIX...]`
+- `gluetun-stack torrent remove [--delete-files] [--check] [--json] HASH_OR_PREFIX [HASH_OR_PREFIX...]`
+
+See [Clients & Automation](clients.md) for JSON output, automation recipes,
+Watch Folder setup, and third-party client / VueTorrent instructions.
+
+## `gluetun-stack config`
+
+Inspect, update, or reset allowlisted `.env` settings (including
+`AUTO_START_VM` and `VM_START_TIMEOUT_SECONDS`):
+
+- `gluetun-stack config get [--json]`
+- `gluetun-stack config set [--auto-start-vm on|off] [--vm-start-timeout N] [--tracker-mode public|private] [OPTIONS...] [--json]`
+- `gluetun-stack config reset KEY [KEY...] [--json]`
+
+## `gluetun-stack upgrade-images`
+
+Pull the latest upstream container images through the pinned runtime and
+Compose wrapper while holding `lifecycle.guard`.
+
+- `gluetun-stack upgrade-images [--pull-only] [--json]`
+- If the stack is **stopped** or `--pull-only` is set, pulls active images
+  and prints before/after digests without starting containers.
+- If the stack is **running** and images changed, performs an ordered stop,
+  snapshots `qBittorrent.conf` (in `full` profile), runs a full verified
+  start, and hands off the host monitor once `monitor.guard` is held.
+- If post-upgrade verification fails, classifies compatibility issues,
+  re-tags previous image IDs, restores `qBittorrent.conf` at mode `0600`,
+  and restarts the previous verified stack.
+- Exit codes: `0` (`upgraded`, `pulled`, or `up_to_date`); `1` (`rolled_back`
+  or `failed`).
+
+## `gluetun-stack reconnect`
+
+Rotate the VPN exit IP or switch mode/countries atomically through an ordered
+stop and verified start under `lifecycle.guard`.
+
+- `gluetun-stack reconnect [--mode MODE] [--countries CSV] [--tracker-mode public|private] [--json]`
+- Refuses when the stack is stopped (`status: "not_running"`) or when
+  `--mode port-forwarding` is requested under `STACK_PROFILE=vpn-only`.
+- Holds `lifecycle.guard` across `stop-stack.sh`, optional managed `.env`
+  update, `start-stack.sh` (`MONITOR_DISABLE=1`), and host monitor handoff.
+- Reports `previous_exit_ip` and `exit_ip` (noting when Proton selects the
+  same IP).
+- On a failed or cancelled start after modifying `.env`, reverts the five
+  managed VPN keys (`VPN_MODE`, `VPN_PORT_FORWARDING`, `PORT_FORWARD_ONLY`,
+  `SECURE_CORE_ONLY`, `SERVER_COUNTRIES`), plus `TRACKER_MODE` and
+  `qBittorrent.conf` when switching tracker mode, to their prior values and
+  leaves the stack safely stopped.
+
+## `gluetun-stack diagnose`
+
+Collect a read-only, redacted troubleshooting snapshot suitable for issue
+reports. Never wakes stopped VMs or acquires `lifecycle.guard`.
+
+- `gluetun-stack diagnose [--check] [--include-ips] [--json] [--output PATH] [--log-lines N]`
+- Strictly omits or scrubs WireGuard keys, proxy credentials, qBittorrent
+  passwords/PBKDF2 hashes, cookies/`SID`, `Authorization` headers,
+  `MONITOR_ALERT_COMMAND`, private usernames/paths, and public IPv4/IPv6
+  addresses (keeping loopback `127.0.0.1` / `::1` and structural metadata).
+- `--check`: when containers are running, runs `./check-connection.sh` with
+  `SHOW_IPS=0` forced and includes the redacted summary (skips cleanly when
+  stopped).
+- `--include-ips`: prints a warning banner and omits IP redaction while
+  continuing to redact all secrets, credentials, cookies, and private paths.
+- `--output PATH`: writes atomically with mode `0600` (refuses symlinks).
 
 ## See also
 

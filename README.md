@@ -11,15 +11,21 @@
 </p>
 
 Use qBittorrent in your browser while Gluetun routes torrent traffic through
-Proton’s WireGuard tunnel. Your other Mac apps keep their usual connection.
+Proton’s WireGuard tunnel. Your other Mac apps keep their usual connection—or
+optionally opt into the verified tunnel via the authenticated loopback HTTP/HTTPS
+`CONNECT` proxy guard (`VPN_PROXY_ENABLED=1`, `gluetun-stack run`, or
+`STACK_PROFILE=vpn-only`).
 
 At startup, the stack checks the VPN exit address, firewall rules and
 qBittorrent’s network settings. If the checks don’t pass in time, it tries to
 stop and remove the containers. [See how traffic flows](docs/architecture.md#how-the-services-connect).
 
 > [!IMPORTANT]
-> You’ll need a paid Proton VPN plan. The stack adds public trackers to new
-> torrents, so [private trackers are unsupported](docs/maintenance.md#tracker-synchronization).
+> You’ll need a paid Proton VPN plan. By default (`TRACKER_MODE=public`), the
+> stack adds public trackers to new torrents. For private trackers, enable
+> opt-in [private tracker mode](docs/maintenance.md#tracker-synchronization)
+> (`TRACKER_MODE=private`), which omits `trackers-sync` and disables DHT, PeX,
+> LSD, auto-trackers, and anonymous mode.
 
 ## Your first start
 
@@ -52,8 +58,10 @@ the stack keeps qBittorrent’s listening port in sync with Proton’s forwarded
 
 ## Project status
 
-The last live test used Colima in October 2026. Later changes, rootless Podman
-and Docker Desktop have only been tested offline.
+The last full fault-injection live test used Colima in October 2026; a focused
+Colima live run in December 2026 verified `TRACKER_MODE=private|public`
+startup, live checks, reconnect round-trip, and teardown. Rootless Podman and
+Docker Desktop have only been tested offline.
 [Live results](docs/live-test-results.md) · [Offline CI](https://github.com/NicolasSchuler/gluetun-stack/actions/workflows/ci.yml) · [Limits of verification](docs/verification.md#what-it-cannot-do)
 
 [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [Artwork](docs/artwork.md) · [LLM guide](llms.txt) · [MIT license](LICENSE)

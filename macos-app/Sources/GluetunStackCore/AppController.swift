@@ -6,17 +6,23 @@ import UserNotifications
 public enum BusyOperation: Equatable, Sendable {
     case starting
     case stopping
+    case reconnecting(detail: String? = nil)
     case checking
     case initializing
     case updatingSettings
+    case upgradingImages
+    case exportingDiagnostics
 
     public var label: String {
         switch self {
         case .starting: return "Starting VPN & verifying kill switch…"
         case .stopping: return "Stopping stack & verifying teardown…"
+        case let .reconnecting(detail): return detail ?? "Reconnecting & verifying new tunnel…"
         case .checking: return "Running live verification…"
         case .initializing: return "Saving configuration & running preflight…"
         case .updatingSettings: return "Applying setting…"
+        case .upgradingImages: return "Updating container images & verifying…"
+        case .exportingDiagnostics: return "Collecting redacted diagnostics…"
         }
     }
 }
@@ -61,11 +67,33 @@ public final class AppController: ObservableObject {
     }
     @Published public var pendingInitialRuntime: DetectedRuntime?
     @Published public var showSetupWizardOverride: Bool = false
+    @Published public var favoriteCountries: [String] {
+        didSet {
+            defaults.set(favoriteCountries, forKey: Self.favoriteCountriesKey)
+        }
+    }
+    @Published public var recentCountries: [String] {
+        didSet {
+            defaults.set(recentCountries, forKey: Self.recentCountriesKey)
+        }
+    }
+    @Published public var savedCountryPool: [String] {
+        didSet {
+            defaults.set(savedCountryPool, forKey: Self.savedCountryPoolKey)
+        }
+    }
+    @Published public var quickSwitchNotice: String?
+    @Published public private(set) var wakeEventCount: Int = 0
 
     public let environment: StackEnvironment
+    public let torrents: TorrentManager
     private let runner: StackProcessRunner
     private let updateChecker: UpdateChecker
     private let defaults: UserDefaults
+    private let workspaceNotificationCenter: NotificationCenter
+    private let wakeRefreshDelayNanoseconds: UInt64
+    nonisolated(unsafe) private var wakeObserver: NSObjectProtocol?
+    private var wakeRefreshTask: Task<Void, Never>?
     private var watcher: MonitorStatusWatcher?
     private var hasBootstrapped = false
     private var refreshInFlight = false
@@ -78,22 +106,37 @@ public final class AppController: ObservableObject {
     private static let menuBarIconStyleKey = "menuBarIconStyle"
     private static let ackAlertKey = "acknowledgedAlertId"
     private static let showIPsKey = "showHostIPsInManualChecks"
+    private static let favoriteCountriesKey = "favoriteCountries"
+    private static let recentCountriesKey = "recentCountries"
+    private static let savedCountryPoolKey = "savedCountryPool"
+    private static let maxRecentCountries = 4
 
     public init(
         environment: StackEnvironment = .resolve(),
         updateChecker: UpdateChecker = UpdateChecker(),
         defaults: UserDefaults = .standard,
         initialStatus: StackStatus? = nil,
-        previewMode: Bool = false
+        previewMode: Bool = false,
+        workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+        wakeRefreshDelayNanoseconds: UInt64 = 2_000_000_000,
+        torrentManager: TorrentManager? = nil
     ) {
         self.environment = environment
         self.runner = StackProcessRunner(environment: environment)
         self.updateChecker = updateChecker
         self.defaults = defaults
+        self.workspaceNotificationCenter = workspaceNotificationCenter
+        self.wakeRefreshDelayNanoseconds = wakeRefreshDelayNanoseconds
         self.previewMode = previewMode
-        self.status = initialStatus ?? StackStatus(
+        let resolvedStatus = initialStatus ?? StackStatus(
             codeDir: environment.codeDir.path,
             stateDir: environment.stateDir.path
+        )
+        self.status = resolvedStatus
+        self.torrents = torrentManager ?? TorrentManager(
+            stateDir: environment.stateDir,
+            defaults: defaults,
+            previewMode: previewMode
         )
         self.showHostIPsInManualChecks = defaults.bool(forKey: Self.showIPsKey)
         if defaults.object(forKey: Self.autoUpdateKey) == nil {
@@ -108,9 +151,63 @@ public final class AppController: ObservableObject {
             self.menuBarIconStyle = .monochrome
         }
         self.acknowledgedAlertId = defaults.integer(forKey: Self.ackAlertKey)
+        self.favoriteCountries = Self.deduplicatedCountries(
+            defaults.stringArray(forKey: Self.favoriteCountriesKey) ?? []
+        )
+        self.recentCountries = Array(
+            Self.deduplicatedCountries(
+                defaults.stringArray(forKey: Self.recentCountriesKey) ?? []
+            ).prefix(Self.maxRecentCountries)
+        )
+        self.savedCountryPool = Self.deduplicatedCountries(
+            defaults.stringArray(forKey: Self.savedCountryPoolKey) ?? []
+        )
         self.lastNotifiedAlertId = self.acknowledgedAlertId
         if !previewMode {
             self.openAppAtLogin = (SMAppService.mainApp.status == .enabled)
+        }
+        self.torrents.onRequestStartVPN = { [weak self] in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let shouldWake = self.status.runtime.available == false
+                    && self.status.runtime.supportsAutoWake
+                await self.startStack(autoStartVM: shouldWake)
+            }
+        }
+        self.torrents.handleStackStatusChange(resolvedStatus)
+    }
+
+    deinit {
+        if let observer = wakeObserver {
+            workspaceNotificationCenter.removeObserver(observer)
+        }
+    }
+
+    public func installWakeObserver() {
+        guard wakeObserver == nil else { return }
+        wakeObserver = workspaceNotificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemWake()
+            }
+        }
+    }
+
+    public func handleSystemWake() {
+        wakeEventCount += 1
+        wakeRefreshTask?.cancel()
+        wakeRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if self.wakeRefreshDelayNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: self.wakeRefreshDelayNanoseconds)
+            }
+            guard !Task.isCancelled else { return }
+            await self.refreshStatus(probe: true)
+            await self.detectRuntimes()
         }
     }
 
@@ -136,6 +233,7 @@ public final class AppController: ObservableObject {
             return
         }
         hasBootstrapped = true
+        installWakeObserver()
         requestNotificationPermissionIfBundled()
         let watcher = MonitorStatusWatcher(monitorDir: environment.monitorDir) { [weak self] in
             Task { @MainActor [weak self] in
@@ -187,6 +285,7 @@ public final class AppController: ObservableObject {
                 return
             }
             self.status = decoded
+            self.torrents.handleStackStatusChange(decoded)
             if let alert = decoded.lastAlert, alert.id > lastNotifiedAlertId {
                 lastNotifiedAlertId = alert.id
                 postSystemNotification(for: alert)
@@ -232,8 +331,128 @@ public final class AppController: ObservableObject {
                let data = res.stdout.data(using: .utf8),
                let decoded = try? JSONDecoder().decode(CountryCatalogResponse.self, from: data) {
                 self.countryCatalog = decoded
+                rememberCustomPoolIfNeeded(
+                    currentSelection: decoded.selected,
+                    defaults: decoded.defaults
+                )
             }
         } catch {}
+    }
+
+    private static func deduplicatedCountries(_ list: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for item in list {
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            result.append(trimmed)
+        }
+        return result
+    }
+
+    public func isFavoriteCountry(_ name: String) -> Bool {
+        favoriteCountries.contains(name)
+    }
+
+    public func toggleFavoriteCountry(_ name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let idx = favoriteCountries.firstIndex(of: trimmed) {
+            favoriteCountries.remove(at: idx)
+        } else {
+            favoriteCountries.append(trimmed)
+        }
+    }
+
+    public func recordRecentCountry(_ name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var updated = recentCountries.filter { $0 != trimmed }
+        updated.insert(trimmed, at: 0)
+        recentCountries = Array(updated.prefix(Self.maxRecentCountries))
+    }
+
+    public func rememberCustomPoolIfNeeded(currentSelection: [String], defaults: [String]) {
+        let cleaned = Self.deduplicatedCountries(currentSelection)
+        guard cleaned.count > 1, Set(cleaned) != Set(defaults) else { return }
+        savedCountryPool = cleaned
+    }
+
+    public var effectiveSelectedCountries: [String] {
+        if let selected = countryCatalog?.selected, !selected.isEmpty {
+            return selected
+        }
+        let raw = configSnapshot?.value(for: "SERVER_COUNTRIES")
+            ?? status.config.serverCountries
+            ?? ""
+        return Self.deduplicatedCountries(
+            raw.split(separator: ",").map(String.init)
+        )
+    }
+
+    public var effectiveVpnMode: VpnModeOption {
+        let raw = status.vpn.mode
+            ?? configSnapshot?.value(for: "VPN_MODE")
+            ?? status.config.vpnMode
+            ?? VpnModeOption.portForwarding.rawValue
+        return VpnModeOption(rawValue: raw) ?? .portForwarding
+    }
+
+    public var hasDistinctSavedPool: Bool {
+        savedCountryPool.count > 1
+            && Set(savedCountryPool) != Set(countryCatalog?.defaults ?? [])
+    }
+
+    public var currentCountrySummaryLabel: String {
+        let selected = effectiveSelectedCountries
+        if selected.count == 1 {
+            return selected[0]
+        }
+        if selected.isEmpty {
+            return "Select Country"
+        }
+        let selectedSet = Set(selected)
+        if let defaults = countryCatalog?.defaults,
+           !defaults.isEmpty,
+           selectedSet == Set(defaults) {
+            return "Privacy Defaults (\(selected.count))"
+        }
+        if savedCountryPool.count > 1, selectedSet == Set(savedCountryPool) {
+            return "Saved Pool (\(selected.count))"
+        }
+        return "\(selected.count) Countries"
+    }
+
+    public static func resolveCountriesForModeSwitch(
+        currentSelection: [String],
+        targetCatalog: CountryCatalogResponse
+    ) -> (countries: [String], fellBackToDefaults: Bool, dropped: [String]) {
+        let offered = Set(targetCatalog.countries.map(\.name))
+        guard !offered.isEmpty else {
+            return (currentSelection, false, [])
+        }
+        let compatible = currentSelection.filter { offered.contains($0) }
+        let dropped = currentSelection.filter { !offered.contains($0) }
+        if compatible.isEmpty {
+            return (targetCatalog.defaults, true, currentSelection)
+        }
+        return (compatible, false, dropped)
+    }
+
+    @discardableResult
+    public func copyExitIP(writeToPasteboard: ((String) -> Void)? = nil) -> Bool {
+        guard let ip = status.vpn.exitIp?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !ip.isEmpty else {
+            return false
+        }
+        if let writeToPasteboard {
+            writeToPasteboard(ip)
+        } else {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(ip, forType: .string)
+        }
+        return true
     }
 
     public func updateConfig(arguments: [String]) async -> ConfigSetResult? {
@@ -367,6 +586,7 @@ public final class AppController: ObservableObject {
         downloadsPath: String,
         wgConfPath: String,
         vpnMode: VpnModeOption,
+        trackerMode: TrackerMode = .publicTrackers,
         qbtPassword: String,
         force: Bool = false
     ) async -> Bool {
@@ -382,6 +602,7 @@ public final class AppController: ObservableObject {
             "--downloads", downloadsPath,
             "--wg-conf", wgConfPath,
             "--mode", vpnMode.rawValue,
+            "--tracker-mode", trackerMode.rawValue,
         ]
         args.append(contentsOf: runtime.cliFlags)
         if force { args.append("--force") }
@@ -422,7 +643,7 @@ public final class AppController: ObservableObject {
         }
     }
 
-    public func startStack() async {
+    public func startStack(autoStartVM: Bool = false) async {
         guard canMutateStack else { return }
         busyOperation = .starting
         lastErrorMessage = nil
@@ -437,9 +658,10 @@ public final class AppController: ObservableObject {
         if !status.configured.runtimeSaved, let initial = pendingInitialRuntime {
             args.append(contentsOf: initial.cliFlags)
         }
+        let extraEnv: [String: String] = autoStartVM ? ["AUTO_START_VM": "1"] : [:]
 
         do {
-            let result = try await runner.run(arguments: args, cancellable: true) { [weak self] line in
+            let result = try await runner.run(arguments: args, extraEnv: extraEnv, cancellable: true) { [weak self] line in
                 Task { @MainActor [weak self] in
                     self?.appendLog(line)
                 }
@@ -499,6 +721,166 @@ public final class AppController: ObservableObject {
         await startStack()
     }
 
+    @discardableResult
+    public func reconnectStack(
+        mode: VpnModeOption? = nil,
+        countries: [String]? = nil,
+        trackerMode: TrackerMode? = nil,
+        detail: String? = nil
+    ) async -> ReconnectResult? {
+        guard canMutateStack, status.state.isActiveOrTransitioning else { return nil }
+        busyOperation = .reconnecting(detail: detail)
+        lastErrorMessage = nil
+        quickSwitchNotice = nil
+        liveLogLines = []
+        startCancelled = false
+        defer {
+            startCancelled = false
+            busyOperation = nil
+        }
+
+        var args = ["reconnect", "--json"]
+        if let mode {
+            args.append(contentsOf: ["--mode", mode.rawValue])
+        }
+        if let countries, !countries.isEmpty {
+            args.append(contentsOf: ["--countries", countries.joined(separator: ",")])
+        }
+        if let trackerMode {
+            args.append(contentsOf: ["--tracker-mode", trackerMode.rawValue])
+        }
+
+        do {
+            let result = try await runner.run(arguments: args, cancellable: true) { [weak self] line in
+                Task { @MainActor [weak self] in
+                    self?.appendLog(line)
+                }
+            }
+            let decoded: ReconnectResult? = result.stdout.data(using: .utf8).flatMap {
+                try? JSONDecoder().decode(ReconnectResult.self, from: $0)
+            }
+            let cleanCancel = startCancelled
+                || decoded?.cancelled == true
+                || [129, 130, 143].contains(result.exitCode)
+            if cleanCancel {
+                if decoded?.revertedConfig == true {
+                    quickSwitchNotice = "Reconnect cancelled; previous VPN settings restored."
+                } else {
+                    quickSwitchNotice = "Reconnect cancelled; stack is safely stopped."
+                }
+            } else if result.exitCode == 0, let decoded, decoded.status == "reconnected" {
+                pendingRestartToApply = false
+                if decoded.ipChanged == false {
+                    quickSwitchNotice = "Reconnected — Proton selected the same exit IP."
+                }
+            } else {
+                var errText = decoded?.error ?? firstActionableError(from: result)
+                if decoded?.revertedConfig == true {
+                    errText += " Previous VPN settings were restored."
+                }
+                lastErrorMessage = errText
+            }
+            await refreshStatus(probe: true)
+            await refreshConfig()
+            await loadCountries(forMode: nil)
+            return decoded
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func switchTrackerMode(to mode: TrackerMode) async -> Bool {
+        guard canMutateStack else { return false }
+        if status.state.isActiveOrTransitioning {
+            guard let res = await reconnectStack(
+                trackerMode: mode,
+                detail: "Switching to \(mode.title)…"
+            ) else {
+                return false
+            }
+            return res.status == "reconnected"
+        }
+        return await updateConfig(arguments: ["--tracker-mode", mode.rawValue]) != nil
+    }
+
+    public func quickSelectCountries(_ countries: [String], label: String? = nil) async {
+        let cleaned = Self.deduplicatedCountries(countries)
+        guard !cleaned.isEmpty, canMutateStack else { return }
+        rememberCustomPoolIfNeeded(
+            currentSelection: effectiveSelectedCountries,
+            defaults: countryCatalog?.defaults ?? []
+        )
+        if cleaned.count == 1 {
+            recordRecentCountry(cleaned[0])
+        }
+        let display = label ?? (cleaned.count == 1 ? cleaned[0] : "\(cleaned.count) countries")
+        if status.state.isActiveOrTransitioning {
+            await reconnectStack(
+                countries: cleaned,
+                detail: "Switching to \(display)…"
+            )
+        } else {
+            _ = await updateConfig(arguments: ["--countries", cleaned.joined(separator: ",")])
+        }
+    }
+
+    public func quickSelectMode(_ targetMode: VpnModeOption) async {
+        guard canMutateStack else { return }
+        if status.profile == .vpnOnly && targetMode == .portForwarding {
+            lastErrorMessage = "Port Forwarding is unavailable in VPN Only profile."
+            return
+        }
+        guard targetMode != effectiveVpnMode else { return }
+        let currentSelection = effectiveSelectedCountries
+        rememberCustomPoolIfNeeded(
+            currentSelection: currentSelection,
+            defaults: countryCatalog?.defaults ?? []
+        )
+
+        var targetCatalog = countryCatalog
+        if !previewMode {
+            if let res = try? await runner.run(
+                arguments: ["countries", "--json", "--mode", targetMode.rawValue]
+            ),
+               res.exitCode == 0,
+               let data = res.stdout.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(CountryCatalogResponse.self, from: data) {
+                targetCatalog = decoded
+            }
+        }
+
+        let resolved: (countries: [String], fellBackToDefaults: Bool, dropped: [String])
+        if let targetCatalog {
+            resolved = Self.resolveCountriesForModeSwitch(
+                currentSelection: currentSelection,
+                targetCatalog: targetCatalog
+            )
+        } else {
+            resolved = (currentSelection, false, [])
+        }
+
+        let switchSucceeded: Bool
+        if status.state.isActiveOrTransitioning {
+            let result = await reconnectStack(
+                mode: targetMode,
+                countries: resolved.countries.isEmpty ? nil : resolved.countries,
+                detail: "Switching to \(targetMode.shortTitle)…"
+            )
+            switchSucceeded = result?.status == "reconnected"
+        } else {
+            var args = ["--vpn-mode", targetMode.rawValue]
+            if !resolved.countries.isEmpty {
+                args.append(contentsOf: ["--countries", resolved.countries.joined(separator: ",")])
+            }
+            switchSucceeded = await updateConfig(arguments: args) != nil
+        }
+        if switchSucceeded && resolved.fellBackToDefaults {
+            quickSwitchNotice = "Switched to \(targetMode.shortTitle) using Privacy Defaults (previous selection unsupported)."
+        }
+    }
+
     public func checkConnection() async {
         guard busyOperation == nil else { return }
         busyOperation = .checking
@@ -525,6 +907,8 @@ public final class AppController: ObservableObject {
     public func cancelActiveOperation() {
         if busyOperation == .starting {
             startCancelled = true
+        } else if case .reconnecting = busyOperation {
+            startCancelled = true
         }
         appendLog("Sending SIGTERM for safe rollback…")
         runner.cancelActive()
@@ -542,6 +926,7 @@ public final class AppController: ObservableObject {
                 stdinText: newPassword + "\n"
             )
             if result.exitCode == 0 {
+                self.torrents.notifyPasswordUpdated()
                 await refreshStatus(probe: false)
                 return true
             }
@@ -632,12 +1017,153 @@ public final class AppController: ObservableObject {
     }
 
     public func openWebUI() {
-        guard let url = URL(string: status.webui.url),
+        guard status.profile == .full,
+              let url = URL(string: status.webui.url),
               url.scheme == "http",
               url.host == "127.0.0.1" else {
             return
         }
         NSWorkspace.shared.open(url)
+    }
+
+    public func copyProxyURL() async -> Bool {
+        await copyProxyCommandOutput(subcommand: "url")
+    }
+
+    public func copyProxyShellExport() async -> Bool {
+        await copyProxyCommandOutput(subcommand: "env")
+    }
+
+    private func copyProxyCommandOutput(subcommand: String) async -> Bool {
+        guard !previewMode, status.proxy.enabled else { return false }
+        lastErrorMessage = nil
+        do {
+            let res = try await runner.run(arguments: ["proxy", subcommand])
+            if res.exitCode == 0 {
+                let text = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    let pasteboard = NSPasteboard.general
+                    pasteboard.clearContents()
+                    pasteboard.setString(text, forType: .string)
+                    return true
+                }
+            }
+            lastErrorMessage = firstActionableError(from: res)
+            return false
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    public func rotateProxyCredentials() async -> Bool {
+        guard canMutateStack else { return false }
+        busyOperation = .updatingSettings
+        lastErrorMessage = nil
+        defer { busyOperation = nil }
+
+        do {
+            let res = try await runner.run(
+                arguments: ["proxy", "rotate-credentials", "--json"]
+            )
+            if res.exitCode == 0 {
+                await refreshStatus(probe: false)
+                return true
+            }
+            lastErrorMessage = firstActionableError(from: res)
+            return false
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    public func upgradeImages(pullOnly: Bool = false) async -> ImageUpgradeResult? {
+        guard canMutateStack else { return nil }
+        busyOperation = .upgradingImages
+        lastErrorMessage = nil
+        liveLogLines = []
+        defer { busyOperation = nil }
+
+        var args = ["upgrade-images", "--json"]
+        if pullOnly {
+            args.append("--pull-only")
+        }
+        do {
+            let res = try await runner.run(arguments: args, cancellable: false) { [weak self] line in
+                Task { @MainActor [weak self] in
+                    self?.appendLog(line)
+                }
+            }
+            let decoded: ImageUpgradeResult? = res.stdout.data(using: .utf8).flatMap {
+                try? JSONDecoder().decode(ImageUpgradeResult.self, from: $0)
+            }
+            if let decoded {
+                if decoded.status == "rolled_back" {
+                    let summary = decoded.failure?.summary ?? "Post-upgrade verification failed."
+                    lastErrorMessage = "\(summary) Rolled back to previous verified images."
+                } else if decoded.status == "failed" || res.exitCode != 0 {
+                    lastErrorMessage = decoded.failure?.summary ?? firstActionableError(from: res)
+                }
+            } else if res.exitCode != 0 {
+                lastErrorMessage = firstActionableError(from: res)
+            }
+            await refreshStatus(probe: true)
+            await refreshConfig()
+            return decoded
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func exportDiagnostics(to destinationURL: URL, includeCheck: Bool = false) async -> Bool {
+        guard busyOperation == nil else { return false }
+        busyOperation = .exportingDiagnostics
+        lastErrorMessage = nil
+        defer { busyOperation = nil }
+
+        var args = ["diagnose", "--output", destinationURL.path]
+        if includeCheck {
+            args.append("--check")
+        }
+        do {
+            let res = try await runner.run(arguments: args)
+            if res.exitCode == 0 {
+                return true
+            }
+            lastErrorMessage = firstActionableError(from: res)
+            return false
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    public func copyDiagnosticsToClipboard(includeCheck: Bool = false) async -> Bool {
+        guard busyOperation == nil else { return false }
+        busyOperation = .exportingDiagnostics
+        lastErrorMessage = nil
+        defer { busyOperation = nil }
+
+        var args = ["diagnose"]
+        if includeCheck {
+            args.append("--check")
+        }
+        do {
+            let res = try await runner.run(arguments: args)
+            if res.exitCode == 0 && !res.stdout.isEmpty {
+                let pasteboard = NSPasteboard.general
+                pasteboard.clearContents()
+                pasteboard.setString(res.stdout, forType: .string)
+                return true
+            }
+            lastErrorMessage = firstActionableError(from: res)
+            return false
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            return false
+        }
     }
 
     public func openDataFolder() {

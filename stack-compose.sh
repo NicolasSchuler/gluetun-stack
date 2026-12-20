@@ -17,6 +17,32 @@ fi
 # shellcheck source=lib/container-runtime.sh
 . "$code_dir/lib/container-runtime.sh"
 
+stack_profile=full
+stack_proxy_enabled=0
+stack_proxy_port=8888
+stack_watch_enabled=0
+stack_tracker_mode=public
+stack_trackers_sync_enabled=1
+stack_active_services='gluetun qbittorrent trackers-sync'
+
+stack_resolve_topology() {
+  stack_topo_env=${1:-$state_dir/.env}
+  stack_topo_out=$(stack_runtime_helper stack-topology -- "$stack_topo_env") || return 1
+  {
+    IFS= read -r stack_profile || stack_profile='full'
+    IFS= read -r stack_proxy_enabled || stack_proxy_enabled='0'
+    # shellcheck disable=SC2034  # used by scripts sourcing stack-compose.sh
+    IFS= read -r stack_proxy_port || stack_proxy_port='8888'
+    IFS= read -r stack_active_services || stack_active_services='gluetun qbittorrent trackers-sync'
+    IFS= read -r stack_watch_enabled || stack_watch_enabled='0'
+    # shellcheck disable=SC2034  # used by scripts sourcing stack-compose.sh
+    IFS= read -r stack_tracker_mode || stack_tracker_mode='public'
+    IFS= read -r stack_trackers_sync_enabled || stack_trackers_sync_enabled='1'
+  } <<EOF
+$stack_topo_out
+EOF
+}
+
 stack_compose_run() {
   stack_compose_runner=$1
   stack_compose_env_file=$2
@@ -24,11 +50,45 @@ stack_compose_run() {
 
   stack_compose_ready || return 1
   stack_runtime_verify_endpoint || return 2
-  set -- --project-name "$stack_project_name" \
-    --project-directory "$state_dir" \
-    --file "$code_dir/compose.yaml" \
-    --file "$code_dir/compose.$stack_runtime_engine.yaml" \
-    --env-file "$stack_compose_env_file" "$@"
+  stack_resolve_topology "$stack_compose_env_file" || return 1
+  if [ "$stack_profile" = "vpn-only" ]; then
+    set -- --project-name "$stack_project_name" \
+      --project-directory "$state_dir" \
+      --file "$code_dir/compose.vpn-only.yaml" \
+      --file "$code_dir/compose.proxy.yaml" \
+      --file "$code_dir/compose.proxy.$stack_runtime_engine.yaml" \
+      --env-file "$stack_compose_env_file" "$@"
+  else
+    # Append the ordered Compose overlay flags after the caller's arguments,
+    # then rotate the caller's arguments back to the end to preserve quoting
+    # even when paths contain spaces.
+    stack_orig_count=$#
+    set -- "$@" \
+      --project-name "$stack_project_name" \
+      --project-directory "$state_dir" \
+      --file "$code_dir/compose.yaml" \
+      --file "$code_dir/compose.$stack_runtime_engine.yaml"
+    if [ "$stack_trackers_sync_enabled" = "1" ]; then
+      set -- "$@" \
+        --file "$code_dir/compose.trackers.yaml" \
+        --file "$code_dir/compose.trackers.$stack_runtime_engine.yaml"
+    fi
+    if [ "$stack_proxy_enabled" = "1" ]; then
+      set -- "$@" \
+        --file "$code_dir/compose.proxy.yaml" \
+        --file "$code_dir/compose.proxy.$stack_runtime_engine.yaml"
+    fi
+    if [ "$stack_watch_enabled" = "1" ]; then
+      set -- "$@" --file "$code_dir/compose.watch.yaml"
+    fi
+    set -- "$@" --env-file "$stack_compose_env_file"
+    stack_rot_idx=0
+    while [ "$stack_rot_idx" -lt "$stack_orig_count" ]; do
+      set -- "$@" "$1"
+      shift
+      stack_rot_idx=$((stack_rot_idx + 1))
+    done
+  fi
   case "$stack_compose_provider" in
     podman)
       stack_podman_compose_target || return 2
@@ -95,16 +155,19 @@ stack_compose_bounded() {
 # containers so a restart stays distinguishable from a missing service.
 stack_read_service_ids() {
   stack_compose_ready || return 2
+  stack_resolve_topology "$state_dir/.env" || return 2
+  # Word-split the fixed allowlisted service names from stack-topology.
+  # shellcheck disable=SC2086
   if [ "$stack_compose_no_trunc" -eq 1 ]; then
     stack_inventory_json=$(stack_compose_bounded 15 262144 "$state_dir/.env" ps -a --no-trunc \
-      --format json gluetun qbittorrent trackers-sync) || return 2
+      --format json $stack_active_services) || return 2
   else
     stack_inventory_json=$(stack_compose_bounded 15 262144 "$state_dir/.env" ps -a \
-      --format json gluetun qbittorrent trackers-sync) || return 2
+      --format json $stack_active_services) || return 2
   fi
   stack_inv_status=0
   stack_inventory=$(printf '%s' "$stack_inventory_json" |
-    stack_runtime_helper compose-inventory --check-labels 2>/dev/null) ||
+    stack_runtime_helper compose-inventory --include-proxy --check-labels 2>/dev/null) ||
     stack_inv_status=$?
   if [ "$stack_inv_status" -eq 3 ]; then
     stack_labels_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-compose-labels.XXXXXX") || return 2
@@ -123,7 +186,7 @@ EOF
       fi
     fi
     stack_inventory=$(printf '%s' "$stack_inventory_json" |
-      stack_runtime_helper compose-inventory --labels-file "$stack_labels_file") || {
+      stack_runtime_helper compose-inventory --include-proxy --labels-file "$stack_labels_file") || {
       rm -f "$stack_labels_file"
       return 2
     }
@@ -131,12 +194,13 @@ EOF
   elif [ "$stack_inv_status" -ne 0 ]; then
     return 2
   fi
-  IFS=' ' read -r gluetun_id qbt_id sync_id <<EOF
+  IFS=' ' read -r gluetun_id qbt_id sync_id proxy_id <<EOF
 $stack_inventory
 EOF
   [ "$gluetun_id" != '-' ] || gluetun_id=''
   [ "$qbt_id" != '-' ] || qbt_id=''
   [ "$sync_id" != '-' ] || sync_id=''
+  [ "$proxy_id" != '-' ] || proxy_id=''
 }
 
 if [ "${0##*/}" = "stack-compose.sh" ]; then

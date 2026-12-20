@@ -140,14 +140,18 @@ emergency_shutdown() {
   printf 'LEAK: %s\n' "$*" >&2
   printf 'Stopping every service in this Compose project...\n' >&2
   set --
-  for stop_id in "${qbt_id:-}" "${sync_id:-}" "${gluetun_id:-}"; do
+  for stop_id in "${proxy_id:-}" "${qbt_id:-}" "${sync_id:-}" "${gluetun_id:-}"; do
     [ -z "$stop_id" ] || set -- "$@" "$stop_id"
   done
   if [ "$#" -gt 0 ] && ! stack_stop_immediately "$@" >/dev/null 2>&1; then
     printf 'FAIL: could not stop every container; run ./stop-stack.sh --timeout 0 now\n' >&2
     exit 4
   fi
-  printf 'STOPPED: qBittorrent, the tracker synchronizer, and Gluetun\n' >&2
+  if [ -n "${proxy_id:-}" ]; then
+    printf 'STOPPED: vpn-proxy, qBittorrent, the tracker synchronizer, and Gluetun\n' >&2
+  else
+    printf 'STOPPED: qBittorrent, the tracker synchronizer, and Gluetun\n' >&2
+  fi
   if [ -n "${gluetun_id:-}" ]; then
     gluetun_leak_logs=$(stack_engine_bounded 5 16384 logs --tail 20 "$gluetun_id" 2>/dev/null) ||
       gluetun_leak_logs=''
@@ -245,13 +249,43 @@ check_prepare() {
   esac
 
   stack_compose_ready || unknown "could not select a supported Compose provider"
+  stack_resolve_topology "$state_dir/.env" ||
+    unknown "could not resolve STACK_PROFILE, VPN_PROXY_ENABLED, or VPN_PROXY_PORT"
   stack_read_service_ids || unknown "could not read the project's service inventory"
   [ -n "$gluetun_id" ] || not_ready "Gluetun has no container in this Compose project"
+  if [ "$stack_profile" = "vpn-only" ]; then
+    for stray_service in qbittorrent trackers-sync; do
+      for label_prefix in com.docker.compose io.podman.compose; do
+        stray_ids=$(stack_engine_bounded 10 65536 ps -a \
+          --filter "label=${label_prefix}.project=$stack_project_name" \
+          --filter "label=${label_prefix}.service=$stray_service" \
+          --format '{{.ID}}' 2>/dev/null) ||
+          unknown "could not inspect project labels for unexpected $stray_service containers"
+        [ -z "$stray_ids" ] ||
+          fail "unexpected $stray_service container exists while STACK_PROFILE=vpn-only"
+      done
+    done
+  elif [ "$stack_trackers_sync_enabled" = "0" ]; then
+    for label_prefix in com.docker.compose io.podman.compose; do
+      stray_ids=$(stack_engine_bounded 10 65536 ps -a \
+        --filter "label=${label_prefix}.project=$stack_project_name" \
+        --filter "label=${label_prefix}.service=trackers-sync" \
+        --format '{{.ID}}' 2>/dev/null) ||
+        unknown "could not inspect project labels for unexpected trackers-sync containers"
+      [ -z "$stray_ids" ] ||
+        fail "unexpected trackers-sync container exists while TRACKER_MODE=private"
+    done
+  fi
   prepare_not_ready=''
-  if [ -z "$qbt_id" ]; then
-    prepare_not_ready="qBittorrent has no container in this Compose project"
-  elif [ -z "$sync_id" ]; then
-    prepare_not_ready="tracker synchronizer has no container in this Compose project"
+  if [ "$stack_profile" = "full" ]; then
+    if [ -z "$qbt_id" ]; then
+      prepare_not_ready="qBittorrent has no container in this Compose project"
+    elif [ "$stack_trackers_sync_enabled" = "1" ] && [ -z "$sync_id" ]; then
+      prepare_not_ready="tracker synchronizer has no container in this Compose project"
+    fi
+  fi
+  if [ "$stack_proxy_enabled" = "1" ] && [ -z "${proxy_id:-}" ] && [ -z "$prepare_not_ready" ]; then
+    prepare_not_ready="vpn-proxy has no container in this Compose project"
   fi
 
   # Docker's embedded 127.0.0.11 resolver forwards inherited host DNS from the
@@ -272,7 +306,7 @@ check_prepare() {
 
   container_environment=$(stack_engine_bounded 10 65536 inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$gluetun_id" 2>/dev/null) ||
     unknown "could not inspect Gluetun's environment"
-  gluetun_report=$(printf '%s\n' "$container_environment" | helper gluetun-settings) ||
+  gluetun_report=$(printf '%s\n' "$container_environment" | helper gluetun-settings --proxy-enabled "$stack_proxy_enabled") ||
     unknown "could not interpret Gluetun's environment"
   gluetun_violations=''
   {
@@ -294,6 +328,9 @@ EOF
   fi
   detected_vpn_mode=$(vpn_mode_from_flags "$vpn_port_forwarding" "$port_forward_only" "$secure_core_only") ||
     fail "Gluetun has an unsupported VPN mode configuration: port-forwarding=$vpn_port_forwarding, port-forward-only=$port_forward_only, secure-core-only=$secure_core_only"
+  if [ "$stack_profile" = "vpn-only" ] && [ "$detected_vpn_mode" = "port-forwarding" ]; then
+    fail "Gluetun must not run in port-forwarding mode under STACK_PROFILE=vpn-only"
+  fi
   if [ -n "${VPN_MODE:-}" ] && [ "$VPN_MODE" != "$detected_vpn_mode" ]; then
     fail "Gluetun is running in $detected_vpn_mode mode, expected $VPN_MODE"
   fi
@@ -307,7 +344,7 @@ EOF
   [ "$gluetun_running" = "true" ] || not_ready "container $gluetun_id is not running"
 
   qbt_running=false
-  if [ -n "$qbt_id" ]; then
+  if [ "$stack_profile" = "full" ] && [ -n "$qbt_id" ]; then
     qbt_running=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Running}}' "$qbt_id" 2>/dev/null) ||
       unknown "could not inspect container $qbt_id"
     if [ "$qbt_running" != "true" ] && [ -z "$prepare_not_ready" ]; then
@@ -315,32 +352,69 @@ EOF
     fi
   fi
   sync_running=false
-  if [ -n "$sync_id" ]; then
+  if [ "$stack_trackers_sync_enabled" = "1" ] && [ -n "$sync_id" ]; then
     sync_running=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Running}}' "$sync_id" 2>/dev/null) ||
       unknown "could not inspect container $sync_id"
     if [ "$sync_running" != "true" ] && [ -z "$prepare_not_ready" ]; then
       prepare_not_ready="container $sync_id is not running"
     fi
   fi
-  if [ "$qbt_running" = "true" ] && [ "$sync_running" = "true" ]; then
-    pass "Gluetun, qBittorrent, and tracker synchronizer are running"
+  proxy_running=false
+  if [ "$stack_proxy_enabled" = "1" ] && [ -n "${proxy_id:-}" ]; then
+    proxy_running=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Running}}' "$proxy_id" 2>/dev/null) ||
+      unknown "could not inspect container $proxy_id"
+    if [ "$proxy_running" != "true" ] && [ -z "$prepare_not_ready" ]; then
+      prepare_not_ready="container $proxy_id is not running"
+    fi
+  fi
+  if [ "$stack_profile" = "vpn-only" ]; then
+    if [ "$proxy_running" = "true" ]; then
+      pass "Gluetun and vpn-proxy are running (VPN-only profile)"
+    fi
+  elif [ "$stack_trackers_sync_enabled" = "1" ] && [ "$qbt_running" = "true" ] && [ "$sync_running" = "true" ]; then
+    if [ "$stack_proxy_enabled" = "1" ]; then
+      if [ "$proxy_running" = "true" ]; then
+        pass "Gluetun, qBittorrent, tracker synchronizer, and vpn-proxy are running"
+      fi
+    else
+      pass "Gluetun, qBittorrent, and tracker synchronizer are running"
+    fi
+  elif [ "$stack_trackers_sync_enabled" = "0" ] && [ "$qbt_running" = "true" ]; then
+    if [ "$stack_proxy_enabled" = "1" ]; then
+      if [ "$proxy_running" = "true" ]; then
+        pass "Gluetun, qBittorrent, and vpn-proxy are running (private tracker mode)"
+      fi
+    else
+      pass "Gluetun and qBittorrent are running (private tracker mode)"
+    fi
   fi
 
   gluetun_namespace=$(observe_namespace "$gluetun_id") || exit "$?"
-  for container_id in "$qbt_id" "$sync_id"; do
-    [ -n "$container_id" ] || continue
-    if [ "$container_id" = "$qbt_id" ] && [ "$qbt_running" != "true" ]; then
-      continue
+  if [ "$stack_profile" = "full" ]; then
+    for container_id in "$qbt_id" "$sync_id"; do
+      [ -n "$container_id" ] || continue
+      if [ "$container_id" = "$qbt_id" ] && [ "$qbt_running" != "true" ]; then
+        continue
+      fi
+      if [ "$container_id" = "$sync_id" ] &&
+        { [ "$stack_trackers_sync_enabled" != "1" ] || [ "$sync_running" != "true" ]; }; then
+        continue
+      fi
+      service_namespace=$(observe_namespace "$container_id") || exit "$?"
+      [ "$service_namespace" = "$gluetun_namespace" ] ||
+        fail "container $container_id does not share Gluetun's network namespace"
+    done
+    if [ "$stack_trackers_sync_enabled" = "1" ] && [ "$qbt_running" = "true" ] && [ "$sync_running" = "true" ]; then
+      pass "qBittorrent and the tracker synchronizer share Gluetun's network namespace"
+    elif [ "$stack_trackers_sync_enabled" = "0" ] && [ "$qbt_running" = "true" ]; then
+      pass "qBittorrent shares Gluetun's network namespace (tracker synchronizer omitted)"
     fi
-    if [ "$container_id" = "$sync_id" ] && [ "$sync_running" != "true" ]; then
-      continue
-    fi
-    service_namespace=$(observe_namespace "$container_id") || exit "$?"
-    [ "$service_namespace" = "$gluetun_namespace" ] ||
-      fail "container $container_id does not share Gluetun's network namespace"
-  done
-  if [ "$qbt_running" = "true" ] && [ "$sync_running" = "true" ]; then
-    pass "qBittorrent and the tracker synchronizer share Gluetun's network namespace"
+  fi
+  if [ "$stack_proxy_enabled" = "1" ] && [ "$proxy_running" = "true" ]; then
+    proxy_namespace=$(observe_namespace "$proxy_id") || exit "$?"
+    [ "$proxy_namespace" != "$gluetun_namespace" ] ||
+      fail "vpn-proxy must not share Gluetun's network namespace"
+    pass "vpn-proxy runs in an isolated network namespace outside Gluetun"
   fi
 
   health=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Health.Status}}' "$gluetun_id" 2>/dev/null) ||
@@ -351,19 +425,90 @@ EOF
     prepare_not_ready="Gluetun health is '$health', expected 'healthy'"
   fi
 
+  if [ "$stack_proxy_enabled" = "1" ] && [ "$proxy_running" = "true" ]; then
+    proxy_health=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Health.Status}}' "$proxy_id" 2>/dev/null) ||
+      unknown "could not read vpn-proxy's health status"
+    if [ "$proxy_health" = "healthy" ]; then
+      pass "vpn-proxy reports healthy"
+    elif [ -z "$prepare_not_ready" ]; then
+      prepare_not_ready="vpn-proxy health is '$proxy_health', expected 'healthy'"
+    fi
+  fi
+
   published_ports=$(stack_engine_bounded 10 65536 port "$gluetun_id" 2>/dev/null) ||
     unknown "could not inspect the project's published ports"
-  if [ -z "$published_ports" ]; then
-    running=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Running}}' "$gluetun_id" 2>/dev/null) ||
-      unknown "could not inspect container $gluetun_id"
-    [ "$running" = "true" ] || not_ready "container $gluetun_id is not running"
+  if [ "$stack_profile" = "full" ]; then
+    if [ -z "$published_ports" ]; then
+      running=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Running}}' "$gluetun_id" 2>/dev/null) ||
+        unknown "could not inspect container $gluetun_id"
+      [ "$running" = "true" ] || not_ready "container $gluetun_id is not running"
+    fi
+    expected_ports='8080/tcp -> 127.0.0.1:8080'
+    [ "$published_ports" = "$expected_ports" ] || {
+      printf 'FAIL: unexpected published-port set:\n%s\n' "${published_ports:-  (none)}" >&2
+      fail "qBittorrent Web UI is not published exclusively on 127.0.0.1:8080"
+    }
+    pass "qBittorrent Web UI is host-loopback only"
+  else
+    [ -z "$published_ports" ] || {
+      printf 'FAIL: unexpected Gluetun published ports in vpn-only profile:\n%s\n' "$published_ports" >&2
+      fail "Gluetun must not publish host ports in vpn-only profile"
+    }
+    pass "Gluetun publishes no host ports in vpn-only profile"
   fi
-  expected_ports='8080/tcp -> 127.0.0.1:8080'
-  [ "$published_ports" = "$expected_ports" ] || {
-    printf 'FAIL: unexpected published-port set:\n%s\n' "${published_ports:-  (none)}" >&2
-    fail "qBittorrent Web UI is not published exclusively on 127.0.0.1:8080"
-  }
-  pass "qBittorrent Web UI is host-loopback only"
+
+  if [ "$stack_proxy_enabled" = "1" ] && [ "$proxy_running" = "true" ]; then
+    proxy_ports=$(stack_engine_bounded 10 65536 port "$proxy_id" 2>/dev/null) ||
+      unknown "could not inspect vpn-proxy's published ports"
+    expected_proxy_ports="8888/tcp -> 127.0.0.1:${stack_proxy_port}"
+    [ "$proxy_ports" = "$expected_proxy_ports" ] || {
+      printf 'FAIL: unexpected vpn-proxy published-port set:\n%s\n' "${proxy_ports:-  (none)}" >&2
+      fail "vpn-proxy is not published exclusively on 127.0.0.1:${stack_proxy_port}"
+    }
+    pass "shared VPN proxy is host-loopback only (127.0.0.1:${stack_proxy_port})"
+
+    # shellcheck disable=SC2016  # Go template variables, not shell expansion
+    proxy_nets=$(stack_engine_bounded 10 65536 inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{println $k}}{{end}}' "$proxy_id" 2>/dev/null) ||
+      unknown "could not inspect vpn-proxy's attached networks"
+    found_upstream_net=0
+    found_clients_net=0
+    while IFS= read -r net_name; do
+      [ -n "$net_name" ] || continue
+      case "$net_name" in
+        *proxy-upstream*|*vpn-clients*)
+          net_json=$(stack_engine_bounded 10 65536 network inspect "$net_name" 2>/dev/null) ||
+            unknown "could not inspect proxy network $net_name"
+          printf '%s' "$net_json" | helper validate-network-internal ||
+            fail "proxy network $net_name must be configured with internal: true"
+          case "$net_name" in
+            *proxy-upstream*) found_upstream_net=1 ;;
+            *vpn-clients*) found_clients_net=1 ;;
+          esac
+          ;;
+      esac
+    done <<EOF
+$proxy_nets
+EOF
+    [ "$found_upstream_net" -eq 1 ] ||
+      fail "vpn-proxy is missing its internal proxy-upstream network"
+    [ "$found_clients_net" -eq 1 ] ||
+      fail "vpn-proxy is missing its internal vpn-clients network"
+
+    # shellcheck disable=SC2016  # Go template variables, not shell expansion
+    gluetun_nets=$(stack_engine_bounded 10 65536 inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{println $k}}{{end}}' "$gluetun_id" 2>/dev/null) ||
+      unknown "could not inspect Gluetun's attached networks"
+    while IFS= read -r net_name; do
+      [ -n "$net_name" ] || continue
+      case "$net_name" in
+        *vpn-clients*)
+          fail "Gluetun must not attach directly to $net_name (external containers must route only via vpn-proxy)"
+          ;;
+      esac
+    done <<EOF
+$gluetun_nets
+EOF
+    pass "proxy-upstream and gluetun-vpn-clients networks are internal-only and isolate Gluetun"
+  fi
 
   # qBittorrent grants unauthenticated admin access to any client whose source
   # address is loopback, which is what lets Gluetun's port-forward hook and the
@@ -373,7 +518,7 @@ EOF
   # it is asserted here instead of assumed.
   http_unknown=0
   http_failed=0
-  if [ "$qbt_running" = "true" ]; then
+  if [ "$stack_profile" = "full" ] && [ "$qbt_running" = "true" ]; then
     if [ "$curl_available" -eq 0 ]; then
       printf 'UNKNOWN: curl is not installed; the Web UI authentication probe from the Mac was not made\n' >&2
       http_unknown=1
@@ -395,6 +540,87 @@ EOF
           http_failed=1
           ;;
       esac
+    fi
+  fi
+
+  proxy_unknown=0
+  proxy_failed=0
+  if [ "$stack_proxy_enabled" = "1" ] && [ "$proxy_running" = "true" ]; then
+    if [ "$curl_available" -eq 0 ]; then
+      printf 'UNKNOWN: curl is not installed; the shared VPN proxy security probes were not made\n' >&2
+      proxy_unknown=1
+    else
+      proxy_unauth_status=$(helper bounded-output --always-output 22 64 curl --disable --noproxy '' \
+        --proxy "http://127.0.0.1:${stack_proxy_port}" -s -o /dev/null -w '%{http_code}' \
+        --connect-timeout 10 --max-time 20 -g -- \
+        "http://example.invalid/") || :
+      [ -n "$proxy_unauth_status" ] || proxy_unauth_status=000
+      case "$proxy_unauth_status" in
+        407) pass "the shared VPN proxy refuses unauthenticated requests (HTTP 407)" ;;
+        000)
+          printf 'UNKNOWN: the shared VPN proxy did not answer an unauthenticated probe; its authentication was not checked\n' >&2
+          proxy_unknown=1
+          ;;
+        *)
+          printf 'FAIL: an unauthenticated request to the shared VPN proxy returned HTTP %s, expected 407\n' \
+            "$proxy_unauth_status" >&2
+          proxy_failed=1
+          ;;
+      esac
+
+      if proxy_curl_cfg=$(helper curl-proxy-config -- "$state_dir" "$stack_proxy_port" 2>/dev/null); then
+        ssrf_all_403=1
+        for ssrf_url in \
+          "http://127.0.0.1:8080/api/v2/app/version" \
+          "http://127.0.0.1:8000/v1/vpn/status" \
+          "http://gluetun:8889/"
+        do
+          ssrf_code=$(printf '%s' "$proxy_curl_cfg" | helper bounded-output --always-output 22 64 \
+            curl --disable --noproxy '' --config - -s -o /dev/null -w '%{http_code}' \
+            --connect-timeout 10 --max-time 20 -g -- "$ssrf_url") || :
+          [ -n "$ssrf_code" ] || ssrf_code=000
+          case "$ssrf_code" in
+            403) ;;
+            000)
+              ssrf_all_403=0
+              printf 'UNKNOWN: the shared VPN proxy did not answer SSRF probe %s\n' "$ssrf_url" >&2
+              proxy_unknown=1
+              ;;
+            *)
+              ssrf_all_403=0
+              printf 'FAIL: the shared VPN proxy returned HTTP %s for forbidden target %s, expected 403\n' \
+                "$ssrf_code" "$ssrf_url" >&2
+              proxy_failed=1
+              ;;
+          esac
+        done
+
+        connect_code=$(printf '%s' "$proxy_curl_cfg" | helper bounded-output --always-output 22 64 \
+          curl --disable --noproxy '' --config - -s -o /dev/null -w '%{http_connect}' \
+          --connect-timeout 10 --max-time 20 -g -- "https://127.0.0.1:8080/") || :
+        [ -n "$connect_code" ] || connect_code=000
+        case "$connect_code" in
+          403) ;;
+          000)
+            ssrf_all_403=0
+            printf 'UNKNOWN: the shared VPN proxy did not answer CONNECT SSRF probe for 127.0.0.1:8080\n' >&2
+            proxy_unknown=1
+            ;;
+          *)
+            ssrf_all_403=0
+            printf 'FAIL: the shared VPN proxy returned CONNECT HTTP %s for forbidden target 127.0.0.1:8080, expected 403\n' \
+              "$connect_code" >&2
+            proxy_failed=1
+            ;;
+        esac
+
+        if [ "$ssrf_all_403" -eq 1 ]; then
+          pass "the shared VPN proxy blocks loopback and internal targets (HTTP/CONNECT 403)"
+        fi
+      else
+        printf 'UNKNOWN: could not load shared VPN proxy client credentials for SSRF probes\n' >&2
+        proxy_unknown=1
+      fi
     fi
   fi
 
@@ -435,6 +661,9 @@ EOF
     "$stack_runtime_engine" "$stack_runtime_name" \
     "$stack_runtime_endpoint_value" "$stack_runtime_json" "$stack_runtime_identity" \
     "$qbt_running" "$prepare_not_ready" \
+    "$stack_profile" "$stack_proxy_enabled" "$stack_proxy_port" \
+    "${proxy_id:-}" "$proxy_running" "$proxy_unknown" "$proxy_failed" \
+    "$stack_tracker_mode" "$stack_trackers_sync_enabled" \
     >"$STACK_CHECKER_STATE_FILE" ||
     unknown "could not write the checker state file"
 }
@@ -460,7 +689,7 @@ read_qbittorrent_settings() {
   # startup checks qBittorrent.conf against. A change made in the Web UI applies
   # immediately, so the running values are what count; the file only catches it
   # at the next start.
-  qbt_report=$(printf '%s' "$preferences" | helper qbt-preferences) ||
+  qbt_report=$(printf '%s' "$preferences" | helper qbt-preferences --tracker-mode "${STACK_CHECKER_TRACKER_MODE:-public}") ||
     return 2
 
   qbt_violations=''
@@ -482,7 +711,11 @@ EOF
     printf '%s\n' "$qbt_violations" | sed 's/^/FAIL: /' >&2
     fail "qBittorrent's running configuration violates the stack's safety settings"
   fi
-  pass "qBittorrent's running safety settings match (encryption required, no UPnP, no proxy, no announce IP, no autorun, anonymous mode)"
+  if [ "${STACK_CHECKER_TRACKER_MODE:-public}" = "private" ]; then
+    pass "qBittorrent's running safety settings match private-tracker mode (DHT/PeX/LSD off, auto-trackers disabled and cleared, anonymous mode off, encryption allowed)"
+  else
+    pass "qBittorrent's running safety settings match (encryption required, no UPnP, no proxy, no announce IP, no autorun, anonymous mode)"
+  fi
 
   # `lo` is where the port-forward down command parks qBittorrent while Gluetun
   # reconnects, and where startup leaves it until the binding is applied: it
@@ -529,11 +762,11 @@ check_saved_qbittorrent_configs() {
     saved_qbt_status=0
     case "$saved_qbt_conf" in
       *_new.conf)
-        saved_qbt_err=$(helper qbt-config --optional --allow-empty -- "$saved_qbt_conf" 2>&1 >/dev/null) ||
+        saved_qbt_err=$(helper qbt-config --optional --allow-empty --tracker-mode "${STACK_CHECKER_TRACKER_MODE:-public}" -- "$saved_qbt_conf" 2>&1 >/dev/null) ||
           saved_qbt_status=$?
         ;;
       *)
-        saved_qbt_err=$(helper qbt-config --optional -- "$saved_qbt_conf" 2>&1 >/dev/null) ||
+        saved_qbt_err=$(helper qbt-config --optional --tracker-mode "${STACK_CHECKER_TRACKER_MODE:-public}" --config-root qbittorrent/config -- "$saved_qbt_conf" 2>&1 >/dev/null) ||
           saved_qbt_status=$?
         ;;
     esac
@@ -552,9 +785,12 @@ check_saved_qbittorrent_configs() {
 }
 
 check_qbittorrent() {
-  if [ "${STACK_CHECKER_QBT_RUNNING:-true}" != "true" ] || ! read_qbittorrent_settings; then
-    # Without the preferences we cannot identify the peer port. Firewall and
-    # DNS containment are independent and still need to be inspected.
+  if [ "${STACK_CHECKER_PROFILE:-full}" = "vpn-only" ] ||
+    [ "${STACK_CHECKER_QBT_RUNNING:-true}" != "true" ] ||
+    ! read_qbittorrent_settings; then
+    # Without the preferences (or in vpn-only profile) we cannot identify a
+    # peer port. Firewall and DNS containment are independent and still need
+    # to be inspected.
     interface=''
     snapshot_port=0
   fi
@@ -625,18 +861,46 @@ EOF
         fi
         ;;
     esac
-    [ "$interface" = "tun0" ] || break
-    case "$containment_state:$listen_binding" in
-      'not-ready '*:*|*:not-listening|*:no-tunnel-interface|*:'unassigned '*)
-        if [ "$binding_attempt" -ge 3 ]; then
-          break
-        fi
-        ;;
-      *) break ;;
-    esac
+    if [ "${STACK_CHECKER_PROFILE:-full}" = "vpn-only" ]; then
+      case "$containment_state" in
+        'not-ready '*)
+          if [ "$binding_attempt" -ge 3 ]; then
+            break
+          fi
+          ;;
+        *) break ;;
+      esac
+    else
+      [ "$interface" = "tun0" ] || break
+      case "$containment_state:$listen_binding" in
+        'not-ready '*:*|*:not-listening|*:no-tunnel-interface|*:'unassigned '*)
+          if [ "$binding_attempt" -ge 3 ]; then
+            break
+          fi
+          ;;
+        *) break ;;
+      esac
+    fi
     binding_attempt=$((binding_attempt + 1))
     sleep "$listen_recheck_seconds"
   done
+
+  if [ "${STACK_CHECKER_PROFILE:-full}" = "vpn-only" ]; then
+    case "$containment_state" in
+      ok|probe-ipv4) ;;
+      'not-ready '*) not_ready "${containment_state#not-ready }" ;;
+      *) unknown "the namespace's DNS or firewall containment could not be interpreted" ;;
+    esac
+    if [ "$containment_state" = probe-ipv4 ]; then
+      stack_engine_bounded 10 4096 exec "$gluetun_id" timeout -k 2 7 sh -c '
+        busybox nc -z -w 2 127.0.0.1 53 &&
+        busybox nslookup -type=A example.org. 127.0.0.1 >/dev/null
+      ' >/dev/null 2>&1 ||
+        unknown "could not confirm TCP and UDP service on 127.0.0.1:53 for wildcard DNS sockets"
+    fi
+    pass "Gluetun's firewall enforces default DROP with non-tunnel DNS blocked and local DNS-over-TLS active on 127.0.0.1:53"
+    return 0
+  fi
 
   check_saved_qbittorrent_configs
 
@@ -698,13 +962,16 @@ EOF
   pass "Gluetun's firewall enforces default DROP with non-tunnel DNS blocked and local DNS-over-TLS active on 127.0.0.1:53"
   pass "qBittorrent's listen port $listen_port is bound on tun0 (${listen_binding#bound }) in the namespace"
 
-  # The tracker list is availability, not safety: the synchronizer validates and
-  # bounds what it writes, and an empty list sends nothing anywhere. It is
-  # reported so a stalled synchronizer is visible, never a verdict.
-  case "$add_trackers_enabled:$tracker_count" in
-    true:[1-9]*) pass "qBittorrent has $tracker_count synchronized automatic trackers" ;;
-    *) printf 'WARN: qBittorrent has no automatic tracker list yet; see ./stack-compose.sh logs trackers-sync\n' >&2 ;;
-  esac
+  # The tracker list is availability in public mode, and strictly forbidden in
+  # private mode (already enforced in evaluate_preferences above).
+  if [ "${STACK_CHECKER_TRACKER_MODE:-public}" = "private" ]; then
+    pass "qBittorrent enforces private-tracker mode (DHT/PeX/LSD off, automatic public tracker injection disabled and cleared)"
+  else
+    case "$add_trackers_enabled:$tracker_count" in
+      true:[1-9]*) pass "qBittorrent has $tracker_count synchronized automatic trackers" ;;
+      *) printf 'WARN: qBittorrent has no automatic tracker list yet; see ./stack-compose.sh logs trackers-sync\n' >&2 ;;
+    esac
+  fi
 
   if [ "$detected_vpn_mode" = "port-forwarding" ]; then
     forwarded_port=$(stack_engine_bounded 10 64 exec "$gluetun_id" sh -c '
@@ -927,7 +1194,49 @@ check_ipv4_egress() {
     fi
     pass "the VPN exit also differs from the container VM's own public address"
   fi
-  if [ "$host_unknown" -ne 0 ] || [ "$engine_unknown" -ne 0 ]; then
+  proxy_egress_unknown=0
+  proxy_egress_ok=0
+  if [ "${STACK_CHECKER_PROXY_ENABLED:-0}" = "1" ] &&
+    [ "${STACK_CHECKER_PROXY_RUNNING:-false}" = "true" ]; then
+    if [ "$curl_available" -eq 0 ]; then
+      printf 'UNKNOWN: curl is not installed; the shared VPN proxy egress check was not made\n' >&2
+      proxy_egress_unknown=1
+    elif ! proxy_curl_cfg=$(helper curl-proxy-config -- "$state_dir" "${STACK_CHECKER_PROXY_PORT:-8888}" 2>/dev/null); then
+      printf 'UNKNOWN: could not load shared VPN proxy credentials; proxy egress was not checked\n' >&2
+      proxy_egress_unknown=1
+    elif ! proxy_body=$(printf '%s' "$proxy_curl_cfg" | helper bounded-output 27 64 curl --disable --noproxy '' \
+      --config - -4 -fsS --proto '=https' --proto-redir '=https' --max-redirs 0 \
+      --connect-timeout 10 --max-time 20 -g -- "$ip_check_url"); then
+      printf 'UNKNOWN: could not complete the HTTPS IPv4 request through the shared VPN proxy\n' >&2
+      proxy_egress_unknown=1
+    elif ! proxy_ip=$(helper canonical-ipv4 -- "$proxy_body"); then
+      printf 'UNKNOWN: %s did not answer through the shared VPN proxy with an unambiguous IPv4 address\n' \
+        "$ip_check_url" >&2
+      proxy_egress_unknown=1
+    else
+      if [ "$host_unknown" -eq 0 ] && [ "$proxy_ip" = "$host_ip" ]; then
+        if [ "$show_ips" = "1" ]; then
+          emergency_shutdown "the shared VPN proxy exit address equals the Mac's public address ($proxy_ip)"
+        else
+          emergency_shutdown "the shared VPN proxy exit address equals the Mac's public address"
+        fi
+      fi
+      if [ "$engine_unknown" -eq 0 ] && [ "$proxy_ip" = "$engine_ip" ]; then
+        if [ "$show_ips" = "1" ]; then
+          emergency_shutdown "the shared VPN proxy exit address equals the container VM's own public address ($proxy_ip)"
+        else
+          emergency_shutdown "the shared VPN proxy exit address equals the container VM's own public address"
+        fi
+      fi
+      if [ "$proxy_ip" != "$vpn_ip" ]; then
+        fail "the shared VPN proxy exited via a different public address than Gluetun"
+      fi
+      proxy_egress_ok=1
+      pass "the shared VPN proxy routes HTTPS traffic through Gluetun's VPN exit"
+    fi
+  fi
+
+  if [ "$host_unknown" -ne 0 ] || [ "$engine_unknown" -ne 0 ] || [ "$proxy_egress_unknown" -ne 0 ]; then
     exit 2
   fi
 
@@ -996,7 +1305,8 @@ check_ipv4_egress() {
       "exit_ip=$vpn_ip" \
       "proton_country=$proton_country" \
       "proton_server_name=$proton_server_name" \
-      "geoip_json=$geoip_json" || :
+      "geoip_json=$geoip_json" \
+      "proxy_reachable=$proxy_egress_ok" || :
   fi
   if [ "$show_ips" = "1" ]; then
     printf 'Host public IP:    %s\n' "$host_ip"
@@ -1040,7 +1350,10 @@ finish_checker() {
   if [ -n "${STACK_CHECKER_REPORT_FILE:-}" ]; then
     helper write-checker-report -- "$STACK_CHECKER_REPORT_FILE" "$finish_code" \
       "${detected_vpn_mode:-}" "${checker_qbt_report_file:-}" \
-      "${checker_ipv4_report_file:-}" "${http_failed:-0}" "${http_unknown:-0}" || :
+      "${checker_ipv4_report_file:-}" "${http_failed:-0}" "${http_unknown:-0}" \
+      "${STACK_CHECKER_PROFILE:-full}" "${STACK_CHECKER_PROXY_ENABLED:-0}" \
+      "${STACK_CHECKER_PROXY_PORT:-8888}" "${proxy_failed:-0}" "${proxy_unknown:-0}" \
+      "${STACK_CHECKER_TRACKER_MODE:-public}" || :
   fi
   exit "$finish_code"
 }
@@ -1083,17 +1396,29 @@ read_checker_state() {
   IFS= read -r stack_runtime_json || return 2
   IFS= read -r stack_runtime_identity || return 2
   IFS= read -r STACK_CHECKER_QBT_RUNNING || return 2
-  IFS= read -r prepare_not_ready || prepare_not_ready=''
+  IFS= read -r prepare_not_ready || return 2
+  IFS= read -r STACK_CHECKER_PROFILE || return 2
+  IFS= read -r STACK_CHECKER_PROXY_ENABLED || return 2
+  IFS= read -r STACK_CHECKER_PROXY_PORT || return 2
+  IFS= read -r proxy_id || return 2
+  IFS= read -r STACK_CHECKER_PROXY_RUNNING || return 2
+  IFS= read -r proxy_unknown || return 2
+  IFS= read -r proxy_failed || proxy_failed=0
+  IFS= read -r STACK_CHECKER_TRACKER_MODE || STACK_CHECKER_TRACKER_MODE=public
+  IFS= read -r STACK_CHECKER_TRACKERS_SYNC_ENABLED || STACK_CHECKER_TRACKERS_SYNC_ENABLED=1
 }
 read_checker_state <"$checker_state_file" || unknown "could not read the checker state file"
 STACK_RUNTIME_TARGET=$stack_runtime_json
 STACK_RUNTIME_PROJECT=$state_dir
 rm -f "$checker_state_file" || unknown "could not remove the checker state file"
 checker_state_file=''
-export gluetun_id qbt_id sync_id detected_vpn_mode configured_countries curl_available \
+export gluetun_id qbt_id sync_id proxy_id detected_vpn_mode configured_countries curl_available \
   stack_runtime_engine stack_runtime_name stack_runtime_endpoint_value stack_runtime_json \
   stack_runtime_identity \
   STACK_RUNTIME_TARGET STACK_RUNTIME_PROJECT STACK_CHECKER_QBT_RUNNING \
+  STACK_CHECKER_PROFILE STACK_CHECKER_PROXY_ENABLED STACK_CHECKER_PROXY_PORT \
+  STACK_CHECKER_PROXY_RUNNING STACK_CHECKER_TRACKER_MODE \
+  STACK_CHECKER_TRACKERS_SYNC_ENABLED \
   STACK_CHECKER_VM_CIDFILE="$checker_vm_cid_file"
 
 qbt_status=0
@@ -1115,7 +1440,8 @@ active_check_pid=$!
 wait "$active_check_pid" || ipv4_status=$?
 active_check_pid=''
 case "$ipv4_status" in 3|4) finish_checker "$ipv4_status" ;; esac
-if [ "$http_failed" -ne 0 ] || [ "$qbt_status" -eq 1 ]; then
+if [ "$http_failed" -ne 0 ] || [ "$proxy_failed" -ne 0 ] ||
+  [ "$qbt_status" -eq 1 ] || [ "$ipv4_status" -eq 1 ]; then
   finish_checker 1
 fi
 if [ -n "$prepare_not_ready" ]; then
@@ -1125,7 +1451,7 @@ fi
 if [ "$qbt_status" -eq 5 ]; then
   finish_checker 5
 fi
-if [ "$qbt_status" -ne 0 ] || [ "$http_unknown" -ne 0 ] ||
+if [ "$qbt_status" -ne 0 ] || [ "$http_unknown" -ne 0 ] || [ "$proxy_unknown" -ne 0 ] ||
   [ "$ipv6_status" -ne 0 ] || [ "$ipv4_status" -ne 0 ]; then
   finish_checker 2
 fi

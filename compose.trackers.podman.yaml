@@ -1,0 +1,11 @@
+# Podman runtime overlay for opt-in trackers-sync (STACK_PROFILE=full and
+# TRACKER_MODE=public).
+services:
+  trackers-sync:
+    restart: "no"
+    logging:
+      driver: k8s-file
+      options:
+        max-size: 10mb
+    security_opt:
+      - label=disable

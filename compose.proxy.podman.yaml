@@ -1,0 +1,18 @@
+# Selected explicitly by stack-compose.sh when VPN_PROXY_ENABLED=1 on Podman.
+services:
+  gluetun:
+    restart: "no"
+    logging:
+      driver: k8s-file
+      options:
+        max-size: 10mb
+    security_opt:
+      - label=disable
+  vpn-proxy:
+    restart: "no"
+    logging:
+      driver: k8s-file
+      options:
+        max-size: 10mb
+    security_opt:
+      - label=disable

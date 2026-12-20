@@ -1,0 +1,10 @@
+# Docker runtime overlay for opt-in trackers-sync (STACK_PROFILE=full and
+# TRACKER_MODE=public).
+services:
+  trackers-sync:
+    restart: "no"
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"

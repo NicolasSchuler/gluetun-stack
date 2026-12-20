@@ -63,9 +63,13 @@ helper() {
 resolve_compose_settings() {
   compose_json=$(stack_compose "$state_dir/$env_file" config --format json) ||
     fail "Compose config failed; check compose.yaml and $env_file"
-  printf '%s' "$compose_json" | helper validate-compose-mounts -- "$state_dir" "$stack_assets_dir" ||
+  printf '%s' "$compose_json" | helper validate-compose-mounts \
+    --profile "$stack_profile" --proxy "$stack_proxy_enabled" \
+    --watch "$stack_watch_enabled" --trackers-sync "$stack_trackers_sync_enabled" \
+    -- "$state_dir" "$stack_assets_dir" ||
     fail "Compose mount verification failed; check compose.yaml and $env_file"
-  compose_settings=$(printf '%s' "$compose_json" | helper compose-settings) ||
+  compose_settings=$(printf '%s' "$compose_json" | helper compose-settings \
+    --profile "$stack_profile" --watch "$stack_watch_enabled") ||
     fail "could not read Gluetun settings from the resolved Compose configuration"
 
   {
@@ -74,6 +78,7 @@ resolve_compose_settings() {
     IFS= read -r effective_secure_core_only || effective_secure_core_only=''
     IFS= read -r effective_server_countries || effective_server_countries=''
     IFS= read -r downloads_path || downloads_path=''
+    IFS= read -r watch_path || watch_path=''
   } <<EOF
 $compose_settings
 EOF
@@ -88,11 +93,18 @@ EOF
 select_vpn_mode() {
   requested_mode=${VPN_MODE:-}
   if [ -z "$requested_mode" ] && [ "$interactive" -eq 1 ]; then
-    printf '%s\n' \
-      'Select Proton VPN mode:' \
-      '  1) Port forwarding' \
-      '  2) Secure Core' \
-      '  3) Port forwarding off'
+    if [ "$stack_profile" = "vpn-only" ]; then
+      printf '%s\n' \
+        'Select Proton VPN mode (VPN-only profile):' \
+        '  2) Secure Core' \
+        '  3) Port forwarding off'
+    else
+      printf '%s\n' \
+        'Select Proton VPN mode:' \
+        '  1) Port forwarding' \
+        '  2) Secure Core' \
+        '  3) Port forwarding off'
+    fi
     printf 'Choice [keep %s]: ' "$effective_vpn_mode"
     IFS= read -r requested_mode || fail "could not read VPN mode selection"
   fi
@@ -107,6 +119,9 @@ select_vpn_mode() {
 
   vpn_flags_from_mode "$vpn_mode" ||
     fail "VPN_MODE must be one of: $VPN_MODE_NAMES"
+  if [ "$stack_profile" = "vpn-only" ] && [ "$vpn_mode" = "port-forwarding" ]; then
+    fail "VPN_MODE=port-forwarding is unsupported in STACK_PROFILE=vpn-only; use port-forwarding-off or secure-core"
+  fi
 
   [ "$vpn_mode" = "$effective_vpn_mode" ] || settings_changed=1
   pass "selected VPN mode: $vpn_mode"
@@ -118,7 +133,10 @@ select_vpn_mode() {
 # the extra Compose call.
 default_server_countries() {
   default_json=$(SERVER_COUNTRIES='' VPN_PORT_FORWARDING='' PORT_FORWARD_ONLY='' \
-    SECURE_CORE_ONLY='' DOWNLOADS_PATH="$downloads_path" \
+    SECURE_CORE_ONLY='' STACK_PROFILE="$stack_profile" \
+    VPN_PROXY_ENABLED="$stack_proxy_enabled" \
+    DOWNLOADS_PATH="$downloads_path" \
+    TORRENT_WATCH_PATH='' \
     stack_compose /dev/null config --format json) || return 1
   printf '%s' "$default_json" | helper compose-countries
 }
@@ -294,6 +312,25 @@ wait_for_gluetun_health() {
   pass "Gluetun reports healthy"
 }
 
+wait_for_proxy_health() {
+  proxy_id=$(stack_compose "$state_dir/$env_file" ps -q vpn-proxy 2>/dev/null)
+  [ -n "$proxy_id" ] || fail "vpn-proxy did not start"
+  printf 'Waiting for vpn-proxy to report healthy...\n'
+  while :; do
+    proxy_health=$(stack_engine inspect --format '{{.State.Health.Status}}' "$proxy_id" 2>/dev/null) ||
+      proxy_health=""
+    [ -n "$proxy_health" ] || proxy_health=unknown
+    if [ "$proxy_health" = "healthy" ]; then
+      break
+    fi
+    if startup_deadline_reached; then
+      fail "vpn-proxy did not report healthy within ${startup_timeout_seconds}s (last status: $proxy_health)"
+    fi
+    sleep 2
+  done
+  pass "vpn-proxy reports healthy"
+}
+
 configure_unforwarded_qbittorrent() {
   printf 'Waiting for qBittorrent to apply the non-forwarded VPN binding...\n'
   # GNU wget defaults to twenty tries; this loop is the retry.
@@ -324,7 +361,7 @@ set -e
   qbt_prefs=$(stack_engine_bounded 10 1048576 exec "$gluetun_id" \
     timeout -k 2 5 wget --no-config --no-proxy --no-hsts -t 1 --max-redirect=0 \
     -qO- -T 5 http://127.0.0.1:8080/api/v2/app/preferences 2>/dev/null) || return 1
-  qbt_report=$(printf '%s' "$qbt_prefs" | helper qbt-preferences 2>/dev/null) || return 1
+  qbt_report=$(printf '%s' "$qbt_prefs" | helper qbt-preferences --tracker-mode "$stack_tracker_mode" 2>/dev/null) || return 1
   qbt_reconcile_violations=''
   {
     IFS= read -r current_iface || current_iface=''
@@ -356,7 +393,12 @@ start_stack_monitor() {
     return 0
   fi
   # The helper safely opens the log before exec, including for early failures.
-  VPN_MODE="$vpn_mode" nohup "$stack_python" "$code_dir/lib/monitor-files.py" "$monitor_state_dir" run --detach 9>&- </dev/null >/dev/null 2>&1 &
+  VPN_MODE="$vpn_mode" \
+    STACK_PROFILE="$stack_profile" \
+    VPN_PROXY_ENABLED="$stack_proxy_enabled" \
+    VPN_PROXY_PORT="$stack_proxy_port" \
+    TRACKER_MODE="$stack_tracker_mode" \
+    nohup "$stack_python" "$code_dir/lib/monitor-files.py" "$monitor_state_dir" run --detach 9>&- </dev/null >/dev/null 2>&1 &
   launched_pid=$!
 
   lifecycle_released=0
@@ -393,10 +435,13 @@ start_stack_monitor() {
   else
     if ! stack_read_service_ids 2>/dev/null; then
       printf 'WARN: the stack monitor did not start and container state could not be read\n' >&2
-    elif [ -z "$gluetun_id" ] && [ -z "$qbt_id" ] && [ -z "$sync_id" ]; then
+    elif [ -z "$gluetun_id" ] && [ -z "$qbt_id" ] && [ -z "$sync_id" ] && [ -z "${proxy_id:-}" ]; then
       tail -n 5 "$monitor_log_file" 2>/dev/null | sed 's/^/  /' >&2 || :
       fail "the stack monitor exited and the stack is no longer running"
-    elif [ -z "$gluetun_id" ] || [ -z "$qbt_id" ] || [ -z "$sync_id" ]; then
+    elif [ -z "$gluetun_id" ] ||
+      { [ "$stack_profile" = "full" ] && [ -z "$qbt_id" ]; } ||
+      { [ "$stack_trackers_sync_enabled" = "1" ] && [ -z "$sync_id" ]; } ||
+      { [ "$stack_proxy_enabled" = "1" ] && [ -z "${proxy_id:-}" ]; }; then
       tail -n 5 "$monitor_log_file" 2>/dev/null | sed 's/^/  /' >&2 || :
       fail "the stack monitor exited leaving an incomplete stack"
     else
@@ -412,7 +457,12 @@ run_connection_check() {
 
   while :; do
     check_status=0
-    VPN_MODE="$vpn_mode" "$code_dir/check-connection.sh" >"$check_output" 2>&1 &
+    VPN_MODE="$vpn_mode" \
+      STACK_PROFILE="$stack_profile" \
+      VPN_PROXY_ENABLED="$stack_proxy_enabled" \
+      VPN_PROXY_PORT="$stack_proxy_port" \
+      TRACKER_MODE="$stack_tracker_mode" \
+      "$code_dir/check-connection.sh" >"$check_output" 2>&1 &
     check_child_pid=$!
     wait "$check_child_pid" || check_status=$?
     check_child_pid=
@@ -452,7 +502,7 @@ run_connection_check() {
       fi
       fail "stack did not pass the live connection check within ${startup_timeout_seconds}s"
     fi
-    if [ "$check_status" -eq 5 ] && [ "$vpn_mode" = "port-forwarding" ]; then
+    if [ "$check_status" -eq 5 ] && [ "$stack_profile" = "full" ] && [ "$vpn_mode" = "port-forwarding" ]; then
       reconcile_forwarded_qbittorrent || :
     fi
     sleep 5
@@ -529,18 +579,60 @@ if [ -z "${PODMAN_COMPOSE_PROVIDER+x}" ]; then
     fail "could not read PODMAN_COMPOSE_PROVIDER from $env_file"
   [ -z "$dotenv_podman_provider" ] || export PODMAN_COMPOSE_PROVIDER="$dotenv_podman_provider"
 fi
+if [ -z "${AUTO_START_VM+x}" ]; then
+  auto_start_vm=$(stack_dotenv_default AUTO_START_VM 0) ||
+    fail "could not read AUTO_START_VM from $env_file"
+else
+  auto_start_vm=$AUTO_START_VM
+fi
+[ -n "$auto_start_vm" ] || auto_start_vm=0
+case "$auto_start_vm" in
+  0|1) ;;
+  *) fail "AUTO_START_VM must be 0 or 1" ;;
+esac
+if [ -z "${VM_START_TIMEOUT_SECONDS+x}" ]; then
+  vm_start_timeout_seconds=$(stack_dotenv_default VM_START_TIMEOUT_SECONDS 120) ||
+    fail "could not read VM_START_TIMEOUT_SECONDS from $env_file"
+else
+  vm_start_timeout_seconds=$VM_START_TIMEOUT_SECONDS
+fi
+[ -n "$vm_start_timeout_seconds" ] || vm_start_timeout_seconds=120
+case "$vm_start_timeout_seconds" in
+  ''|*[!0-9]*|0*) fail "VM_START_TIMEOUT_SECONDS must be a positive integer" ;;
+esac
 
 stack_runtime_request_name "$requested_runtime" "$requested_context" "$requested_connection" ||
   fail 'invalid runtime selection'
-stack_runtime_init "$requested_runtime" "$stack_request_name" || fail 'could not select the container runtime'
+init_status=0
+stack_runtime_init "$requested_runtime" "$stack_request_name" || init_status=$?
+if [ "$init_status" -eq 2 ] && [ "${CHECK_ONLY:-0}" = "0" ] && [ "$auto_start_vm" = "1" ]; then
+  if stack_runtime_wake_saved_colima "$requested_runtime" "$stack_request_name" "$vm_start_timeout_seconds"; then
+    init_status=0
+    stack_runtime_init "$requested_runtime" "$stack_request_name" || init_status=$?
+  fi
+fi
+[ "$init_status" -eq 0 ] || fail 'could not select the container runtime'
 stack_runtime_check_switch || fail 'runtime switch was not safe; the saved selection was kept'
-stack_runtime_preflight || fail 'container runtime preflight failed'
+preflight_status=0
+stack_runtime_preflight || preflight_status=$?
+if [ "$preflight_status" -eq 2 ] && [ "${CHECK_ONLY:-0}" = "0" ] && [ "$auto_start_vm" = "1" ]; then
+  printf 'Container runtime %s (%s) is unavailable; attempting automatic VM wake-up...\n' \
+    "$stack_runtime_engine" "$stack_runtime_name"
+  stack_runtime_wake_vm "$vm_start_timeout_seconds" ||
+    fail 'could not wake the container runtime VM'
+  preflight_status=0
+  stack_runtime_preflight || preflight_status=$?
+fi
+[ "$preflight_status" -eq 0 ] || fail 'container runtime preflight failed'
 stack_runtime_require_loopback_publication || fail 'could not verify Docker loopback publication support'
 stack_compose_ready || fail 'a supported Compose provider is required'
 
 [ ! -L "$env_file" ] || fail "$env_file must not be a symbolic link"
 [ -f "$env_file" ] || fail "$env_file is missing; copy .env.example and set DOWNLOADS_PATH"
 [ "$(file_mode "$env_file")" = "600" ] || fail "$env_file must have mode 600"
+
+stack_resolve_topology "$state_dir/$env_file" ||
+  fail "invalid STACK_PROFILE, VPN_PROXY_ENABLED, or VPN_PROXY_PORT configuration"
 
 [ ! -L secrets ] || fail "secrets must not be a symbolic link"
 [ ! -L secrets/wireguard_private_key ] ||
@@ -550,70 +642,134 @@ stack_compose_ready || fail 'a supported Compose provider is required'
 [ "$(file_mode secrets)" = "700" ] || fail "secrets must have mode 700"
 [ "$(file_mode secrets/wireguard_private_key)" = "600" ] ||
   fail "secrets/wireguard_private_key must have mode 600"
-helper validate-secret-file -- "$env_file" secrets/wireguard_private_key ||
-  fail "local secret files must be regular, unshared files owned by the current user"
+
+if [ -e secrets/qbt_webui_password ] || [ -L secrets/qbt_webui_password ]; then
+  [ ! -L secrets/qbt_webui_password ] ||
+    fail "secrets/qbt_webui_password must not be a symbolic link"
+  [ "$(file_mode secrets/qbt_webui_password)" = "600" ] ||
+    fail "secrets/qbt_webui_password must have mode 600"
+  helper validate-secret-file -- secrets/qbt_webui_password ||
+    fail "local secret files must be regular, unshared files owned by the current user"
+fi
+
+if [ "$stack_proxy_enabled" = "1" ]; then
+  proxy_secrets_action=$(helper ensure-proxy-secrets -- "$state_dir") ||
+    fail "could not prepare private shared-proxy secret files under secrets/"
+  if [ "$proxy_secrets_action" = "created" ]; then
+    pass "generated private shared-proxy credentials under secrets/"
+  fi
+  helper validate-secret-file -- "$env_file" secrets/wireguard_private_key \
+    secrets/proxy_client_user secrets/proxy_client_password \
+    secrets/proxy_upstream_user secrets/proxy_upstream_password ||
+    fail "local secret files must be regular, unshared files owned by the current user"
+else
+  helper validate-secret-file -- "$env_file" secrets/wireguard_private_key ||
+    fail "local secret files must be regular, unshared files owned by the current user"
+fi
 pass "local secret permissions are restricted"
 
 stack_stage_assets || fail "could not stage read-only container assets"
 resolve_compose_settings
-[ -n "$downloads_path" ] || fail "the resolved downloads bind mount is empty"
-case "$downloads_path" in
-  /*) ;;
-  *) fail "DOWNLOADS_PATH must be an absolute path" ;;
-esac
-[ -d "$downloads_path" ] || fail "download directory does not exist: $downloads_path"
-[ -w "$downloads_path" ] || fail "download directory is not writable: $downloads_path"
-helper validate-host-paths --code-dir "$code_dir" --state-dir "$state_dir" \
-  --auth-file "$stack_assets_dir/gluetun/control-server-auth.toml" -- "$downloads_path" ||
-  fail "check DOWNLOADS_PATH and gluetun/control-server-auth.toml"
-# Keep the validated source even if a later mode change affects interpolation.
-export DOWNLOADS_PATH="$downloads_path"
-[ ! -L state ] || fail "state must not be a symbolic link"
-if [ -d state ]; then
-  chmod 700 state || fail "could not restrict permissions on state"
-fi
-pass "downloads are separate from protected paths and the control policy denies access"
 
-tracker_sync_script="$stack_assets_dir/qbittorrent/sync-trackers.sh"
-[ -r "$tracker_sync_script" ] || fail "$tracker_sync_script is missing or unreadable"
-sh -n "$tracker_sync_script" || fail "$tracker_sync_script has invalid shell syntax"
-pass "tracker synchronization script passed static validation"
-
-qbt_seed="$code_dir/qbittorrent/defaults/qBittorrent.conf"
-qbt_config_root=qbittorrent/config
-qbt_config_rel=qBittorrent/config/qBittorrent.conf
-
-validate_qbt_config() {
-  qbt_problems_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-qbt-config.XXXXXX")
-  qbt_status=0
-  if [ "${1:-}" = "--backfill-missing" ]; then
-    qbt_prepare_out=$(helper qbt-prepare-config --backfill-missing -- "$qbt_config_root" "$qbt_config_rel" "$qbt_seed" 2>"$qbt_problems_file") || qbt_status=$?
-  else
-    qbt_prepare_out=$(helper qbt-prepare-config -- "$qbt_config_root" "$qbt_config_rel" "$qbt_seed" 2>"$qbt_problems_file") || qbt_status=$?
-  fi
-  qbt_problems=$(cat "$qbt_problems_file")
-  rm -f "$qbt_problems_file"
-  case "$qbt_prepare_out" in
-    installed) pass "installed sanitized qBittorrent seed configuration" ;;
-    migrated) pass "applied missing hardened qBittorrent defaults to existing profile" ;;
+if [ "$stack_profile" = "full" ]; then
+  [ -n "$downloads_path" ] || fail "the resolved downloads bind mount is empty"
+  case "$downloads_path" in
+    /*) ;;
+    *) fail "DOWNLOADS_PATH must be an absolute path" ;;
   esac
-  if [ "$qbt_status" -ne 0 ]; then
-    [ -z "$qbt_problems" ] || printf '%s\n' "$qbt_problems" | sed 's/^/FAIL: /' >&2
-    fail "qBittorrent's configuration does not meet the stack's safety settings"
+  [ -d "$downloads_path" ] || fail "download directory does not exist: $downloads_path"
+  [ -w "$downloads_path" ] || fail "download directory is not writable: $downloads_path"
+  if [ "$stack_watch_enabled" = "1" ]; then
+    [ -n "$watch_path" ] || fail "the resolved watch bind mount is empty"
+    case "$watch_path" in
+      /*) ;;
+      *) fail "TORRENT_WATCH_PATH must be an absolute path" ;;
+    esac
+    [ -d "$watch_path" ] || fail "watch directory does not exist: $watch_path"
+    [ -w "$watch_path" ] || fail "watch directory is not writable: $watch_path"
+    helper validate-host-paths --code-dir "$code_dir" --state-dir "$state_dir" \
+      --auth-file "$stack_assets_dir/gluetun/control-server-auth.toml" \
+      --watch-path "$watch_path" -- "$downloads_path" ||
+      fail "check DOWNLOADS_PATH, TORRENT_WATCH_PATH, and gluetun/control-server-auth.toml"
+    export TORRENT_WATCH_PATH="$watch_path"
+  else
+    helper validate-host-paths --code-dir "$code_dir" --state-dir "$state_dir" \
+      --auth-file "$stack_assets_dir/gluetun/control-server-auth.toml" -- "$downloads_path" ||
+      fail "check DOWNLOADS_PATH and gluetun/control-server-auth.toml"
   fi
-}
+  # Keep the validated source even if a later mode change affects interpolation.
+  export DOWNLOADS_PATH="$downloads_path"
+  [ ! -L state ] || fail "state must not be a symbolic link"
+  if [ -d state ]; then
+    chmod 700 state || fail "could not restrict permissions on state"
+  fi
+  pass "downloads are separate from protected paths and the control policy denies access"
 
-validate_qbt_config
-pass "qBittorrent privacy and port-sync prerequisites are present"
+  if [ "$stack_trackers_sync_enabled" = "1" ]; then
+    tracker_sync_script="$stack_assets_dir/qbittorrent/sync-trackers.sh"
+    [ -r "$tracker_sync_script" ] || fail "$tracker_sync_script is missing or unreadable"
+    sh -n "$tracker_sync_script" || fail "$tracker_sync_script has invalid shell syntax"
+    pass "tracker synchronization script passed static validation"
+  else
+    pass "tracker synchronization disabled (TRACKER_MODE=private)"
+  fi
 
-torrent_port="${QBT_UNFORWARDED_PORT-$(stack_dotenv_default QBT_UNFORWARDED_PORT 6881)}"
-[ -n "$torrent_port" ] || torrent_port=6881
-case "$torrent_port" in
-  ''|*[!0-9]*|0*) fail "QBT_UNFORWARDED_PORT must be an integer from 1 to 65535" ;;
-  8000|8080) fail "QBT_UNFORWARDED_PORT must not use reserved control or Web UI ports (8000, 8080)" ;;
-esac
-[ "$torrent_port" -le 65535 ] ||
-  fail "QBT_UNFORWARDED_PORT must be an integer from 1 to 65535"
+  qbt_seed="$code_dir/qbittorrent/defaults/qBittorrent.conf"
+  qbt_config_root=qbittorrent/config
+  qbt_config_rel=qBittorrent/config/qBittorrent.conf
+
+  validate_qbt_config() {
+    qbt_problems_file=$(mktemp "${TMPDIR:-/tmp}/gluetun-qbt-config.XXXXXX")
+    qbt_status=0
+    if [ "${1:-}" = "--backfill-missing" ]; then
+      qbt_prepare_out=$(helper qbt-prepare-config --backfill-missing --tracker-mode "$stack_tracker_mode" -- "$qbt_config_root" "$qbt_config_rel" "$qbt_seed" 2>"$qbt_problems_file") || qbt_status=$?
+    else
+      qbt_prepare_out=$(helper qbt-prepare-config --tracker-mode "$stack_tracker_mode" -- "$qbt_config_root" "$qbt_config_rel" "$qbt_seed" 2>"$qbt_problems_file") || qbt_status=$?
+    fi
+    qbt_problems=$(cat "$qbt_problems_file")
+    rm -f "$qbt_problems_file"
+    case "$qbt_prepare_out" in
+      installed) pass "installed sanitized qBittorrent seed configuration ($stack_tracker_mode tracker mode)" ;;
+      migrated) pass "applied missing hardened qBittorrent defaults to existing profile" ;;
+    esac
+    if [ "$qbt_status" -ne 0 ]; then
+      [ -z "$qbt_problems" ] || printf '%s\n' "$qbt_problems" | sed 's/^/FAIL: /' >&2
+      fail "qBittorrent's configuration does not meet the stack's safety settings for TRACKER_MODE=$stack_tracker_mode; if you changed TRACKER_MODE in .env, run 'gluetun-stack config set --tracker-mode $stack_tracker_mode' while stopped"
+    fi
+  }
+
+  validate_qbt_config
+  pass "qBittorrent privacy and port-sync prerequisites are present"
+
+  torrent_port="${QBT_UNFORWARDED_PORT-$(stack_dotenv_default QBT_UNFORWARDED_PORT 6881)}"
+  [ -n "$torrent_port" ] || torrent_port=6881
+  case "$torrent_port" in
+    ''|*[!0-9]*|0*) fail "QBT_UNFORWARDED_PORT must be an integer from 1 to 65535" ;;
+    8000|8080|8889) fail "QBT_UNFORWARDED_PORT must not use reserved internal ports (8000, 8080, 8889)" ;;
+  esac
+  [ "$torrent_port" -le 65535 ] ||
+    fail "QBT_UNFORWARDED_PORT must be an integer from 1 to 65535"
+  if [ "$stack_proxy_enabled" = "1" ] && [ "$torrent_port" = "$stack_proxy_port" ]; then
+    fail "QBT_UNFORWARDED_PORT must not collide with VPN_PROXY_PORT ($stack_proxy_port)"
+  fi
+else
+  helper validate-host-paths --no-downloads --code-dir "$code_dir" --state-dir "$state_dir" \
+    --auth-file "$stack_assets_dir/gluetun/control-server-auth.toml" ||
+    fail "check gluetun/control-server-auth.toml"
+  [ ! -L state ] || fail "state must not be a symbolic link"
+  if [ -d state ]; then
+    chmod 700 state || fail "could not restrict permissions on state"
+  fi
+  pass "control policy denies access (VPN-only profile; qBittorrent omitted)"
+fi
+
+if [ "$stack_proxy_enabled" = "1" ]; then
+  proxy_guard_script="$stack_assets_dir/gluetun/proxy-guard.py"
+  [ -r "$proxy_guard_script" ] || fail "$proxy_guard_script is missing or unreadable"
+  helper check-python-syntax --code-dir "$stack_assets_dir" -- "$proxy_guard_script" ||
+    fail "$proxy_guard_script has invalid Python syntax"
+  pass "shared VPN proxy guard script passed static validation (127.0.0.1:$stack_proxy_port)"
+fi
 
 startup_timeout_seconds="${STARTUP_TIMEOUT_SECONDS-$(stack_dotenv_default STARTUP_TIMEOUT_SECONDS 180)}"
 [ -n "$startup_timeout_seconds" ] || startup_timeout_seconds=180
@@ -652,11 +808,18 @@ stop_stack_script="$code_dir/stop-stack.sh"
 existing_gluetun=$(stack_compose "$state_dir/$env_file" ps -q --status running gluetun) ||
   fail "could not inspect the project before replacing its monitor"
 
-# A fresh start publishes 127.0.0.1:8080. If another program already answers
-# there, the Web UI the operator opens is not qBittorrent's, and stop-stack.sh
-# could never verify the port was released. A running stack is that listener.
-if [ -z "$existing_gluetun" ] && helper port-in-use 8080; then
+# A fresh start publishes 127.0.0.1:8080 (in full profile) and optionally
+# 127.0.0.1:$stack_proxy_port (when VPN_PROXY_ENABLED=1). If another program
+# already answers there, stop-stack.sh could never verify the port was released.
+if [ -z "$existing_gluetun" ] && [ "$stack_profile" = "full" ] && helper port-in-use 8080; then
   fail "127.0.0.1:8080 is already in use by another program; stop it before starting the stack"
+fi
+if [ "$stack_proxy_enabled" = "1" ]; then
+  existing_proxy=$(stack_compose "$state_dir/$env_file" ps -q --status running vpn-proxy) ||
+    fail "could not inspect vpn-proxy before checking port availability"
+  if [ -z "$existing_proxy" ] && helper port-in-use "$stack_proxy_port"; then
+    fail "127.0.0.1:$stack_proxy_port is already in use by another program; stop it before starting the stack"
+  fi
 fi
 # Persist before creation so even partial startup and independent teardown
 # recover the same target. Keep monitoring intact if saving fails.
@@ -672,15 +835,25 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Ensure any running qBittorrent is quiescent and validate the persisted config
-# right before `compose up -d` so an unsafe shutdown flush cannot slip through.
-existing_qbt=$(stack_compose "$state_dir/$env_file" ps -q --status running qbittorrent) ||
-  fail "could not inspect qBittorrent before validating configuration"
-if [ -n "$existing_qbt" ]; then
-  stack_compose "$state_dir/$env_file" stop qbittorrent >/dev/null ||
-    fail "could not stop running qBittorrent before validating configuration"
+if [ "$stack_profile" = "full" ]; then
+  # Ensure any running qBittorrent is quiescent and validate the persisted config
+  # right before `compose up -d` so an unsafe shutdown flush cannot slip through.
+  existing_qbt=$(stack_compose "$state_dir/$env_file" ps -q --status running qbittorrent) ||
+    fail "could not inspect qBittorrent before validating configuration"
+  if [ -n "$existing_qbt" ]; then
+    stack_compose "$state_dir/$env_file" stop qbittorrent >/dev/null ||
+      fail "could not stop running qBittorrent before validating configuration"
+  fi
+  validate_qbt_config --backfill-missing
+  if [ "$stack_watch_enabled" = "1" ]; then
+    watch_sync_out=$(helper qbt-sync-watched-folders --enabled -- "$qbt_config_root") ||
+      fail "could not update qBittorrent watched_folders.json"
+    [ "$watch_sync_out" != "updated" ] || pass "configured qBittorrent watch folder at /watch"
+  else
+    helper qbt-sync-watched-folders --disabled -- "$qbt_config_root" >/dev/null ||
+      fail "could not update qBittorrent watched_folders.json"
+  fi
 fi
-validate_qbt_config --backfill-missing
 
 mkdir -p state
 chmod 700 state
@@ -694,10 +867,15 @@ printf '\nAllowing up to %s seconds for the stack to settle...\n' "$startup_time
 startup_deadline=$(( $(date +%s) + startup_timeout_seconds ))
 
 wait_for_gluetun_health
-if [ "$vpn_mode" != "port-forwarding" ]; then
-  configure_unforwarded_qbittorrent
-else
-  reconcile_forwarded_qbittorrent || :
+if [ "$stack_proxy_enabled" = "1" ]; then
+  wait_for_proxy_health
+fi
+if [ "$stack_profile" = "full" ]; then
+  if [ "$vpn_mode" != "port-forwarding" ]; then
+    configure_unforwarded_qbittorrent
+  else
+    reconcile_forwarded_qbittorrent || :
+  fi
 fi
 run_connection_check
 

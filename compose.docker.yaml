@@ -22,10 +22,3 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-  trackers-sync:
-    restart: "no"
-    logging:
-      driver: local
-      options:
-        max-size: "10m"
-        max-file: "3"

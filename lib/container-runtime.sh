@@ -272,6 +272,18 @@ stack_runtime_preflight() {
   fi
 }
 
+stack_runtime_wake_vm() {
+  stack_wake_timeout=${1:-120}
+  stack_runtime_helper runtime-wake-vm -- \
+    "$stack_runtime_engine" "$stack_runtime_name" \
+    "$stack_runtime_endpoint_value" "$stack_wake_timeout"
+}
+
+stack_runtime_wake_saved_colima() {
+  stack_runtime_helper runtime-wake-saved-colima -- \
+    "$state_dir" "${1:-}" "${2:-}" "${3:-120}"
+}
+
 # Stopping and inspecting an older engine remains available for recovery.
 stack_runtime_require_loopback_publication() {
   [ "$stack_runtime_engine" = docker ] || return 0

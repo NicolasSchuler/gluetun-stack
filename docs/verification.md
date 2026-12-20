@@ -75,6 +75,10 @@ any of the following occurs.
 - **VM match** · The VPN exit matches the container VM’s own public
   address. A VM bridged onto your network can take a different path
   from the Mac.
+- **Proxy egress match** (when `VPN_PROXY_ENABLED=1`) · An HTTPS IPv4
+  request sent through `127.0.0.1:${VPN_PROXY_PORT}` exits via the Mac’s
+  or container VM’s public address. (A mismatched non-host public address
+  fails with exit `1` rather than a leak.)
 - **IPv6 egress** · The shared network obtains an IPv6 address from the
   IPv6 echo service. This tunnel is configured for IPv4.
 
@@ -131,16 +135,41 @@ The location is an estimate. Neither label determines whether you pass.
 <summary>Runtime, containers and access checks</summary>
 
 - The target meets the [runtime requirements](#rootless-podman-and-docker).
-  All three services are running in the same network namespace, and
-  Gluetun is healthy.
-- Gluetun has a [supported VPN mode](vpn-modes.md#under-the-hood).
+  In `full` profile, `gluetun`, `qbittorrent`, and `trackers-sync` share one
+  network namespace; in `vpn-only` profile, no `qbittorrent` or `trackers-sync`
+  container may exist. When `VPN_PROXY_ENABLED=1`, `vpn-proxy` must be running,
+  healthy, and in a **different** network namespace outside Gluetun.
+- Gluetun has a [supported VPN mode](vpn-modes.md#under-the-hood) (and is
+  not in `port-forwarding` mode under `STACK_PROFILE=vpn-only`).
   If supplied to the checker, `VPN_MODE` must match.
-- Gluetun publishes exactly `127.0.0.1:8080`. The qBittorrent API must
-  answer a request from your Mac without credentials with HTTP `403`.
+- Gluetun publishes exclusively `127.0.0.1:8080` in `full` (and no host ports
+  in `vpn-only`). In `full`, the qBittorrent API must answer an unauthenticated
+  request from your Mac with HTTP `403`.
 - Gluetun’s control server uses the configured loopback address and
   auth file path. Startup checks the deny-all file. The live check
   expects HTTP `401` for an unauthenticated `GET /v1/vpn/status`.
   A `2xx` response fails. Other responses are inconclusive.
+
+</details>
+
+<details>
+<summary>Shared VPN proxy checks (when VPN_PROXY_ENABLED=1)</summary>
+
+- `vpn-proxy` publishes exclusively `8888/tcp -> 127.0.0.1:${VPN_PROXY_PORT}`.
+- Both `proxy-upstream` and `gluetun-vpn-clients` are verified `Internal: true`,
+  and `gluetun` must not be attached to `gluetun-vpn-clients`.
+- Gluetun’s environment pins `HTTPPROXY=on`, `HTTPPROXY_LISTENING_ADDRESS=:8889`,
+  `HTTPPROXY_STEALTH=on`, `HTTPPROXY_LOG=off`, empty inline credentials, mounted
+  secret files, `SOCKS5_ENABLED=off`, `SHADOWSOCKS=off`, and empty
+  `DNS_REBINDING_PROTECTION_EXEMPT_HOSTNAMES` / `DNS_PUBLIC_NAMES_AS_LOCAL`.
+- An unauthenticated request through `127.0.0.1:${VPN_PROXY_PORT}` must return
+  HTTP `407`.
+- Authenticated HTTP and `CONNECT` probes (credentials passed over stdin via
+  `curl --config -`, never in process arguments) targeting `127.0.0.1:8080`,
+  `127.0.0.1:8000`, and `gluetun:8889` must all return HTTP `403`.
+- An authenticated HTTPS IPv4 echo request through the proxy must match
+  Gluetun’s VPN exit IP (a match to the Mac or VM public IP triggers emergency
+  shutdown stopping `vpn-proxy` first).
 
 </details>
 
@@ -183,15 +212,21 @@ The location is an estimate. Neither label determines whether you pass.
 
 ## What’s locked down
 
-The only published port is the local Web UI. Proton’s forwarded port
-exists on the VPN side. The Gluetun control API has a deny-all policy.
+The only published host ports are the local Web UI (`127.0.0.1:8080` in `full`)
+and, when opted in, the authenticated HTTP/HTTPS `CONNECT` proxy guard
+(`127.0.0.1:${VPN_PROXY_PORT:-8888}`). Proton’s forwarded port exists on the
+VPN side. The Gluetun control API has a deny-all policy.
 
-Compose tracks `:latest` for both images, and every pull or start is
-gated by live firewall, DNS, control-API and preference checks. Each
-service has a limited set of Linux capabilities and `no-new-privileges`.
-qBittorrent and tracker sync have read-only root filesystems. Tracker
-sync runs unprivileged with no capabilities. Gluetun reads the key from
-a mounted secret file, keeping the value out of the container environment.
+Compose tracks `:latest` for all images (`gluetun`, `qbittorrent-nox`, and
+`python:3-alpine` when `VPN_PROXY_ENABLED=1`), and every pull or start is
+gated by live firewall, DNS, control-API, proxy-isolation, and preference
+checks. Each service has a limited set of Linux capabilities and
+`no-new-privileges`. qBittorrent, tracker sync, and `vpn-proxy` have read-only
+root filesystems. Tracker sync runs unprivileged with no capabilities;
+`vpn-proxy` drops privileges to `65534:65534` immediately after reading its
+mode-600 secret files. Gluetun reads its WireGuard key (and optional internal
+proxy credentials) from mounted secret files, keeping secrets out of container
+environments.
 
 [Service privileges](architecture.md#services-and-privileges) · [Security model](architecture.md#security-model)
 
@@ -222,8 +257,9 @@ as root to prepare its profile, then runs as an unprivileged user.
 - **Guarantee monitoring across sessions.** Check the monitor after
   closing the launching shell. Its lifetime is an [open live-test item](live-test-results.md#run-colima-october-2026).
   After a reboot, [restart the VM and stack](maintenance.md#after-a-reboot-or-vm-restart).
-- **Support private trackers.** [Automatic public tracker synchronization](maintenance.md#tracker-synchronization)
-  is required.
+- **Automatically whitelist new qBittorrent releases on private trackers.**
+  In `TRACKER_MODE=private`, check your tracker's client allowlist after
+  explicit image updates (`gluetun-stack upgrade-images`).
 - **Pinpoint a server’s physical location.** GeoIP may show the address
   holder’s registered location.
 

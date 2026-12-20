@@ -16,7 +16,10 @@ can pass its live check before the monitor is ready.
 ## After a reboot or VM restart
 
 1. Start your VM. Run `colima start`, open Docker Desktop or run
-   `podman machine start`, depending on your saved runtime.
+   `podman machine start`, depending on your saved runtime — or set
+   `AUTO_START_VM=1` in `.env` (or **Settings → Runtime** in
+   `Gluetun Stack.app`) so `./start-stack.sh` wakes the pinned VM
+   automatically without changing global defaults.
 2. Run `./start-stack.sh` and wait for both the live check and the monitor.
 3. Open [qBittorrent](http://127.0.0.1:8080).
 
@@ -228,6 +231,17 @@ pull the latest images and start. Each step must succeed before the next.
 A valid configuration produces no output from `config --quiet`. Startup
 recreates changed services and uses your saved mode and countries.
 
+For guided container image updates with digest reporting and automatic
+rollback if post-upgrade verification fails, run:
+
+```sh
+./gluetun-stack upgrade-images
+```
+
+You can also click **Update Images** in **Settings → Runtime** in
+`Gluetun Stack.app`. See [Commands](commands.md#gluetun-stack-upgrade-images)
+for options (`--pull-only`, `--json`) and exit codes.
+
 ## Refresh the GeoIP database
 
 Startup already checks the age of the local DB-IP City Lite database.
@@ -242,12 +256,15 @@ To refresh it separately, run `./update-geoip.sh`.
 
 ## Tracker synchronization
 
-> [!WARNING]
-> **Use public torrents only.** The required `trackers-sync` service
-> adds public trackers to new torrents. This can break private tracker
-> rules. Stopping the service makes the stack unready because the verification
-> scripts treat all three services as one monitored unit, and private-tracker
-> setups are intentionally out of scope.
+> [!NOTE]
+> `trackers-sync` runs only in the default `TRACKER_MODE=public` mode
+> (`STACK_PROFILE=full`), where it adds public trackers to new torrents.
+> Private trackers are supported via opt-in `TRACKER_MODE=private`
+> (`gluetun-stack config set --tracker-mode private` when stopped, or
+> `gluetun-stack reconnect --tracker-mode private` while running), which omits
+> `trackers-sync`, disables DHT/PeX/LSD/auto-trackers/anonymous mode, clears
+> `AdditionalTrackers` and any cached URL tracker list, and sets
+> `Encryption=0`.
 
 At service startup and every 24 hours after a success, the sync fetches
 `trackers_best.txt` from [ngosang/trackerslist](https://github.com/ngosang/trackerslist)

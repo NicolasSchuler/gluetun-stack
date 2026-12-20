@@ -16,11 +16,3 @@ services:
         max-size: 10mb
     security_opt:
       - label=disable
-  trackers-sync:
-    restart: "no"
-    logging:
-      driver: k8s-file
-      options:
-        max-size: 10mb
-    security_opt:
-      - label=disable

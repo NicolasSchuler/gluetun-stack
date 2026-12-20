@@ -95,6 +95,12 @@ if [ -z "${VPN_MODE+x}" ]; then
   dotenv_vpn_mode=$(stack_dotenv_default VPN_MODE '')
   [ -z "$dotenv_vpn_mode" ] || export VPN_MODE="$dotenv_vpn_mode"
 fi
+stack_resolve_topology "$state_dir/.env" ||
+  fail "invalid STACK_PROFILE, VPN_PROXY_ENABLED, VPN_PROXY_PORT, or TRACKER_MODE configuration"
+export STACK_PROFILE="$stack_profile" \
+  VPN_PROXY_ENABLED="$stack_proxy_enabled" \
+  VPN_PROXY_PORT="$stack_proxy_port" \
+  TRACKER_MODE="$stack_tracker_mode"
 
 tick_seconds="${MONITOR_TICK_SECONDS-$(stack_dotenv_default MONITOR_TICK_SECONDS 20)}"
 [ -n "$tick_seconds" ] || tick_seconds=20
@@ -213,6 +219,10 @@ write_monitor_status() {
     --engine "${stack_runtime_engine:-}" \
     --runtime-name "${stack_runtime_name:-}" \
     --vpn-mode "${VPN_MODE:-}" \
+    --stack-profile "${stack_profile:-full}" \
+    --proxy-enabled "${stack_proxy_enabled:-0}" \
+    --proxy-port "${stack_proxy_port:-8888}" \
+    --tracker-mode "${stack_tracker_mode:-public}" \
     --checker-report "$status_report" \
     --alert-severity "$status_alert_severity" \
     --alert-message "$status_alert_message" \
@@ -301,19 +311,39 @@ stack_signature() {
   stack_gluetun=$(stack_engine_bounded 10 65536 inspect --format \
     '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}|{{.State.Health.Status}}' \
     "$gluetun_id" 2>/dev/null) || stack_gluetun='inspect-failed'
-  stack_qbittorrent=$(stack_engine_bounded 10 65536 inspect --format \
-    '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}' \
-    "$qbt_id" 2>/dev/null) || stack_qbittorrent='inspect-failed'
-  stack_trackers=$(stack_engine_bounded 10 65536 inspect --format \
-    '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}' \
-    "$sync_id" 2>/dev/null) || stack_trackers='inspect-failed'
+  if [ "$stack_profile" = "full" ]; then
+    stack_qbittorrent=$(stack_engine_bounded 10 65536 inspect --format \
+      '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}' \
+      "$qbt_id" 2>/dev/null) || stack_qbittorrent='inspect-failed'
+    if [ "$stack_trackers_sync_enabled" = "1" ]; then
+      stack_trackers=$(stack_engine_bounded 10 65536 inspect --format \
+        '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}' \
+        "$sync_id" 2>/dev/null) || stack_trackers='inspect-failed'
+    else
+      stack_trackers='disabled'
+    fi
+    stack_qbtconf=$(qbt_config_signature)
+  else
+    stack_qbittorrent='disabled'
+    stack_trackers='disabled'
+    stack_qbtconf='disabled'
+  fi
+  if [ "$stack_proxy_enabled" = "1" ]; then
+    stack_proxy=$(stack_engine_bounded 10 65536 inspect --format \
+      '{{.RestartCount}}|{{.State.StartedAt}}|{{.State.Running}}|{{.State.Health.Status}}' \
+      "$proxy_id" 2>/dev/null) || stack_proxy='inspect-failed'
+    stack_proxy_ports=$(stack_engine_bounded 10 65536 port "$proxy_id" 2>/dev/null || :)
+  else
+    stack_proxy='disabled'
+    stack_proxy_ports=''
+  fi
   stack_ports=$(stack_engine_bounded 10 65536 port "$gluetun_id" 2>/dev/null || :)
   stack_tunnel=$(stack_engine_bounded 10 65536 exec "$gluetun_id" sh -c \
     'cat /sys/class/net/tun0/ifindex 2>/dev/null; printf "|"; cat /tmp/gluetun/ip 2>/dev/null; printf "|"; cat /tmp/gluetun/forwarded_port 2>/dev/null; printf "|"; ip -o addr show dev tun0 2>/dev/null; printf "|"; cat /etc/resolv.conf 2>/dev/null; printf "|"; ip -6 route show table all 2>/dev/null; printf "|"; iptables -S 2>/dev/null; printf "|"; [ ! -e /proc/net/if_inet6 ] || ip6tables -S 2>/dev/null' \
     2>/dev/null) || stack_tunnel='tunnel-unreadable'
-  printf 'gluetun=%s\nqbittorrent=%s\ntrackers=%s\nports=%s\ntunnel=%s\nqbtconf=%s\nhost=%s\n' \
-    "$stack_gluetun" "$stack_qbittorrent" "$stack_trackers" \
-    "$stack_ports" "$stack_tunnel" "$(qbt_config_signature)" \
+  printf 'gluetun=%s\nqbittorrent=%s\ntrackers=%s\nproxy=%s\nports=%s\nproxyports=%s\ntunnel=%s\nqbtconf=%s\nhost=%s\n' \
+    "$stack_gluetun" "$stack_qbittorrent" "$stack_trackers" "$stack_proxy" \
+    "$stack_ports" "$stack_proxy_ports" "$stack_tunnel" "$stack_qbtconf" \
     "$(host_network_signature)"
 }
 
@@ -347,7 +377,7 @@ record_unknown() {
 stop_containers_immediately() {
   [ "$stack_runtime_initialized" -eq 1 ] || return 0
   set --
-  for container_id in "${qbt_id:-}" "${sync_id:-}" "${gluetun_id:-}"; do
+  for container_id in "${proxy_id:-}" "${qbt_id:-}" "${sync_id:-}" "${gluetun_id:-}"; do
     [ -z "$container_id" ] || set -- "$@" "$container_id"
   done
   [ "$#" -gt 0 ] || return 0
@@ -434,6 +464,7 @@ run_check() {
       consecutive_unknown=0
       unknown_alerted=0
       not_ready_since_epoch=0
+      wake_grace_resets=0
       current_monitor_state=running
       write_monitor_status running 0 "$checker_report_file"
       [ -z "$checker_report_file" ] || rm -f "$checker_report_file" || :
@@ -450,6 +481,7 @@ run_check() {
       return 1
       ;;
     2)
+      last_tick_epoch=$(date +%s)
       current_monitor_state=unknown
       write_monitor_status unknown 2 "$checker_report_file"
       [ -z "$checker_report_file" ] || rm -f "$checker_report_file" || :
@@ -487,6 +519,7 @@ run_check() {
       write_monitor_status not_ready 5 "$checker_report_file"
       [ -z "$checker_report_file" ] || rm -f "$checker_report_file" || :
       not_ready_observed_epoch=$(date +%s)
+      last_tick_epoch=$not_ready_observed_epoch
       if [ "$not_ready_since_epoch" -eq 0 ] || [ "$not_ready_since_epoch" -gt "$not_ready_observed_epoch" ]; then
         not_ready_since_epoch=$not_ready_observed_epoch
       fi
@@ -500,6 +533,7 @@ run_check() {
       return 1
       ;;
     *)
+      last_tick_epoch=$(date +%s)
       current_monitor_state=unknown
       write_monitor_status unknown "$check_status" "$checker_report_file"
       [ -z "$checker_report_file" ] || rm -f "$checker_report_file" || :
@@ -510,6 +544,11 @@ run_check() {
 }
 
 start_epoch=$(date +%s)
+last_tick_epoch=$start_epoch
+wake_jump_seconds=$((tick_seconds * 3))
+[ "$wake_jump_seconds" -ge 60 ] || wake_jump_seconds=60
+wake_grace_resets=0
+max_wake_grace_resets=3
 # A backstop of 0 is pure event-driven operation, so the due date is never.
 next_backstop_epoch=$((start_epoch + backstop_seconds + $(random_jitter)))
 [ "$backstop_seconds" -gt 0 ] || next_backstop_epoch=2147483647
@@ -557,7 +596,7 @@ while :; do
   fi
 
   if [ "$unreadable" -eq 0 ] && [ -z "$pending_teardown_reason" ]; then
-    if [ -z "$gluetun_id" ] && [ -z "$qbt_id" ] && [ -z "$sync_id" ]; then
+    if [ -z "$gluetun_id" ] && [ -z "$qbt_id" ] && [ -z "$sync_id" ] && [ -z "${proxy_id:-}" ]; then
       if stack_runtime_preflight >/dev/null 2>&1; then
         log "the project's containers are gone; the monitor exits"
         exit 0
@@ -567,7 +606,15 @@ while :; do
   fi
   if [ "$unreadable" -eq 0 ] && [ -z "$pending_teardown_reason" ]; then
     all_running=true
-    for container_id in "$gluetun_id" "$qbt_id" "$sync_id"; do
+    set -- "$gluetun_id"
+    if [ "$stack_profile" = "full" ]; then
+      set -- "$@" "$qbt_id"
+      [ "$stack_trackers_sync_enabled" != "1" ] || set -- "$@" "$sync_id"
+    fi
+    if [ "$stack_proxy_enabled" = "1" ]; then
+      set -- "$@" "${proxy_id:-}"
+    fi
+    for container_id in "$@"; do
       if [ -z "$container_id" ]; then
         all_running=false
         continue
@@ -586,6 +633,17 @@ while :; do
         unreadable=1
         gluetun_health=''
       }
+    fi
+    proxy_health=healthy
+    if [ "$stack_proxy_enabled" = "1" ]; then
+      proxy_health=missing
+      if [ -n "${proxy_id:-}" ]; then
+        proxy_health=$(stack_engine_bounded 10 65536 inspect --format '{{.State.Health.Status}}' \
+          "$proxy_id" 2>/dev/null) || {
+          unreadable=1
+          proxy_health=''
+        }
+      fi
     fi
   fi
 
@@ -607,6 +665,29 @@ while :; do
     [ "$next_backstop_epoch" -le "$max_next_backstop" ] ||
       next_backstop_epoch=$max_next_backstop
   fi
+
+  if [ "$last_tick_epoch" -gt 0 ] && [ "$now" -gt "$last_tick_epoch" ]; then
+    tick_gap=$((now - last_tick_epoch))
+    if [ "$tick_gap" -ge "$wake_jump_seconds" ]; then
+      log "detected system wake or clock jump (+${tick_gap}s between ticks)"
+      consecutive_unreadable=0
+      unreadable_alerted=0
+      if [ -n "$baseline_signature" ] && [ -z "$pending_check_reason" ]; then
+        pending_check_reason='the system woke from sleep'
+      fi
+      if [ "$down_since_epoch" -gt 0 ] || [ "$not_ready_since_epoch" -gt 0 ]; then
+        if [ "$wake_grace_resets" -lt "$max_wake_grace_resets" ]; then
+          wake_grace_resets=$((wake_grace_resets + 1))
+          [ "$down_since_epoch" -eq 0 ] || down_since_epoch=$now
+          [ "$not_ready_since_epoch" -eq 0 ] || not_ready_since_epoch=$now
+          log "extended recovery grace window after wake (${wake_grace_resets}/${max_wake_grace_resets})"
+        else
+          log "wake grace extension limit reached; keeping existing recovery deadline"
+        fi
+      fi
+    fi
+  fi
+  last_tick_epoch=$now
 
   if [ -n "$pending_teardown_reason" ]; then
     # A failed shutdown is a pending action even through an unreadable tick
@@ -630,7 +711,7 @@ while :; do
       unreadable_alerted=1
       alert "the containers' state has been unreadable $consecutive_unreadable times in a row; the stack is running unwatched"
     fi
-  elif [ "$all_running" != "true" ] || [ "$gluetun_health" != "healthy" ]; then
+  elif [ "$all_running" != "true" ] || [ "$gluetun_health" != "healthy" ] || [ "$proxy_health" != "healthy" ]; then
     # Never probe while degraded: the checker's own running and health
     # assertions would fail and read as a verdict about the stack, tearing down
     # a restart that might have recovered seconds later. Give it the grace
@@ -641,7 +722,7 @@ while :; do
     fi
     if [ "$down_since_epoch" -eq 0 ]; then
       down_since_epoch=$now
-      log "degraded state (all running: $all_running, health: ${gluetun_health:-unknown}); allowing ${unhealthy_grace_seconds}s to recover"
+      log "degraded state (all running: $all_running, gluetun health: ${gluetun_health:-unknown}, proxy health: ${proxy_health:-unknown}); allowing ${unhealthy_grace_seconds}s to recover"
     fi
     if [ $((now - down_since_epoch)) -ge "$unhealthy_grace_seconds" ]; then
       teardown_stack "the stack stayed degraded for over ${unhealthy_grace_seconds}s" ||
@@ -667,7 +748,9 @@ while :; do
             pending_check_reason=''
             : >"$monitor_ready_file"
             write_monitor_status running 0 ""
-            next_backstop_epoch=$(($(date +%s) + backstop_seconds + $(random_jitter)))
+            check_done_epoch=$(date +%s)
+            next_backstop_epoch=$((check_done_epoch + backstop_seconds + $(random_jitter)))
+            last_tick_epoch=$check_done_epoch
             log "initial verification completed; the monitor is ready"
           else
             log "the stack or host changed during initial verification; retrying"
@@ -696,7 +779,9 @@ while :; do
           # and failed-teardown results keep the old value so the event retries.
           verified_signature=$(stack_signature)
           if [ "$current_signature" = "$verified_signature" ]; then
-            next_backstop_epoch=$(($(date +%s) + backstop_seconds + $(random_jitter)))
+            check_done_epoch=$(date +%s)
+            next_backstop_epoch=$((check_done_epoch + backstop_seconds + $(random_jitter)))
+            last_tick_epoch=$check_done_epoch
             baseline_signature=$verified_signature
             pending_check_reason=''
           else

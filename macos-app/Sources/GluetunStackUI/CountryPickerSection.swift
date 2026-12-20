@@ -280,7 +280,7 @@ public struct CountryPickerSection: View {
                 Spacer(minLength: 8)
 
                 if let tier = entry.privacyTier {
-                    let tierColor = colorForTier(tier)
+                    let tierColor = privacyTierColor(tier)
                     let scorePart = entry.privacyScore.map { " · \($0)" } ?? ""
                     Text("Tier \(tier)\(scorePart)")
                         .font(.caption2.weight(.semibold).monospacedDigit())
@@ -306,15 +306,6 @@ public struct CountryPickerSection: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isChecked ? [.isSelected] : [])
-    }
-
-    private func colorForTier(_ tier: String) -> Color {
-        switch tier.uppercased() {
-        case "A": return .green
-        case "B": return .accentColor
-        case "C": return .orange
-        default: return .secondary
-        }
     }
 }
 

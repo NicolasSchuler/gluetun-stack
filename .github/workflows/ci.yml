@@ -163,4 +163,4 @@ jobs:
           TEST_CONTAINER_ENGINE: docker
         run: >-
           python3 tests/run_tests.py -v test_checker test_lifecycle test_monitor
-          test_compose test_runtime.ProductionHelperTests test_packaging_cli
+          test_compose test_runtime.ProductionHelperTests test_packaging_cli test_proxy_guard test_torrent_cli

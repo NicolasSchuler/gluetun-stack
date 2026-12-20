@@ -1735,5 +1735,531 @@ class SmallHelperTests(ScriptTestCase):
             self.assertEqual(conf_path.read_text(), unsafe_text)
 
 
+class SharedProxyHelperTests(ScriptTestCase):
+    def test_resolve_stack_topology_and_parse_proxy_port(self) -> None:
+        self.assertEqual(
+            HELPERS.resolve_stack_topology(None, environ={}), ("full", False, 8888)
+        )
+        self.assertEqual(
+            HELPERS.resolve_stack_topology(
+                None,
+                environ={
+                    "STACK_PROFILE": "full",
+                    "VPN_PROXY_ENABLED": "1",
+                    "VPN_PROXY_PORT": "8890",
+                },
+            ),
+            ("full", True, 8890),
+        )
+        # vpn-only implicitly enables proxy when VPN_PROXY_ENABLED is unset.
+        self.assertEqual(
+            HELPERS.resolve_stack_topology(None, environ={"STACK_PROFILE": "vpn-only"}),
+            ("vpn-only", True, 8888),
+        )
+        self.assertEqual(
+            HELPERS.resolve_stack_topology(
+                None,
+                environ={
+                    "STACK_PROFILE": "vpn-only",
+                    "VPN_PROXY_ENABLED": "1",
+                    "VPN_PROXY_PORT": "9001",
+                },
+            ),
+            ("vpn-only", True, 9001),
+        )
+        for bad_env in (
+            {"STACK_PROFILE": "vpn-only", "VPN_PROXY_ENABLED": "0"},
+            {"STACK_PROFILE": "minimal", "VPN_PROXY_ENABLED": "1"},
+            {"STACK_PROFILE": "full", "VPN_PROXY_ENABLED": "yes"},
+            {"VPN_PROXY_ENABLED": "1", "VPN_PROXY_PORT": "8080"},
+            {"VPN_PROXY_ENABLED": "1", "VPN_PROXY_PORT": "8000"},
+            {"VPN_PROXY_ENABLED": "1", "VPN_PROXY_PORT": "8889"},
+            {"VPN_PROXY_ENABLED": "1", "VPN_PROXY_PORT": "80"},
+            {"VPN_PROXY_ENABLED": "1", "VPN_PROXY_PORT": "65536"},
+            {"VPN_PROXY_ENABLED": "1", "VPN_PROXY_PORT": "08888"},
+        ):
+            with self.subTest(bad_env=bad_env), self.assertRaises(ValueError):
+                HELPERS.resolve_stack_topology(None, environ=bad_env)
+
+    def test_ensure_proxy_secrets_lifecycle_and_validation(self) -> None:
+        state_dir = self.temporary_directory() / "state"
+        state_dir.mkdir(mode=0o700)
+        self.assertTrue(HELPERS.ensure_proxy_secrets(state_dir))
+
+        secrets_dir = state_dir / "secrets"
+        values = {}
+        for name in HELPERS.PROXY_SECRET_FILES:
+            path = secrets_dir / name
+            self.assertTrue(path.is_file())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            values[name] = path.read_text().strip()
+            self.assertTrue(values[name])
+        # Client and upstream credentials must be distinct.
+        self.assertNotEqual(
+            values["proxy_client_user"], values["proxy_upstream_user"]
+        )
+        self.assertNotEqual(
+            values["proxy_client_password"], values["proxy_upstream_password"]
+        )
+
+        # Idempotent on repeat.
+        self.assertFalse(HELPERS.ensure_proxy_secrets(state_dir))
+        self.assertEqual(
+            HELPERS.read_proxy_client_credentials(state_dir),
+            (values["proxy_client_user"], values["proxy_client_password"]),
+        )
+
+        # Rotate replaces all four secret files.
+        self.assertTrue(HELPERS.ensure_proxy_secrets(state_dir, rotate=True))
+        rotated = {
+            name: (secrets_dir / name).read_text().strip()
+            for name in HELPERS.PROXY_SECRET_FILES
+        }
+        for name in HELPERS.PROXY_SECRET_FILES:
+            self.assertNotEqual(rotated[name], values[name])
+
+        # Partial state fails closed rather than silently regenerating half.
+        (secrets_dir / "proxy_upstream_password").unlink()
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            HELPERS.ensure_proxy_secrets(state_dir)
+
+        # Group-readable secret file or colon in username fails closed.
+        (secrets_dir / "proxy_upstream_password").write_text("fresh-secret\n")
+        (secrets_dir / "proxy_upstream_password").chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "mode 600"):
+            HELPERS.ensure_proxy_secrets(state_dir)
+        (secrets_dir / "proxy_upstream_password").chmod(0o600)
+        (secrets_dir / "proxy_client_user").write_text("bad:user\n")
+        with self.assertRaisesRegex(ValueError, "must not contain ':'"):
+            HELPERS.read_proxy_client_credentials(state_dir)
+
+    def test_gluetun_env_settings_enforces_proxy_and_dns_rebinding_rules(self) -> None:
+        base_env = [
+            "FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT=on",
+            "HTTP_CONTROL_SERVER_ADDRESS=127.0.0.1:8000",
+            "HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH=/gluetun-control/control-server-auth.toml",
+            "DNS_UPSTREAM_RESOLVER_TYPE=dot",
+            "DNS_UPSTREAM_RESOLVERS=cloudflare,quad9",
+            "DNS_UPSTREAM_IPV6=off",
+            "SHADOWSOCKS=off",
+            "SOCKS5_ENABLED=off",
+            "HTTPPROXY=on",
+            "HTTPPROXY_LISTENING_ADDRESS=:8889",
+            "HTTPPROXY_STEALTH=on",
+            "HTTPPROXY_LOG=off",
+            "HTTPPROXY_USER=",
+            "HTTPPROXY_PASSWORD=",
+            "HTTPPROXY_USER_SECRETFILE=/run/secrets/proxy_upstream_user",
+            "HTTPPROXY_PASSWORD_SECRETFILE=/run/secrets/proxy_upstream_password",
+        ]
+        _, violations = HELPERS.gluetun_env_settings(
+            "\n".join(base_env), proxy_enabled=True
+        )
+        self.assertEqual(violations, [])
+        # When proxy_enabled=False, HTTPPROXY=on must be rejected.
+        _, violations_off = HELPERS.gluetun_env_settings(
+            "\n".join(base_env), proxy_enabled=False
+        )
+        self.assertTrue(violations_off)
+        for override in (
+            "HTTPPROXY=off",
+            "HTTPPROXY_STEALTH=off",
+            "HTTPPROXY_LOG=on",
+            "HTTPPROXY_USER=inline-user",
+            "HTTPPROXY_PASSWORD=inline-pass",
+            "HTTPPROXY_USER_SECRETFILE=/tmp/other",
+            "HTTPPROXY_LISTENING_ADDRESS=:8888",
+            "SOCKS5_ENABLED=on",
+            "DNS_REBINDING_PROTECTION_EXEMPT_HOSTNAMES=internal.example",
+            "DNS_PUBLIC_NAMES_AS_LOCAL=example.org",
+        ):
+            with self.subTest(override=override):
+                key = override.split("=", 1)[0]
+                mutated = [e for e in base_env if not e.startswith(f"{key}=")]
+                mutated.append(override)
+                _, problems = HELPERS.gluetun_env_settings(
+                    "\n".join(mutated), proxy_enabled=True
+                )
+                self.assertTrue(problems, override)
+
+    def test_validate_network_internal_and_compose_inventory_with_proxy(self) -> None:
+        self.assertTrue(
+            HELPERS.validate_network_internal(
+                json.dumps([{"Name": "gluetun-vpn-clients", "Internal": True}])
+            )
+        )
+        self.assertFalse(
+            HELPERS.validate_network_internal(
+                json.dumps([{"Name": "gluetun-vpn-clients", "Internal": False}])
+            )
+        )
+        rows = [
+            {"Service": "gluetun", "ID": "gluetun-id"},
+            {"Service": "vpn-proxy", "ID": "proxy-id"},
+        ]
+        self.assertEqual(
+            HELPERS.compose_inventory(json.dumps(rows), include_proxy=True),
+            ["gluetun-id", "-", "-", "proxy-id"],
+        )
+
+    def test_validate_compose_mounts_for_proxy_and_vpn_only(self) -> None:
+        root = self.temporary_directory().resolve()
+        assets = root / "assets"
+        state = root / "state"
+        (assets / "gluetun").mkdir(parents=True)
+        (assets / "gluetun/post-rules.txt").write_text("")
+        (assets / "gluetun/proxy-guard.py").write_text("")
+        (state / "state").mkdir(parents=True)
+        (state / "secrets").mkdir(parents=True)
+        (state / "secrets/wireguard_private_key").write_text("k\n")
+        for secret in HELPERS.PROXY_SECRET_FILES:
+            (state / "secrets" / secret).write_text("s\n")
+
+        def mk_mount(src: Path, dst: str, rw: bool = False) -> dict[str, object]:
+            return {
+                "type": "bind",
+                "source": str(src),
+                "target": dst,
+                "read_only": not rw,
+            }
+
+        gluetun_volumes = [
+            mk_mount(state / "state", "/gluetun", rw=True),
+            mk_mount(assets / "gluetun", "/gluetun-control", rw=False),
+            mk_mount(
+                assets / "gluetun/post-rules.txt", "/iptables/post-rules.txt", rw=False
+            ),
+        ]
+        proxy_volumes = [
+            mk_mount(
+                assets / "gluetun/proxy-guard.py",
+                "/usr/local/bin/proxy-guard.py",
+                rw=False,
+            )
+        ]
+        vpn_only_cfg = {
+            "services": {
+                "gluetun": {"volumes": gluetun_volumes},
+                "vpn-proxy": {"volumes": proxy_volumes},
+            },
+            "secrets": {
+                "wireguard_private_key": {
+                    "file": str(state / "secrets/wireguard_private_key")
+                },
+                **{
+                    name: {"file": str(state / "secrets" / name)}
+                    for name in HELPERS.PROXY_SECRET_FILES
+                },
+            },
+            "networks": {
+                "proxy-upstream": {"internal": True},
+                "vpn-clients": {"name": "gluetun-vpn-clients", "internal": True},
+            },
+        }
+        HELPERS.validate_compose_mounts(
+            vpn_only_cfg,
+            state_dir=state,
+            assets_dir=assets,
+            profile="vpn-only",
+            proxy_enabled=True,
+        )
+        # Missing read_only on proxy-guard.py or non-internal proxy network is rejected.
+        bad_cfg = json.loads(json.dumps(vpn_only_cfg))
+        bad_cfg["services"]["vpn-proxy"]["volumes"][0]["read_only"] = False
+        with self.assertRaisesRegex(ValueError, "proxy-guard.py"):
+            HELPERS.validate_compose_mounts(
+                bad_cfg,
+                state_dir=state,
+                assets_dir=assets,
+                profile="vpn-only",
+                proxy_enabled=True,
+            )
+        bad_net = json.loads(json.dumps(vpn_only_cfg))
+        bad_net["networks"]["vpn-clients"]["internal"] = False
+        with self.assertRaisesRegex(ValueError, "internal"):
+            HELPERS.validate_compose_mounts(
+                bad_net,
+                state_dir=state,
+                assets_dir=assets,
+                profile="vpn-only",
+                proxy_enabled=True,
+            )
+
+    def test_validate_host_paths_rejects_watch_overlap_and_protected_dirs(self) -> None:
+        root = self.temporary_directory()
+        state = root / "state_root"
+        state.mkdir()
+        (state / "secrets").mkdir()
+        auth = state / "control-server-auth.toml"
+        auth.write_text('[[roles]]\nname = "deny-all"\nauth = "none"\nroutes = []\n')
+        downloads = root / "downloads"
+        downloads.mkdir()
+        watch_ok = root / "watch"
+        watch_ok.mkdir()
+        watch_child = downloads / "nested-watch"
+        watch_child.mkdir()
+
+        HELPERS.validate_host_paths(
+            downloads,
+            watch=watch_ok,
+            code_dir=state,
+            state_dir=state,
+            auth_file=auth,
+        )
+        for bad_watch in (downloads, watch_child, root, state / "secrets"):
+            with self.subTest(bad_watch=bad_watch), self.assertRaises(ValueError):
+                HELPERS.validate_host_paths(
+                    downloads,
+                    watch=bad_watch,
+                    code_dir=state,
+                    state_dir=state,
+                    auth_file=auth,
+                )
+
+    def test_qbt_sync_watched_folders_upserts_preserves_and_removes(self) -> None:
+        root = self.temporary_directory()
+        cfg_root = root / "qbittorrent/config"
+        target_dir = cfg_root / "qBittorrent/config"
+        target_dir.mkdir(parents=True)
+        wf = target_dir / "watched_folders.json"
+        wf.write_text(json.dumps({"/custom": {"recursive": True}}))
+
+        self.assertEqual(HELPERS.qbt_sync_watched_folders(cfg_root, True), "updated")
+        data = json.loads(wf.read_text())
+        self.assertIn("/custom", data)
+        self.assertEqual(
+            data["/watch"],
+            {
+                "add_torrent_params": {
+                    "save_path": "/downloads",
+                    "use_auto_tmm": False,
+                },
+                "recursive": False,
+            },
+        )
+        self.assertEqual(wf.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(HELPERS.qbt_sync_watched_folders(cfg_root, True), "unchanged")
+
+        self.assertEqual(HELPERS.qbt_sync_watched_folders(cfg_root, False), "removed")
+        after = json.loads(wf.read_text())
+        self.assertNotIn("/watch", after)
+        self.assertIn("/custom", after)
+        self.assertEqual(HELPERS.qbt_sync_watched_folders(cfg_root, False), "unchanged")
+
+    def test_alternative_webui_vuetorrent_passes_qbt_config_checks(self) -> None:
+        seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
+        pre_v11 = seed.replace(
+            "WebUI\\Port=8080",
+            "WebUI\\Port=8080\nWebUI\\AlternativeUIEnabled=true\nWebUI\\RootFolder=/config/vuetorrent",
+        )
+        self.assertEqual(HELPERS.qbt_config_problems(pre_v11), [])
+        self.assertTrue(
+            HELPERS.qbt_config_problems(
+                pre_v11.replace(
+                    "WebUI\\CSRFProtection=true",
+                    "WebUI\\CSRFProtection=false",
+                )
+            )
+        )
+
+        v12 = (
+            "[BitTorrent]\n"
+            "Session\\AnonymousModeEnabled=true\n"
+            "Session\\Encryption=1\n"
+            "Session\\Interface=tun0\n"
+            "Session\\LSDEnabled=false\n"
+            "\n"
+            "[Meta]\n"
+            "MigrationVersion=12\n"
+            "\n"
+            "[Network]\n"
+            "PortForwardingEnabled=false\n"
+            "\n"
+            "[Preferences]\n"
+            "Connection\\NAT-PMP=false\n"
+            "General\\Locale=en\n"
+            "\n"
+            "[WebUI]\n"
+            "AlternativeUIEnabled=true\n"
+            "AuthSubnetWhitelistEnabled=false\n"
+            "CSRFProtection=true\n"
+            "ClickjackingProtection=true\n"
+            "HostHeaderValidation=true\n"
+            "LocalHostAuth=false\n"
+            "Port=8080\n"
+            "RootFolder=/config/vuetorrent\n"
+            "UseUPnP=false\n"
+        )
+        self.assertEqual(HELPERS.qbt_config_problems(v12), [])
+        self.assertTrue(
+            HELPERS.qbt_config_problems(
+                v12.replace("HostHeaderValidation=true", "HostHeaderValidation=false")
+            )
+        )
+
+    def test_private_tracker_mode_validation_and_sync_roundtrip(self) -> None:
+        root = self.temporary_directory()
+        env_file = root / ".env"
+        env_file.write_text("TZ=Europe/Berlin\n")
+        self.assertEqual(HELPERS.resolve_tracker_mode(env_file, environ={}), "public")
+        env_file.write_text("TZ=Europe/Berlin\nTRACKER_MODE=private\n")
+        self.assertEqual(HELPERS.resolve_tracker_mode(env_file, environ={}), "private")
+        env_file.write_text("TZ=Europe/Berlin\nTRACKER_MODE=hybrid\n")
+        with self.assertRaisesRegex(ValueError, "TRACKER_MODE"):
+            HELPERS.resolve_tracker_mode(env_file, environ={})
+
+        seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
+        # Public seed fails private mode validation (DHT/PeX/Anon/AddTrackers).
+        self.assertTrue(HELPERS.qbt_config_problems(seed, tracker_mode="private"))
+
+        private_text, changed = HELPERS.qbt_apply_tracker_mode_text(seed, "private")
+        self.assertTrue(changed)
+        self.assertEqual(
+            HELPERS.qbt_config_problems(private_text, tracker_mode="private"), []
+        )
+        # Encryption=0 and 1 are accepted in private mode; 2 is rejected.
+        self.assertEqual(
+            HELPERS.qbt_config_problems(
+                private_text.replace("Session\\Encryption=0", "Session\\Encryption=1"),
+                tracker_mode="private",
+            ),
+            [],
+        )
+        self.assertTrue(
+            HELPERS.qbt_config_problems(
+                private_text.replace("Session\\Encryption=0", "Session\\Encryption=2"),
+                tracker_mode="private",
+            )
+        )
+        # Non-empty AdditionalTrackers (quoted or unquoted), DHT, PeX, legacy keys fail.
+        for bad_line, replacement in (
+            ("Session\\DHTEnabled=false", "Session\\DHTEnabled=true"),
+            ("Session\\PeXEnabled=false", "Session\\PeXEnabled=true"),
+            ("Session\\AddTrackersEnabled=false", "Session\\AddTrackersEnabled=true"),
+            (
+                "Session\\AdditionalTrackers=",
+                'Session\\AdditionalTrackers="udp://tracker.example.org:1337"',
+            ),
+            (
+                "Session\\AddTrackersFromURLEnabled=false",
+                "Session\\AddTrackersFromURLEnabled=true",
+            ),
+            (
+                "Session\\AnonymousModeEnabled=false",
+                "Session\\AnonymousModeEnabled=true",
+            ),
+        ):
+            with self.subTest(bad_line=bad_line):
+                self.assertTrue(
+                    HELPERS.qbt_config_problems(
+                        private_text.replace(bad_line, replacement),
+                        tracker_mode="private",
+                    )
+                )
+
+        # Round-trip on disk with _new.conf, legacy keys, and URL tracker cache.
+        config_root = root / "qbittorrent/config"
+        conf_dir = config_root / "qBittorrent/config"
+        data_dir = config_root / "qBittorrent/data"
+        conf_dir.mkdir(parents=True)
+        data_dir.mkdir(parents=True)
+        legacy_conf = seed.replace(
+            "[Preferences]\n",
+            "[Preferences]\n"
+            "Bittorrent\\DHT=true\n"
+            "Bittorrent\\TrackersList=udp://stale.example.org:80\n",
+            1,
+        )
+        (conf_dir / "qBittorrent.conf").write_text(legacy_conf)
+        (conf_dir / "qBittorrent_new.conf").write_text(seed)
+        cache_file = data_dir / "additional_trackers_from_url.txt"
+        cache_file.write_text("https://stale.example.org/announce\n")
+
+        self.assertIsNotNone(HELPERS.qbt_url_trackers_cache_problem(config_root))
+        self.assertEqual(
+            HELPERS.qbt_sync_tracker_mode(config_root, "private"), "updated"
+        )
+        self.assertFalse(cache_file.exists())
+        self.assertIsNone(HELPERS.qbt_url_trackers_cache_problem(config_root))
+        synced_main = (conf_dir / "qBittorrent.conf").read_text()
+        synced_new = (conf_dir / "qBittorrent_new.conf").read_text()
+        self.assertEqual(
+            HELPERS.qbt_config_problems(synced_main, tracker_mode="private"), []
+        )
+        self.assertEqual(
+            HELPERS.qbt_config_problems(synced_new, tracker_mode="private"), []
+        )
+        self.assertNotIn("stale.example.org", synced_main)
+
+        # Switching back to public restores public-mode invariants cleanly.
+        self.assertEqual(
+            HELPERS.qbt_sync_tracker_mode(config_root, "public"), "updated"
+        )
+        restored = (conf_dir / "qBittorrent.conf").read_text()
+        self.assertEqual(
+            HELPERS.qbt_config_problems(restored, tracker_mode="public"), []
+        )
+
+    def test_evaluate_preferences_private_mode(self) -> None:
+        base_priv = {
+            "current_network_interface": "tun0",
+            "listen_port": 51413,
+            "anonymous_mode": False,
+            "lsd": False,
+            "dht": False,
+            "pex": False,
+            "encryption": 0,
+            "upnp": False,
+            "random_port": False,
+            "web_ui_csrf_protection_enabled": True,
+            "web_ui_clickjacking_protection_enabled": True,
+            "web_ui_host_header_validation_enabled": True,
+            "bypass_auth_subnet_whitelist_enabled": False,
+            "web_ui_upnp": False,
+            "web_ui_reverse_proxy_enabled": False,
+            "autorun_enabled": False,
+            "autorun_on_torrent_added_enabled": False,
+            "announce_ip": "",
+            "current_interface_address": "",
+            "proxy_type": "None",
+            "add_trackers_enabled": False,
+            "add_trackers": "",
+            "add_trackers_from_url_enabled": False,
+            "add_trackers_url": "",
+            "add_trackers_url_list": "",
+        }
+        _, violations = HELPERS.evaluate_preferences(base_priv, tracker_mode="private")
+        self.assertEqual(violations, [])
+
+        # Encryption=1 is also accepted in private mode; 2 is rejected.
+        _, v1 = HELPERS.evaluate_preferences(
+            {**base_priv, "encryption": 1}, tracker_mode="private"
+        )
+        self.assertEqual(v1, [])
+        for key, bad_val in (
+            ("encryption", 2),
+            ("dht", True),
+            ("pex", True),
+            ("anonymous_mode", True),
+            ("add_trackers_enabled", True),
+            ("add_trackers", "udp://tracker.example.org:1337"),
+            ("add_trackers_from_url_enabled", True),
+            ("add_trackers_url", "https://example.org/trackers.txt"),
+            ("add_trackers_url_list", "udp://stale.example.org:80"),
+        ):
+            with self.subTest(key=key):
+                _, bad = HELPERS.evaluate_preferences(
+                    {**base_priv, key: bad_val}, tracker_mode="private"
+                )
+                self.assertTrue(bad, f"expected violation for {key}={bad_val!r}")
+
+        for required_key in ("dht", "pex", "add_trackers_enabled", "add_trackers"):
+            with self.subTest(missing=required_key):
+                missing_prefs = dict(base_priv)
+                missing_prefs.pop(required_key)
+                with self.assertRaises(HELPERS.PreferencesError):
+                    HELPERS.evaluate_preferences(missing_prefs, tracker_mode="private")
+
+
 if __name__ == "__main__":
     unittest.main()

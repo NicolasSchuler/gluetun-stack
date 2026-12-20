@@ -1,16 +1,17 @@
 # gluetun-stack
 
-> gluetun-stack runs qBittorrent through Proton VPN on macOS. Gluetun provides the WireGuard tunnel and firewall. qBittorrent and a required public tracker sync service share Gluetun’s network. The VPN applies to the stack. Other Mac apps keep their usual connection.
+> gluetun-stack runs qBittorrent through Proton VPN on macOS. Gluetun provides the WireGuard tunnel and firewall. qBittorrent (and optional public tracker sync when `TRACKER_MODE=public`) share Gluetun’s network. The VPN applies to the stack. Other Mac apps keep their usual connection.
 
-The host scripts manage three containers in a running local Linux VM. Start the VM separately. Use rootless Podman or Docker in Colima or Docker Desktop. Docker may run as root inside its VM. Remote engines and Linux hosts are outside the supported scope. The only published port is the qBittorrent Web UI at 127.0.0.1:8080. The Gluetun control API is closed.
+The host scripts manage three containers by default (`gluetun`, `qbittorrent`, `trackers-sync`) in a running local Linux VM, plus an opt-in isolated `vpn-proxy` HTTP/HTTPS `CONNECT` proxy guard (`VPN_PROXY_ENABLED=1`) or a `STACK_PROFILE=vpn-only` profile (`gluetun` + `vpn-proxy` without qBittorrent). Start the VM separately. Use rootless Podman or Docker in Colima or Docker Desktop. Docker may run as root inside its VM. Remote engines and Linux hosts are outside the supported scope. Published host ports are strictly loopback-only (`127.0.0.1:8080` for qBittorrent in `full`, and `127.0.0.1:${VPN_PROXY_PORT:-8888}` when proxy is enabled). The Gluetun control API is closed, and `vpn-proxy` runs outside Gluetun’s network namespace behind authenticated SSRF filtering.
 
-A paid Proton VPN plan is required. The default mode synchronizes Proton’s forwarded port with qBittorrent and needs NAT-PMP enabled in the Proton configuration. Users can choose Secure Core or turn port forwarding off. Private trackers are unsupported because the sync service adds public trackers to new torrents.
+A paid Proton VPN plan is required. The default mode synchronizes Proton’s forwarded port with qBittorrent and needs NAT-PMP enabled in the Proton configuration. Users can choose Secure Core or turn port forwarding off. Set `TRACKER_MODE=private` (via `gluetun-stack config set --tracker-mode private` or `gluetun-stack reconnect --tracker-mode private`) to omit `trackers-sync` via `compose.trackers*.yaml`, disable DHT/PeX/LSD/auto-trackers and Anonymous Mode, clear saved tracker lists, and allow encryption `0` or `1` for private trackers.
 
 ## Operating the stack
 
 - [User documentation by task](docs/README.md) · Index of user guides and glossary.
 - [First setup](docs/getting-started.md) · Choose the runtime explicitly. Startup verifies the running stack and attempts rollback if verification fails. A separate message confirms monitor readiness.
-- [Commands](docs/commands.md) · Use `./start-stack.sh`, `./check-connection.sh` and `./stop-stack.sh`. Route Compose commands through `./stack-compose.sh`. Preserve `.runtime.json` after a stop and leave global defaults alone.
+- [Commands](docs/commands.md) · Use `./start-stack.sh`, `./check-connection.sh`, `./stop-stack.sh`, and `gluetun-stack upgrade-images` / `diagnose`. Route Compose commands through `./stack-compose.sh`. Preserve `.runtime.json` after a stop and leave global defaults alone.
+- [CLI torrent controls, watch folder & clients](docs/clients.md) · Fail-closed `gluetun-stack torrent`, opt-in `TORRENT_WATCH_PATH`, compatible Web API clients, and VueTorrent setup.
 - [Configuration](docs/configuration.md) · A dry run with `CHECK_ONLY=1` can change local files. It starts no containers and saves no runtime.
 - [VPN modes and countries](docs/vpn-modes.md) · Interactive selection requires a terminal and a server catalog from an earlier start.
 - [Maintenance and recovery](docs/maintenance.md) · After a reboot, start the VM and run the verified startup again.

@@ -1,0 +1,104 @@
+# Opt-in shared VPN HTTP/HTTPS CONNECT proxy overlay (selected by
+# stack-compose.sh when VPN_PROXY_ENABLED=1).
+#
+# Gluetun's built-in HTTP proxy runs inside Gluetun's network namespace with no
+# loopback/private destination filter, so it is never published to the host and
+# is reached only over an `internal: true` bridge by `vpn-proxy` using separate
+# internal credentials. `vpn-proxy` runs outside Gluetun's namespace, requires
+# client Proxy-Authorization, and rejects loopback/private/local targets before
+# forwarding to Gluetun (where DoT DNS rebinding protection also blocks domains
+# resolving to non-public addresses).
+
+services:
+  gluetun:
+    networks:
+      - default
+      - proxy-upstream
+    secrets:
+      - proxy_upstream_user
+      - proxy_upstream_password
+    environment:
+      HTTPPROXY: "on"
+      HTTPPROXY_LISTENING_ADDRESS: ":8889"
+      HTTPPROXY_STEALTH: "on"
+      HTTPPROXY_LOG: "off"
+      HTTPPROXY_USER: ""
+      HTTPPROXY_PASSWORD: ""
+      HTTPPROXY_USER_SECRETFILE: /run/secrets/proxy_upstream_user
+      HTTPPROXY_PASSWORD_SECRETFILE: /run/secrets/proxy_upstream_password
+
+  vpn-proxy:
+    image: docker.io/library/python:3-alpine
+    restart: "no"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true
+    # Starts as root solely to load the four mode-600 Compose secret files on
+    # macOS VM bind mounts, then immediately drops to 65534:65534 via setgroups/
+    # setgid/setuid before opening its listening socket.
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_OVERRIDE
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=1m,noexec,nosuid,nodev
+    ports:
+      - "127.0.0.1:${VPN_PROXY_PORT:-8888}:8888/tcp"
+    networks:
+      - default
+      - proxy-upstream
+      - vpn-clients
+    entrypoint:
+      - python3
+      - -I
+      - -u
+      - /usr/local/bin/proxy-guard.py
+    volumes:
+      - ${STACK_ASSETS_DIR:-.}/gluetun/proxy-guard.py:/usr/local/bin/proxy-guard.py:ro
+    secrets:
+      - proxy_client_user
+      - proxy_client_password
+      - proxy_upstream_user
+      - proxy_upstream_password
+    environment:
+      PROXY_LISTEN_ADDRESS: "0.0.0.0:8888"
+      PROXY_UPSTREAM_HOST: gluetun
+      PROXY_UPSTREAM_PORT: "8889"
+      PROXY_DROP_UID: "65534"
+      PROXY_DROP_GID: "65534"
+      TZ: "${TZ:-Europe/Berlin}"
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -I
+        - -c
+        - "import socket; socket.create_connection(('127.0.0.1', 8888), 2).close()"
+      interval: 5s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    stop_grace_period: 10s
+
+networks:
+  proxy-upstream:
+    internal: true
+  vpn-clients:
+    name: gluetun-vpn-clients
+    internal: true
+
+secrets:
+  proxy_client_user:
+    file: ${STACK_STATE_DIR:-.}/secrets/proxy_client_user
+  proxy_client_password:
+    file: ${STACK_STATE_DIR:-.}/secrets/proxy_client_password
+  proxy_upstream_user:
+    file: ${STACK_STATE_DIR:-.}/secrets/proxy_upstream_user
+  proxy_upstream_password:
+    file: ${STACK_STATE_DIR:-.}/secrets/proxy_upstream_password

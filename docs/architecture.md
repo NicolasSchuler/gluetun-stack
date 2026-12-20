@@ -26,9 +26,14 @@ a change affects them. [`AGENTS.md`](../AGENTS.md) is the authoritative
 contributor guide.
 
 - **One network** · Only `qbittorrent` and `trackers-sync` join Gluetun
-  with `network_mode: service:gluetun`.
-- **Local access** · Gluetun publishes exactly `127.0.0.1:8080/tcp`.
-  Its control server uses namespace loopback and denies all routes.
+  with `network_mode: service:gluetun`. When the opt-in shared proxy is
+  enabled, `vpn-proxy` runs in its own isolated network namespace outside
+  Gluetun and forwards only to Gluetun’s internal `:8889` listener over an
+  `internal: true` bridge.
+- **Local access** · Gluetun publishes `127.0.0.1:8080/tcp` in the `full`
+  profile and no host ports in `vpn-only`. When `VPN_PROXY_ENABLED=1`,
+  `vpn-proxy` publishes exclusively `127.0.0.1:${VPN_PROXY_PORT:-8888}/tcp`.
+  Gluetun’s control server uses namespace loopback and denies all routes.
 - **Verified startup** · A start commits only after a passing live check.
   Checker exit `1` requires an observed problem. An unmade check is `2`.
 - **Pinned target** · Keep `.runtime.json` separate from `.env`, including
@@ -53,9 +58,11 @@ order. Tracker sync reuses the Gluetun image with its own entrypoint.
 | `gluetun` | Compose starts the project | Root, `/dev/net/tun` and `./state` mounted at `/gluetun` |
 | `qbittorrent` | Gluetun is healthy | UID 0 at entry, then `qbtUser`. Writes to `/config`, `/downloads` and 64 MiB of temporary space. |
 | `trackers-sync` | Gluetun is healthy and qBittorrent has started | UID/GID `65534`. Only 1 MiB of temporary space. |
+| `vpn-proxy` (opt-in) | Gluetun is healthy (`VPN_PROXY_ENABLED=1`) | UID 0 briefly to read mode-600 secret mounts, then drops to `65534:65534` before binding. Read-only root + 1 MiB `/tmp`. |
 
-Both dependents have read-only root filesystems. Their `/tmp` mounts use
-`noexec,nosuid,nodev`. qBittorrent uses `UMASK: "077"` for private files.
+All dependents (`qbittorrent`, `trackers-sync`, and opt-in `vpn-proxy`) have
+read-only root filesystems. Their `/tmp` mounts use `noexec,nosuid,nodev`.
+qBittorrent uses `UMASK: "077"` for private files.
 
 Compose runs `/gluetun-entrypoint healthcheck`. The 60-second start
 period extends the image’s 10-second default for slow handshakes.
@@ -119,6 +126,38 @@ Startup validates the policy file. The checker inspects the control
 settings and sends an unauthenticated `GET /v1/vpn/status` inside the
 namespace. A `401` passes, a `2xx` fails, and any other response or
 transport error is inconclusive. The health check uses a separate server.
+
+### Shared VPN HTTP/HTTPS `CONNECT` proxy (opt-in)
+
+When `VPN_PROXY_ENABLED=1` (or `STACK_PROFILE=vpn-only`), `stack-compose.sh`
+layers [`compose.proxy.yaml`](../compose.proxy.yaml) and the matching
+`compose.proxy.<engine>.yaml` overlay (plus [`compose.vpn-only.yaml`](../compose.vpn-only.yaml)
+as the base file instead of `compose.yaml` when `STACK_PROFILE=vpn-only`).
+
+- **Isolated proxy guard:** Gluetun’s built-in HTTP proxy runs inside
+  Gluetun’s network namespace with no loopback or private-IP filter and logs
+  rejected passwords. Therefore Gluetun’s proxy is never published to the
+  host. Instead, Gluetun listens on `:8889` over an `internal: true` bridge
+  (`proxy-upstream`) with `HTTPPROXY_STEALTH=on`, `HTTPPROXY_LOG=off`, and
+  dedicated upstream Compose secrets (`proxy_upstream_{user,password}`).
+- **SSRF & header filtering:** [`gluetun/proxy-guard.py`](../gluetun/proxy-guard.py)
+  runs in `vpn-proxy` (`docker.io/library/python:3-alpine`) **outside**
+  Gluetun’s namespace, starts with only `DAC_OVERRIDE`, `SETGID`, `SETUID`
+  to load its four mode-600 secrets on macOS VirtioFS bind mounts, and drops
+  privileges to `65534:65534` before binding `0.0.0.0:8888` (published only
+  to `127.0.0.1:${VPN_PROXY_PORT:-8888}`). It requires constant-time client
+  `Proxy-Authorization` (`407`), rejects loopback/RFC1918/CGNAT/link-local/
+  ULA/IPv4-mapped IPv6/non-canonical numeric IPv4/single-label/local targets
+  (`403`) plus `Host`/URI mismatches, userinfo, and pipelined bytes (`400`),
+  strips client auth and forwarding headers, and forces `Connection: close`
+  on plain HTTP. Gluetun’s DoT resolver keeps DNS rebinding protection active
+  (`DNS_REBINDING_PROTECTION_EXEMPT_HOSTNAMES` and `DNS_PUBLIC_NAMES_AS_LOCAL`
+  must stay empty) so public domains resolving to internal IPs are also blocked.
+- **External container kill switch:** `vpn-proxy` attaches to an
+  `internal: true` network named `gluetun-vpn-clients` (no default internet
+  route). `gluetun` never attaches to `gluetun-vpn-clients`, so external
+  containers cannot bypass `vpn-proxy` and fail closed whenever `vpn-proxy`
+  stops. `SOCKS5_ENABLED=off` and `SHADOWSOCKS=off` remain enforced.
 
 ## Runtime overlays
 
@@ -456,13 +495,18 @@ possible so one failure cannot hide another.
 2. List containers through Compose or use the fixed project labels if
    Compose cannot render. If both fail, leave the monitor watching.
 3. Stop the monitor and checker unless the caller is that monitor.
-4. Stop tracker sync, qBittorrent and finally Gluetun. This order lets
-   qBittorrent announce its stop through the VPN.
+4. Stop `vpn-proxy` (when enabled), tracker sync, qBittorrent and finally
+   Gluetun. Stopping `vpn-proxy` first cuts off external host/container proxy
+   clients immediately while letting qBittorrent announce its stop through the
+   VPN.
 5. Attempt Compose `down --remove-orphans`. On failure, force-remove
    identified containers and sweep labeled leftovers.
 6. Verify removal with Compose where available and the
    `com.docker.compose.project` and `io.podman.compose.project` labels.
-   Check the network and probe `127.0.0.1:8080` for release.
+   Check the network (noting if `gluetun-vpn-clients` remains attached to
+   external containers, where it still has no internet route) and probe
+   `127.0.0.1:8080` (in `full` profile) and `127.0.0.1:${VPN_PROXY_PORT:-8888}`
+   (when proxy is enabled) for release.
 
 Each service gets its configured grace period unless `--timeout`
 overrides it. The script reports unclean exits and prints recent logs
@@ -498,9 +542,18 @@ the script allows up to five five-second probes.
 
 ### Other tracked files
 
-- [`compose.yaml`](../compose.yaml) defines [shared settings](configuration.md#settings-fixed-in-composeyaml).
+- [`compose.yaml`](../compose.yaml) defines [shared settings](configuration.md#settings-fixed-in-composeyaml);
+  [`compose.trackers.yaml`](../compose.trackers.yaml) and
+  `compose.trackers.{docker,podman}.yaml` add `trackers-sync` when
+  `STACK_PROFILE=full` and `TRACKER_MODE=public` (omitted in `private` mode);
+  [`compose.vpn-only.yaml`](../compose.vpn-only.yaml) provides the `STACK_PROFILE=vpn-only`
+  base without qBittorrent; [`compose.proxy.yaml`](../compose.proxy.yaml) and
+  `compose.proxy.{docker,podman}.yaml` add the opt-in shared VPN proxy guard.
+  [`compose.watch.yaml`](../compose.watch.yaml) adds the opt-in `/watch` bind
+  mount when `STACK_PROFILE=full` and `TORRENT_WATCH_PATH` is set.
   The [runtime overlays](#runtime-overlays) select logging and security options.
-- [`gluetun/`](../gluetun/) contains the control policy and DNS firewall rules.
+- [`gluetun/`](../gluetun/) contains the control policy, DNS firewall rules,
+  and [`proxy-guard.py`](../gluetun/proxy-guard.py).
 - [`qbittorrent/defaults/qBittorrent.conf`](../qbittorrent/defaults/qBittorrent.conf)
   seeds a new profile.
 - [`contrib/launchd/`](../contrib/launchd/) contains the optional [login agent](maintenance.md#monitor-at-login).
@@ -519,7 +572,7 @@ the script allows up to five five-second probes.
 | `.env` | User settings and managed block. Rewrites use `.env-*`. |
 | `.runtime.json` | Saved target. Writes use `.runtime-*`. |
 | `.monitor/` | Both guards, process records, readiness marker and log |
-| `secrets/` except `README.md` | WireGuard private key |
+| `secrets/` except `README.md` | WireGuard private key and (when proxy enabled) mode-600 `proxy_{client,upstream}_{user,password}` files |
 | `qbittorrent/config/` | Profile, password hash, cookies and torrent state |
 | `state/` | Gluetun state and `servers.json` catalog |
 | `geoip/` | DB-IP City Lite database |

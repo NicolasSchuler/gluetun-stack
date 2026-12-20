@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import GluetunStackCore
@@ -66,6 +67,84 @@ struct CoreTests {
         #expect(status.vpn.locationLabel == "Zurich, Switzerland")
         #expect(status.vpn.forwardedPort == 51820)
         #expect(status.webui.username == "admin")
+        #expect(status.profile == .full)
+        #expect(!status.proxy.enabled)
+    }
+
+    @Test("Decodes VPN-only profile and shared proxy status contract")
+    func decodesProxyAndVpnOnlyStatusContract() throws {
+        let sample = """
+        {
+          "schema_version": 1,
+          "code_dir": "/Applications/Gluetun Stack.app/Contents/Resources/stack",
+          "state_dir": "/Users/test/.local/share/gluetun-stack",
+          "code_version": "1.3.1",
+          "monitor_code_version": "1.3.1",
+          "profile": "vpn-only",
+          "state": "running",
+          "configured": {
+            "env": true,
+            "wireguard_key": true,
+            "runtime_saved": true,
+            "qbt_password_set": false
+          },
+          "lifecycle_lock": { "active": false },
+          "monitor": {
+            "running": true,
+            "pid": 4242,
+            "ready": true,
+            "last_check_at": "2026-12-20T09:00:00Z",
+            "last_exit_code": 0
+          },
+          "runtime": {
+            "engine": "docker",
+            "name": "colima",
+            "available": true,
+            "running_container_count": 2
+          },
+          "config": {
+            "downloads_path": null,
+            "tz": "Europe/Berlin",
+            "vpn_mode": "port-forwarding-off",
+            "server_countries": "Switzerland",
+            "qbt_unforwarded_port": null,
+            "stack_profile": "vpn-only",
+            "vpn_proxy_enabled": "1",
+            "vpn_proxy_port": "8890"
+          },
+          "vpn": {
+            "mode": "port-forwarding-off",
+            "exit_ip": "203.0.113.21",
+            "country": "Switzerland",
+            "city": "Zurich",
+            "forwarded_port": null
+          },
+          "webui": {
+            "url": "http://127.0.0.1:8080",
+            "username": "admin",
+            "reachable": false,
+            "password_configured": false
+          },
+          "proxy": {
+            "enabled": true,
+            "port": 8890,
+            "url_redacted": "http://127.0.0.1:8890",
+            "clients_network": "gluetun-vpn-clients",
+            "reachable": true,
+            "credentials_configured": true
+          },
+          "last_alert": null
+        }
+        """
+        let status = try JSONDecoder().decode(StackStatus.self, from: Data(sample.utf8))
+        #expect(status.profile == .vpnOnly)
+        #expect(status.proxy.enabled)
+        #expect(status.proxy.port == 8890)
+        #expect(status.proxy.urlRedacted == "http://127.0.0.1:8890")
+        #expect(status.proxy.clientsNetwork == "gluetun-vpn-clients")
+        #expect(status.proxy.reachable)
+        #expect(status.proxy.credentialsConfigured)
+        #expect(status.webui.reachable == false)
     }
 
     @Test("Detects DMG and AppTranslocation paths")
@@ -314,5 +393,238 @@ struct CoreTests {
             previewMode: true
         )
         #expect(reloaded.menuBarIconStyle == .colorized)
+    }
+
+    @Test("Decodes auto_start_vm and identifies auto-wakeable runtimes")
+    func decodesAutoStartVmAndSupportsAutoWake() throws {
+        let sample = """
+        {
+          "downloads_path": "/Users/test/Torrents",
+          "tz": "Europe/Berlin",
+          "vpn_mode": "port-forwarding",
+          "server_countries": "Switzerland",
+          "qbt_unforwarded_port": null,
+          "auto_start_vm": "1"
+        }
+        """
+        let summary = try JSONDecoder().decode(StackConfigSummary.self, from: Data(sample.utf8))
+        #expect(summary.autoStartVm == "1")
+
+        #expect(RuntimeInfo(engine: "docker", name: "desktop-linux").supportsAutoWake)
+        #expect(RuntimeInfo(engine: "docker", name: "colima").supportsAutoWake)
+        #expect(RuntimeInfo(engine: "docker", name: "colima-work").supportsAutoWake)
+        #expect(RuntimeInfo(engine: "podman", name: "podman-machine-default").supportsAutoWake)
+        #expect(!RuntimeInfo(engine: "docker", name: "custom-remote").supportsAutoWake)
+        #expect(!RuntimeInfo(engine: nil, name: nil).supportsAutoWake)
+    }
+
+    @MainActor
+    @Test("NSWorkspace.didWakeNotification triggers wake handler")
+    func didWakeNotificationTriggersWakeHandler() async throws {
+        let suiteName = "local.gluetun-stack.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let center = NotificationCenter()
+        let env = StackEnvironment(
+            codeDir: URL(fileURLWithPath: "/Applications/Gluetun Stack.app/Contents/Resources/stack"),
+            stateDir: URL(fileURLWithPath: "/Users/test/.local/share/gluetun-stack"),
+            pythonExecutable: "/usr/bin/python3",
+            bundlePath: "/Applications/Gluetun Stack.app",
+            runtimePath: "/usr/bin:/bin"
+        )
+        let controller = AppController(
+            environment: env,
+            defaults: defaults,
+            previewMode: true,
+            workspaceNotificationCenter: center,
+            wakeRefreshDelayNanoseconds: 0
+        )
+        controller.installWakeObserver()
+        #expect(controller.wakeEventCount == 0)
+
+        center.post(name: NSWorkspace.didWakeNotification, object: nil)
+        for _ in 0..<20 where controller.wakeEventCount == 0 {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(controller.wakeEventCount == 1)
+    }
+
+    @Test("Decodes ImageUpgradeResult for upgraded and rolled_back outcomes")
+    func decodesImageUpgradeResult() throws {
+        let rolledBackJSON = """
+        {
+          "schema_version": 1,
+          "status": "rolled_back",
+          "was_running": true,
+          "pull_only": false,
+          "profile": "full",
+          "images": [
+            {
+              "image": "docker.io/qbittorrentofficial/qbittorrent-nox:latest",
+              "services": ["qbittorrent"],
+              "before_id": "sha256:old",
+              "before_digest": "sha256:aaaa",
+              "after_id": "sha256:new",
+              "after_digest": "sha256:bbbb",
+              "changed": true
+            }
+          ],
+          "rollback": {
+            "attempted": true,
+            "tags_restored": true,
+            "config_restored": true,
+            "verified_running": true
+          },
+          "failure": {
+            "stage": "verify",
+            "category": "qbt_config_migration",
+            "summary": "Updated qBittorrent image expects an incompatible configuration format.",
+            "hint": "Previous qBittorrent.conf was restored.",
+            "matched_lines": ["FAIL: qBittorrent_new.conf migration error"]
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(
+            ImageUpgradeResult.self, from: Data(rolledBackJSON.utf8)
+        )
+        #expect(decoded.status == "rolled_back")
+        #expect(decoded.wasRunning)
+        #expect(decoded.images.count == 1)
+        #expect(decoded.images.first?.changed == true)
+        #expect(decoded.rollback.attempted)
+        #expect(decoded.rollback.configRestored == true)
+        #expect(decoded.rollback.verifiedRunning)
+        #expect(decoded.failure?.category == "qbt_config_migration")
+        #expect(BusyOperation.upgradingImages.label.contains("container images"))
+        #expect(BusyOperation.exportingDiagnostics.label.contains("diagnostics"))
+    }
+
+    @Test("StackConfigSummary decodes torrent_watch_path")
+    func stackConfigDecodesWatchPath() throws {
+        let json = """
+        {
+          "downloads_path": "/Users/test/Torrents",
+          "torrent_watch_path": "/Users/test/Torrents-Watch",
+          "tz": "Europe/Berlin"
+        }
+        """
+        let cfg = try JSONDecoder().decode(StackConfigSummary.self, from: Data(json.utf8))
+        #expect(cfg.downloadsPath == "/Users/test/Torrents")
+        #expect(cfg.torrentWatchPath == "/Users/test/Torrents-Watch")
+    }
+
+    @Test("Decodes ReconnectResult and checks BusyOperation.reconnecting label")
+    func decodesReconnectResult() throws {
+        let json = """
+        {
+          "schema_version": 1,
+          "status": "reconnected",
+          "previous_exit_ip": "185.159.157.10",
+          "exit_ip": "185.159.157.42",
+          "ip_changed": true,
+          "mode": "secure-core",
+          "countries": ["Argentina", "Chile"],
+          "previous_mode": "port-forwarding",
+          "previous_countries": ["Switzerland"],
+          "config_changed": true,
+          "reverted_config": false,
+          "cancelled": false,
+          "error": null
+        }
+        """
+        let decoded = try JSONDecoder().decode(ReconnectResult.self, from: Data(json.utf8))
+        #expect(decoded.status == "reconnected")
+        #expect(decoded.previousExitIp == "185.159.157.10")
+        #expect(decoded.exitIp == "185.159.157.42")
+        #expect(decoded.ipChanged == true)
+        #expect(decoded.configChanged)
+        #expect(!decoded.revertedConfig)
+        #expect(decoded.countries == ["Argentina", "Chile"])
+        #expect(BusyOperation.reconnecting().label.contains("Reconnecting"))
+        #expect(BusyOperation.reconnecting(detail: "Switching to Japan…").label == "Switching to Japan…")
+    }
+
+    @MainActor
+    @Test("Quick switcher favorites, recents, saved pool, mode fallback, and copyExitIP")
+    func quickSwitcherStateHelpers() {
+        let suiteName = "GluetunQuickSwitcherTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = AppController(
+            defaults: defaults,
+            initialStatus: StackStatus(
+                state: .running,
+                vpn: VpnInfo(mode: "port-forwarding", exitIp: "185.159.157.42", country: "Switzerland", city: "Zurich")
+            ),
+            previewMode: true
+        )
+
+        // Favorites toggle + persistence
+        #expect(controller.favoriteCountries.isEmpty)
+        controller.toggleFavoriteCountry("Switzerland")
+        controller.toggleFavoriteCountry("Iceland")
+        #expect(controller.isFavoriteCountry("Switzerland"))
+        #expect(defaults.stringArray(forKey: "favoriteCountries") == ["Switzerland", "Iceland"])
+        controller.toggleFavoriteCountry("Switzerland")
+        #expect(!controller.isFavoriteCountry("Switzerland"))
+
+        // Recents order + max 4 cap
+        for country in ["Japan", "Norway", "Chile", "Argentina", "Iceland", "Japan"] {
+            controller.recordRecentCountry(country)
+        }
+        #expect(controller.recentCountries == ["Japan", "Iceland", "Argentina", "Chile"])
+
+        // Saved pool preservation & summary label
+        let defaultsList = ["Switzerland", "Iceland", "Norway"]
+        controller.countryCatalog = CountryCatalogResponse(
+            mode: "port-forwarding",
+            catalogAvailable: true,
+            selected: ["Switzerland", "Japan"],
+            defaults: defaultsList,
+            countries: [
+                CountryEntry(name: "Switzerland"),
+                CountryEntry(name: "Iceland"),
+                CountryEntry(name: "Norway"),
+                CountryEntry(name: "Japan"),
+            ]
+        )
+        controller.rememberCustomPoolIfNeeded(currentSelection: ["Switzerland", "Japan"], defaults: defaultsList)
+        #expect(controller.savedCountryPool == ["Switzerland", "Japan"])
+        #expect(controller.hasDistinctSavedPool)
+        #expect(controller.currentCountrySummaryLabel == "Saved Pool (2)")
+
+        // Mode switch compatibility resolution
+        let targetCatalog = CountryCatalogResponse(
+            mode: "secure-core",
+            catalogAvailable: true,
+            selected: [],
+            defaults: ["Norway", "Argentina"],
+            countries: [
+                CountryEntry(name: "Norway"),
+                CountryEntry(name: "Argentina"),
+            ]
+        )
+        let kept = AppController.resolveCountriesForModeSwitch(
+            currentSelection: ["Switzerland", "Norway"],
+            targetCatalog: targetCatalog
+        )
+        #expect(kept.countries == ["Norway"])
+        #expect(!kept.fellBackToDefaults)
+        #expect(kept.dropped == ["Switzerland"])
+
+        let fallback = AppController.resolveCountriesForModeSwitch(
+            currentSelection: ["Switzerland"],
+            targetCatalog: targetCatalog
+        )
+        #expect(fallback.countries == ["Norway", "Argentina"])
+        #expect(fallback.fellBackToDefaults)
+
+        // copyExitIP writes exact exit IP
+        var copied: String?
+        let ok = controller.copyExitIP { copied = $0 }
+        #expect(ok)
+        #expect(copied == "185.159.157.42")
     }
 }

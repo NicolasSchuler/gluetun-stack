@@ -145,8 +145,12 @@ class MonitorTests(MonitorFixture):
         self.assertEqual((project / ".monitor").stat().st_mode & 0o777, 0o700)
         self.assertEqual((project / ".monitor/monitor.log").stat().st_mode & 0o777,
                          0o600)
-        for service in ("gluetun", "qbittorrent", "trackers-sync"):
-            volumes = compose_service(REPO / "compose.yaml", service)["volumes"]
+        for service, compose_file in (
+            ("gluetun", "compose.yaml"),
+            ("qbittorrent", "compose.yaml"),
+            ("trackers-sync", "compose.trackers.yaml"),
+        ):
+            volumes = compose_service(REPO / compose_file, service)["volumes"]
             self.assertFalse(any(".monitor" in volume for volume in volumes))
 
     def test_monitor_rejects_linked_state_without_touching_targets(self):
@@ -1382,6 +1386,374 @@ class MonitorTests(MonitorFixture):
         self.assertEqual(len(self.lines(u_root / "check.log")), 2)
         recovered = json.loads((u_proj / ".monitor/status.json").read_text())
         self.assertEqual(recovered["state"], "running")
+
+
+class SharedProxyMonitorTests(MonitorFixture):
+    def test_monitor_watches_vpn_proxy_rechecks_on_restart_and_tears_down_unhealthy(
+        self,
+    ) -> None:
+        # 1. Steady + vpn-proxy restart triggers re-check and writes proxy status.
+        r_root = self.temporary_directory()
+        r_proj = self.build_monitor_project(r_root)
+        with (r_proj / ".env").open("a", encoding="utf-8") as fh:
+            fh.write("VPN_PROXY_ENABLED=1\nVPN_PROXY_PORT=8891\n")
+        install_fake_podman(r_root / "bin")
+        r_seq = self.monitor_sequence(
+            r_root,
+            [
+                {},
+                {"proxy-id": {"restart_count": 1}},
+                {"proxy-id": {"restart_count": 1}},
+            ],
+        )
+        r_res = self.run_monitor(
+            r_proj,
+            r_root / "bin",
+            r_root,
+            **r_seq,
+            FAKE_PROXY_PORTS="8888/tcp -> 127.0.0.1:8891",
+            MONITOR_BACKSTOP_SECONDS="0",
+            MONITOR_MAX_TICKS="3",
+        )
+        self.assertEqual(r_res.returncode, 0, r_res.stderr)
+        self.assertEqual(len(self.lines(r_root / "check.log")), 2)
+        status = json.loads((r_proj / ".monitor/status.json").read_text())
+        self.assertEqual(status["profile"], "full")
+        self.assertTrue(status["proxy"]["enabled"])
+        self.assertEqual(status["proxy"]["port"], 8891)
+
+        # 2. vpn-proxy staying unhealthy past grace triggers teardown stopping
+        # proxy-id first.
+        u_root = self.temporary_directory()
+        u_proj = self.build_monitor_project(u_root)
+        with (u_proj / ".env").open("a", encoding="utf-8") as fh:
+            fh.write("VPN_PROXY_ENABLED=1\nVPN_PROXY_PORT=8888\n")
+        install_fake_podman(u_root / "bin")
+        u_seq = self.monitor_sequence(
+            u_root,
+            [
+                {},
+                {"proxy-id": {"health": "unhealthy"}},
+                {"proxy-id": {"health": "unhealthy"}},
+                {"proxy-id": {"health": "unhealthy"}},
+            ],
+        )
+        u_res = self.run_monitor(
+            u_proj,
+            u_root / "bin",
+            u_root,
+            **u_seq,
+            MONITOR_UNHEALTHY_GRACE_SECONDS="1",
+            MONITOR_TICK_SECONDS="1",
+            MONITOR_BACKSTOP_SECONDS="0",
+            MONITOR_MAX_TICKS="4",
+        )
+        self.assertEqual(u_res.returncode, 1, u_res.stderr)
+        self.assertEqual(self.lines(u_root / "stop.log"), ["stop-stack --timeout 0"])
+        calls = read_json_lines(u_root / "podman.jsonl")
+        stop_calls = [c["argv"] for c in calls if c["argv"] and c["argv"][0] == "stop"]
+        self.assertTrue(stop_calls, calls)
+        self.assertEqual(stop_calls[0][3], "proxy-id", stop_calls[0])
+
+    def test_monitor_runs_in_vpn_only_profile_without_qbittorrent(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        (project / ".env").write_text(
+            "TZ=Europe/Berlin\nSTACK_PROFILE=vpn-only\nVPN_PROXY_ENABLED=1\n"
+        )
+        install_fake_podman(root / "bin")
+        seq = self.monitor_sequence(
+            root,
+            [
+                {"missing": ["qbittorrent", "trackers-sync"]},
+                {"missing": ["qbittorrent", "trackers-sync"]},
+            ],
+        )
+        res = self.run_monitor(
+            project,
+            root / "bin",
+            root,
+            **seq,
+            FAKE_PORTS="",
+            MONITOR_BACKSTOP_SECONDS="0",
+            MONITOR_MAX_TICKS="2",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        status = json.loads((project / ".monitor/status.json").read_text())
+        self.assertEqual(status["state"], "running")
+        self.assertEqual(status["profile"], "vpn-only")
+        self.assertTrue(status["proxy"]["enabled"])
+        self.assertEqual(status["proxy"]["port"], 8888)
+        self.assertFalse(status["webui"]["reachable"])
+
+    def _install_tick_clock(self, fake_bin, schedule: list[int]) -> None:
+        encoded = json.dumps(schedule)
+        write_executable(
+            fake_bin / "date",
+            f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+if len(sys.argv) < 2 or sys.argv[1] != "+%s":
+    print("2026-12-20T10:00:00Z")
+    raise SystemExit(0)
+schedule = json.loads({encoded!r})
+tick_file = Path(os.environ["FAKE_MONITOR_TICK_FILE"])
+tick = int(tick_file.read_text()) if tick_file.exists() else 0
+print(schedule[min(tick, len(schedule) - 1)])
+""",
+        )
+
+    def test_sleep_while_healthy_queues_post_wake_check(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        sequence = self.monitor_sequence(root, [{}, {}, {}])
+        self._install_tick_clock(fake_bin, [1000, 1000, 4600, 4620])
+        result = self.run_monitor(
+            project,
+            fake_bin,
+            root,
+            **sequence,
+            MONITOR_TICK_SECONDS="20",
+            MONITOR_MIN_CHECK_INTERVAL_SECONDS="60",
+            MONITOR_BACKSTOP_SECONDS="0",
+            MONITOR_MAX_TICKS="3",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lines(root / "check.log"), ["check", "check"])
+        self.assertEqual(self.lines(root / "stop.log"), [])
+        log = (project / ".monitor/monitor.log").read_text()
+        self.assertIn("detected system wake or clock jump (+3600s between ticks)", log)
+        self.assertIn("live check (the system woke from sleep)", log)
+
+    def test_sleep_while_degraded_does_not_cause_instant_teardown_on_wake(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        sequence = self.monitor_sequence(
+            root,
+            [
+                {},
+                {"gluetun-id": {"health": "unhealthy"}},
+                {"gluetun-id": {"health": "unhealthy"}},
+                {},
+            ],
+        )
+        # Degrades at t=1020, sleeps to t=4000 (>180s grace), still degraded on
+        # wake tick 3, then recovers at tick 4 (t=4020).
+        self._install_tick_clock(fake_bin, [1000, 1000, 1020, 4000, 4020])
+        result = self.run_monitor(
+            project,
+            fake_bin,
+            root,
+            **sequence,
+            MONITOR_TICK_SECONDS="20",
+            MONITOR_UNHEALTHY_GRACE_SECONDS="180",
+            MONITOR_MIN_CHECK_INTERVAL_SECONDS="60",
+            MONITOR_BACKSTOP_SECONDS="0",
+            MONITOR_MAX_TICKS="4",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lines(root / "stop.log"), [])
+        self.assertEqual(self.lines(root / "check.log"), ["check", "check"])
+        log = (project / ".monitor/monitor.log").read_text()
+        self.assertIn("extended recovery grace window after wake (1/3)", log)
+        self.assertIn("live check (the stack recovered from a degraded state)", log)
+
+    def test_persistent_post_wake_degraded_still_tears_down_after_grace(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        sequence = self.monitor_sequence(
+            root,
+            [{}] + [{"gluetun-id": {"health": "unhealthy"}}] * 6,
+        )
+        # Grace is 90s; wake jump threshold is max(60, 3*20)=60s.
+        # Tick 1 (1000): baseline. Tick 2 (1020): degraded. Tick 3 (4000): wake
+        # resets grace to 4000. Ticks 4-6 step by 30-40s (<60s, staying awake)
+        # until 4095 (>=90s past 4000) triggers teardown.
+        self._install_tick_clock(
+            fake_bin, [1000, 1000, 1020, 4000, 4030, 4065, 4095]
+        )
+        result = self.run_monitor(
+            project,
+            fake_bin,
+            root,
+            **sequence,
+            MONITOR_TICK_SECONDS="20",
+            MONITOR_UNHEALTHY_GRACE_SECONDS="90",
+            MONITOR_BACKSTOP_SECONDS="0",
+            MONITOR_MAX_TICKS="7",
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.lines(root / "stop.log"), ["stop-stack --timeout 0"])
+        log = (project / ".monitor/monitor.log").read_text()
+        self.assertIn("extended recovery grace window after wake (1/3)", log)
+        self.assertIn("the stack stayed degraded for over 90s", log)
+
+    def test_wake_grace_resets_are_bounded_for_repeated_sleep_cycles(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        sequence = self.monitor_sequence(
+            root,
+            [{}] + [{"gluetun-id": {"health": "unhealthy"}}] * 6,
+        )
+        # 4 consecutive large jumps while continuously degraded: 3 resets, then
+        # teardown on the 4th jump.
+        self._install_tick_clock(
+            fake_bin, [1000, 1000, 1020, 2000, 3000, 4000, 5000]
+        )
+        result = self.run_monitor(
+            project,
+            fake_bin,
+            root,
+            **sequence,
+            MONITOR_TICK_SECONDS="20",
+            MONITOR_UNHEALTHY_GRACE_SECONDS="180",
+            MONITOR_BACKSTOP_SECONDS="0",
+            MONITOR_MAX_TICKS="7",
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.lines(root / "stop.log"), ["stop-stack --timeout 0"])
+        log = (project / ".monitor/monitor.log").read_text()
+        self.assertIn("extended recovery grace window after wake (1/3)", log)
+        self.assertIn("extended recovery grace window after wake (2/3)", log)
+        self.assertIn("extended recovery grace window after wake (3/3)", log)
+        self.assertIn(
+            "wake grace extension limit reached; keeping existing recovery deadline",
+            log,
+        )
+
+    def test_sleep_while_not_ready_extends_grace_without_bypassing_persistent_teardown(
+        self,
+    ) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        sequence = self.monitor_sequence(root, [{}] * 6)
+        exit_file = root / "check-exits.json"
+        exit_file.write_text(json.dumps([0, 5, 5, 5, 5, 5]))
+        write_executable(
+            project / "check-connection.sh",
+            f"""#!/usr/bin/env python3
+import json
+from pathlib import Path
+log = Path({str(root / "check.log")!r})
+seen = len(log.read_text().splitlines()) if log.exists() else 0
+with log.open("a") as fh:
+    fh.write("check\\n")
+exits = json.loads(Path({str(exit_file)!r}).read_text())
+raise SystemExit(exits[min(seen, len(exits) - 1)])
+""",
+        )
+        # Grace is 90s; wake threshold is 60s.
+        # Tick 1 (1000): exit 0 (baseline).
+        # Tick 2 (1020): route change -> exit 5 (opens not_ready grace at 1020).
+        # Tick 3 (4000): wake jump resets not_ready grace to 4000; exit 5 does NOT
+        # tear down yet.
+        # Ticks 4-6 step by 30-35s (<60s) until 4095 (>=90s past 4000) tears down.
+        self._install_tick_clock(
+            fake_bin, [1000, 1000, 1020, 4000, 4030, 4065, 4095]
+        )
+        self.install_changing_route(fake_bin)
+        result = self.run_monitor(
+            project,
+            fake_bin,
+            root,
+            **sequence,
+            ROUTE_COUNTER=str(root / "route.count"),
+            ROUTE_CHANGES_AFTER="2",
+            MONITOR_TICK_SECONDS="20",
+            MONITOR_UNHEALTHY_GRACE_SECONDS="90",
+            MONITOR_MIN_CHECK_INTERVAL_SECONDS="0",
+            MONITOR_BACKSTOP_SECONDS="0",
+            MONITOR_MAX_TICKS="6",
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.lines(root / "stop.log"), ["stop-stack --timeout 0"])
+        log = (project / ".monitor/monitor.log").read_text()
+        self.assertIn("extended recovery grace window after wake (1/3)", log)
+        self.assertIn("NOT READY: the stack is fail-closed or mid-transition", log)
+        self.assertIn("the stack stayed not ready for over 90s", log)
+
+    def test_wake_never_bypasses_leak_or_safety_failure_shutdown(self) -> None:
+        for exit_code in (1, 3, 4):
+            with self.subTest(exit_code=exit_code):
+                root = self.temporary_directory()
+                project = self.build_monitor_project(root)
+                fake_bin = root / "bin"
+                install_fake_podman(fake_bin)
+                sequence = self.monitor_sequence(root, [{}, {}])
+                write_executable(
+                    project / "check-connection.sh",
+                    f"""#!/usr/bin/env python3
+from pathlib import Path
+log = Path({str(root / "check.log")!r})
+seen = len(log.read_text().splitlines()) if log.exists() else 0
+with log.open("a") as fh:
+    fh.write("check\\n")
+raise SystemExit(0 if seen == 0 else {exit_code})
+""",
+                )
+                self._install_tick_clock(fake_bin, [1000, 1000, 4600])
+                result = self.run_monitor(
+                    project,
+                    fake_bin,
+                    root,
+                    **sequence,
+                    MONITOR_TICK_SECONDS="20",
+                    MONITOR_UNHEALTHY_GRACE_SECONDS="180",
+                    MONITOR_MIN_CHECK_INTERVAL_SECONDS="60",
+                    MONITOR_BACKSTOP_SECONDS="0",
+                    MONITOR_MAX_TICKS="3",
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(self.lines(root / "check.log"), ["check", "check"])
+                if exit_code == 3:
+                    self.assertEqual(self.lines(root / "stop.log"), [])
+                    self.assertIn(
+                        "LEAK: the live check detected a leak and stopped the stack",
+                        (project / ".monitor/monitor.log").read_text(),
+                    )
+                else:
+                    self.assertEqual(
+                        self.lines(root / "stop.log"), ["stop-stack --timeout 0"]
+                    )
+
+    def test_monitor_runs_cleanly_in_private_tracker_mode_without_trackers_sync(
+        self,
+    ) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        env_path = project / ".env"
+        existing = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
+        env_path.write_text(existing + "TRACKER_MODE=private\n", encoding="utf-8")
+        env_path.chmod(0o600)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        sequence = self.monitor_sequence(root, [{}, {}])
+        result = self.run_monitor(
+            project,
+            fake_bin,
+            root,
+            **sequence,
+            FAKE_COMPOSE_PS_SERVICES="gluetun qbittorrent",
+            MONITOR_MAX_TICKS="2",
+            MONITOR_BACKSTOP_SECONDS="0",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lines(root / "stop.log"), [])
+        self.assertEqual(self.lines(root / "check.log"), ["check"])
+        status = json.loads(
+            (project / ".monitor/status.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(status.get("tracker_mode"), "private")
 
 
 if __name__ == "__main__":

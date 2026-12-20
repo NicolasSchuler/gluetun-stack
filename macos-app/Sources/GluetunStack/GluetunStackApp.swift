@@ -6,16 +6,66 @@ import SwiftUI
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var controller: AppController?
+    var openMainWindow: (() -> Void)?
+    private var pendingIncomingURLs: [URL] = []
+
+    func attach(controller: AppController, openMainWindow: @escaping () -> Void) {
+        self.controller = controller
+        self.openMainWindow = openMainWindow
+        controller.torrents.onOpenDashboard = openMainWindow
+        if !pendingIncomingURLs.isEmpty {
+            let queued = pendingIncomingURLs
+            pendingIncomingURLs.removeAll()
+            dispatchIncomingURLs(queued, to: controller)
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        if let controller {
+            dispatchIncomingURLs(urls, to: controller)
+        } else {
+            pendingIncomingURLs.append(contentsOf: urls)
+        }
+    }
+
+    private func dispatchIncomingURLs(_ urls: [URL], to controller: AppController) {
+        openMainWindow?()
+        NSApp.activate(ignoringOtherApps: true)
+        controller.torrents.handleIncomingURLs(urls)
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let controller, controller.status.state.isActiveOrTransitioning else {
+        guard let controller else {
+            return .terminateNow
+        }
+
+        let hasQueuedTorrents = !controller.torrents.queuedTorrents.isEmpty
+        if !controller.status.state.isActiveOrTransitioning && hasQueuedTorrents {
+            let count = controller.torrents.queuedTorrents.count
+            let alert = NSAlert()
+            alert.messageText = count == 1
+                ? "Quit With 1 Queued Torrent?"
+                : "Quit With \(count) Queued Torrents?"
+            alert.informativeText =
+                "Your queued torrents are held safely in memory and have not been added yet because the VPN is stopped. Quitting will discard them."
+            alert.addButton(withTitle: "Discard & Quit")
+            alert.addButton(withTitle: "Cancel")
+            return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+        }
+
+        guard controller.status.state.isActiveOrTransitioning else {
             return .terminateNow
         }
 
         let alert = NSAlert()
         alert.messageText = "Keep VPN Running in Background?"
-        alert.informativeText =
-            "The host safety monitor runs independently of this app and will continue protecting your kill switch if you quit."
+        var info = "The host safety monitor runs independently of this app and will continue protecting your kill switch if you quit."
+        if hasQueuedTorrents {
+            let count = controller.torrents.queuedTorrents.count
+            info += "\n\nNote: \(count) queued torrent(s) waiting for VPN verification will be discarded if you quit."
+        }
+        alert.informativeText = info
         alert.addButton(withTitle: "Keep Running & Quit")
         alert.addButton(withTitle: "Stop VPN & Quit")
         alert.addButton(withTitle: "Cancel")
@@ -46,6 +96,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+private struct MenuBarExtraLabelView: View {
+    @ObservedObject var controller: AppController
+    @ObservedObject var torrents: TorrentManager
+
+    var body: some View {
+        let appearance = StatusAppearance.forStatus(
+            controller.status, busy: controller.busyOperation
+        )
+        let style = controller.menuBarIconStyle
+        let image = appearance.makeMenuBarImage(style: style)
+        HStack(spacing: 4) {
+            Image(nsImage: image)
+                .renderingMode(image.isTemplate ? .template : .original)
+                .accessibilityLabel(appearance.menuBarAccessibilityLabel)
+            if let speed = torrents.menuBarSpeedLabel {
+                Text(speed)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+            }
+        }
+    }
+}
+
 @main
 struct GluetunStackApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
@@ -70,7 +143,10 @@ struct GluetunStackApp: App {
                 }
             }
             .onAppear {
-                appDelegate.controller = controller
+                appDelegate.attach(controller: controller) {
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
+                }
                 controller.bootstrap()
             }
         }
@@ -83,23 +159,23 @@ struct GluetunStackApp: App {
                     openWindow(id: "main")
                     NSApp.activate(ignoringOtherApps: true)
                 },
+                onOpenVPNSettings: {
+                    dashboardModel.settingsModel.syncFromController(controller, force: true)
+                    dashboardModel.settingsModel.selectedTab = .vpn
+                    dashboardModel.showSettingsSheet = true
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
+                },
                 onQuit: { NSApp.terminate(nil) }
             )
         } label: {
-            let appearance = StatusAppearance.forStatus(
-                controller.status, busy: controller.busyOperation
-            )
-            let style = controller.menuBarIconStyle
-            let image = appearance.makeMenuBarImage(style: style)
-            Image(nsImage: image)
-                .renderingMode(image.isTemplate ? .template : .original)
-                .accessibilityLabel(appearance.menuBarAccessibilityLabel)
+            MenuBarExtraLabelView(controller: controller, torrents: controller.torrents)
         }
         .menuBarExtraStyle(.window)
 
         Settings {
             SettingsView(controller: controller, model: settingsModel)
-                .frame(width: 660, height: 580)
+                .frame(width: 660, height: 610)
         }
     }
 }

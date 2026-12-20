@@ -65,7 +65,18 @@ def copy_project_files(project: Path, *names: str) -> None:
     shutil.copytree(LIB, project / "lib", ignore=shutil.ignore_patterns("__pycache__"))
     for name in names:
         shutil.copy2(REPO / name, project / name)
-    for name in ("compose.podman.yaml", "compose.docker.yaml"):
+    for name in (
+        "compose.podman.yaml",
+        "compose.docker.yaml",
+        "compose.proxy.yaml",
+        "compose.proxy.podman.yaml",
+        "compose.proxy.docker.yaml",
+        "compose.trackers.yaml",
+        "compose.trackers.podman.yaml",
+        "compose.trackers.docker.yaml",
+        "compose.vpn-only.yaml",
+        "compose.watch.yaml",
+    ):
         shutil.copy2(REPO / name, project / name)
     if os.environ.get("TEST_CONTAINER_ENGINE") == "docker":
         record = project / ".runtime.json"
@@ -449,7 +460,8 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
         args[:3] == ["system", "connection", "list"]
         or args[:2] in (["context", "inspect"], ["context", "ls"])
         or args[:2] == ["compose", "version"]
-        or args[:2] in (["machine", "list"], ["machine", "inspect"])
+        or args[:2]
+        in (["machine", "list"], ["machine", "inspect"], ["machine", "start"])
     )
     if metadata:
         metadata_log = env.get("RUNTIME_METADATA_LOG")
@@ -497,6 +509,13 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
         elif args[:2] == ["context", "inspect"]:
             if env.get("FAKE_CONTEXT_EXIT"):
                 return int(env["FAKE_CONTEXT_EXIT"])
+            marker = env.get("FAKE_VM_STARTED_MARKER")
+            if (
+                env.get("FAKE_CONTEXT_ABSENT_UNTIL_MARKER")
+                and marker
+                and not Path(marker).exists()
+            ):
+                return 1
             name = args[3] if len(args) > 3 and args[2] == "--" else args[2]
             contexts = json.loads(env.get("FAKE_DOCKER_CONTEXTS", "null"))
             if contexts is None:
@@ -520,7 +539,22 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
         elif args[:2] == ["machine", "inspect"]:
             if env.get("FAKE_MACHINE_INSPECT_EXIT"):
                 return int(env["FAKE_MACHINE_INSPECT_EXIT"])
-            out_print(env.get("FAKE_MACHINE_ROOTFUL", "false"))
+            marker = env.get("FAKE_VM_STARTED_MARKER")
+            if (
+                env.get("FAKE_MACHINE_ROOTFUL_AFTER_WAKE")
+                and marker
+                and Path(marker).exists()
+            ):
+                out_print(env["FAKE_MACHINE_ROOTFUL_AFTER_WAKE"])
+            else:
+                out_print(env.get("FAKE_MACHINE_ROOTFUL", "false"))
+        elif args[:2] == ["machine", "start"]:
+            if env.get("FAKE_MACHINE_START_EXIT"):
+                return int(env["FAKE_MACHINE_START_EXIT"])
+            marker = env.get("FAKE_VM_STARTED_MARKER")
+            if marker and not env.get("FAKE_VM_NEVER_READY"):
+                Path(marker).write_text("started\n")
+            return 0
         elif args[:2] == ["compose", "version"]:
             if engine == "docker" and env.get("FAKE_COMPOSE_PLUGIN_MISSING"):
                 return 1
@@ -539,7 +573,10 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
         sequence = json.loads(Path(sequence_path).read_text())
         counter = Path(env["FAKE_MONITOR_TICK_FILE"])
         tick = int(counter.read_text()) if counter.exists() else 0
-        if args[0] == "compose" and "ps" in args and args[-1] == "trackers-sync":
+        if args[0] == "compose" and "ps" in args and args[-1] in (
+            "trackers-sync",
+            "vpn-proxy",
+        ):
             tick += 1
             counter.write_text(str(tick))
         tick_state = sequence[min(max(0, tick - 1), len(sequence) - 1)]
@@ -577,6 +614,10 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
     if unavailable in (engine, engine + ":" + str(target)):
         return 125
     if command == "info":
+        marker = env.get("FAKE_VM_STARTED_MARKER")
+        marker_ready = bool(marker and Path(marker).exists())
+        if marker and not marker_ready:
+            return 125
         if env.get("FAKE_INFO_PID_FILE"):
             Path(env["FAKE_INFO_PID_FILE"]).write_text(str(os.getpid()))
         if env.get("FAKE_INFO_SLEEP"):
@@ -585,12 +626,83 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
             _time.sleep(float(env["FAKE_INFO_SLEEP"]))
         if env.get("FAKE_INFO_EXIT"):
             return int(env["FAKE_INFO_EXIT"])
-        out_print(env.get("FAKE_INFO_OS", "linux") if engine == "docker"
-                  else env.get("FAKE_INFO_ROOTLESS", "true"))
+        if engine == "docker":
+            val = (
+                env.get("FAKE_INFO_AFTER_WAKE_OS", env.get("FAKE_INFO_OS", "linux"))
+                if marker_ready
+                else env.get("FAKE_INFO_OS", "linux")
+            )
+            out_print(val)
+        else:
+            val = (
+                env.get(
+                    "FAKE_INFO_AFTER_WAKE_ROOTLESS",
+                    env.get("FAKE_INFO_ROOTLESS", "true"),
+                )
+                if marker_ready
+                else env.get("FAKE_INFO_ROOTLESS", "true")
+            )
+            out_print(val)
+    elif command == "version" and "--format" in args and "json" in args:
+        if env.get("FAKE_SERVER_VERSION_EXIT"):
+            return 1
+        ver = env.get("FAKE_SERVER_VERSION", "28.0.0")
+        out_print(
+            json.dumps(
+                {
+                    "Client": {"Version": ver},
+                    "Server": {"Version": ver},
+                }
+            )
+        )
     elif command == "version" and engine == "docker":
         if env.get("FAKE_SERVER_VERSION_EXIT"):
             return 1
         out_print(env.get("FAKE_SERVER_VERSION", "28.0.0"))
+    elif command == "image" and len(args) >= 2 and args[1] == "inspect":
+        fmt = args[args.index("--format") + 1] if "--format" in args else ""
+        target_ref = args[-1]
+        img_state_file = env.get("FAKE_IMAGE_STATE_FILE")
+        img_db = {}
+        if img_state_file and Path(img_state_file).exists():
+            img_db = json.loads(Path(img_state_file).read_text())
+        info = img_db.get(target_ref)
+        if info is None:
+            for val in img_db.values():
+                if isinstance(val, dict) and val.get("id") == target_ref:
+                    info = val
+                    break
+        if info is None:
+            if env.get("FAKE_IMAGE_INSPECT_ALLOW_MISSING") == "1":
+                out_print(f"Error: No such image: {target_ref}", file=stderr)
+                return 1
+            repo = target_ref.split(":", 1)[0]
+            info = {
+                "id": "sha256:fake-" + target_ref.replace("/", "-").replace(":", "-"),
+                "digests": [repo + "@sha256:" + "0" * 64],
+            }
+        if fmt == "{{json .RepoDigests}}":
+            out_print(json.dumps(info.get("digests", [])))
+        else:
+            out_print(info.get("id", "") + "\t" + json.dumps(info.get("digests", [])))
+    elif command == "tag" and len(args) >= 3:
+        src_id, dst_ref = args[1], args[2]
+        img_state_file = env.get("FAKE_IMAGE_STATE_FILE")
+        if env.get("FAKE_TAG_EXIT"):
+            return int(env["FAKE_TAG_EXIT"])
+        if img_state_file:
+            p = Path(img_state_file)
+            img_db = json.loads(p.read_text()) if p.exists() else {}
+            found = None
+            for val in img_db.get("_history", {}).values():
+                if isinstance(val, dict) and val.get("id") == src_id:
+                    found = val
+                    break
+            if found is not None:
+                img_db[dst_ref] = found
+            else:
+                img_db[dst_ref] = {"id": src_id, "digests": []}
+            p.write_text(json.dumps(img_db))
     elif command == "stop":
         if "--time" in args or "--timeout" in args:
             out_print("Error: unknown flag for a supported CLI", file=stderr)
@@ -655,6 +767,18 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                     if os.path.isabs(raw_state)
                     else os.path.normpath(os.path.join(state_root_str, raw_state))
                 )
+                is_vpn_only = any(
+                    a.endswith("compose.vpn-only.yaml") for a in args
+                )
+                is_proxy = any(
+                    a.endswith("compose.proxy.yaml") for a in args
+                )
+                is_watch = any(
+                    a.endswith("compose.watch.yaml") for a in args
+                )
+                is_trackers = any(
+                    a.endswith("compose.trackers.yaml") for a in args
+                )
                 config["services"]["gluetun"].setdefault("volumes", [
                     {"type": "bind", "target": "/gluetun",
                      "source": os.path.join(state_src_str, "state")},
@@ -665,31 +789,92 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                      "source": os.path.join(assets_root_str, "gluetun/post-rules.txt"),
                      "read_only": True},
                 ])
-                config["services"].setdefault("qbittorrent", {})
-                config["services"]["qbittorrent"].setdefault("volumes", [
-                    {"type": "bind", "target": "/config",
-                     "source": os.path.join(state_src_str, "qbittorrent/config")},
-                    {"type": "bind", "target": "/downloads",
-                     "source": env.get("FAKE_DOWNLOADS_PATH",
-                                       os.path.join(state_root_str, "downloads"))},
-                ])
-                config["services"].setdefault("trackers-sync", {})
-                config["services"]["trackers-sync"].setdefault("volumes", [
-                    {"type": "bind",
-                     "target": "/usr/local/bin/sync-qbittorrent-trackers.sh",
-                     "source": os.path.join(
-                         assets_root_str, "qbittorrent/sync-trackers.sh"
-                     ),
-                     "read_only": True},
-                ])
-                config.setdefault("secrets", {
+                if not is_vpn_only:
+                    config["services"].setdefault("qbittorrent", {})
+                    config["services"]["qbittorrent"].setdefault("volumes", [
+                        {"type": "bind", "target": "/config",
+                         "source": os.path.join(state_src_str, "qbittorrent/config")},
+                        {"type": "bind", "target": "/downloads",
+                         "source": env.get("FAKE_DOWNLOADS_PATH",
+                                           os.path.join(state_root_str, "downloads"))},
+                    ])
+                    if is_watch:
+                        config["services"]["qbittorrent"]["volumes"].append(
+                            {"type": "bind", "target": "/watch",
+                             "source": (
+                                 env.get("FAKE_WATCH_PATH")
+                                 or env.get("TORRENT_WATCH_PATH")
+                                 or os.path.join(state_root_str, "watch")
+                             )}
+                        )
+                    if is_trackers:
+                        config["services"].setdefault("trackers-sync", {})
+                        config["services"]["trackers-sync"].setdefault("volumes", [
+                            {"type": "bind",
+                             "target": "/usr/local/bin/sync-qbittorrent-trackers.sh",
+                             "source": os.path.join(
+                                 assets_root_str, "qbittorrent/sync-trackers.sh"
+                             ),
+                             "read_only": True},
+                        ])
+                    else:
+                        config["services"].pop("trackers-sync", None)
+                else:
+                    config["services"].pop("qbittorrent", None)
+                    config["services"].pop("trackers-sync", None)
+                secrets_map = config.setdefault("secrets", {
                     "wireguard_private_key": {
                         "file": os.path.join(
                             state_src_str, "secrets/wireguard_private_key"
                         ),
                     }
                 })
+                if is_proxy:
+                    config["services"].setdefault("vpn-proxy", {})
+                    config["services"]["vpn-proxy"].setdefault("volumes", [
+                        {"type": "bind",
+                         "target": "/usr/local/bin/proxy-guard.py",
+                         "source": os.path.join(
+                             assets_root_str, "gluetun/proxy-guard.py"
+                         ),
+                         "read_only": True},
+                    ])
+                    for sec_name in (
+                        "proxy_client_user",
+                        "proxy_client_password",
+                        "proxy_upstream_user",
+                        "proxy_upstream_password",
+                    ):
+                        secrets_map.setdefault(
+                            sec_name,
+                            {"file": os.path.join(state_src_str, "secrets", sec_name)},
+                        )
+                    nets_map = config.setdefault("networks", {})
+                    nets_map.setdefault("proxy-upstream", {"internal": True})
+                    nets_map.setdefault(
+                        "vpn-clients",
+                        {"name": "gluetun-vpn-clients", "internal": True},
+                    )
             out_print(json.dumps(config))
+        elif "pull" in args:
+            if env.get("FAKE_PULL_EXIT"):
+                out_print("Error: fake pull failure", file=stderr)
+                return int(env["FAKE_PULL_EXIT"])
+            img_state_file = env.get("FAKE_IMAGE_STATE_FILE")
+            pull_updates_raw = env.get("FAKE_PULL_UPDATES")
+            if img_state_file and pull_updates_raw:
+                p = Path(img_state_file)
+                img_db = json.loads(p.read_text()) if p.exists() else {}
+                history = img_db.setdefault("_history", {})
+                updates = json.loads(pull_updates_raw)
+                for ref, new_info in updates.items():
+                    old_info = img_db.get(ref)
+                    if isinstance(old_info, dict) and old_info.get("id"):
+                        history[old_info["id"]] = old_info
+                    img_db[ref] = new_info
+                    if isinstance(new_info, dict) and new_info.get("id"):
+                        history[new_info["id"]] = new_info
+                p.write_text(json.dumps(img_db))
         elif "down" in args:
             raw_partial = env.get("FAKE_COMPOSE_DOWN_REMOVE_IDS", "")
             partial = [cid for cid in raw_partial.split() if cid]
@@ -755,6 +940,7 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                 "gluetun": "gluetun-id",
                 "qbittorrent": "qbt-id",
                 "trackers-sync": "sync-id",
+                "vpn-proxy": "proxy-id",
             }
             status_filter = (
                 args[args.index("--status") + 1]
@@ -807,6 +993,20 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                 out_print(f"{cid}={labels.get(cid, '')}")
         elif template == "{{.Image}}":
             out_print(env.get("FAKE_GLUETUN_IMAGE", "sha256:fake-gluetun"))
+        elif ".State.Status" in template and ".RestartCount" in template:
+            state = inspect_state(args[-1])
+            img_override = env.get("FAKE_CONTAINER_IMAGE_ID")
+            cid_img_map = json.loads(env.get("FAKE_CONTAINER_IMAGES", "{}"))
+            img_id = cid_img_map.get(
+                args[-1],
+                img_override or env.get("FAKE_GLUETUN_IMAGE", "sha256:fake-gluetun"),
+            )
+            status_str = "running" if state["running"] else "exited"
+            exit_str = "0" if state["running"] else "1"
+            out_print(
+                f"{status_str}\t{str(state['running']).lower()}\t{exit_str}"
+                f"\t0\t{img_id}\t{state['health']}"
+            )
         elif "range .HostConfig.Dns" in template:
             if env.get("FAKE_DNS_INSPECT_EXIT"):
                 return int(env["FAKE_DNS_INSPECT_EXIT"])
@@ -860,6 +1060,20 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
             out_print(env.get("FAKE_CONTAINER_STATUS", "running"))
         elif ".State.ExitCode" in template:
             out_print(env.get("FAKE_CONTAINER_EXIT_CODE", "0"))
+        elif ".NetworkSettings.Networks" in template:
+            target_id = args[-1]
+            if target_id == "proxy-id":
+                nets = env.get(
+                    "FAKE_PROXY_NETS",
+                    "gluetun-stack_default\ngluetun-stack_proxy-upstream\ngluetun-vpn-clients",
+                )
+            else:
+                nets = env.get(
+                    "FAKE_GLUETUN_NETS",
+                    "gluetun-stack_default\ngluetun-stack_proxy-upstream",
+                )
+            if nets:
+                out_print(nets)
         elif ".State.Running" in template:
             out_print(str(inspect_state(args[-1])["running"]).lower())
     elif command == "rm":
@@ -874,6 +1088,11 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
         removed_containers_path.write_text(
             "\n".join(sorted(removed_containers)) + "\n"
         )
+    elif command == "network" and len(args) > 1 and args[1] == "inspect":
+        net_name = args[-1]
+        non_internal = set(env.get("FAKE_NON_INTERNAL_NETWORKS", "").split())
+        payload = [{"Name": net_name, "Internal": net_name not in non_internal}]
+        out_print(json.dumps(payload))
     elif command == "network" and len(args) > 1 and args[1] == "rm":
         names = [arg for arg in args[2:] if not arg.startswith("-")]
         removed_networks.update(names)
@@ -925,12 +1144,19 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                 "label=io.podman.compose.service=",
             )):
                 service = argument.rsplit("=", 1)[1]
-                cid = {"gluetun": "gluetun-id", "qbittorrent": "qbt-id",
-                       "trackers-sync": "sync-id"}.get(service)
+                cid = {
+                    "gluetun": "gluetun-id",
+                    "qbittorrent": "qbt-id",
+                    "trackers-sync": "sync-id",
+                    "vpn-proxy": "proxy-id",
+                }.get(service)
                 if service in labelled and cid not in removed_containers:
                     out_print(cid)
     elif command == "port":
-        out_print(env["FAKE_PORTS"])
+        if args[-1] == "proxy-id":
+            out_print(env.get("FAKE_PROXY_PORTS", "8888/tcp -> 127.0.0.1:8888"))
+        else:
+            out_print(env["FAKE_PORTS"])
     elif command == "logs":
         out_print(env.get("FAKE_CONTAINER_LOGS", ""))
     elif command == "run":
@@ -950,7 +1176,10 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
             if env.get("FAKE_NAMESPACE_FAILURE") == container:
                 return 1
             namespaces = json.loads(env.get("FAKE_NAMESPACES", "{}"))
-            out_print(namespaces.get(container, "net:[4026531234]"))
+            default_ns = (
+                "net:[4026539999]" if container == "proxy-id" else "net:[4026531234]"
+            )
+            out_print(namespaces.get(container, default_ns))
         elif "/sys/class/net/tun0/ifindex" in joined:
             if env.get("FAKE_TUNNEL_SIGNATURE_EXIT"):
                 return int(env["FAKE_TUNNEL_SIGNATURE_EXIT"])
@@ -1261,15 +1490,21 @@ def _start_fake_engine_server(cache: Path, impl_module) -> tuple[Path, Path]:
                 != 0
             ):
                 return 2
+            env_path = Path(efile) if efile and efile != "/dev/null" else None
+            topo_profile, topo_proxy, _ = HELPERS.resolve_stack_topology(
+                env_path, environ=env_dict
+            )
+            file_args: list[str] = []
+            for compose_file in HELPERS.compose_file_paths(
+                Path(pdir), engine, profile=topo_profile, proxy_enabled=topo_proxy
+            ):
+                file_args.extend(["--file", compose_file])
             base_args = [
                 "--project-name",
                 "gluetun-stack",
                 "--project-directory",
                 effective_state,
-                "--file",
-                f"{pdir}/compose.yaml",
-                "--file",
-                f"{pdir}/compose.{engine}.yaml",
+                *file_args,
                 "--env-file",
                 efile,
                 *cmd_args,
@@ -1813,26 +2048,86 @@ if [ -n "${CURL_LOG_DIR:-}" ]; then
     : >"$CURL_LOG_DIR/$$.rec"
   fi
 fi
+has_w=0
+w_fmt=''
+has_proxy=0
+has_config=0
+prev=''
 for _a in "$@"; do
-  if [ "$_a" = "-w" ]; then
-    printf '%s' "${FAKE_WEBUI_STATUS:-403}"
-    exit "${FAKE_WEBUI_EXIT:-0}"
+  if [ "$prev" = "-w" ]; then
+    w_fmt=$_a
   fi
+  case "$_a" in
+    -w) has_w=1 ;;
+    --proxy) has_proxy=1 ;;
+    --config) has_config=1 ;;
+  esac
+  prev=$_a
 done
+if [ "$has_proxy" -eq 1 ] && [ "$has_w" -eq 1 ]; then
+  printf '%s' "${FAKE_PROXY_UNAUTH_STATUS:-407}"
+  exit "${FAKE_PROXY_UNAUTH_EXIT:-0}"
+fi
+if [ "$has_config" -eq 1 ] && [ "$has_w" -eq 1 ]; then
+  if [ "$w_fmt" = '%{http_connect}' ]; then
+    printf '%s' "${FAKE_PROXY_CONNECT_STATUS:-403}"
+    exit "${FAKE_PROXY_CONNECT_EXIT:-56}"
+  fi
+  printf '%s' "${FAKE_PROXY_SSRF_STATUS:-403}"
+  exit "${FAKE_PROXY_SSRF_EXIT:-0}"
+fi
+if [ "$has_config" -eq 1 ]; then
+  printf '%s\n' "${FAKE_PROXY_EXIT_IP:-${FAKE_VPN_IP:-203.0.113.20}}"
+  exit "${FAKE_PROXY_EGRESS_EXIT:-0}"
+fi
+if [ "$has_w" -eq 1 ]; then
+  printf '%s' "${FAKE_WEBUI_STATUS:-403}"
+  exit "${FAKE_WEBUI_EXIT:-0}"
+fi
 printf '%s\n' "${FAKE_HOST_IP:-198.51.100.10}"
 exit "${FAKE_HOST_IPV4_EXIT:-0}"
 """
 
 _FAKE_RUNTIME_CURL_SH = r"""
 #!/bin/sh
+has_w=0
+w_fmt=''
+has_proxy=0
+has_config=0
+prev=''
 last=''
 for _a in "$@"; do
-  if [ "$_a" = "-w" ]; then
-    printf '403'
-    exit 0
+  if [ "$prev" = "-w" ]; then
+    w_fmt=$_a
   fi
+  case "$_a" in
+    -w) has_w=1 ;;
+    --proxy) has_proxy=1 ;;
+    --config) has_config=1 ;;
+  esac
+  prev=$_a
   last=$_a
 done
+if [ "$has_proxy" -eq 1 ] && [ "$has_w" -eq 1 ]; then
+  printf '407'
+  exit 0
+fi
+if [ "$has_config" -eq 1 ] && [ "$has_w" -eq 1 ]; then
+  if [ "$w_fmt" = '%{http_connect}' ]; then
+    printf '403'
+    exit 56
+  fi
+  printf '403'
+  exit 0
+fi
+if [ "$has_config" -eq 1 ]; then
+  printf '%s\n' "${FAKE_VPN_IP:-203.0.113.20}"
+  exit 0
+fi
+if [ "$has_w" -eq 1 ]; then
+  printf '403'
+  exit 0
+fi
 case "$last" in
   http://127.0.0.1:*) exit 7 ;;
 esac
@@ -1919,6 +2214,8 @@ def build_start_stack_project(root: Path) -> Path:
 
     (project / "gluetun").mkdir()
     shutil.copy2(REPO / "gluetun/control-server-auth.toml", project / "gluetun")
+    shutil.copy2(REPO / "gluetun/post-rules.txt", project / "gluetun")
+    shutil.copy2(REPO / "gluetun/proxy-guard.py", project / "gluetun")
 
     defaults = project / "qbittorrent/defaults"
     defaults.mkdir(parents=True)

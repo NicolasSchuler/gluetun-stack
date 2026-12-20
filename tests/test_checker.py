@@ -11,6 +11,7 @@ import unittest
 from typing import ClassVar
 
 from support import (
+    HELPERS,
     REPO,
     CheckerFixture,
     CheckerRun,
@@ -1672,6 +1673,378 @@ class CheckerTests(CheckerFixture):
         )
         self.assertEqual(both_down.result.returncode, 5, both_down.result.stderr)
         self.assertNotIn("qBittorrent's preferences", both_down.result.stderr)
+
+
+class SharedProxyCheckerTests(CheckerFixture):
+    PROXY_GLUETUN_ENV: ClassVar[dict[str, str]] = {
+        "HTTPPROXY": "on",
+        "HTTPPROXY_LISTENING_ADDRESS": ":8889",
+        "HTTPPROXY_STEALTH": "on",
+        "HTTPPROXY_LOG": "off",
+        "HTTPPROXY_USER": "",
+        "HTTPPROXY_PASSWORD": "",
+        "HTTPPROXY_USER_SECRETFILE": "/run/secrets/proxy_upstream_user",
+        "HTTPPROXY_PASSWORD_SECRETFILE": "/run/secrets/proxy_upstream_password",
+    }
+
+    def _make_proxy_project(self, env_text: str):
+        from support import HELPERS
+
+        project = self.temporary_directory() / "project"
+        project.mkdir()
+        copy_project_files(project, "check-connection.sh", "stack-compose.sh")
+        (project / ".env").write_text(env_text)
+        (project / ".env").chmod(0o600)
+        HELPERS.ensure_proxy_secrets(project)
+        return project, HELPERS.read_proxy_client_credentials(project)
+
+    def test_full_profile_with_proxy_passes_without_leaking_credentials_in_argv(
+        self,
+    ) -> None:
+        project, (client_user, client_pass) = self._make_proxy_project(
+            "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\nVPN_PROXY_PORT=8890\n"
+        )
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            project=project,
+            FAKE_GLUETUN_ENV=json.dumps(self.PROXY_GLUETUN_ENV),
+            FAKE_PROXY_PORTS="8888/tcp -> 127.0.0.1:8890",
+        )
+        output = run.result.stdout + run.result.stderr
+        self.assertEqual(run.result.returncode, 0, output)
+        self.assertIn("shared VPN proxy is host-loopback only (127.0.0.1:8890)", output)
+        self.assertIn(
+            "the shared VPN proxy refuses unauthenticated requests (HTTP 407)", output
+        )
+        self.assertIn(
+            "the shared VPN proxy routes HTTPS traffic through Gluetun's VPN exit",
+            output,
+        )
+        # Proxy client credentials must never appear in curl argv or output.
+        for args in run.curl_calls:
+            joined = " ".join(args)
+            self.assertNotIn(client_user, joined)
+            self.assertNotIn(client_pass, joined)
+        self.assertNotIn(client_pass, output)
+
+    def test_vpn_only_profile_passes_without_qbittorrent_or_8080(self) -> None:
+        project, _ = self._make_proxy_project(
+            "TZ=Europe/Berlin\nSTACK_PROFILE=vpn-only\n"
+        )
+        run = self.run_connection_checker(
+            "",
+            project=project,
+            FAKE_GLUETUN_ENV=json.dumps(self.PROXY_GLUETUN_ENV),
+            FAKE_PROXY_PORTS="8888/tcp -> 127.0.0.1:8888",
+            FAKE_MISSING_SERVICES="qbittorrent trackers-sync",
+            FAKE_PREFERENCES_EXIT="8",
+        )
+        output = run.result.stdout + run.result.stderr
+        self.assertEqual(run.result.returncode, 0, output)
+        self.assertIn("Gluetun publishes no host ports in vpn-only profile", output)
+        self.assertIn(
+            "the shared VPN proxy routes HTTPS traffic through Gluetun's VPN exit",
+            output,
+        )
+        self.assertNotIn("qBittorrent", run.result.stderr)
+
+    def test_proxy_security_violations_fail_with_exit_1(self) -> None:
+        cases: list[tuple[str, str, str, dict[str, str], str]] = [
+            (
+                "proxy-shares-gluetun-netns",
+                "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n",
+                "8080/tcp -> 127.0.0.1:8080",
+                {
+                    "FAKE_NAMESPACES": json.dumps({"proxy-id": "net:[4026531234]"}),
+                },
+                "must not share Gluetun's network namespace",
+            ),
+            (
+                "proxy-wildcard-port",
+                "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n",
+                "8080/tcp -> 127.0.0.1:8080",
+                {
+                    "FAKE_PROXY_PORTS": "8888/tcp -> 0.0.0.0:8888",
+                },
+                "vpn-proxy is not published exclusively on 127.0.0.1:8888",
+            ),
+            (
+                "vpn-only-publishes-8080",
+                "TZ=Europe/Berlin\nSTACK_PROFILE=vpn-only\n",
+                "8080/tcp -> 127.0.0.1:8080",
+                {
+                    "FAKE_MISSING_SERVICES": "qbittorrent trackers-sync",
+                },
+                "Gluetun must not publish host ports in vpn-only profile",
+            ),
+            (
+                "vpn-clients-not-internal",
+                "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n",
+                "8080/tcp -> 127.0.0.1:8080",
+                {
+                    "FAKE_NON_INTERNAL_NETWORKS": "gluetun-vpn-clients",
+                },
+                "must be configured with internal: true",
+            ),
+            (
+                "proxy-upstream-not-internal",
+                "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n",
+                "8080/tcp -> 127.0.0.1:8080",
+                {
+                    "FAKE_NON_INTERNAL_NETWORKS": "gluetun-stack_proxy-upstream",
+                },
+                "must be configured with internal: true",
+            ),
+            (
+                "gluetun-attached-to-vpn-clients",
+                "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n",
+                "8080/tcp -> 127.0.0.1:8080",
+                {
+                    "FAKE_GLUETUN_NETS": (
+                        "gluetun-stack_default\n"
+                        "gluetun-stack_proxy-upstream\n"
+                        "gluetun-vpn-clients"
+                    ),
+                },
+                "Gluetun must not attach directly to gluetun-vpn-clients",
+            ),
+            (
+                "stray-qbittorrent-in-vpn-only",
+                "TZ=Europe/Berlin\nSTACK_PROFILE=vpn-only\n",
+                "",
+                {
+                    "FAKE_MISSING_SERVICES": "qbittorrent trackers-sync",
+                    "FAKE_LABELLED_SERVICES": "qbittorrent",
+                },
+                "unexpected qbittorrent container exists while STACK_PROFILE=vpn-only",
+            ),
+            (
+                "unauth-proxy-returns-200",
+                "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n",
+                "8080/tcp -> 127.0.0.1:8080",
+                {
+                    "FAKE_PROXY_UNAUTH_STATUS": "200",
+                },
+                "expected 407",
+            ),
+            (
+                "ssrf-http-returns-200",
+                "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n",
+                "8080/tcp -> 127.0.0.1:8080",
+                {
+                    "FAKE_PROXY_SSRF_STATUS": "200",
+                },
+                "returned HTTP 200 for forbidden target",
+            ),
+            (
+                "ssrf-connect-returns-200",
+                "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n",
+                "8080/tcp -> 127.0.0.1:8080",
+                {
+                    "FAKE_PROXY_CONNECT_STATUS": "200",
+                    "FAKE_PROXY_CONNECT_EXIT": "0",
+                },
+                "returned CONNECT HTTP 200 for forbidden target 127.0.0.1:8080",
+            ),
+            (
+                "proxy-stealth-disabled",
+                "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n",
+                "8080/tcp -> 127.0.0.1:8080",
+                {
+                    "FAKE_GLUETUN_ENV": json.dumps(
+                        {**self.PROXY_GLUETUN_ENV, "HTTPPROXY_STEALTH": "off"}
+                    ),
+                },
+                "HTTPPROXY_STEALTH",
+            ),
+            (
+                "dns-rebinding-exempt-nonempty",
+                "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n",
+                "8080/tcp -> 127.0.0.1:8080",
+                {
+                    "FAKE_GLUETUN_ENV": json.dumps(
+                        {
+                            **self.PROXY_GLUETUN_ENV,
+                            "DNS_REBINDING_PROTECTION_EXEMPT_HOSTNAMES": "evil.example",
+                        }
+                    ),
+                },
+                "DNS_REBINDING_PROTECTION_EXEMPT_HOSTNAMES",
+            ),
+            (
+                "proxy-egress-mismatches-vpn-ip",
+                "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n",
+                "8080/tcp -> 127.0.0.1:8080",
+                {
+                    "FAKE_PROXY_EXIT_IP": "198.51.100.99",
+                },
+                "exited via a different public address than Gluetun",
+            ),
+        ]
+        for label, env_text, gluetun_ports, overrides, expected_err in cases:
+            with self.subTest(case=label):
+                project, _ = self._make_proxy_project(env_text)
+                env_kwargs = {
+                    "FAKE_GLUETUN_ENV": json.dumps(self.PROXY_GLUETUN_ENV),
+                    "FAKE_PROXY_PORTS": "8888/tcp -> 127.0.0.1:8888",
+                    **overrides,
+                }
+                run = self.run_connection_checker(
+                    gluetun_ports, project=project, **env_kwargs
+                )
+                self.assertEqual(
+                    run.result.returncode,
+                    1,
+                    f"{label}: {run.result.stdout}\n{run.result.stderr}",
+                )
+                self.assertIn(expected_err, run.result.stderr)
+
+    def test_proxy_egress_leak_triggers_emergency_shutdown_stopping_proxy_first(
+        self,
+    ) -> None:
+        for leak_target, env_overrides in (
+            ("host-ip", {"FAKE_PROXY_EXIT_IP": "198.51.100.10"}),
+            (
+                "vm-ip",
+                {
+                    "FAKE_ENGINE_IP": "192.0.2.44",
+                    "FAKE_PROXY_EXIT_IP": "192.0.2.44",
+                },
+            ),
+        ):
+            with self.subTest(leak_target=leak_target):
+                project, _ = self._make_proxy_project(
+                    "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n"
+                )
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080",
+                    project=project,
+                    FAKE_GLUETUN_ENV=json.dumps(self.PROXY_GLUETUN_ENV),
+                    FAKE_PROXY_PORTS="8888/tcp -> 127.0.0.1:8888",
+                    **env_overrides,
+                )
+                self.assertEqual(
+                    run.result.returncode, 3, run.result.stdout + run.result.stderr
+                )
+                self.assertIn("LEAK", run.result.stderr)
+                stop_calls = [c for c in run.podman_calls if c and c[0] == "stop"]
+                self.assertTrue(stop_calls, run.podman_calls)
+                self.assertEqual(stop_calls[0][3], "proxy-id", stop_calls[0])
+
+    def _private_tracker_prefs(self, **overrides: object) -> str:
+        prefs = {
+            "current_network_interface": "tun0",
+            "listen_port": 6881,
+            "anonymous_mode": False,
+            "lsd": False,
+            "dht": False,
+            "pex": False,
+            "encryption": 0,
+            "upnp": False,
+            "random_port": False,
+            "web_ui_csrf_protection_enabled": True,
+            "web_ui_clickjacking_protection_enabled": True,
+            "web_ui_host_header_validation_enabled": True,
+            "bypass_auth_subnet_whitelist_enabled": False,
+            "web_ui_upnp": False,
+            "web_ui_reverse_proxy_enabled": False,
+            "autorun_enabled": False,
+            "autorun_on_torrent_added_enabled": False,
+            "announce_ip": "",
+            "current_interface_address": "",
+            "proxy_type": "None",
+            "add_trackers_enabled": False,
+            "add_trackers": "",
+            "add_trackers_from_url_enabled": False,
+            "add_trackers_url": "",
+            "add_trackers_url_list": "",
+        }
+        prefs.update(overrides)
+        return json.dumps(prefs)
+
+    def test_private_tracker_mode_passes_without_trackers_sync_or_warn(self) -> None:
+        project, _ = self._make_proxy_project(
+            "TZ=Europe/Berlin\nTRACKER_MODE=private\n"
+        )
+        conf_dir = project / "qbittorrent/config/qBittorrent/config"
+        conf_dir.mkdir(parents=True, exist_ok=True)
+        seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
+        priv_conf, _ = HELPERS.qbt_apply_tracker_mode_text(seed, "private")
+        (conf_dir / "qBittorrent.conf").write_text(priv_conf)
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            project=project,
+            FAKE_PREFERENCES=self._private_tracker_prefs(),
+            FAKE_PS_SERVICES="gluetun,qbittorrent",
+        )
+        self.assertEqual(
+            run.result.returncode, 0, run.result.stdout + run.result.stderr
+        )
+        self.assertIn("private-tracker mode", run.result.stdout)
+        self.assertNotIn("logs trackers-sync", run.result.stderr)
+
+    def test_private_tracker_mode_rejects_live_drift_and_stale_url_cache(self) -> None:
+        project, _ = self._make_proxy_project(
+            "TZ=Europe/Berlin\nTRACKER_MODE=private\n"
+        )
+        conf_dir = project / "qbittorrent/config/qBittorrent/config"
+        data_dir = project / "qbittorrent/config/qBittorrent/data"
+        conf_dir.mkdir(parents=True, exist_ok=True)
+        data_dir.mkdir(parents=True, exist_ok=True)
+        seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
+        priv_conf, _ = HELPERS.qbt_apply_tracker_mode_text(seed, "private")
+        (conf_dir / "qBittorrent.conf").write_text(priv_conf)
+
+        bad_prefs = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            project=project,
+            FAKE_PREFERENCES=self._private_tracker_prefs(
+                dht=True, add_trackers_enabled=True, add_trackers="udp://bad:80"
+            ),
+            FAKE_PS_SERVICES="gluetun,qbittorrent",
+        )
+        self.assertEqual(
+            bad_prefs.result.returncode,
+            1,
+            bad_prefs.result.stdout + bad_prefs.result.stderr,
+        )
+
+        (data_dir / "additional_trackers_from_url.txt").write_text(
+            "https://stale.example.org/announce\n"
+        )
+        bad_cache = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            project=project,
+            FAKE_PREFERENCES=self._private_tracker_prefs(),
+            FAKE_PS_SERVICES="gluetun,qbittorrent",
+        )
+        self.assertEqual(
+            bad_cache.result.returncode,
+            1,
+            bad_cache.result.stdout + bad_cache.result.stderr,
+        )
+        self.assertIn("additional_trackers_from_url.txt", bad_cache.result.stderr)
+
+    def test_private_tracker_mode_rejects_stray_trackers_sync_container(self) -> None:
+        project, _ = self._make_proxy_project(
+            "TZ=Europe/Berlin\nTRACKER_MODE=private\n"
+        )
+        conf_dir = project / "qbittorrent/config/qBittorrent/config"
+        conf_dir.mkdir(parents=True, exist_ok=True)
+        seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
+        priv_conf, _ = HELPERS.qbt_apply_tracker_mode_text(seed, "private")
+        (conf_dir / "qBittorrent.conf").write_text(priv_conf)
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            project=project,
+            FAKE_PREFERENCES=self._private_tracker_prefs(),
+            FAKE_PS_SERVICES="gluetun,qbittorrent",
+            FAKE_LABELLED_SERVICES="trackers-sync",
+        )
+        self.assertEqual(
+            run.result.returncode, 1, run.result.stdout + run.result.stderr
+        )
+        self.assertIn("trackers-sync", run.result.stderr)
 
 
 if __name__ == "__main__":

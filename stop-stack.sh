@@ -25,14 +25,13 @@ case "${1:-}" in
     ;;
 esac
 
-# The single host port compose.yaml publishes. check-connection.sh asserts it
-# stays loopback-only while the stack runs; a stopped stack has to give it back.
+# Published host ports checked on teardown.
 webui_address=127.0.0.1:8080
 
-# Reverse dependency order. qBittorrent and the synchronizer share Gluetun's
-# network namespace, so both have to be gone before the tunnel is: stopping
-# qBittorrent first is what lets its "stopped" tracker announcements still leave
-# through the VPN instead of failing on an interface that no longer exists.
+# Reverse dependency order for fallback label sweeps across all possible
+# profiles and overlays: cut proxy access first, stop qBittorrent and tracker
+# sync before dropping the WireGuard tunnel.
+all_services='vpn-proxy trackers-sync qbittorrent gluetun'
 services='trackers-sync qbittorrent gluetun'
 
 # Compose providers disagree on the key they label a project with, so both are
@@ -221,14 +220,20 @@ verify_network_removed() {
     # reported, because the teardown was supposed to remove it.
     warn "this project's network was not removed"
     printf '%s\n' "$networks" | sed 's/^/  /' >&2
+    case "$networks" in
+      *gluetun-vpn-clients*)
+        printf 'NOTE: gluetun-vpn-clients is an internal-only network; external containers still attached to it have no internet route while the stack is down\n' >&2
+        ;;
+    esac
     return 0
   fi
   pass "the project network is gone"
 }
 
-verify_webui_port_released() {
+verify_port_released() {
+  probe_address=$1
   if ! command -v curl >/dev/null 2>&1; then
-    check_failed "curl is not installed, so $webui_address could not be probed"
+    check_failed "curl is not installed, so $probe_address could not be probed"
     return 0
   fi
 
@@ -238,10 +243,10 @@ verify_webui_port_released() {
   while :; do
     probe_status=0
     curl --disable --noproxy '*' -s -o /dev/null --connect-timeout 5 --max-time 5 \
-      "http://$webui_address/" || probe_status=$?
+      "http://$probe_address/" || probe_status=$?
     case "$probe_status" in
       7)
-        pass "nothing is listening on $webui_address"
+        pass "nothing is listening on $probe_address"
         return 0
         ;;
       0|52|56)
@@ -250,7 +255,7 @@ verify_webui_port_released() {
         fi
         ;;
       *)
-        check_failed "could not probe $webui_address (curl exit status $probe_status)"
+        check_failed "could not probe $probe_address (curl exit status $probe_status)"
         return 0
         ;;
     esac
@@ -258,9 +263,18 @@ verify_webui_port_released() {
     sleep 1
   done
   if [ "$probe_status" -eq 0 ]; then
-    check_failed "something still answers on $webui_address"
+    check_failed "something still answers on $probe_address"
   else
-    check_failed "could not probe $webui_address (curl exit status $probe_status)"
+    check_failed "could not probe $probe_address (curl exit status $probe_status)"
+  fi
+}
+
+verify_published_ports_released() {
+  if [ "$stack_profile" = "full" ]; then
+    verify_port_released "$webui_address"
+  fi
+  if [ "$stack_proxy_enabled" = "1" ]; then
+    verify_port_released "127.0.0.1:$stack_proxy_port"
   fi
 }
 
@@ -346,6 +360,21 @@ stack_runtime_preflight || fail 'could not validate the selected container runti
 # Otherwise a transient engine failure could turn a running stack into an
 # unwatched one.
 compose_usable=1
+if stack_resolve_topology "$state_dir/.env" 2>/dev/null; then
+  if [ "$stack_profile" = "vpn-only" ]; then
+    services='vpn-proxy gluetun'
+  else
+    services='gluetun'
+    services="qbittorrent $services"
+    [ "$stack_trackers_sync_enabled" != "1" ] || services="trackers-sync $services"
+    [ "$stack_proxy_enabled" != "1" ] || services="vpn-proxy $services"
+  fi
+else
+  warn "Compose could not render this project (check compose.yaml and .env); finding its containers by label instead"
+  compose_usable=0
+  services=$all_services
+fi
+
 for service in $services; do
   if [ "$compose_usable" -eq 1 ] && ! ids=$(compose_ids "$service"); then
     warn "Compose could not render this project (check compose.yaml and .env); finding its containers by label instead"
@@ -363,6 +392,21 @@ for service in $services; do
     captured="$captured $service:$id"
   done
 done
+# If Compose succeeded on a subset profile/overlay, still capture any leftover
+# containers from another profile (for example vpn-proxy after disabling proxy).
+if [ "$compose_usable" -eq 1 ]; then
+  extra_captured=''
+  for extra_service in $all_services; do
+    case " $services " in
+      *" $extra_service "*) continue ;;
+    esac
+    extra_ids=$(labelled_service_containers "$extra_service" 2>/dev/null) || extra_ids=''
+    for id in $extra_ids; do
+      extra_captured="$extra_captured $extra_service:$id"
+    done
+  done
+  [ -z "$extra_captured" ] || captured="$extra_captured$captured"
+fi
 
 monitor_stop || fail "could not stop the stack monitor before teardown"
 
@@ -411,7 +455,7 @@ fi
 printf '\nVerifying the shutdown...\n'
 verify_containers_removed
 verify_network_removed
-verify_webui_port_released
+verify_published_ports_released
 
 if [ "$teardown_failed" -eq 1 ]; then
   fail "the stack is not fully torn down"

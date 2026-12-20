@@ -53,6 +53,18 @@ echo "exit $?"
 > configurations, `.runtime.json` and the live qBittorrent profile private.
 > [Report security issues privately.](../SECURITY.md)
 
+To generate a redacted snapshot automatically (or export one from
+`Gluetun Stack.app` under **Settings → Advanced** or the **Activity Output**
+header), run:
+
+```sh
+./gluetun-stack diagnose --output gluetun-stack-diagnostics.txt
+```
+
+Add `--check` to include a redacted live check summary when the stack is
+running (`SHOW_IPS=0` is forced). See
+[Commands](commands.md#gluetun-stack-diagnose) for redaction guarantees.
+
 ## Look up an exit code
 
 Start with the command that produced the code. A `2` from the checker
@@ -527,6 +539,15 @@ Wait when possible. For an urgent stop, interrupt with Ctrl-C and run
 The stack is stopped and removed. A service exited uncleanly, which is
 common with `--timeout 0`. Check the `Last log lines from …:` block or
 qBittorrent’s own log for the reason.
+
+When `VPN_PROXY_ENABLED=1`, upstream Gluetun currently logs
+`http proxy: goroutine shutdown timed out: after 400ms` and exits `1` on
+`SIGTERM` (an upstream deadlock in Gluetun’s `httpproxy.Loop.Run` startup
+channel when `HTTPPROXY=on`), which causes `stop-stack.sh` to return `2`
+even though `vpn-proxy`, `qbittorrent`, `trackers-sync`, all networks, and
+published ports were cleanly stopped and verified removed. Both
+`monitor-stack.sh` and `Gluetun Stack.app` accept exit `2` as a completed
+teardown.
 
 ```sh
 profile=qbittorrent/config/qBittorrent

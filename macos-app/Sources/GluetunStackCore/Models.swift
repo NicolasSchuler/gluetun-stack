@@ -122,35 +122,153 @@ public struct RuntimeInfo: Codable, Equatable, Sendable {
             return "\(engine.capitalized) (\(name))"
         }
     }
+
+    public var supportsAutoWake: Bool {
+        guard let engine, let name else { return false }
+        if engine == "podman" { return true }
+        if engine == "docker" {
+            return name == "desktop-linux" || name == "colima" || name.hasPrefix("colima-")
+        }
+        return false
+    }
+}
+
+public enum StackProfile: String, Codable, CaseIterable, Identifiable, Equatable, Sendable {
+    case full
+    case vpnOnly = "vpn-only"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .full: return "Full (qBittorrent + VPN)"
+        case .vpnOnly: return "VPN Only (Shared Proxy)"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .full: return "Full"
+        case .vpnOnly: return "VPN Only"
+        }
+    }
+}
+
+public enum TrackerMode: String, Codable, CaseIterable, Identifiable, Equatable, Sendable {
+    case publicTrackers = "public"
+    case privateTrackers = "private"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .publicTrackers: return "Public Trackers"
+        case .privateTrackers: return "Private Trackers"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .publicTrackers: return "Public"
+        case .privateTrackers: return "Private"
+        }
+    }
+
+    public var enforcedSummary: String {
+        switch self {
+        case .publicTrackers:
+            return "Tracker sync on · DHT/PeX on · LSD off · Anonymous Mode on · Encryption required (1)"
+        case .privateTrackers:
+            return "Tracker sync off · DHT/PeX/LSD off · Anonymous Mode off · Encryption allowed (0 or 1)"
+        }
+    }
+}
+
+public struct ProxyInfo: Codable, Equatable, Sendable {
+    public let enabled: Bool
+    public let port: Int
+    public let urlRedacted: String
+    public let clientsNetwork: String
+    public let reachable: Bool
+    public let credentialsConfigured: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case port
+        case urlRedacted = "url_redacted"
+        case clientsNetwork = "clients_network"
+        case reachable
+        case credentialsConfigured = "credentials_configured"
+    }
+
+    public init(
+        enabled: Bool = false,
+        port: Int = 8888,
+        urlRedacted: String = "http://127.0.0.1:8888",
+        clientsNetwork: String = "gluetun-vpn-clients",
+        reachable: Bool = false,
+        credentialsConfigured: Bool = false
+    ) {
+        self.enabled = enabled
+        self.port = port
+        self.urlRedacted = urlRedacted
+        self.clientsNetwork = clientsNetwork
+        self.reachable = reachable
+        self.credentialsConfigured = credentialsConfigured
+    }
 }
 
 public struct StackConfigSummary: Codable, Equatable, Sendable {
     public let downloadsPath: String?
+    public let torrentWatchPath: String?
     public let tz: String?
     public let vpnMode: String?
     public let serverCountries: String?
     public let qbtUnforwardedPort: String?
+    public let stackProfile: String?
+    public let trackerMode: String?
+    public let vpnProxyEnabled: String?
+    public let vpnProxyPort: String?
+    public let autoStartVm: String?
 
     enum CodingKeys: String, CodingKey {
         case downloadsPath = "downloads_path"
+        case torrentWatchPath = "torrent_watch_path"
         case tz
         case vpnMode = "vpn_mode"
         case serverCountries = "server_countries"
         case qbtUnforwardedPort = "qbt_unforwarded_port"
+        case stackProfile = "stack_profile"
+        case trackerMode = "tracker_mode"
+        case vpnProxyEnabled = "vpn_proxy_enabled"
+        case vpnProxyPort = "vpn_proxy_port"
+        case autoStartVm = "auto_start_vm"
     }
 
     public init(
         downloadsPath: String? = nil,
+        torrentWatchPath: String? = nil,
         tz: String? = nil,
         vpnMode: String? = nil,
         serverCountries: String? = nil,
-        qbtUnforwardedPort: String? = nil
+        qbtUnforwardedPort: String? = nil,
+        stackProfile: String? = nil,
+        trackerMode: String? = nil,
+        vpnProxyEnabled: String? = nil,
+        vpnProxyPort: String? = nil,
+        autoStartVm: String? = nil
     ) {
         self.downloadsPath = downloadsPath
+        self.torrentWatchPath = torrentWatchPath
         self.tz = tz
         self.vpnMode = vpnMode
         self.serverCountries = serverCountries
         self.qbtUnforwardedPort = qbtUnforwardedPort
+        self.stackProfile = stackProfile
+        self.trackerMode = trackerMode
+        self.vpnProxyEnabled = vpnProxyEnabled
+        self.vpnProxyPort = vpnProxyPort
+        self.autoStartVm = autoStartVm
     }
 }
 
@@ -197,24 +315,37 @@ public struct WebUIInfo: Codable, Equatable, Sendable {
     public let username: String
     public let reachable: Bool?
     public let passwordConfigured: Bool
+    public let credentialsSaved: Bool
 
     enum CodingKeys: String, CodingKey {
         case url
         case username
         case reachable
         case passwordConfigured = "password_configured"
+        case credentialsSaved = "credentials_saved"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.url = try container.decode(String.self, forKey: .url)
+        self.username = try container.decode(String.self, forKey: .username)
+        self.reachable = try container.decodeIfPresent(Bool.self, forKey: .reachable)
+        self.passwordConfigured = try container.decode(Bool.self, forKey: .passwordConfigured)
+        self.credentialsSaved = try container.decodeIfPresent(Bool.self, forKey: .credentialsSaved) ?? false
     }
 
     public init(
         url: String = "http://127.0.0.1:8080",
         username: String = "admin",
         reachable: Bool? = nil,
-        passwordConfigured: Bool = false
+        passwordConfigured: Bool = false,
+        credentialsSaved: Bool = false
     ) {
         self.url = url
         self.username = username
         self.reachable = reachable
         self.passwordConfigured = passwordConfigured
+        self.credentialsSaved = credentialsSaved
     }
 }
 
@@ -238,6 +369,8 @@ public struct StackStatus: Codable, Equatable, Sendable {
     public let stateDir: String
     public let codeVersion: String
     public let monitorCodeVersion: String?
+    public let profile: StackProfile
+    public let trackerMode: TrackerMode
     public let state: StackState
     public let configured: ConfiguredFlags
     public let lifecycleLock: LifecycleLockInfo
@@ -246,6 +379,7 @@ public struct StackStatus: Codable, Equatable, Sendable {
     public let config: StackConfigSummary
     public let vpn: VpnInfo
     public let webui: WebUIInfo
+    public let proxy: ProxyInfo
     public let lastAlert: AlertRecord?
 
     enum CodingKeys: String, CodingKey {
@@ -254,6 +388,8 @@ public struct StackStatus: Codable, Equatable, Sendable {
         case stateDir = "state_dir"
         case codeVersion = "code_version"
         case monitorCodeVersion = "monitor_code_version"
+        case profile
+        case trackerMode = "tracker_mode"
         case state
         case configured
         case lifecycleLock = "lifecycle_lock"
@@ -262,7 +398,39 @@ public struct StackStatus: Codable, Equatable, Sendable {
         case config
         case vpn
         case webui
+        case proxy
         case lastAlert = "last_alert"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        self.codeDir = try container.decode(String.self, forKey: .codeDir)
+        self.stateDir = try container.decode(String.self, forKey: .stateDir)
+        self.codeVersion = try container.decode(String.self, forKey: .codeVersion)
+        self.monitorCodeVersion = try container.decodeIfPresent(
+            String.self, forKey: .monitorCodeVersion
+        )
+        self.profile = try container.decodeIfPresent(
+            StackProfile.self, forKey: .profile
+        ) ?? .full
+        self.trackerMode = try container.decodeIfPresent(
+            TrackerMode.self, forKey: .trackerMode
+        ) ?? .publicTrackers
+        self.state = try container.decode(StackState.self, forKey: .state)
+        self.configured = try container.decode(ConfiguredFlags.self, forKey: .configured)
+        self.lifecycleLock = try container.decode(
+            LifecycleLockInfo.self, forKey: .lifecycleLock
+        )
+        self.monitor = try container.decode(MonitorInfo.self, forKey: .monitor)
+        self.runtime = try container.decode(RuntimeInfo.self, forKey: .runtime)
+        self.config = try container.decode(StackConfigSummary.self, forKey: .config)
+        self.vpn = try container.decode(VpnInfo.self, forKey: .vpn)
+        self.webui = try container.decode(WebUIInfo.self, forKey: .webui)
+        self.proxy = try container.decodeIfPresent(
+            ProxyInfo.self, forKey: .proxy
+        ) ?? ProxyInfo()
+        self.lastAlert = try container.decodeIfPresent(AlertRecord.self, forKey: .lastAlert)
     }
 
     public var hasVersionSkew: Bool {
@@ -278,6 +446,8 @@ public struct StackStatus: Codable, Equatable, Sendable {
         stateDir: String = "",
         codeVersion: String = "1.0.0",
         monitorCodeVersion: String? = nil,
+        profile: StackProfile = .full,
+        trackerMode: TrackerMode = .publicTrackers,
         state: StackState = .stopped,
         configured: ConfiguredFlags = ConfiguredFlags(
             env: false, wireguardKey: false, runtimeSaved: false, qbtPasswordSet: false
@@ -288,6 +458,7 @@ public struct StackStatus: Codable, Equatable, Sendable {
         config: StackConfigSummary = StackConfigSummary(),
         vpn: VpnInfo = VpnInfo(),
         webui: WebUIInfo = WebUIInfo(),
+        proxy: ProxyInfo = ProxyInfo(),
         lastAlert: AlertRecord? = nil
     ) {
         self.schemaVersion = schemaVersion
@@ -295,6 +466,8 @@ public struct StackStatus: Codable, Equatable, Sendable {
         self.stateDir = stateDir
         self.codeVersion = codeVersion
         self.monitorCodeVersion = monitorCodeVersion
+        self.profile = profile
+        self.trackerMode = trackerMode
         self.state = state
         self.configured = configured
         self.lifecycleLock = lifecycleLock
@@ -303,6 +476,7 @@ public struct StackStatus: Codable, Equatable, Sendable {
         self.config = config
         self.vpn = vpn
         self.webui = webui
+        self.proxy = proxy
         self.lastAlert = lastAlert
     }
 }
@@ -618,6 +792,14 @@ public enum VpnModeOption: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    public var shortTitle: String {
+        switch self {
+        case .portForwarding: return "Port Forwarding"
+        case .portForwardingOff: return "Standard"
+        case .secureCore: return "Secure Core"
+        }
+    }
+
     public var subtitle: String {
         switch self {
         case .portForwarding:
@@ -627,5 +809,235 @@ public enum VpnModeOption: String, CaseIterable, Identifiable, Sendable {
         case .secureCore:
             return "Routes traffic through a hardened entry country first. Port forwarding is off."
         }
+    }
+}
+
+public struct ImageUpgradeEntry: Codable, Equatable, Sendable {
+    public let image: String
+    public let services: [String]
+    public let beforeId: String?
+    public let beforeDigest: String?
+    public let afterId: String?
+    public let afterDigest: String?
+    public let changed: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case image
+        case services
+        case beforeId = "before_id"
+        case beforeDigest = "before_digest"
+        case afterId = "after_id"
+        case afterDigest = "after_digest"
+        case changed
+    }
+
+    public init(
+        image: String,
+        services: [String],
+        beforeId: String? = nil,
+        beforeDigest: String? = nil,
+        afterId: String? = nil,
+        afterDigest: String? = nil,
+        changed: Bool
+    ) {
+        self.image = image
+        self.services = services
+        self.beforeId = beforeId
+        self.beforeDigest = beforeDigest
+        self.afterId = afterId
+        self.afterDigest = afterDigest
+        self.changed = changed
+    }
+}
+
+public struct ImageUpgradeRollback: Codable, Equatable, Sendable {
+    public let attempted: Bool
+    public let tagsRestored: Bool
+    public let configRestored: Bool?
+    public let verifiedRunning: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case attempted
+        case tagsRestored = "tags_restored"
+        case configRestored = "config_restored"
+        case verifiedRunning = "verified_running"
+    }
+
+    public init(
+        attempted: Bool,
+        tagsRestored: Bool,
+        configRestored: Bool? = nil,
+        verifiedRunning: Bool
+    ) {
+        self.attempted = attempted
+        self.tagsRestored = tagsRestored
+        self.configRestored = configRestored
+        self.verifiedRunning = verifiedRunning
+    }
+}
+
+public struct ImageUpgradeFailure: Codable, Equatable, Sendable {
+    public let stage: String
+    public let category: String
+    public let summary: String
+    public let hint: String?
+    public let matchedLines: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case stage
+        case category
+        case summary
+        case hint
+        case matchedLines = "matched_lines"
+    }
+
+    public init(
+        stage: String,
+        category: String,
+        summary: String,
+        hint: String? = nil,
+        matchedLines: [String] = []
+    ) {
+        self.stage = stage
+        self.category = category
+        self.summary = summary
+        self.hint = hint
+        self.matchedLines = matchedLines
+    }
+}
+
+public struct ImageUpgradeResult: Codable, Equatable, Sendable {
+    public let schemaVersion: Int
+    public let status: String
+    public let wasRunning: Bool
+    public let pullOnly: Bool
+    public let profile: String?
+    public let images: [ImageUpgradeEntry]
+    public let rollback: ImageUpgradeRollback
+    public let failure: ImageUpgradeFailure?
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case status
+        case wasRunning = "was_running"
+        case pullOnly = "pull_only"
+        case profile
+        case images
+        case rollback
+        case failure
+    }
+
+    public init(
+        schemaVersion: Int = 1,
+        status: String,
+        wasRunning: Bool,
+        pullOnly: Bool,
+        profile: String? = nil,
+        images: [ImageUpgradeEntry] = [],
+        rollback: ImageUpgradeRollback,
+        failure: ImageUpgradeFailure? = nil
+    ) {
+        self.schemaVersion = schemaVersion
+        self.status = status
+        self.wasRunning = wasRunning
+        self.pullOnly = pullOnly
+        self.profile = profile
+        self.images = images
+        self.rollback = rollback
+        self.failure = failure
+    }
+}
+
+public struct ReconnectResult: Codable, Equatable, Sendable {
+    public let schemaVersion: Int
+    public let status: String
+    public let previousExitIp: String?
+    public let exitIp: String?
+    public let ipChanged: Bool?
+    public let mode: String?
+    public let countries: [String]
+    public let previousMode: String?
+    public let previousCountries: [String]
+    public let trackerMode: String?
+    public let previousTrackerMode: String?
+    public let warnings: [String]
+    public let configChanged: Bool
+    public let revertedConfig: Bool
+    public let cancelled: Bool
+    public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case status
+        case previousExitIp = "previous_exit_ip"
+        case exitIp = "exit_ip"
+        case ipChanged = "ip_changed"
+        case mode
+        case countries
+        case previousMode = "previous_mode"
+        case previousCountries = "previous_countries"
+        case trackerMode = "tracker_mode"
+        case previousTrackerMode = "previous_tracker_mode"
+        case warnings
+        case configChanged = "config_changed"
+        case revertedConfig = "reverted_config"
+        case cancelled
+        case error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        self.status = try container.decode(String.self, forKey: .status)
+        self.previousExitIp = try container.decodeIfPresent(String.self, forKey: .previousExitIp)
+        self.exitIp = try container.decodeIfPresent(String.self, forKey: .exitIp)
+        self.ipChanged = try container.decodeIfPresent(Bool.self, forKey: .ipChanged)
+        self.mode = try container.decodeIfPresent(String.self, forKey: .mode)
+        self.countries = try container.decodeIfPresent([String].self, forKey: .countries) ?? []
+        self.previousMode = try container.decodeIfPresent(String.self, forKey: .previousMode)
+        self.previousCountries = try container.decodeIfPresent([String].self, forKey: .previousCountries) ?? []
+        self.trackerMode = try container.decodeIfPresent(String.self, forKey: .trackerMode)
+        self.previousTrackerMode = try container.decodeIfPresent(String.self, forKey: .previousTrackerMode)
+        self.warnings = try container.decodeIfPresent([String].self, forKey: .warnings) ?? []
+        self.configChanged = try container.decodeIfPresent(Bool.self, forKey: .configChanged) ?? false
+        self.revertedConfig = try container.decodeIfPresent(Bool.self, forKey: .revertedConfig) ?? false
+        self.cancelled = try container.decodeIfPresent(Bool.self, forKey: .cancelled) ?? false
+        self.error = try container.decodeIfPresent(String.self, forKey: .error)
+    }
+
+    public init(
+        schemaVersion: Int = 1,
+        status: String,
+        previousExitIp: String? = nil,
+        exitIp: String? = nil,
+        ipChanged: Bool? = nil,
+        mode: String? = nil,
+        countries: [String] = [],
+        previousMode: String? = nil,
+        previousCountries: [String] = [],
+        trackerMode: String? = nil,
+        previousTrackerMode: String? = nil,
+        warnings: [String] = [],
+        configChanged: Bool = false,
+        revertedConfig: Bool = false,
+        cancelled: Bool = false,
+        error: String? = nil
+    ) {
+        self.schemaVersion = schemaVersion
+        self.status = status
+        self.previousExitIp = previousExitIp
+        self.exitIp = exitIp
+        self.ipChanged = ipChanged
+        self.mode = mode
+        self.countries = countries
+        self.previousMode = previousMode
+        self.previousCountries = previousCountries
+        self.trackerMode = trackerMode
+        self.previousTrackerMode = previousTrackerMode
+        self.warnings = warnings
+        self.configChanged = configChanged
+        self.revertedConfig = revertedConfig
+        self.cancelled = cancelled
+        self.error = error
     }
 }

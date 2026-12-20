@@ -841,5 +841,379 @@ class RuntimeTests(RuntimeFixture):
         self.assertEqual(read_json_lines(root / "engine.jsonl"), [])
 
 
+class AutoStartVMTests(RuntimeFixture):
+    def _install_fake_colima(
+        self, fake_bin: Path, marker: Path, log_path: Path
+    ) -> None:
+        write_executable(
+            fake_bin / "colima",
+            f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+log = Path({str(log_path)!r})
+with log.open("a") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+args = sys.argv[1:]
+if args == ["list", "--json"]:
+    raw = os.environ.get("FAKE_COLIMA_PROFILES")
+    if raw is not None:
+        print(raw)
+    else:
+        print(json.dumps({{
+            "name": "default", "status": "Stopped", "runtime": "docker"
+        }}))
+    raise SystemExit(0)
+if args and args[0] == "start":
+    if os.environ.get("FAKE_COLIMA_START_EXIT"):
+        raise SystemExit(int(os.environ["FAKE_COLIMA_START_EXIT"]))
+    if not os.environ.get("FAKE_VM_NEVER_READY"):
+        Path({str(marker)!r}).write_text("started\\n")
+    raise SystemExit(0)
+raise SystemExit(1)
+""",
+        )
+
+    def _install_fake_open(self, fake_bin: Path, marker: Path, log_path: Path) -> None:
+        write_executable(
+            fake_bin / "open",
+            f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+log = Path({str(log_path)!r})
+with log.open("a") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+if os.environ.get("FAKE_OPEN_EXIT"):
+    raise SystemExit(int(os.environ["FAKE_OPEN_EXIT"]))
+if not os.environ.get("FAKE_VM_NEVER_READY"):
+    Path({str(marker)!r}).write_text("started\\n")
+raise SystemExit(0)
+""",
+        )
+
+    def test_colima_auto_start_default_and_named_profile(self) -> None:
+        for ctx, expected_start in (
+            ("colima", ["start", "--activate=false"]),
+            ("colima-work", ["start", "--profile", "work", "--activate=false"]),
+        ):
+            with self.subTest(context=ctx):
+                root, project, env = self.prepare()
+                self.save_runtime(project, "docker", ctx)
+                marker = root / "vm-started"
+                wake_log = root / "colima.jsonl"
+                self._install_fake_colima(root / "bin", marker, wake_log)
+                profile_name = "default" if ctx == "colima" else "work"
+                env.update(
+                    AUTO_START_VM="1",
+                    VM_START_TIMEOUT_SECONDS="10",
+                    FAKE_GLUETUN_ENV=json.dumps(
+                        {"VPN_PORT_FORWARDING": "on", "PORT_FORWARD_ONLY": "on"}
+                    ),
+                    FAKE_DOCKER_CONTEXTS=json.dumps({ctx: f"unix:///tmp/{ctx}.sock"}),
+                    FAKE_COLIMA_PROFILES=json.dumps(
+                        {
+                            "name": profile_name,
+                            "status": "Stopped",
+                            "runtime": "docker",
+                        }
+                    ),
+                    FAKE_VM_STARTED_MARKER=str(marker),
+                )
+                res = self.run_script(project, env, "start-stack.sh")
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn(f"PASS: woke docker runtime VM ({ctx})", res.stdout)
+                calls = read_json_lines(wake_log)
+                self.assertEqual(calls, [["list", "--json"], expected_start])
+
+    def test_colima_refuses_missing_or_non_docker_profile(self) -> None:
+        for label, profiles in (
+            ("missing", ""),
+            (
+                "containerd",
+                json.dumps(
+                    {"name": "default", "status": "Stopped", "runtime": "containerd"}
+                ),
+            ),
+        ):
+            with self.subTest(case=label):
+                root, project, env = self.prepare()
+                self.save_runtime(project, "docker", "colima")
+                marker = root / "vm-started"
+                wake_log = root / "colima.jsonl"
+                self._install_fake_colima(root / "bin", marker, wake_log)
+                env.update(
+                    AUTO_START_VM="1",
+                    VM_START_TIMEOUT_SECONDS="10",
+                    FAKE_COLIMA_PROFILES=profiles,
+                    FAKE_VM_STARTED_MARKER=str(marker),
+                )
+                res = self.run_script(project, env, "start-stack.sh")
+                self.assertNotEqual(res.returncode, 0)
+                calls = read_json_lines(wake_log)
+                self.assertEqual(calls, [["list", "--json"]])
+
+    def test_docker_desktop_auto_start_launches_app_in_background(self) -> None:
+        root, project, env = self.prepare()
+        self.save_runtime(project, "docker", "desktop-linux")
+        marker = root / "vm-started"
+        open_log = root / "open.jsonl"
+        self._install_fake_open(root / "bin", marker, open_log)
+        env.update(
+            AUTO_START_VM="1",
+            VM_START_TIMEOUT_SECONDS="10",
+            FAKE_GLUETUN_ENV=json.dumps(
+                {"VPN_PORT_FORWARDING": "on", "PORT_FORWARD_ONLY": "on"}
+            ),
+            FAKE_VM_STARTED_MARKER=str(marker),
+        )
+        res = self.run_script(project, env, "start-stack.sh")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("PASS: woke docker runtime VM (desktop-linux)", res.stdout)
+        self.assertEqual(
+            read_json_lines(open_log),
+            [["-g", "-a", "/Applications/Docker.app"]],
+        )
+
+    def test_podman_auto_start_verifies_rootless_before_and_after(self) -> None:
+        root, project, env = self.prepare()
+        self.save_runtime(project, "podman", "podman-machine-default")
+        marker = root / "vm-started"
+        env.update(
+            AUTO_START_VM="1",
+            VM_START_TIMEOUT_SECONDS="10",
+            FAKE_GLUETUN_ENV=json.dumps(
+                {"VPN_PORT_FORWARDING": "on", "PORT_FORWARD_ONLY": "on"}
+            ),
+            FAKE_VM_STARTED_MARKER=str(marker),
+            FAKE_MACHINE_ROOTFUL="false",
+        )
+        res = self.run_script(project, env, "start-stack.sh")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn(
+            "PASS: woke podman runtime VM (podman-machine-default)", res.stdout
+        )
+        meta = read_json_lines(root / "metadata.jsonl")
+        start_idx = next(
+            i for i, c in enumerate(meta) if c["argv"][:2] == ["machine", "start"]
+        )
+        inspect_before = any(
+            c["argv"][:2] == ["machine", "inspect"] for c in meta[:start_idx]
+        )
+        self.assertTrue(inspect_before, meta)
+        self.assertEqual(
+            meta[start_idx]["argv"],
+            ["machine", "start", "podman-machine-default"],
+        )
+
+    def test_auto_start_disabled_by_default_and_during_check_only(self) -> None:
+        for extra in ({}, {"CHECK_ONLY": "1", "AUTO_START_VM": "1"}):
+            with self.subTest(extra=extra):
+                root, project, env = self.prepare()
+                self.save_runtime(project, "docker", "colima")
+                marker = root / "vm-started"
+                wake_log = root / "colima.jsonl"
+                self._install_fake_colima(root / "bin", marker, wake_log)
+                env.update(FAKE_VM_STARTED_MARKER=str(marker), **extra)
+                res = self.run_script(project, env, "start-stack.sh")
+                self.assertNotEqual(res.returncode, 0)
+                self.assertFalse(wake_log.exists())
+
+    def test_podman_refuses_rootful_or_ambiguous_machine_before_start(self) -> None:
+        cases = [
+            ("rootful", {"FAKE_MACHINE_ROOTFUL": "true"}),
+            (
+                "ambiguous",
+                {
+                    "FAKE_MACHINES": json.dumps(
+                        [
+                            {"Name": "m1", "Port": 5555},
+                            {"Name": "m2", "Port": 5555},
+                        ]
+                    )
+                },
+            ),
+            (
+                "missing",
+                {"FAKE_MACHINES": json.dumps([{"Name": "other", "Port": 6666}])},
+            ),
+        ]
+        for label, overrides in cases:
+            with self.subTest(case=label):
+                root, project, env = self.prepare()
+                self.save_runtime(project, "podman", "podman-machine-default")
+                marker = root / "vm-started"
+                env.update(
+                    AUTO_START_VM="1",
+                    VM_START_TIMEOUT_SECONDS="10",
+                    FAKE_VM_STARTED_MARKER=str(marker),
+                    **overrides,
+                )
+                res = self.run_script(project, env, "start-stack.sh")
+                self.assertNotEqual(res.returncode, 0)
+                meta = read_json_lines(root / "metadata.jsonl")
+                self.assertFalse(
+                    any(c["argv"][:2] == ["machine", "start"] for c in meta), meta
+                )
+
+    def test_post_wake_policy_violations_fail_closed(self) -> None:
+        # 1. Docker Engine < 28 after wake fails closed.
+        root, project, env = self.prepare()
+        self.save_runtime(project, "docker", "colima")
+        marker = root / "vm-started"
+        self._install_fake_colima(root / "bin", marker, root / "colima.jsonl")
+        env.update(
+            AUTO_START_VM="1",
+            VM_START_TIMEOUT_SECONDS="10",
+            FAKE_VM_STARTED_MARKER=str(marker),
+            FAKE_SERVER_VERSION="27.5.0",
+        )
+        res = self.run_script(project, env, "start-stack.sh")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Docker Engine 28.0.0", res.stderr)
+
+        # 2. Docker returning non-Linux OS after wake fails closed.
+        root2, project2, env2 = self.prepare()
+        self.save_runtime(project2, "docker", "colima")
+        marker2 = root2 / "vm-started"
+        self._install_fake_colima(root2 / "bin", marker2, root2 / "colima.jsonl")
+        env2.update(
+            AUTO_START_VM="1",
+            VM_START_TIMEOUT_SECONDS="10",
+            FAKE_VM_STARTED_MARKER=str(marker2),
+            FAKE_INFO_AFTER_WAKE_OS="windows",
+        )
+        res2 = self.run_script(project2, env2, "start-stack.sh")
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn("Docker must run Linux containers", res2.stderr)
+
+        # 3. Podman turning rootful after wake fails closed.
+        root3, project3, env3 = self.prepare()
+        self.save_runtime(project3, "podman", "podman-machine-default")
+        marker3 = root3 / "vm-started"
+        env3.update(
+            AUTO_START_VM="1",
+            VM_START_TIMEOUT_SECONDS="10",
+            FAKE_VM_STARTED_MARKER=str(marker3),
+            FAKE_MACHINE_ROOTFUL="false",
+            FAKE_MACHINE_ROOTFUL_AFTER_WAKE="true",
+        )
+        res3 = self.run_script(project3, env3, "start-stack.sh")
+        self.assertNotEqual(res3.returncode, 0)
+        self.assertIn("rootless socket", res3.stderr)
+
+    def test_wake_timeout_and_unsupported_context_fail_closed(self) -> None:
+        root, project, env = self.prepare()
+        self.save_runtime(project, "docker", "colima")
+        marker = root / "vm-started"
+        self._install_fake_colima(root / "bin", marker, root / "colima.jsonl")
+        env.update(
+            AUTO_START_VM="1",
+            VM_START_TIMEOUT_SECONDS="1",
+            FAKE_VM_STARTED_MARKER=str(marker),
+            FAKE_VM_NEVER_READY="1",
+        )
+        res = self.run_script(project, env, "start-stack.sh")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("timed out", res.stderr)
+
+        root2, project2, env2 = self.prepare()
+        self.save_runtime(project2, "docker", "custom-remote-ctx")
+        marker2 = root2 / "vm-started"
+        env2.update(
+            AUTO_START_VM="1",
+            VM_START_TIMEOUT_SECONDS="5",
+            FAKE_DOCKER_CONTEXTS=json.dumps(
+                {"custom-remote-ctx": "unix:///tmp/custom-remote-ctx.sock"}
+            ),
+            FAKE_VM_STARTED_MARKER=str(marker2),
+        )
+        res2 = self.run_script(project2, env2, "start-stack.sh")
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn("not supported for docker target custom-remote-ctx", res2.stderr)
+
+    def test_runtime_switch_never_wakes_previous_runtime(self) -> None:
+        root, project, env = self.prepare()
+        self.save_runtime(project, "podman", "podman-machine-default")
+        marker = root / "vm-started"
+        env.update(
+            AUTO_START_VM="1",
+            VM_START_TIMEOUT_SECONDS="10",
+            FAKE_VM_STARTED_MARKER=str(marker),
+        )
+        res = self.run_script(
+            project,
+            env,
+            "start-stack.sh",
+            "--runtime",
+            "docker",
+            "--context",
+            "colima",
+        )
+        self.assertNotEqual(res.returncode, 0)
+        meta = read_json_lines(root / "metadata.jsonl")
+        self.assertFalse(
+            any(c["argv"][:2] == ["machine", "start"] for c in meta), meta
+        )
+
+    def test_colima_auto_start_when_stopped_colima_deleted_docker_context(self) -> None:
+        # Real `colima stop` removes the Docker context metadata until
+        # `colima start` recreates it.
+        root, project, env = self.prepare()
+        self.save_runtime(project, "docker", "colima")
+        marker = root / "vm-started"
+        wake_log = root / "colima.jsonl"
+        self._install_fake_colima(root / "bin", marker, wake_log)
+        env.update(
+            AUTO_START_VM="1",
+            VM_START_TIMEOUT_SECONDS="10",
+            FAKE_GLUETUN_ENV=json.dumps(
+                {"VPN_PORT_FORWARDING": "on", "PORT_FORWARD_ONLY": "on"}
+            ),
+            FAKE_DOCKER_CONTEXTS=json.dumps({"colima": "unix:///tmp/colima.sock"}),
+            FAKE_VM_STARTED_MARKER=str(marker),
+            FAKE_CONTEXT_ABSENT_UNTIL_MARKER="1",
+        )
+        res = self.run_script(project, env, "start-stack.sh")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("context is absent; attempting automatic Colima VM", res.stdout)
+        self.assertIn("PASS: woke docker runtime VM (colima)", res.stdout)
+        self.assertEqual(
+            read_json_lines(wake_log),
+            [["list", "--json"], ["start", "--activate=false"]],
+        )
+
+        # Disabled by default and during CHECK_ONLY=1 when context is absent.
+        for extra in ({}, {"CHECK_ONLY": "1", "AUTO_START_VM": "1"}):
+            with self.subTest(extra=extra):
+                r_root, r_proj, r_env = self.prepare()
+                self.save_runtime(r_proj, "docker", "colima")
+                r_marker = r_root / "vm-started"
+                r_log = r_root / "colima.jsonl"
+                self._install_fake_colima(r_root / "bin", r_marker, r_log)
+                r_env.update(
+                    FAKE_VM_STARTED_MARKER=str(r_marker),
+                    FAKE_CONTEXT_ABSENT_UNTIL_MARKER="1",
+                    **extra,
+                )
+                r_res = self.run_script(r_proj, r_env, "start-stack.sh")
+                self.assertNotEqual(r_res.returncode, 0)
+                self.assertFalse(r_log.exists())
+
+        # Drifted existing colima context refuses immediately without waking.
+        d_root, d_proj, d_env = self.prepare()
+        self.save_runtime(d_proj, "docker", "colima")
+        d_marker = d_root / "vm-started"
+        d_log = d_root / "colima.jsonl"
+        self._install_fake_colima(d_root / "bin", d_marker, d_log)
+        d_env.update(
+            AUTO_START_VM="1",
+            VM_START_TIMEOUT_SECONDS="10",
+            FAKE_DOCKER_CONTEXTS=json.dumps({"colima": "unix:///tmp/other.sock"}),
+            FAKE_VM_STARTED_MARKER=str(d_marker),
+        )
+        d_res = self.run_script(d_proj, d_env, "start-stack.sh")
+        self.assertNotEqual(d_res.returncode, 0)
+        self.assertFalse(d_log.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ public final class SetupWizardViewModel: ObservableObject {
     @Published public var downloadsPath: String
     @Published public var wgConfPath: String = ""
     @Published public var vpnMode: VpnModeOption = .portForwarding
+    @Published public var trackerMode: TrackerMode = .publicTrackers
     @Published public var qbtPassword: String = ""
     @Published public var qbtPasswordConfirm: String = ""
 
@@ -392,6 +393,27 @@ public struct SetupWizardView: View {
 
             Divider()
 
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Tracker Mode")
+                    .font(.callout.weight(.semibold))
+                Picker("Tracker Mode", selection: $model.trackerMode) {
+                    ForEach(TrackerMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                Text(
+                    model.trackerMode == .privateTrackers
+                        ? "Disables tracker sync, DHT, PeX & Anonymous Mode; allows encrypted or plaintext peers (0 or 1)."
+                        : "Auto-syncs public trackers; enables DHT, PeX & Anonymous Mode with required peer encryption (1)."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+
+            Divider()
+
             VStack(alignment: .leading, spacing: 8) {
                 Label("qBittorrent Web UI Password (Username: admin)", systemImage: "lock")
                     .font(.callout.weight(.semibold))
@@ -435,6 +457,8 @@ public struct SetupWizardView: View {
                 summaryLine("key.fill", "WireGuard file", model.wgConfPath.isEmpty ? "Not selected" : model.wgConfPath)
                 Divider().padding(.leading, 38)
                 summaryLine("network.badge.shield.half.filled", "VPN mode", model.vpnMode.displayTitle)
+                Divider().padding(.leading, 38)
+                summaryLine("lock.shield", "Tracker mode", model.trackerMode.title)
                 Divider().padding(.leading, 38)
                 summaryLine(
                     "lock",
@@ -510,6 +534,7 @@ public struct SetupWizardView: View {
             downloadsPath: model.downloadsPath,
             wgConfPath: model.wgConfPath,
             vpnMode: model.vpnMode,
+            trackerMode: model.trackerMode,
             qbtPassword: model.qbtPassword,
             force: controller.status.configured.env || controller.status.configured.wireguardKey
         )
