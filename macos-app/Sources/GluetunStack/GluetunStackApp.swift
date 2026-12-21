@@ -275,7 +275,9 @@ struct GluetunStackApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("Gluetun Stack", id: "main") {
+        // Single-instance scene so external magnet:/.torrent opens reuse the
+        // existing dashboard window instead of spawning duplicates.
+        Window("Gluetun Stack", id: "main") {
             Group {
                 if controller.environment.isRunningFromDiskImageOrTranslocation {
                     TranslocationAlertView(
@@ -299,7 +301,9 @@ struct GluetunStackApp: App {
                 }
                 controller.bootstrap()
             }
+            .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         }
+        .handlesExternalEvents(matching: ["*"])
         .defaultSize(width: 780, height: 660)
         .windowResizability(.contentMinSize)
         .commands {
