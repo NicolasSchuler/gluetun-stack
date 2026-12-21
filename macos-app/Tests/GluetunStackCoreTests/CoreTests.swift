@@ -1093,4 +1093,129 @@ struct CoreTests {
         controller.shutdown()
         dmgController.shutdown()
     }
+
+    @Test("StackEnvironment allows safe symlinked Python while rejecting unsafe or escaping targets")
+    func stackEnvironmentSymlinkedPythonTrustChecks() throws {
+        let fm = FileManager.default
+        let resolvedTempBase: URL
+        if let rawReal = realpath(fm.temporaryDirectory.path, nil) {
+            defer { free(rawReal) }
+            resolvedTempBase = URL(fileURLWithPath: String(cString: rawReal))
+        } else {
+            resolvedTempBase = fm.temporaryDirectory
+        }
+        let tempRoot = resolvedTempBase
+            .appendingPathComponent("gluetun-py-trust-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tempRoot.path)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        // 1. Bundled standalone Python symlink (python3 -> python3.13) inside .app is trusted
+        let appURL = tempRoot.appendingPathComponent("Gluetun Stack.app")
+        let resourcesURL = appURL.appendingPathComponent("Contents/Resources")
+        let stackDir = resourcesURL.appendingPathComponent("stack")
+        let bundledPyBin = resourcesURL.appendingPathComponent("python/bin")
+        try fm.createDirectory(at: stackDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: bundledPyBin, withIntermediateDirectories: true)
+        for dir in [appURL, appURL.appendingPathComponent("Contents"), resourcesURL, stackDir,
+                    resourcesURL.appendingPathComponent("python"), bundledPyBin] {
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        }
+
+        let cliFile = stackDir.appendingPathComponent("gluetun-stack")
+        try Data("#!/bin/sh\n".utf8).write(to: cliFile)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cliFile.path)
+
+        let bundledPyReal = bundledPyBin.appendingPathComponent("python3.13")
+        try Data("#!/bin/sh\n".utf8).write(to: bundledPyReal)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bundledPyReal.path)
+
+        let bundledPyLink = bundledPyBin.appendingPathComponent("python3")
+        try fm.createSymbolicLink(atPath: bundledPyLink.path, withDestinationPath: "python3.13")
+
+        let bundledEnv = StackEnvironment.resolve(
+            bundleURL: appURL,
+            resourceURL: resourcesURL,
+            processEnvironment: [:]
+        )
+        #expect(bundledEnv.pythonExecutable == bundledPyLink.path)
+        #expect(!bundledEnv.isRunningFromDiskImageOrTranslocation)
+
+        // 2. Host Homebrew-style multi-hop symlinked Python is trusted when every hop is safe
+        let hostRoot = tempRoot.appendingPathComponent("homebrew")
+        let hostBin = hostRoot.appendingPathComponent("bin")
+        let cellarBin = hostRoot.appendingPathComponent("Cellar/python/bin")
+        let fwBin = hostRoot.appendingPathComponent("Cellar/python/Frameworks/bin")
+        for dir in [hostRoot, hostBin, cellarBin, fwBin] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        }
+        let hostPyReal = fwBin.appendingPathComponent("python3.15")
+        try Data("#!/bin/sh\n".utf8).write(to: hostPyReal)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hostPyReal.path)
+        let hostPyMid = cellarBin.appendingPathComponent("python3")
+        try fm.createSymbolicLink(
+            atPath: hostPyMid.path,
+            withDestinationPath: "../Frameworks/bin/python3.15"
+        )
+        let hostPyLink = hostBin.appendingPathComponent("python3")
+        try fm.createSymbolicLink(
+            atPath: hostPyLink.path,
+            withDestinationPath: "../Cellar/python/bin/python3"
+        )
+
+        let hostSymlinkEnv = StackEnvironment(
+            codeDir: stackDir,
+            stateDir: tempRoot.appendingPathComponent("state"),
+            pythonExecutable: hostPyLink.path,
+            bundlePath: appURL.path,
+            runtimePath: "\(hostBin.path):/usr/bin:/bin"
+        )
+        #expect(!hostSymlinkEnv.isRunningFromDiskImageOrTranslocation)
+
+        // 3. Bundled Python symlink escaping Contents/Resources/python/ fails closed
+        try fm.removeItem(at: bundledPyLink)
+        try fm.createSymbolicLink(atPath: bundledPyLink.path, withDestinationPath: hostPyReal.path)
+        let escapedBundledEnv = StackEnvironment.resolve(
+            bundleURL: appURL,
+            resourceURL: resourcesURL,
+            processEnvironment: [:]
+        )
+        #expect(escapedBundledEnv.isRunningFromDiskImageOrTranslocation)
+
+        // Restore safe bundled symlink before checking other negative cases
+        try fm.removeItem(at: bundledPyLink)
+        try fm.createSymbolicLink(atPath: bundledPyLink.path, withDestinationPath: "python3.13")
+
+        // 4. Symlinked Python pointing to world-writable target, dangling target, or loop fails closed
+        let writablePy = hostBin.appendingPathComponent("python-writable")
+        try Data("#!/bin/sh\n".utf8).write(to: writablePy)
+        try fm.setAttributes([.posixPermissions: 0o777], ofItemAtPath: writablePy.path)
+        let writableLink = hostBin.appendingPathComponent("python3-writable")
+        try fm.createSymbolicLink(atPath: writableLink.path, withDestinationPath: "python-writable")
+        #expect(StackEnvironment.hasUnsafeExecutable(at: writableLink.path, allowSymlinks: true))
+
+        let danglingLink = hostBin.appendingPathComponent("python3-dangling")
+        try fm.createSymbolicLink(atPath: danglingLink.path, withDestinationPath: "does-not-exist")
+        #expect(StackEnvironment.hasUnsafeExecutable(at: danglingLink.path, allowSymlinks: true))
+
+        let loopA = hostBin.appendingPathComponent("loop-a")
+        let loopB = hostBin.appendingPathComponent("loop-b")
+        try fm.createSymbolicLink(atPath: loopA.path, withDestinationPath: "loop-b")
+        try fm.createSymbolicLink(atPath: loopB.path, withDestinationPath: "loop-a")
+        #expect(StackEnvironment.hasUnsafeExecutable(at: loopA.path, allowSymlinks: true))
+
+        // 5. Symlinked gluetun-stack CLI inside the bundle still fails closed
+        let externalCli = tempRoot.appendingPathComponent("external-cli")
+        try Data("#!/bin/sh\n".utf8).write(to: externalCli)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: externalCli.path)
+        try fm.removeItem(at: cliFile)
+        try fm.createSymbolicLink(atPath: cliFile.path, withDestinationPath: externalCli.path)
+        let symlinkedCliEnv = StackEnvironment.resolve(
+            bundleURL: appURL,
+            resourceURL: resourcesURL,
+            processEnvironment: [:]
+        )
+        #expect(symlinkedCliEnv.isRunningFromDiskImageOrTranslocation)
+    }
 }

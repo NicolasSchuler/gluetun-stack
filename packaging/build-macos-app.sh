@@ -110,6 +110,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [ -z "${DEVELOPER_DIR:-}" ] \
+  && [ "$(xcode-select -p 2>/dev/null || :)" = "/Library/Developer/CommandLineTools" ] \
+  && [ -x "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift" ]; then
+  DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+  export DEVELOPER_DIR
+  printf 'Using Xcode toolchain at %s...\n' "$DEVELOPER_DIR"
+fi
+
 printf 'Building GluetunStack (arm64 release)...\n'
 (
   cd "$repo_dir/macos-app"
@@ -250,7 +258,7 @@ fi
 
 if [ -n "$metadata_tool" ]; then
   printf 'Extracting AppIntents metadata with %s...\n' "$metadata_tool"
-  dev_dir=$(xcode-select -p 2>/dev/null || printf '/Applications/Xcode.app/Contents/Developer')
+  dev_dir=${DEVELOPER_DIR:-$(xcode-select -p 2>/dev/null || printf '/Applications/Xcode.app/Contents/Developer')}
   toolchain_dir="$dev_dir/Toolchains/XcodeDefault.xctoolchain"
   if [ ! -d "$toolchain_dir" ] && [ -d /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain ]; then
     toolchain_dir=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain

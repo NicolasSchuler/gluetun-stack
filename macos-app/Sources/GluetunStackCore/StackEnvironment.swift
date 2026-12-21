@@ -46,9 +46,20 @@ public struct StackEnvironment: Equatable, Sendable {
             if untrustedBundle {
                 self.isRunningFromDiskImageOrTranslocation = true
             } else if isAppBundle {
+                let bundledPythonRoot = URL(fileURLWithPath: bundlePath)
+                    .appendingPathComponent("Contents/Resources/python")
+                    .standardized.path
+                let pythonConfinedRoot =
+                    pythonExecutable.hasPrefix(bundledPythonRoot + "/")
+                    ? bundledPythonRoot
+                    : nil
                 self.isRunningFromDiskImageOrTranslocation =
                     Self.hasUnsafeExecutable(at: cliURL.path)
-                    || Self.hasUnsafeExecutable(at: pythonExecutable)
+                    || Self.hasUnsafeExecutable(
+                        at: pythonExecutable,
+                        allowSymlinks: true,
+                        confinedTo: pythonConfinedRoot
+                    )
             } else {
                 self.isRunningFromDiskImageOrTranslocation = false
             }
@@ -74,10 +85,7 @@ public struct StackEnvironment: Equatable, Sendable {
         return .standard
     }
 
-    /// Checks whether a candidate `.app` bundle or install path lives on a DMG,
-    /// under AppTranslocation, in a shared/temporary/download folder, behind a
-    /// symlinked ancestor, or with group/world-writable or foreign ownership.
-    public static func isUntrustedBundlePath(
+    private static func isUntrustedLocation(
         _ path: String,
         home: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> Bool {
@@ -107,6 +115,28 @@ public struct StackEnvironment: Equatable, Sendable {
             && (standardized.contains("/Downloads/") || standardized.contains("/.Trash/")) {
             return true
         }
+        return false
+    }
+
+    private static func canonicalRealPath(_ path: String) -> String? {
+        guard let resolved = Darwin.realpath(path, nil) else {
+            return nil
+        }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
+    /// Checks whether a candidate `.app` bundle or install path lives on a DMG,
+    /// under AppTranslocation, in a shared/temporary/download folder, behind a
+    /// symlinked ancestor, or with group/world-writable or foreign ownership.
+    public static func isUntrustedBundlePath(
+        _ path: String,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        if isUntrustedLocation(path, home: home) {
+            return true
+        }
+        let standardized = URL(fileURLWithPath: path).standardized.path
 
         let currentUID = getuid()
         var info = stat()
@@ -155,22 +185,72 @@ public struct StackEnvironment: Equatable, Sendable {
         return false
     }
 
-    public static func hasUnsafeExecutable(at path: String) -> Bool {
-        var info = stat()
-        guard lstat(path, &info) == 0 else {
+    public static func hasUnsafeExecutable(
+        at path: String,
+        allowSymlinks: Bool = false,
+        confinedTo allowedRoot: String? = nil,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        let currentUID = getuid()
+        let fm = FileManager.default
+        let maxSymlinkHops = 16
+        var currentPath = path
+        var hops = 0
+
+        while true {
+            var info = stat()
+            guard lstat(currentPath, &info) == 0 else {
+                // Missing initial path (e.g. synthetic test paths) is ignored;
+                // a dangling symlink target fails closed.
+                return hops > 0
+            }
+            if info.st_uid != 0 && info.st_uid != currentUID {
+                return true
+            }
+
+            let fileType = info.st_mode & S_IFMT
+            if fileType == S_IFLNK {
+                if !allowSymlinks || hops >= maxSymlinkHops {
+                    return true
+                }
+                guard let destination = try? fm.destinationOfSymbolicLink(atPath: currentPath),
+                      !destination.isEmpty else {
+                    return true
+                }
+                if destination.hasPrefix("/") {
+                    currentPath = URL(fileURLWithPath: destination).standardized.path
+                } else {
+                    let parent = URL(fileURLWithPath: currentPath).deletingLastPathComponent()
+                    currentPath = parent.appendingPathComponent(destination).standardized.path
+                }
+                hops += 1
+                continue
+            }
+
+            if fileType != S_IFREG {
+                return true
+            }
+            if (info.st_mode & 0o022) != 0 {
+                return true
+            }
+
+            guard let canonicalTarget = canonicalRealPath(currentPath) else {
+                return true
+            }
+            if isUntrustedLocation(canonicalTarget, home: home) {
+                return true
+            }
+            if let allowedRoot {
+                guard let canonicalRoot = canonicalRealPath(allowedRoot) else {
+                    return true
+                }
+                if canonicalTarget != canonicalRoot
+                    && !canonicalTarget.hasPrefix(canonicalRoot + "/") {
+                    return true
+                }
+            }
             return false
         }
-        if (info.st_mode & S_IFMT) == S_IFLNK {
-            return true
-        }
-        let currentUID = getuid()
-        if info.st_uid != 0 && info.st_uid != currentUID {
-            return true
-        }
-        if (info.st_mode & 0o022) != 0 {
-            return true
-        }
-        return false
     }
 
     public static func defaultRuntimePath(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String {

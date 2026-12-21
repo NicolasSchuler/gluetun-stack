@@ -52,7 +52,14 @@ test-docker:
 # Run macOS app Swift tests
 test-swift:
   @clt_plugin="/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing/libTestingMacros.dylib"; \
-  if [ "$(xcode-select -p 2>/dev/null || :)" = "/Library/Developer/CommandLineTools" ] && [ -f "$clt_plugin" ]; then \
+  xcode_dev="/Applications/Xcode.app/Contents/Developer"; \
+  if [ -z "${DEVELOPER_DIR:-}" ] \
+    && [ "$(xcode-select -p 2>/dev/null || :)" = "/Library/Developer/CommandLineTools" ] \
+    && [ -x "$xcode_dev/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift" ]; then \
+    cd macos-app && DEVELOPER_DIR="$xcode_dev" swift test; \
+  elif [ -z "${DEVELOPER_DIR:-}" ] \
+    && [ "$(xcode-select -p 2>/dev/null || :)" = "/Library/Developer/CommandLineTools" ] \
+    && [ -f "$clt_plugin" ]; then \
     cd macos-app && swift test -Xswiftc -load-plugin-library -Xswiftc "$clt_plugin"; \
   else \
     cd macos-app && swift test; \
