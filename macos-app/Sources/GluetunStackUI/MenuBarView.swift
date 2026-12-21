@@ -102,8 +102,13 @@ public struct MenuBarView: View {
         }
         .padding(14)
         .frame(width: 336)
+        .background {
+            Color(nsColor: .windowBackgroundColor)
+                .ignoresSafeArea()
+        }
         .animation(reduceMotion ? nil : Motion.stateChange, value: viewModel.isCountryDrawerOpen)
-        .animation(Motion.feedback, value: viewModel.copiedNotice)
+        .animation(reduceMotion ? nil : Motion.stateChange, value: controller.quickSwitchNotice)
+        .animation(reduceMotion ? nil : Motion.feedback, value: viewModel.copiedNotice)
         .overlay {
             if viewModel.isDropTargeted {
                 FrostedDropOverlayView(

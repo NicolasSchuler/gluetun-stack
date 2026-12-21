@@ -1218,4 +1218,105 @@ struct CoreTests {
         )
         #expect(symlinkedCliEnv.isRunningFromDiskImageOrTranslocation)
     }
+
+    @Test("LogLineSanitizer strips ANSI escapes, resolves carriage returns, and keeps tabs")
+    func logLineSanitizerCleansDockerProgressOutput() {
+        #expect(LogLineSanitizer.sanitize("\u{001B}[32mPASS: healthy\u{001B}[0m") == "PASS: healthy")
+        #expect(LogLineSanitizer.sanitize("\u{001B}[1A\u{001B}[2K\u{001B}[?25l") == "")
+        #expect(LogLineSanitizer.sanitize("\u{001B}]0;window title\u{0007}Pulling image") == "Pulling image")
+        #expect(LogLineSanitizer.sanitize("\u{001B}(B\u{001B}=\u{001B}7Pulling gluetun\u{001B}8") == "Pulling gluetun")
+        #expect(LogLineSanitizer.sanitize("Downloading 12%\rDownloading 64%\rDownloading 100%") == "Downloading 100%")
+        #expect(LogLineSanitizer.sanitize("gluetun\tPulled   \r\n") == "gluetun\tPulled")
+        #expect(LogLineSanitizer.sanitize("foo\u{0008}bar") == "foobar")
+    }
+
+    @Test("childEnvironment forces plain non-color compose output and firstActionableError sanitizes ANSI")
+    @MainActor
+    func childEnvAndErrorBannerStripColorAndProgressNoise() {
+        let env = StackEnvironment.resolve(
+            bundleURL: URL(fileURLWithPath: "/tmp/dev-build"),
+            resourceURL: nil,
+            processEnvironment: [:]
+        )
+        let child = env.childEnvironment(baseEnvironment: [:])
+        #expect(child["NO_COLOR"] == "1")
+        #expect(child["COMPOSE_PROGRESS"] == "plain")
+
+        let controller = AppController.makePreview()
+        let result = ProcessResult(
+            exitCode: 1,
+            stdout: "",
+            stderr: "Pulling 10%\r\u{001B}[31mFAIL: WireGuard handshake timed out\u{001B}[0m\n"
+        )
+        #expect(controller.firstActionableError(from: result) == "FAIL: WireGuard handshake timed out")
+    }
+
+    @Test("AppController keeps monotonic liveLogEntries IDs when trimming liveLogLines past 250")
+    @MainActor
+    func appControllerLogStartIDAdvancesOnTrim() {
+        let controller = AppController.makePreview()
+        for i in 0..<260 {
+            controller.appendLog("line \(i)")
+        }
+        controller.flushPendingLogLines()
+        #expect(controller.liveLogLines.count == 250)
+        #expect(controller.logStartID == 10)
+        #expect(controller.liveLogLines.first == "line 10")
+        #expect(controller.liveLogLines.last == "line 259")
+        #expect(controller.liveLogEntries.count == 250)
+        #expect(controller.liveLogEntries.first == LiveLogEntry(id: 10, text: "line 10"))
+        #expect(controller.liveLogEntries.last == LiveLogEntry(id: 259, text: "line 259"))
+
+        // Appending one more line preserves the ID of every surviving row.
+        let prevLast = controller.liveLogEntries.last
+        controller.appendLog("line 260")
+        controller.flushPendingLogLines()
+        #expect(controller.liveLogEntries.count == 250)
+        #expect(controller.liveLogEntries.first == LiveLogEntry(id: 11, text: "line 11"))
+        #expect(controller.liveLogEntries[248] == prevLast)
+        #expect(controller.liveLogEntries.last == LiveLogEntry(id: 260, text: "line 260"))
+
+        controller.clearLiveLogs()
+        #expect(controller.liveLogLines.isEmpty)
+        #expect(controller.liveLogEntries.isEmpty)
+        #expect(controller.logStartID == 0)
+    }
+
+    @Test("Dismissable activity notices auto-clear and reset their timer on replacement")
+    @MainActor
+    func activityNoticesAutoDismiss() async {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gluetun-notice-\(UUID().uuidString)")
+        let manager = TorrentManager(
+            stateDir: tempDir,
+            services: .preview,
+            noticeAutoDismissNanoseconds: 250_000_000
+        )
+        defer { manager.shutdown() }
+        manager.noticeMessage = "Added Linux ISO."
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        #expect(manager.noticeMessage == "Added Linux ISO.")
+
+        // Replacing resets the timer so the newer notice stays visible longer.
+        manager.noticeMessage = "Copied magnet link."
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        #expect(manager.noticeMessage == "Copied magnet link.")
+
+        for _ in 0..<75 where manager.noticeMessage != nil {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(manager.noticeMessage == nil)
+
+        let controller = AppController(
+            services: .preview,
+            noticeAutoDismissNanoseconds: 120_000_000
+        )
+        defer { controller.shutdown() }
+        controller.quickSwitchNotice = "Reconnected — Proton selected the same exit IP."
+        #expect(controller.quickSwitchNotice != nil)
+        for _ in 0..<75 where controller.quickSwitchNotice != nil {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(controller.quickSwitchNotice == nil)
+    }
 }

@@ -29,7 +29,11 @@ public final class TorrentManager {
     public private(set) var primarySelectedHash: String?
     public var removeConfirmationTargets: [TorrentItem] = []
     public private(set) var clipboardMagnet: IncomingTorrentSource?
-    public var noticeMessage: String?
+    public var noticeMessage: String? {
+        didSet {
+            scheduleNoticeAutoDismiss()
+        }
+    }
     public var errorMessage: String?
     public private(set) var isLoading: Bool = false
     public private(set) var defaultHandlerStatus: DefaultHandlerStatus = DefaultHandlerStatus()
@@ -103,6 +107,7 @@ public final class TorrentManager {
     @ObservationIgnored internal var dynamicClientURL: URL?
     @ObservationIgnored private let activePollIntervalNanoseconds: UInt64
     @ObservationIgnored private let backgroundPollIntervalNanoseconds: UInt64
+    @ObservationIgnored private let noticeAutoDismissNanoseconds: UInt64
 
     @ObservationIgnored internal var stackState: StackState = .stopped
     @ObservationIgnored internal var stackProfile: StackProfile = .full
@@ -112,6 +117,7 @@ public final class TorrentManager {
     @ObservationIgnored private var isMenuBarOpen: Bool = false
     @ObservationIgnored private var autoAuthAttemptedForCurrentRun: Bool = false
     @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var noticeDismissTask: Task<Void, Never>?
     @ObservationIgnored private var currentPollInterval: UInt64?
     @ObservationIgnored private var lastPasteboardChangeCount: Int = -1
     @ObservationIgnored private var seenIncompleteHashes: Set<String> = []
@@ -133,7 +139,8 @@ public final class TorrentManager {
         defaults: UserDefaults = .standard,
         services: PlatformServices = .live,
         activePollIntervalNanoseconds: UInt64 = 2_000_000_000,
-        backgroundPollIntervalNanoseconds: UInt64 = 5_000_000_000
+        backgroundPollIntervalNanoseconds: UInt64 = 5_000_000_000,
+        noticeAutoDismissNanoseconds: UInt64 = 8_000_000_000
     ) {
         self.stateDir = stateDir
         self.defaults = defaults
@@ -141,6 +148,7 @@ public final class TorrentManager {
         self.injectedClient = client
         self.activePollIntervalNanoseconds = activePollIntervalNanoseconds
         self.backgroundPollIntervalNanoseconds = backgroundPollIntervalNanoseconds
+        self.noticeAutoDismissNanoseconds = noticeAutoDismissNanoseconds
         if client == nil {
             let defaultURL = URL(string: "http://127.0.0.1:8080")!
             self.dynamicClient = try? QbtWebAPIClient(baseURL: defaultURL)
@@ -172,6 +180,11 @@ public final class TorrentManager {
         }
     }
 
+    deinit {
+        pollTask?.cancel()
+        noticeDismissTask?.cancel()
+    }
+
     internal var activeClient: QbtWebAPIClient? {
         injectedClient ?? dynamicClient
     }
@@ -180,12 +193,27 @@ public final class TorrentManager {
     public func shutdown() {
         pollTask?.cancel()
         pollTask = nil
+        noticeDismissTask?.cancel()
+        noticeDismissTask = nil
         currentPollInterval = nil
         let clientToInvalidate = dynamicClient
         dynamicClient = nil
         dynamicClientURL = nil
         if let clientToInvalidate {
             Task { await clientToInvalidate.invalidate() }
+        }
+    }
+
+    private func scheduleNoticeAutoDismiss() {
+        noticeDismissTask?.cancel()
+        noticeDismissTask = nil
+        guard noticeMessage != nil, noticeAutoDismissNanoseconds > 0 else { return }
+        let delay = noticeAutoDismissNanoseconds
+        noticeDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            guard !Task.isCancelled else { return }
+            self?.noticeDismissTask = nil
+            self?.noticeMessage = nil
         }
     }
 

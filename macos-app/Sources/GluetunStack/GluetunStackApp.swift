@@ -161,6 +161,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
     }
 
+    func applicationShouldHandleReopen(
+        _ sender: NSApplication,
+        hasVisibleWindows flag: Bool
+    ) -> Bool {
+        if !flag {
+            openMainWindow?()
+        }
+        return true
+    }
+
     private func dispatchIncomingURLs(_ urls: [URL], to controller: AppController) {
         openMainWindow?()
         NSApp.activate(ignoringOtherApps: true)
@@ -304,7 +314,7 @@ struct GluetunStackApp: App {
             .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
         }
         .handlesExternalEvents(matching: ["*"])
-        .defaultSize(width: 780, height: 660)
+        .defaultSize(width: 780, height: 780)
         .windowResizability(.contentMinSize)
         .commands {
             // Every shortcut is defined once, here, so it shows in a menu and

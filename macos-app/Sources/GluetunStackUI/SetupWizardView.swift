@@ -554,18 +554,34 @@ public struct SetupWizardView: View {
                     .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
             )
 
-            if !controller.liveLogLines.isEmpty {
+            let entries = controller.liveLogEntries
+            if !entries.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     sectionTitle("Verification Log")
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 3) {
-                            ForEach(Array(controller.liveLogLines.enumerated()), id: \.offset) { _, line in
-                                Text(line)
-                                    .font(.system(.caption, design: .monospaced))
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(entries) { entry in
+                                    Text(entry.text)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .id(entry.id)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                        }
+                        .onAppear {
+                            if let lastID = entries.last?.id {
+                                proxy.scrollTo(lastID, anchor: .bottom)
                             }
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
+                        .onChange(of: entries.last?.id) { _, lastID in
+                            if let lastID {
+                                proxy.scrollTo(lastID, anchor: .bottom)
+                            }
+                        }
                     }
                     .frame(height: 110)
                     .background(

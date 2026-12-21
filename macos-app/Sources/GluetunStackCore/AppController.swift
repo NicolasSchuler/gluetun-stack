@@ -26,12 +26,28 @@ public enum BusyOperation: Equatable, Sendable {
     }
 }
 
+/// One live Activity Log line with a monotonic identity that remains stable
+/// across 250-line ring-buffer trims so SwiftUI reuses existing rows.
+public struct LiveLogEntry: Identifiable, Equatable, Sendable {
+    public let id: Int
+    public let text: String
+}
+
 @MainActor
 @Observable
 public final class AppController {
     public private(set) var status: StackStatus
     public internal(set) var busyOperation: BusyOperation?
+    public var liveLogEntries: [LiveLogEntry] {
+        liveLogLines.enumerated().map { idx, text in
+            LiveLogEntry(id: logStartID + idx, text: text)
+        }
+    }
+
     public internal(set) var liveLogLines: [String] = []
+    /// Monotonic ID assigned to `liveLogLines[0]` so SwiftUI rows retain stable
+    /// identities when older lines are trimmed from the 250-line buffer.
+    public private(set) var logStartID: Int = 0
     public var lastErrorMessage: String?
     public internal(set) var availableUpdate: UpdateRelease?
     public internal(set) var updateCheckStatus: String?
@@ -89,7 +105,11 @@ public final class AppController {
             defaults.set(savedCountryPool, forKey: Self.savedCountryPoolKey)
         }
     }
-    public var quickSwitchNotice: String?
+    public var quickSwitchNotice: String? {
+        didSet {
+            scheduleQuickSwitchNoticeAutoDismiss()
+        }
+    }
     internal private(set) var wakeEventCount: Int = 0
     public var operationProgress: OperationProgressTracker = OperationProgressTracker()
     public var showCountryFlags: Bool {
@@ -110,6 +130,7 @@ public final class AppController {
     @ObservationIgnored internal let defaults: UserDefaults
     @ObservationIgnored private let workspaceNotificationCenter: NotificationCenter
     @ObservationIgnored private let wakeRefreshDelayNanoseconds: UInt64
+    @ObservationIgnored private let noticeAutoDismissNanoseconds: UInt64
     @ObservationIgnored nonisolated(unsafe) private var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private var wakeRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var watcher: MonitorStatusWatcher?
@@ -127,6 +148,7 @@ public final class AppController {
     @ObservationIgnored internal var startCancelled = false
     @ObservationIgnored private var pendingLogBuffer: [String] = []
     @ObservationIgnored private var logFlushTask: Task<Void, Never>?
+    @ObservationIgnored private var quickSwitchNoticeDismissTask: Task<Void, Never>?
 
     internal static let cacheTTLSeconds: TimeInterval = 45
     private static let autoUpdateKey = "autoUpdateChecksEnabled"
@@ -149,6 +171,7 @@ public final class AppController {
         initialStatus: StackStatus? = nil,
         workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
         wakeRefreshDelayNanoseconds: UInt64 = 2_000_000_000,
+        noticeAutoDismissNanoseconds: UInt64 = 8_000_000_000,
         torrentManager: TorrentManager? = nil,
         powerGuard: PowerGuardManager? = nil,
         diskGuard: DiskGuardManager? = nil
@@ -162,6 +185,7 @@ public final class AppController {
         self.defaults = resolvedDefaults
         self.workspaceNotificationCenter = workspaceNotificationCenter
         self.wakeRefreshDelayNanoseconds = wakeRefreshDelayNanoseconds
+        self.noticeAutoDismissNanoseconds = noticeAutoDismissNanoseconds
 
         let resolvedStatus = initialStatus ?? StackStatus(
             codeDir: environment.codeDir.path,
@@ -279,6 +303,7 @@ public final class AppController {
         updateTimer?.invalidate()
         wakeRefreshTask?.cancel()
         logFlushTask?.cancel()
+        quickSwitchNoticeDismissTask?.cancel()
     }
 
     public func shutdown() {
@@ -290,6 +315,8 @@ public final class AppController {
         wakeRefreshTask = nil
         logFlushTask?.cancel()
         logFlushTask = nil
+        quickSwitchNoticeDismissTask?.cancel()
+        quickSwitchNoticeDismissTask = nil
         if let observer = wakeObserver {
             workspaceNotificationCenter.removeObserver(observer)
             wakeObserver = nil
@@ -635,7 +662,17 @@ public final class AppController {
         }.value
     }
 
-    internal func appendLog(_ line: String) {
+    internal func clearLiveLogs() {
+        pendingLogBuffer.removeAll(keepingCapacity: true)
+        logFlushTask?.cancel()
+        logFlushTask = nil
+        liveLogLines = []
+        logStartID = 0
+    }
+
+    internal func appendLog(_ rawLine: String) {
+        let line = LogLineSanitizer.sanitize(rawLine)
+        guard !line.isEmpty else { return }
         operationProgress.consumeLine(line)
         // Keep machine-readable PROGRESS_EVENT lines out of the human Activity Log.
         if OperationProgressTracker.isStructuredProgressEvent(line) {
@@ -656,14 +693,29 @@ public final class AppController {
         liveLogLines.append(contentsOf: pendingLogBuffer)
         pendingLogBuffer.removeAll(keepingCapacity: true)
         if liveLogLines.count > 250 {
-            liveLogLines.removeFirst(liveLogLines.count - 250)
+            let overflow = liveLogLines.count - 250
+            liveLogLines.removeFirst(overflow)
+            logStartID += overflow
+        }
+    }
+
+    private func scheduleQuickSwitchNoticeAutoDismiss() {
+        quickSwitchNoticeDismissTask?.cancel()
+        quickSwitchNoticeDismissTask = nil
+        guard quickSwitchNotice != nil, noticeAutoDismissNanoseconds > 0 else { return }
+        let delay = noticeAutoDismissNanoseconds
+        quickSwitchNoticeDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            guard !Task.isCancelled else { return }
+            self?.quickSwitchNoticeDismissTask = nil
+            self?.quickSwitchNotice = nil
         }
     }
 
     internal func firstActionableError(from result: ProcessResult) -> String {
         let combined = (result.stderr + "\n" + result.stdout)
             .components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .map { LogLineSanitizer.sanitize($0).trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && !OperationProgressTracker.isStructuredProgressEvent($0) }
         if let hit = combined.first(where: {
             $0.hasPrefix("LEAK:") || $0.hasPrefix("FAIL:") || $0.hasPrefix("Runtime:")

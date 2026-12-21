@@ -383,6 +383,8 @@ public struct StackEnvironment: Equatable, Sendable {
         env["PYTHONNOUSERSITE"] = "1"
         env["PYTHONSAFEPATH"] = "1"
         env["GLUETUN_PROGRESS_EVENTS"] = "1"
+        env["NO_COLOR"] = "1"
+        env["COMPOSE_PROGRESS"] = "plain"
         if let podmanComposeProvider, !podmanComposeProvider.isEmpty {
             env["PODMAN_COMPOSE_PROVIDER"] = podmanComposeProvider
         }

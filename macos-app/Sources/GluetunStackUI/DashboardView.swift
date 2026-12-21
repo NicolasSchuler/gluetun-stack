@@ -19,7 +19,7 @@ public final class DashboardViewModel {
     public var torrentFilter: TorrentFilter = .active
     public var isDropTargeted: Bool = false
 
-    public init(showActivityLog: Bool = false, isInspectorPresented: Bool = false) {
+    public init(showActivityLog: Bool = true, isInspectorPresented: Bool = false) {
         self.showActivityLog = showActivityLog
         self.isInspectorPresented = isInspectorPresented
     }
@@ -49,13 +49,11 @@ public struct DashboardView: View {
     @FocusState private var isSearchFocused: Bool
     @FocusState private var isListFocused: Bool
 
-    private static let activityLogAnchor = "activity-log"
-    /// Label column width in the details card. Fits "Downloads" at 11 pt.
     private static let detailLabelWidth: CGFloat = 58
 
     public init(
         controller: AppController,
-        initiallyShowLog: Bool = false,
+        initiallyShowLog: Bool = true,
         settingsModel: SettingsViewModel? = nil
     ) {
         self.controller = controller
@@ -89,47 +87,34 @@ public struct DashboardView: View {
 
             Divider()
 
-            ScrollViewReader { scrollProxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        if controller.operationProgress.isVisible {
-                            OperationStepperCardView(
-                                tracker: controller.operationProgress,
-                                isRunning: controller.busyOperation != nil,
-                                onShowLog: { setActivityLogVisible(true) },
-                                onDismiss: controller.busyOperation == nil
-                                    ? { controller.operationProgress.reset() }
-                                    : nil
-                            )
-                            .transition(Motion.banner(reduceMotion: reduceMotion))
-                        }
-                        bannersSection
-                        detailsSection
-                        if controller.status.profile == .full {
-                            transfersSection
-                        } else {
-                            vpnOnlySection
-                        }
-                        if viewModel.showActivityLog {
-                            activityLogSection
-                                .id(Self.activityLogAnchor)
-                                .transition(.opacity)
-                        }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if controller.operationProgress.isVisible {
+                        OperationStepperCardView(
+                            tracker: controller.operationProgress,
+                            isRunning: controller.busyOperation != nil,
+                            onShowLog: { setActivityLogVisible(true) },
+                            onDismiss: controller.busyOperation == nil
+                                ? { controller.operationProgress.reset() }
+                                : nil
+                        )
+                        .transition(Motion.banner(reduceMotion: reduceMotion))
                     }
-                    .padding(20)
-                    .animation(Motion.stateChange, value: bannerInputs)
-                    .animation(Motion.stateChange, value: controller.operationProgress.isVisible)
-                    .animation(Motion.stateChange, value: viewModel.showActivityLog)
-                }
-                .onChange(of: viewModel.showActivityLog) { _, shown in
-                    guard shown else { return }
-                    DispatchQueue.main.async {
-                        withAnimation(reduceMotion ? nil : Motion.stateChange) {
-                            scrollProxy.scrollTo(Self.activityLogAnchor, anchor: .bottom)
-                        }
+                    bannersSection
+                    detailsSection
+                    if controller.status.profile == .full {
+                        transfersSection
+                    } else {
+                        vpnOnlySection
                     }
                 }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 14)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .animation(reduceMotion ? nil : Motion.stateChange, value: bannerInputs)
+                .animation(reduceMotion ? nil : Motion.stateChange, value: controller.operationProgress.isVisible)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay {
                 if viewModel.isDropTargeted {
                     FrostedDropOverlayView(
@@ -140,15 +125,25 @@ public struct DashboardView: View {
                     .transition(.opacity)
                 }
             }
-            .animation(Motion.feedback, value: viewModel.isDropTargeted)
+            .animation(reduceMotion ? nil : Motion.feedback, value: viewModel.isDropTargeted)
             .onDrop(
                 of: [.fileURL, .url, .plainText],
                 isTargeted: $viewModel.isDropTargeted
             ) { providers in
                 handleTorrentDropProviders(providers, into: torrents)
             }
+
+            if viewModel.showActivityLog {
+                Divider()
+                activityLogSection
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 8)
+                    .background(Color(nsColor: .windowBackgroundColor))
+                    .transition(.opacity)
+            }
         }
-        .frame(minWidth: 700, minHeight: 540)
+        .animation(reduceMotion ? nil : Motion.stateChange, value: viewModel.showActivityLog)
+        .frame(minWidth: 700, minHeight: 620)
         .toolbar { dashboardToolbar }
         .inspector(isPresented: $viewModel.isInspectorPresented) {
             TorrentInspectorContentView(
@@ -1759,8 +1754,8 @@ public struct DashboardView: View {
     // MARK: - Activity Log
 
     private var activityLogSection: some View {
-        let lines = controller.liveLogLines
-        let firstFailure = lines.firstIndex { ActivityLogLineKind.classify($0) == .failure }
+        let entries = controller.liveLogEntries
+        let firstFailure = entries.first { ActivityLogLineKind.classify($0.text) == .failure }?.id
 
         return ScrollViewReader { proxy in
             VStack(alignment: .leading, spacing: 6) {
@@ -1811,22 +1806,25 @@ public struct DashboardView: View {
                 }
 
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 3) {
-                        if lines.isEmpty {
+                    // Use VStack (not LazyVStack) with monotonic entry IDs: the buffer
+                    // is capped at 250 lines, and LazyVStack can overlap wrapped rows
+                    // when heights change or indices shift after trimming.
+                    VStack(alignment: .leading, spacing: 4) {
+                        if entries.isEmpty {
                             Text("No output from this session yet. Open the monitor log to see earlier checks.")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         } else {
-                            ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
-                                ActivityLogLineView(line: line)
-                                    .id(idx)
+                            ForEach(entries) { entry in
+                                ActivityLogLineView(line: entry.text)
+                                    .id(entry.id)
                             }
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
                 }
-                .frame(height: 150)
+                .frame(height: 104)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(Color(nsColor: .textBackgroundColor))
@@ -1837,13 +1835,13 @@ public struct DashboardView: View {
                 )
             }
             .onAppear {
-                if let last = lines.indices.last {
-                    proxy.scrollTo(last, anchor: .bottom)
+                if let lastID = entries.last?.id {
+                    proxy.scrollTo(lastID, anchor: .bottom)
                 }
             }
-            .onChange(of: controller.liveLogLines.count) { _, count in
-                if count > 0 {
-                    proxy.scrollTo(count - 1, anchor: .bottom)
+            .onChange(of: entries.last?.id) { _, lastID in
+                if let lastID {
+                    proxy.scrollTo(lastID, anchor: .bottom)
                 }
             }
         }
@@ -1876,9 +1874,11 @@ private struct ActivityLogLineView: View {
             Text(line)
                 .font(.system(.subheadline, design: .monospaced))
                 .fontWeight(kind == .failure ? .semibold : .regular)
+                .lineSpacing(1)
                 .foregroundStyle(.primary)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }

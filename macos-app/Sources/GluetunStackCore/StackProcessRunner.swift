@@ -30,6 +30,46 @@ public enum StackProcessError: LocalizedError, Equatable, Sendable {
     }
 }
 
+/// Strips ANSI escape sequences, resolves carriage-return overwrites to their
+/// final rendered segment, and drops non-printable control characters so live
+/// Docker/Podman progress output renders cleanly without overlapping glyphs.
+public enum LogLineSanitizer {
+    private static let ansiEscapePattern = try! NSRegularExpression(
+        pattern: #"\u001B\[[0-?]*[ -/]*[@-~]|\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)|\u001B(?:[ -/]+[0-~]|[0-Z\\^-~])"#
+    )
+
+    public static func sanitize(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+        let fullRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+        let withoutAnsi = ansiEscapePattern.stringByReplacingMatches(
+            in: raw,
+            range: fullRange,
+            withTemplate: ""
+        )
+        // A carriage return moves the cursor back to column 0, so keep the
+        // last non-empty overwrite frame just like a terminal line buffer.
+        let resolvedLine: Substring
+        if withoutAnsi.contains("\r") {
+            let parts = withoutAnsi.split(separator: "\r", omittingEmptySubsequences: true)
+            resolvedLine = parts.last ?? ""
+        } else {
+            resolvedLine = withoutAnsi[...]
+        }
+        var scalars = String.UnicodeScalarView()
+        scalars.reserveCapacity(resolvedLine.unicodeScalars.count)
+        for scalar in resolvedLine.unicodeScalars {
+            if scalar == "\t" || (scalar.value >= 0x20 && scalar.value != 0x7F && !(scalar.value >= 0x80 && scalar.value <= 0x9F)) {
+                scalars.append(scalar)
+            }
+        }
+        let cleaned = String(scalars)
+        if let lastNonWS = cleaned.lastIndex(where: { !$0.isWhitespace }) {
+            return String(cleaned[...lastNonWS])
+        }
+        return ""
+    }
+}
+
 /// Runs bundled CLI commands safely using `posix_spawn` with atomic
 /// `POSIX_SPAWN_SETPGROUP` (eliminating the post-exec `setpgid` `EACCES` race),
 /// non-blocking GCD I/O and process-exit sources, per-command timeouts,
@@ -323,8 +363,7 @@ public final class StackProcessRunner: StackCLIExecuting, @unchecked Sendable {
             while let nl = buffer.firstIndex(of: 0x0A) {
                 let slice = buffer.prefix(upTo: nl)
                 buffer.removeSubrange(...nl)
-                let line = String(decoding: slice, as: UTF8.self)
-                    .trimmingCharacters(in: .newlines)
+                let line = LogLineSanitizer.sanitize(String(decoding: slice, as: UTF8.self))
                 if !line.isEmpty {
                     lines.append(line)
                 }
@@ -345,8 +384,7 @@ public final class StackProcessRunner: StackCLIExecuting, @unchecked Sendable {
             var tailLines: [String] = []
             if onOutputLine != nil {
                 for pending in [pendingStdout, pendingStderr] where !pending.isEmpty {
-                    let tail = String(decoding: pending, as: UTF8.self)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let tail = LogLineSanitizer.sanitize(String(decoding: pending, as: UTF8.self))
                     if !tail.isEmpty {
                         tailLines.append(tail)
                     }

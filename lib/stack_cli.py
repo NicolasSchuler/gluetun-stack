@@ -5301,6 +5301,8 @@ def _stream_lifecycle_script(
     active_proc_holder: list[subprocess.Popen[str] | None] | None = None,
 ) -> tuple[int, str]:
     env = os.environ.copy()
+    env.setdefault("NO_COLOR", "1")
+    env.setdefault("COMPOSE_PROGRESS", "plain")
     env["STACK_LIFECYCLE_PID"] = str(os.getpid())
     if code_dir.resolve() != state_dir.resolve():
         env["GLUETUN_STACK_HOME"] = str(state_dir)

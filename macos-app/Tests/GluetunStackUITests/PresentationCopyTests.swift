@@ -293,4 +293,11 @@ struct PresentationCopyTests {
                 == "Refresh Recommended (40 days old)"
         )
     }
+
+    @Test("Dashboard shows the activity log by default")
+    @MainActor
+    func dashboardShowsActivityLogByDefault() {
+        let model = DashboardViewModel()
+        #expect(model.showActivityLog)
+    }
 }

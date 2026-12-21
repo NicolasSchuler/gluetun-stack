@@ -205,10 +205,14 @@ struct SettingsRuntimeTab: View {
                                     )
                                     .font(.caption2.monospaced())
                                     .foregroundStyle(.primary)
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
                                 } else {
                                     Text("\(shortName): unchanged (\(shortDigest(img.afterDigest ?? img.afterId)))")
                                         .font(.caption2.monospaced())
                                         .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
                             if let hint = res.failure?.hint, !hint.isEmpty {

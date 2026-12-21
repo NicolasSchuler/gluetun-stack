@@ -15,7 +15,7 @@ public extension AppController {
         guard busyOperation == nil else { return false }
         busyOperation = .initializing
         lastErrorMessage = nil
-        liveLogLines = []
+        clearLiveLogs()
         defer {
             flushPendingLogLines()
             busyOperation = nil
@@ -73,7 +73,7 @@ public extension AppController {
         guard canMutateStack else { return }
         busyOperation = .starting
         lastErrorMessage = nil
-        liveLogLines = []
+        clearLiveLogs()
         startCancelled = false
         operationProgress.begin(
             operation: .starting,
@@ -135,7 +135,7 @@ public extension AppController {
         guard canMutateStack else { return }
         busyOperation = .stopping
         lastErrorMessage = nil
-        liveLogLines = []
+        clearLiveLogs()
         defer {
             flushPendingLogLines()
             busyOperation = nil
@@ -182,7 +182,7 @@ public extension AppController {
         busyOperation = .reconnecting(detail: detail)
         lastErrorMessage = nil
         quickSwitchNotice = nil
-        liveLogLines = []
+        clearLiveLogs()
         startCancelled = false
         operationProgress.begin(
             operation: .reconnecting(detail: detail),
@@ -356,7 +356,7 @@ public extension AppController {
         guard busyOperation == nil else { return }
         busyOperation = .checking
         lastErrorMessage = nil
-        liveLogLines = []
+        clearLiveLogs()
         defer {
             flushPendingLogLines()
             busyOperation = nil
@@ -397,7 +397,7 @@ public extension AppController {
         guard canMutateStack else { return nil }
         busyOperation = .upgradingImages
         lastErrorMessage = nil
-        liveLogLines = []
+        clearLiveLogs()
         if !pullOnly {
             operationProgress.begin(
                 operation: .upgradingImages,

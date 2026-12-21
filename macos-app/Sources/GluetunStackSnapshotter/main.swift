@@ -9,7 +9,9 @@ import SwiftUI
 enum SnapshotSize {
     /// The main window's default size (`defaultSize` in GluetunStackApp); the
     /// Dashboard and the Setup Wizard share that window.
-    static let mainWindow = CGSize(width: 780, height: 660)
+    static let mainWindow = CGSize(width: 780, height: 780)
+    /// The Dashboard's minimum window frame (`minWidth`/`minHeight` in DashboardView).
+    static let mainWindowMin = CGSize(width: 700, height: 620)
     /// The Settings scene's fixed frame.
     static let settingsWindow = CGSize(width: 680, height: 640)
     /// The Torrent Inspector column's ideal width.
@@ -726,11 +728,69 @@ func runAllSnapshots(outputDir: URL) throws {
         infoHash: "0123456789abcdef0123456789abcdef01234567"
     )
 
+    let crowdedController = AppController.makePreview(
+        environment: env,
+        initialStatus: StackStatus(
+            codeVersion: "1.0.0",
+            monitorCodeVersion: "1.0.0",
+            state: .running,
+            configured: configured,
+            monitor: MonitorInfo(running: true, pid: 4812, ready: true, lastCheckAt: "2026-12-18T05:10:00Z", lastExitCode: 0),
+            runtime: RuntimeInfo(engine: "docker", name: "desktop-linux", available: true, runningContainerCount: 4),
+            config: configSummary,
+            vpn: VpnInfo(mode: "port-forwarding", exitIp: "185.159.157.42", country: "Switzerland", city: "Zurich", forwardedPort: 51820),
+            webui: WebUIInfo(url: "http://127.0.0.1:8080", username: "admin", reachable: true, passwordConfigured: true),
+            proxy: ProxyInfo(
+                enabled: true,
+                port: 8888,
+                socks5Enabled: true,
+                socks5Port: 1080,
+                reachable: true,
+                socks5Reachable: true,
+                credentialsConfigured: true
+            )
+        ),
+        configSnapshot: connectedController.configSnapshot,
+        countryCatalog: connectedController.countryCatalog,
+        liveLogLines: [
+            "PASS: WireGuard handshake verified",
+            "PASS: control server refused unauthenticated access (HTTP 401)",
+            "PASS: forwarded port 51820 synced to qBittorrent",
+        ]
+    )
+    crowdedController.quickSwitchNotice = "Reconnected — Proton selected the same exit IP."
+    crowdedController.torrents.applyPreviewFixture(
+        authState: .authenticated,
+        torrents: sampleTorrents,
+        transferInfo: sampleTransferInfo,
+        speedHistory: sampleHistory
+    )
+    crowdedController.torrents.selectTorrent(
+        hash: sampleTorrents[0].hash,
+        modifier: .single,
+        visibleOrder: sampleTorrents
+    )
+    crowdedController.torrents.selectTorrent(
+        hash: sampleTorrents[1].hash,
+        modifier: .toggle,
+        visibleOrder: sampleTorrents
+    )
+
     for (dark, suffix) in [(false, "light"), (true, "dark")] {
         try renderSnapshot(
             DashboardView(controller: connectedController),
             width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("dashboard-connected-\(suffix).png")
+        )
+        try renderSnapshot(
+            DashboardView(controller: crowdedController),
+            width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
+            to: outputDir.appendingPathComponent("dashboard-crowded-\(suffix).png")
+        )
+        try renderSnapshot(
+            DashboardView(controller: crowdedController),
+            width: SnapshotSize.mainWindowMin.width, height: SnapshotSize.mainWindowMin.height, dark: dark,
+            to: outputDir.appendingPathComponent("dashboard-crowded-min-\(suffix).png")
         )
         try renderSnapshot(
             DashboardView(controller: multiSelectController),
