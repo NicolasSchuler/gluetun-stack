@@ -63,6 +63,112 @@ public enum DiagnosticsExportHelper {
     }
 }
 
+/// Presents the `.torrent` open panel and hands the chosen files to the
+/// fail-closed add flow. Shared by the Dashboard's Add menu and File ▸ Add
+/// Torrent File… so ⌘O is defined once.
+public enum TorrentFilePicker {
+    @MainActor
+    public static func present(into torrents: TorrentManager) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        if let torrentType = UTType("org.bittorrent.torrent") {
+            panel.allowedContentTypes = [torrentType]
+        }
+        if panel.runModal() == .OK {
+            torrents.handleIncomingURLs(panel.urls)
+        }
+    }
+}
+
+/// Public documentation linked from the Help menu.
+public enum ProjectLinks {
+    public static let documentation = URL(
+        string: "https://github.com/NicolasSchuler/gluetun-stack/blob/main/docs/README.md"
+    )!
+    public static let troubleshooting = URL(
+        string: "https://github.com/NicolasSchuler/gluetun-stack/blob/main/docs/troubleshooting.md"
+    )!
+}
+
+/// Window-level shortcuts reuse text-editing keys (⌘V pastes a magnet, ⌘A
+/// selects all torrents, ⌘⌫ removes them). When a text field has focus, the
+/// key belongs to the field, so the shortcut forwards the standard editing
+/// action instead of acting on torrents.
+public enum TextInputFocus {
+    /// True when `responder` is an editable text view, including the shared
+    /// field editor AppKit installs for a focused `TextField` or `SecureField`.
+    @MainActor
+    public static func isEditingText(_ responder: NSResponder?) -> Bool {
+        guard let textView = responder as? NSTextView else {
+            return false
+        }
+        return textView.isFieldEditor || textView.isEditable
+    }
+
+    @MainActor
+    public static var isEditingTextInKeyWindow: Bool {
+        isEditingText(NSApp.keyWindow?.firstResponder)
+    }
+
+    /// Runs `torrentAction` unless a text field has focus, in which case the
+    /// standard editing `selector` (for example `paste(_:)`) goes to it.
+    @MainActor
+    public static func perform(_ torrentAction: () -> Void, orForward selector: Selector) {
+        if isEditingTextInKeyWindow {
+            NSApp.sendAction(selector, to: nil, from: nil)
+        } else {
+            torrentAction()
+        }
+    }
+}
+
+/// How an Activity Log line from the CLI is emphasized.
+public enum ActivityLogLineKind: Equatable, Sendable {
+    case pass
+    case warning
+    case failure
+    case plain
+
+    /// Classifies by the verdict prefix the stack scripts print.
+    public static func classify(_ line: String) -> ActivityLogLineKind {
+        let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+        if trimmed.hasPrefix("FAIL:") || trimmed.hasPrefix("LEAK:") {
+            return .failure
+        }
+        if trimmed.hasPrefix("WARN:")
+            || trimmed.hasPrefix("WARNING:")
+            || trimmed.hasPrefix("UNKNOWN:")
+            || trimmed.hasPrefix("NOT READY:") {
+            return .warning
+        }
+        if trimmed.hasPrefix("PASS:") {
+            return .pass
+        }
+        return .plain
+    }
+}
+
+/// Timing for routine state changes. Exits run faster than entrances, and
+/// Reduce Motion swaps spatial moves for crossfades.
+public enum Motion {
+    /// Hover and press acknowledgement.
+    public static let feedback = Animation.easeOut(duration: 0.12)
+    /// Banners, cards, and sections appearing or changing state.
+    public static let stateChange = Animation.easeOut(duration: 0.22)
+
+    public static func banner(reduceMotion: Bool) -> AnyTransition {
+        guard !reduceMotion else {
+            return .opacity
+        }
+        return .asymmetric(
+            insertion: .move(edge: .top).combined(with: .opacity),
+            removal: .opacity
+        )
+    }
+}
+
 /// Bridges AppKit window miniaturization, occlusion, and app hide/unhide
 /// notifications into SwiftUI so 2s/3s/4s polling loops pause automatically
 /// whenever a window is not visibly on screen.

@@ -29,7 +29,7 @@ struct SettingsSecurityTab: View {
                                 : "Private Key Missing"
                         )
                         .font(.callout.weight(.medium))
-                        Text("Stored privately in your state directory; never logged or committed.")
+                        Text("Saved in the data folder, readable only by your user account and never logged.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -40,6 +40,7 @@ struct SettingsSecurityTab: View {
                         panel.canChooseDirectories = false
                         panel.allowsMultipleSelection = false
                         if panel.runModal() == .OK, let url = panel.url {
+                            model.keySavedMessage = nil
                             Task {
                                 model.lastWgPreflight = await controller.inspectWireguardConf(
                                     confPath: url.path,
@@ -56,23 +57,23 @@ struct SettingsSecurityTab: View {
 
                 if let preflight = model.lastWgPreflight {
                     ForEach(preflight.warnings) { warn in
-                        Text("\(warn.severity == "warn" ? "Warning" : "Note"): \(warn.message)")
-                            .font(.caption)
-                            .foregroundStyle(warn.severity == "warn" ? Color.orange : Color.secondary)
+                        SettingsFeedbackLabel(
+                            WireGuardWarningText.message(for: warn, whereToChangeMode: "in the VPN pane"),
+                            kind: warn.severity == "warn" ? .warning : .info
+                        )
                     }
                 }
 
                 if let msg = model.keySavedMessage {
-                    Text(msg)
-                        .font(.caption)
-                        .foregroundStyle(.green)
+                    SettingsFeedbackLabel(msg)
                 }
             }
 
-            Section("qBittorrent Web UI Password (Username: admin)") {
-                Text("Updates both qBittorrent's PBKDF2 config hash and the local mode-600 Transfer HUD password secret.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            Section {
+                LabeledContent("Username") {
+                    Text(verbatim: "admin")
+                        .textSelection(.enabled)
+                }
                 LabeledContent("New password") {
                     SecureField("", text: $model.newPassword, prompt: Text("Enter new password"))
                         .labelsHidden()
@@ -91,16 +92,13 @@ struct SettingsSecurityTab: View {
                 }
                 HStack {
                     if let msg = model.passwordSavedMessage {
-                        Text(msg)
-                            .font(.caption)
-                            .foregroundStyle(.green)
+                        SettingsFeedbackLabel(msg)
                     } else if !model.newPassword.isEmpty && model.newPassword != model.confirmPassword {
-                        Text("Passwords do not match.")
-                            .font(.caption)
-                            .foregroundStyle(.red)
+                        SettingsFeedbackLabel("Passwords don't match.", kind: .failure)
                     }
                     Spacer()
-                    Button("Update Password") {
+                    Button("Change Password") {
+                        model.passwordSavedMessage = nil
                         Task {
                             if await controller.updateQbtPassword(model.newPassword) {
                                 model.newPassword = ""
@@ -115,6 +113,13 @@ struct SettingsSecurityTab: View {
                             || model.newPassword.isEmpty
                             || model.newPassword != model.confirmPassword
                     )
+                }
+            } header: {
+                Text("qBittorrent Web UI Password")
+            } footer: {
+                SettingsFooter {
+                    Text("Changes qBittorrent's password, stored as a salted hash, and the copy this app uses to show your transfers, kept in a file only your user account can read.")
+                        .help("qBittorrent keeps a PBKDF2 hash; the app's copy is a mode-600 secret file.")
                 }
             }
 
@@ -135,12 +140,13 @@ struct SettingsSecurityTab: View {
                                 : "Proxy Credentials Not Generated Yet"
                         )
                         .font(.callout.weight(.medium))
-                        Text("Separate mode-600 client and upstream secrets under secrets/; rotated credentials take effect on next start.")
+                        Text("Two separate passwords, one for apps on this Mac and one between the proxy and the VPN, each in a file only your user account can read. New credentials apply on the next start.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
                     Button("Rotate Credentials") {
+                        model.proxyRotateMessage = nil
                         Task {
                             if await controller.rotateProxyCredentials() {
                                 model.proxyRotateMessage = "Rotated shared VPN proxy credentials."
@@ -150,9 +156,7 @@ struct SettingsSecurityTab: View {
                     .disabled(stackIsRunning || !controller.canMutateStack)
                 }
                 if let msg = model.proxyRotateMessage {
-                    Text(msg)
-                        .font(.caption)
-                        .foregroundStyle(.green)
+                    SettingsFeedbackLabel(msg)
                 }
             }
 
@@ -162,11 +166,11 @@ struct SettingsSecurityTab: View {
                     isExpanded: $model.showEnforcedProtections
                 ) {
                     VStack(alignment: .leading, spacing: 5) {
-                        protectionRow("Kill switch & firewall", "Enabled inside Gluetun; outbound DNS and non-VPN egress blocked")
-                        protectionRow("Namespace isolation", "qBittorrent shares Gluetun's netns; vpn-proxy stays outside Gluetun's netns")
-                        protectionRow("Loopback bindings", "Web UI on 127.0.0.1:8080; optional proxy guard on 127.0.0.1:<port> with auth & SSRF blocks")
-                        protectionRow("Control server", "Namespace loopback only; deny-all policy (401 on all routes)")
-                        protectionRow("DNS & IPv6", "DNS-over-TLS with rebinding protection; IPv6 disabled; restart: \"no\"")
+                        protectionRow("Kill switch & firewall", "Inside Gluetun, traffic that doesn't use the VPN, including plain DNS, is blocked.")
+                        protectionRow("Network isolation", "qBittorrent reaches the network only through the VPN container. The shared proxy stays outside that container's network.")
+                        protectionRow("This Mac only", "The Web UI (127.0.0.1:8080) and the optional proxy accept connections only from this Mac. The proxy needs a password and refuses requests to private networks.")
+                        protectionRow("Gluetun control server", "Reachable only inside the VPN container, and it refuses every request.")
+                        protectionRow("DNS, IPv6 & restarts", "Encrypted DNS with rebinding protection. IPv6 is off. Containers never restart on their own.")
                         protectionRow(
                             "Tracker mode (\(controller.status.trackerMode.shortTitle))",
                             controller.status.trackerMode.enforcedSummary

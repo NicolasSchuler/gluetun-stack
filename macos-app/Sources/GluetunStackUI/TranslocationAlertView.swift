@@ -13,11 +13,7 @@ public struct TranslocationAlertView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 14) {
-                StatusIconBadge(
-                    symbol: "folder.badge.questionmark",
-                    tint: .orange,
-                    size: 44
-                )
+                AppIconView(size: 52)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Move Gluetun Stack to Applications")
                         .font(.title3.weight(.semibold))

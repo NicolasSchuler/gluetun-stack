@@ -21,22 +21,38 @@ public struct SpeedSparklineView: View {
         self.isTurtleMode = isTurtleMode
     }
 
+    /// Text for the highest download or upload rate actually measured in the
+    /// window, or nil before any traffic. The chart's vertical scale also
+    /// covers an active cap and a 64 KB/s floor, so the scale ceiling is not a
+    /// measurement and is never labelled as one.
+    public static func measuredPeakText(maxRateBytesPerSec: Int64) -> String? {
+        guard maxRateBytesPerSec > 0 else {
+            return nil
+        }
+        return "5-min peak \(TorrentFormatters.formatSpeed(maxRateBytesPerSec))"
+    }
+
+    private var downloadTint: Color {
+        isTurtleMode ? .orange : StatusPalette.download
+    }
+
     public var body: some View {
         let samples = history.samples
         let activeCap = max(downloadCapBytesPerSec, uploadCapBytesPerSec)
-        let peak = max(max(history.maxRateBytesPerSec, activeCap), 64 * 1_024)
+        let scaleCeiling = max(max(history.maxRateBytesPerSec, activeCap), 64 * 1_024)
+        let peakText = Self.measuredPeakText(maxRateBytesPerSec: history.maxRateBytesPerSec)
 
         ZStack(alignment: .topLeading) {
             Canvas { context, size in
                 guard size.width > 4, size.height > 4 else { return }
                 let width = size.width
                 let height = size.height
-                let topPad: CGFloat = 15
+                let topPad: CGFloat = 17
                 let bottomPad: CGFloat = 2
                 let usableH = max(height - topPad - bottomPad, 1)
 
                 func yPos(for rate: Int64) -> CGFloat {
-                    let ratio = min(max(Double(rate) / Double(peak), 0), 1)
+                    let ratio = min(max(Double(rate) / Double(scaleCeiling), 0), 1)
                     return topPad + usableH * (1.0 - CGFloat(ratio))
                 }
 
@@ -48,7 +64,7 @@ public struct SpeedSparklineView: View {
                     capPath.addLine(to: CGPoint(x: width, y: capY))
                     context.stroke(
                         capPath,
-                        with: .color((isTurtleMode ? Color.orange : Color.accentColor).opacity(0.55)),
+                        with: .color(downloadTint.opacity(0.55)),
                         style: StrokeStyle(lineWidth: 1, dash: [4, 3])
                     )
                 }
@@ -94,36 +110,40 @@ public struct SpeedSparklineView: View {
                 dlArea.addLine(to: CGPoint(x: firstX, y: height - bottomPad))
                 dlArea.closeSubpath()
 
-                let dlTint: Color = isTurtleMode ? .orange : .accentColor
                 context.fill(
                     dlArea,
                     with: .linearGradient(
-                        Gradient(colors: [dlTint.opacity(0.24), dlTint.opacity(0.02)]),
+                        Gradient(colors: [downloadTint.opacity(0.24), downloadTint.opacity(0.02)]),
                         startPoint: CGPoint(x: 0, y: 0),
                         endPoint: CGPoint(x: 0, y: height)
                     )
                 )
-                context.stroke(dlStroke, with: .color(dlTint), lineWidth: 1.4)
+                context.stroke(dlStroke, with: .color(downloadTint), lineWidth: 1.4)
 
                 // Upload stroke
                 let ulStroke = buildLinePath(\.uploadBytesPerSec)
-                context.stroke(ulStroke, with: .color(Color.green.opacity(0.85)), lineWidth: 1.2)
+                context.stroke(ulStroke, with: .color(StatusPalette.upload), lineWidth: 1.2)
             }
-            .frame(height: 44)
+            .frame(height: 46)
 
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 if downloadCapBytesPerSec > 0 {
-                    Text("Cap ↓ \(TorrentFormatters.formatSpeed(downloadCapBytesPerSec))")
-                        .font(.system(size: 9, weight: .medium).monospacedDigit())
-                        .foregroundStyle(isTurtleMode ? Color.orange : Color.secondary)
+                    HStack(spacing: 3) {
+                        Image(systemName: isTurtleMode ? "tortoise.fill" : "arrow.down.to.line")
+                            .foregroundStyle(downloadTint)
+                        Text("Download cap \(TorrentFormatters.formatSpeed(downloadCapBytesPerSec))")
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                Text("5m peak \(TorrentFormatters.formatSpeed(peak))")
-                    .font(.system(size: 9).monospacedDigit())
-                    .foregroundStyle(.tertiary)
+                if let peakText {
+                    Text(peakText)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
             }
+            .font(.caption.monospacedDigit())
             .padding(.horizontal, 7)
-            .padding(.top, 2)
+            .padding(.top, 3)
         }
         .background(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -134,7 +154,8 @@ public struct SpeedSparklineView: View {
                 .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.75)
         )
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("5-minute speed history sparkline")
+        .accessibilityLabel("Transfer speed, last 5 minutes")
+        .accessibilityValue(peakText ?? "No traffic yet")
     }
 }
 
@@ -160,14 +181,16 @@ public struct OperationStepperCardView: View {
 
     public var body: some View {
         let hasFailure = tracker.failedStepIndex != nil
-        let borderTint: Color = hasFailure ? .red : .accentColor
+        let borderTint: Color = hasFailure ? .red : StatusPalette.inProgress
+        let title = tracker.operation?.label ?? "Operation Progress"
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: hasFailure ? "exclamationmark.triangle.fill" : "shield.lefthalf.filled")
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(borderTint)
-                Text(tracker.operation?.label ?? "Operation Progress")
+                    .accessibilityHidden(true)
+                Text(title)
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(.primary)
                 Spacer()
@@ -175,17 +198,18 @@ public struct OperationStepperCardView: View {
                     TimelineView(.periodic(from: started, by: 1)) { ctx in
                         let secs = max(0, Int(ctx.date.timeIntervalSince(started)))
                         Text("\(secs)s")
-                            .font(.caption.monospacedDigit())
+                            .font(.subheadline.monospacedDigit())
                             .foregroundStyle(.secondary)
+                            .accessibilityLabel("\(secs) seconds elapsed")
                     }
                 }
                 if hasFailure {
                     Button("Show Log", action: onShowLog)
                         .buttonStyle(.link)
-                        .font(.caption)
+                        .font(.subheadline)
                     if let onDismiss {
                         Button("Dismiss", action: onDismiss)
-                            .controlSize(.mini)
+                            .controlSize(.small)
                     }
                 }
             }
@@ -202,29 +226,34 @@ public struct OperationStepperCardView: View {
                     HStack(spacing: 5) {
                         stepGlyph(for: step.state, number: idx + 1)
                         Text(step.title)
-                            .font(.caption2.weight(step.state == .active || step.state == .failed ? .semibold : .regular))
-                            .foregroundStyle(stepTextColor(for: step.state))
+                            .font(.subheadline.weight(step.state == .active || step.state == .failed ? .semibold : .regular))
+                            .foregroundStyle(step.state == .pending ? .secondary : .primary)
                             .lineLimit(1)
                     }
                     .fixedSize()
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Step \(idx + 1), \(step.title), \(stepStateDescription(step.state))")
                 }
             }
 
-            if !tracker.statusDetail.isEmpty {
+            // The detail starts as the operation label; showing it twice in
+            // one card adds nothing, so it appears only once it says more.
+            if !tracker.statusDetail.isEmpty && tracker.statusDetail != title {
                 Text(tracker.statusDetail)
-                    .font(.caption)
-                    .foregroundStyle(hasFailure ? .red : .secondary)
+                    .font(.subheadline)
+                    .foregroundStyle(hasFailure ? .primary : .secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             if let hint = tracker.failureHint, !hint.isEmpty {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "lightbulb.fill")
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(.orange)
                         .padding(.top, 1)
+                        .accessibilityHidden(true)
                     Text(hint)
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -240,6 +269,8 @@ public struct OperationStepperCardView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(borderTint.opacity(0.32), lineWidth: 1)
         )
+        .animation(Motion.stateChange, value: tracker.steps)
+        .animation(Motion.stateChange, value: hasFailure)
     }
 
     @ViewBuilder
@@ -247,21 +278,23 @@ public struct OperationStepperCardView: View {
         switch state {
         case .completed:
             Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 13))
+                .font(.system(size: 14))
                 .foregroundStyle(.green)
+                .transition(.opacity)
         case .active:
             ProgressView()
                 .controlSize(.mini)
-                .frame(width: 13, height: 13)
+                .frame(width: 14, height: 14)
         case .failed:
             Image(systemName: "xmark.circle.fill")
-                .font(.system(size: 13))
+                .font(.system(size: 14))
                 .foregroundStyle(.red)
+                .transition(.opacity)
         case .pending:
             Text("\(number)")
-                .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                .font(.caption2.weight(.semibold).monospacedDigit())
                 .foregroundStyle(.secondary)
-                .frame(width: 14, height: 14)
+                .frame(width: 15, height: 15)
                 .background(
                     Circle()
                         .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
@@ -269,11 +302,12 @@ public struct OperationStepperCardView: View {
         }
     }
 
-    private func stepTextColor(for state: OperationStepState) -> Color {
+    private func stepStateDescription(_ state: OperationStepState) -> String {
         switch state {
-        case .completed, .active: return .primary
-        case .failed: return .red
-        case .pending: return .secondary
+        case .completed: return "done"
+        case .active: return "in progress"
+        case .failed: return "failed"
+        case .pending: return "waiting"
         }
     }
 
@@ -324,7 +358,7 @@ public struct FrostedDropOverlayView: View {
 
     private var subtitle: String {
         if stackProfile == .vpnOnly {
-            return "Switch to Full profile in Settings → General to accept torrents."
+            return "Switch to the Full profile in Settings → VPN to accept torrents."
         }
         return vpnReadyAndAuthed
             ? "Added directly to qBittorrent over Proton WireGuard."
@@ -342,12 +376,13 @@ public struct FrostedDropOverlayView: View {
                 Image(systemName: symbol)
                     .font(.system(size: compact ? 22 : 30, weight: .semibold))
                     .foregroundStyle(tint)
+                    .accessibilityHidden(true)
                 Text(title)
                     .font(compact ? .callout.weight(.semibold) : .headline)
                     .foregroundStyle(.primary)
                     .multilineTextAlignment(.center)
                 Text(subtitle)
-                    .font(compact ? .caption2 : .caption)
+                    .font(compact ? .caption : .subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: compact ? 250 : 340)
@@ -371,6 +406,13 @@ public struct FrostedDropOverlayView: View {
 // MARK: - Mode-Aware Connection Reachability Pill
 
 public struct ConnectionReachabilityPill: View {
+    public struct Presentation: Equatable {
+        public let label: String
+        public let symbol: String
+        public let tint: Color
+        public let help: String
+    }
+
     public let connectionStatus: String
     public let vpnMode: VpnModeOption
 
@@ -379,55 +421,70 @@ public struct ConnectionReachabilityPill: View {
         self.vpnMode = vpnMode
     }
 
-    private var presentation: (label: String, symbol: String, tint: Color, help: String) {
-        switch connectionStatus {
+    /// Maps qBittorrent's `connection_status` (`connected`, `firewalled`,
+    /// `disconnected`). Anything else, including the empty value before the
+    /// first sync, returns nil so the pill hides instead of claiming an
+    /// outage it has not observed.
+    public static func presentation(
+        for connectionStatus: String,
+        vpnMode: VpnModeOption
+    ) -> Presentation? {
+        switch connectionStatus.lowercased() {
         case "connected":
-            return (
-                "Incoming OK",
-                "checkmark.circle.fill",
-                .green,
-                "qBittorrent has received incoming peer connections via Proton's forwarded port."
+            return Presentation(
+                label: "Incoming OK",
+                symbol: "checkmark.circle.fill",
+                tint: .green,
+                help: "qBittorrent has received incoming peer connections via Proton's forwarded port."
             )
         case "firewalled":
             if vpnMode == .portForwarding {
-                return (
-                    "Firewalled",
-                    "exclamationmark.triangle.fill",
-                    .orange,
-                    "No incoming peer connection observed yet. Active torrents usually flip this to Incoming OK once peers connect; verify NAT-PMP if it persists."
+                return Presentation(
+                    label: "Firewalled",
+                    symbol: "exclamationmark.triangle.fill",
+                    tint: .orange,
+                    help: "No incoming peer connection observed yet. Active torrents usually flip this to Incoming OK once peers connect; verify NAT-PMP if it persists."
                 )
             }
-            return (
-                "No Port Forward",
-                "shield",
-                .secondary,
-                "Expected in \(vpnMode.shortTitle) mode where Proton port forwarding is off."
+            return Presentation(
+                label: "No Port Forward",
+                symbol: "shield",
+                tint: .secondary,
+                help: "Expected in \(vpnMode.shortTitle) mode where Proton port forwarding is off."
+            )
+        case "disconnected":
+            return Presentation(
+                label: "Disconnected",
+                symbol: "bolt.slash.fill",
+                tint: .red,
+                help: "qBittorrent is not currently listening on the VPN tunnel."
             )
         default:
-            return (
-                "Disconnected",
-                "bolt.slash.fill",
-                .red,
-                "qBittorrent is not currently listening on the VPN tunnel."
-            )
+            return nil
         }
     }
 
     public var body: some View {
-        let info = presentation
-        HStack(spacing: 3) {
-            Image(systemName: info.symbol)
-                .font(.system(size: 9, weight: .semibold))
-            Text(info.label)
-                .font(.system(size: 10, weight: .semibold))
+        if let info = Self.presentation(for: connectionStatus, vpnMode: vpnMode) {
+            HStack(spacing: 4) {
+                Image(systemName: info.symbol)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(info.tint)
+                    .accessibilityHidden(true)
+                Text(info.label)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+            }
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(info.tint.opacity(0.14))
+            )
+            .help(info.help)
+            .accessibilityElement(children: .combine)
         }
-        .foregroundStyle(info.tint)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 1.5)
-        .background(
-            Capsule(style: .continuous)
-                .fill(info.tint.opacity(0.14))
-        )
-        .help(info.help)
     }
 }

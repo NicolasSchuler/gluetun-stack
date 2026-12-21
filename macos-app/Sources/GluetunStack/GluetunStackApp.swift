@@ -298,7 +298,46 @@ struct GluetunStackApp: App {
         .defaultSize(width: 780, height: 660)
         .windowResizability(.contentMinSize)
         .commands {
-            InspectorCommands()
+            // Every shortcut is defined once, here, so it shows in a menu and
+            // the Dashboard toolbar only names it in tooltips.
+            CommandGroup(after: .newItem) {
+                Button("Add Torrent File…") {
+                    openWindow(id: "main")
+                    TorrentFilePicker.present(into: controller.torrents)
+                }
+                .keyboardShortcut("o", modifiers: .command)
+                .disabled(
+                    controller.status.profile != .full
+                        || controller.shouldShowSetupWizard
+                        || controller.environment.isRunningFromDiskImageOrTranslocation
+                )
+            }
+            CommandGroup(before: .toolbar) {
+                Button(dashboardModel.showActivityLog ? "Hide Activity Log" : "Show Activity Log") {
+                    if !dashboardModel.showActivityLog {
+                        openWindow(id: "main")
+                    }
+                    withAnimation(Motion.stateChange) {
+                        dashboardModel.showActivityLog.toggle()
+                    }
+                }
+                .keyboardShortcut("l", modifiers: .command)
+                .disabled(
+                    controller.shouldShowSetupWizard
+                        || controller.environment.isRunningFromDiskImageOrTranslocation
+                )
+
+                Button(dashboardModel.isInspectorPresented ? "Hide Torrent Inspector" : "Show Torrent Inspector") {
+                    if !dashboardModel.isInspectorPresented {
+                        openWindow(id: "main")
+                    }
+                    dashboardModel.isInspectorPresented.toggle()
+                }
+                .keyboardShortcut("i", modifiers: .command)
+                .disabled(controller.status.profile != .full || controller.status.state != .running)
+
+                Divider()
+            }
             CommandMenu("VPN & Transfers") {
                 Button(controller.torrents.isTurtleModeEnabled ? "Disable Turtle Mode" : "Enable Turtle Mode") {
                     Task { _ = try? await controller.torrents.toggleTurtleMode() }
@@ -329,6 +368,24 @@ struct GluetunStackApp: App {
                 .keyboardShortcut("o", modifiers: [.command, .shift])
                 .disabled(controller.status.profile != .full || controller.status.state != .running)
             }
+            CommandGroup(replacing: .help) {
+                Button("Gluetun Stack Help") {
+                    NSWorkspace.shared.open(ProjectLinks.documentation)
+                }
+                Button("Troubleshooting Guide") {
+                    NSWorkspace.shared.open(ProjectLinks.troubleshooting)
+                }
+                Divider()
+                Button("Open Monitor Log") {
+                    controller.openMonitorLog()
+                }
+                Button("Export Diagnostics…") {
+                    DiagnosticsExportHelper.presentSavePanel(controller: controller) { url in
+                        dashboardModel.lastExportedDiagnosticsURL = url
+                    }
+                }
+                .disabled(controller.busyOperation != nil)
+            }
         }
 
         MenuBarExtra {
@@ -346,6 +403,13 @@ struct GluetunStackApp: App {
                         NSApp.activate(ignoringOtherApps: true)
                     }
                 },
+                onOpenSettings: {
+                    settingsModel.syncFromController(controller, force: true)
+                    openSettings()
+                    DispatchQueue.main.async {
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                },
                 onQuit: { NSApp.terminate(nil) }
             )
         } label: {
@@ -354,8 +418,15 @@ struct GluetunStackApp: App {
         .menuBarExtraStyle(.window)
 
         Settings {
-            SettingsView(controller: controller, model: settingsModel)
-                .frame(width: 680, height: 640)
+            SettingsView(
+                controller: controller,
+                model: settingsModel,
+                onDismiss: {
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+            )
+            .frame(width: 680, height: 640)
         }
     }
 }

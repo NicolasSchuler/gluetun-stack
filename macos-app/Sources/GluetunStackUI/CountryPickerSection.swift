@@ -72,7 +72,7 @@ public struct CountryPickerSection: View {
             if !catalog.catalogAvailable {
                 NoticeBanner(
                     symbol: "globe",
-                    tint: .accentColor,
+                    tint: StatusPalette.inProgress,
                     title: "Showing Built-In Privacy Defaults",
                     message: "Start the VPN once to download Proton's live server catalog and browse all available countries with server counts."
                 )
@@ -136,12 +136,20 @@ public struct CountryPickerSection: View {
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.secondary)
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.borderless)
+                        .help("Clear Filter")
+                        .accessibilityLabel("Clear Filter")
                     }
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
+                // A fixed minimum height and trimmed padding keep the field the
+                // same size whether or not the 24 pt clear button shows.
+                .frame(minHeight: 24)
+                .padding(.leading, 8)
+                .padding(.trailing, 2)
+                .padding(.vertical, 1)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(Color(nsColor: .textBackgroundColor))
@@ -260,10 +268,12 @@ public struct CountryPickerSection: View {
                         )
                 }
 
+                // Badge tints stay on the fills; their text stays primary for
+                // contrast.
                 if entry.isMixedRouting {
                     Text("Mixed")
                         .font(.caption2.weight(.medium))
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(.primary)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1.5)
                         .background(
@@ -284,7 +294,7 @@ public struct CountryPickerSection: View {
                     let scorePart = entry.privacyScore.map { " · \($0)" } ?? ""
                     Text("Tier \(tier)\(scorePart)")
                         .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(tierColor)
+                        .foregroundStyle(.primary)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(

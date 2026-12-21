@@ -112,8 +112,10 @@ public struct TorrentRowContextActions {
 
 public struct TorrentRowView: View, Equatable {
     public let item: TorrentItem
-    public let compact: Bool
     public let isSelected: Bool
+    /// True while the list has keyboard focus. Like a native table, a
+    /// focused selection uses the accent tint and an unfocused one turns gray.
+    public let isSelectionEmphasized: Bool
     public let revealActionsOnHover: Bool
     public let onSelect: ((SelectionModifier) -> Void)?
     public let onDoubleClick: (() -> Void)?
@@ -124,11 +126,12 @@ public struct TorrentRowView: View, Equatable {
     public let contextActions: TorrentRowContextActions?
 
     @State private var isHovered: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public static func == (lhs: TorrentRowView, rhs: TorrentRowView) -> Bool {
         lhs.item == rhs.item
-            && lhs.compact == rhs.compact
             && lhs.isSelected == rhs.isSelected
+            && lhs.isSelectionEmphasized == rhs.isSelectionEmphasized
             && lhs.revealActionsOnHover == rhs.revealActionsOnHover
             && lhs.contextActions?.targetCount == rhs.contextActions?.targetCount
             && lhs.contextActions?.queueingEnabled == rhs.contextActions?.queueingEnabled
@@ -136,8 +139,8 @@ public struct TorrentRowView: View, Equatable {
 
     public init(
         item: TorrentItem,
-        compact: Bool = false,
         isSelected: Bool = false,
+        isSelectionEmphasized: Bool = true,
         revealActionsOnHover: Bool = false,
         onSelect: ((SelectionModifier) -> Void)? = nil,
         onDoubleClick: (() -> Void)? = nil,
@@ -148,8 +151,8 @@ public struct TorrentRowView: View, Equatable {
         contextActions: TorrentRowContextActions? = nil
     ) {
         self.item = item
-        self.compact = compact
         self.isSelected = isSelected
+        self.isSelectionEmphasized = isSelectionEmphasized
         self.revealActionsOnHover = revealActionsOnHover
         self.onSelect = onSelect
         self.onDoubleClick = onDoubleClick
@@ -164,39 +167,21 @@ public struct TorrentRowView: View, Equatable {
         if item.state.isError { return .red }
         if item.state.isPaused { return Color.secondary.opacity(0.6) }
         if item.isCompleted { return .green }
-        return .accentColor
+        return StatusPalette.download
     }
 
     private var showActionButtons: Bool {
         !revealActionsOnHover || isHovered || isSelected
     }
 
-    private var metadataLine: String {
-        if compact {
-            if item.state.isError {
-                return "\(item.state.displayLabel) · \(TorrentFormatters.formatPercent(item.progress))"
-            }
-            if item.state.isPaused {
-                return "Paused · \(TorrentFormatters.formatBytes(item.effectiveTotalBytes))"
-            }
-            if item.isCompleted {
-                let up = item.upspeed > 0 ? " · ↑ \(TorrentFormatters.formatSpeed(item.upspeed))" : ""
-                return "Seeding\(up)"
-            }
-            var parts: [String] = []
-            if item.dlspeed > 0 {
-                parts.append("↓ \(TorrentFormatters.formatSpeed(item.dlspeed))")
-            } else {
-                parts.append(item.state.displayLabel)
-            }
-            if let eta = TorrentFormatters.formatETA(item.eta) {
-                parts.append(eta)
-            } else {
-                parts.append(TorrentFormatters.formatPercent(item.progress))
-            }
-            return parts.joined(separator: " · ")
-        }
+    /// Spelled-out swarm counts; qBittorrent's "peers" are its leechers.
+    public static func swarmSummary(seeds: Int, peers: Int) -> String {
+        let seedText = seeds == 1 ? "1 seed" : "\(seeds) seeds"
+        let peerText = peers == 1 ? "1 peer" : "\(peers) peers"
+        return "\(seedText) · \(peerText)"
+    }
 
+    private var metadataLine: String {
         var parts: [String] = [TorrentFormatters.formatPercent(item.progress)]
         let total = TorrentFormatters.formatBytes(item.effectiveTotalBytes)
         if item.isCompleted {
@@ -208,7 +193,7 @@ public struct TorrentRowView: View, Equatable {
             parts.append("Ratio \(TorrentFormatters.formatRatio(item.ratio))")
         } else {
             let done = TorrentFormatters.formatBytes(item.downloadedBytes)
-            parts.append("\(done) / \(total)")
+            parts.append("\(done) of \(total)")
             if item.state.isPaused {
                 parts.append("Paused")
             } else if item.state.isError {
@@ -225,36 +210,39 @@ public struct TorrentRowView: View, Equatable {
             }
         }
         if item.numSeeds > 0 || item.numLeechs > 0 {
-            parts.append("S:\(item.numSeeds) P:\(item.numLeechs)")
+            parts.append(Self.swarmSummary(seeds: item.numSeeds, peers: item.numLeechs))
         }
         return parts.joined(separator: " · ")
     }
 
     public var body: some View {
-        HStack(alignment: .center, spacing: compact ? 8 : 10) {
-            VStack(alignment: .leading, spacing: compact ? 3 : 5) {
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 5) {
-                    if !compact && item.priority > 0 {
+                    if item.priority > 0 {
                         Text("#\(item.priority)")
-                            .font(.system(size: 10, weight: .medium).monospacedDigit())
-                            .foregroundStyle(.tertiary)
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .help("Queue position")
                     }
                     Text(item.name)
-                        .font(compact ? .caption.weight(.semibold) : .callout.weight(.semibold))
+                        .font(.body.weight(.medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    if !compact && item.forceStart {
+                    if item.forceStart {
                         Image(systemName: "bolt.fill")
-                            .font(.system(size: 9))
+                            .font(.caption)
                             .foregroundStyle(.orange)
-                            .help("Force Start active")
+                            .help("Force Start is on")
+                            .accessibilityLabel("Force Start on")
                     }
-                    if !compact && item.isPrivate == true {
+                    if item.isPrivate == true {
                         Image(systemName: "lock.fill")
-                            .font(.system(size: 9))
+                            .font(.caption)
                             .foregroundStyle(.indigo)
                             .help("Private torrent")
+                            .accessibilityLabel("Private torrent")
                     }
                 }
 
@@ -264,93 +252,82 @@ public struct TorrentRowView: View, Equatable {
                         Capsule()
                             .fill(barTint)
                             .scaleEffect(x: max(0, min(1, item.progress)), y: 1, anchor: .leading)
+                            .animation(reduceMotion ? nil : .linear(duration: 0.9), value: item.progress)
                     }
                     .clipShape(Capsule())
-                    .frame(height: compact ? 4 : 5)
+                    .frame(height: 5)
 
-                Text(metadataLine)
-                    .font((compact ? Font.caption2 : Font.caption).monospacedDigit())
-                    .foregroundStyle(item.state.isError ? .red : .secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                HStack(spacing: 4) {
+                    if item.state.isError {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .accessibilityHidden(true)
+                    }
+                    Text(metadataLine)
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
 
             if showActionButtons {
-                HStack(spacing: compact ? 2 : 4) {
-                    Button(action: onTogglePause) {
-                        Image(systemName: item.state.isPaused ? "play.fill" : "pause.fill")
-                            .font(.system(size: compact ? 10 : 11))
-                            .frame(width: compact ? 20 : 24, height: compact ? 20 : 24)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .help(item.state.isPaused ? "Resume" : "Pause")
-                    .accessibilityLabel(item.state.isPaused ? "Resume \(item.name)" : "Pause \(item.name)")
-
-                    Button(action: onReveal) {
-                        Image(systemName: "folder")
-                            .font(.system(size: compact ? 10 : 11))
-                            .frame(width: compact ? 20 : 24, height: compact ? 20 : 24)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .help("Reveal in Finder")
-                    .accessibilityLabel("Reveal \(item.name) in Finder")
-
-                    Button(action: onInspect) {
-                        Image(systemName: "sidebar.right")
-                            .font(.system(size: compact ? 10 : 11))
-                            .frame(width: compact ? 20 : 24, height: compact ? 20 : 24)
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Inspect Torrent Details (⌘I)")
-                    .accessibilityLabel("Inspect \(item.name)")
-
-                    if compact {
-                        Button(action: onRemove) {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 9, weight: .semibold))
-                                .frame(width: 18, height: 18)
-                        }
-                        .buttonStyle(.borderless)
-                        .foregroundStyle(.secondary)
-                        .help("Remove Torrent")
-                        .accessibilityLabel("Remove \(item.name)")
-                    }
+                HStack(spacing: 2) {
+                    rowButton(
+                        symbol: item.state.isPaused ? "play.fill" : "pause.fill",
+                        help: item.state.isPaused ? "Resume" : "Pause",
+                        accessibilityLabel: item.state.isPaused ? "Resume \(item.name)" : "Pause \(item.name)",
+                        action: onTogglePause
+                    )
+                    rowButton(
+                        symbol: "folder",
+                        help: "Reveal in Finder",
+                        accessibilityLabel: "Reveal \(item.name) in Finder",
+                        action: onReveal
+                    )
+                    rowButton(
+                        symbol: "sidebar.right",
+                        help: "Show in Inspector (⌘I)",
+                        accessibilityLabel: "Inspect \(item.name)",
+                        action: onInspect
+                    )
                 }
                 .transition(.opacity)
             }
         }
-        .padding(.horizontal, compact ? 10 : 14)
-        .padding(.vertical, compact ? 7 : 9)
-        .background(
-            isSelected
-                ? Color.accentColor.opacity(0.14)
-                : (isHovered && !compact ? Color.primary.opacity(0.04) : Color.clear)
-        )
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(rowBackground)
         .contentShape(Rectangle())
         .onHover { hovering in
-            isHovered = hovering
-        }
-        .onTapGesture(count: 2) {
-            if let onDoubleClick {
-                onDoubleClick()
-            } else {
-                onInspect()
+            withAnimation(Motion.feedback) {
+                isHovered = hovering
             }
         }
-        .onTapGesture(count: 1) {
-            if let onSelect {
-                let flags = NSEvent.modifierFlags
-                if flags.contains(.shift) {
-                    onSelect(.range)
-                } else if flags.contains(.command) {
-                    onSelect(.toggle)
+        // Selection fires on the first click. The double-click recognizer runs
+        // alongside it instead of making every single click wait out the
+        // double-click interval first.
+        .onTapGesture {
+            guard let onSelect else { return }
+            let flags = NSEvent.modifierFlags
+            if flags.contains(.shift) {
+                onSelect(.range)
+            } else if flags.contains(.command) {
+                onSelect(.toggle)
+            } else {
+                onSelect(.single)
+            }
+        }
+        .simultaneousGesture(
+            TapGesture(count: 2).onEnded {
+                if let onDoubleClick {
+                    onDoubleClick()
                 } else {
-                    onSelect(.single)
+                    onInspect()
                 }
             }
-        }
+        )
         .contextMenu {
             if let ctx = contextActions {
                 let bulkSuffix = ctx.targetCount > 1 ? " \(ctx.targetCount) Torrents" : ""
@@ -420,11 +397,38 @@ public struct TorrentRowView: View, Equatable {
                 }
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
         .accessibilityAction(named: item.state.isPaused ? "Resume" : "Pause", onTogglePause)
         .accessibilityAction(named: "Reveal in Finder", onReveal)
         .accessibilityAction(named: "Inspect", onInspect)
         .accessibilityAction(named: "Remove", onRemove)
+    }
+
+    private var rowBackground: Color {
+        if isSelected {
+            return isSelectionEmphasized ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.07)
+        }
+        return isHovered ? Color.primary.opacity(0.04) : Color.clear
+    }
+
+    /// A 24 pt borderless icon button, the same style for every row action.
+    private func rowButton(
+        symbol: String,
+        help: String,
+        accessibilityLabel: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .help(help)
+        .accessibilityLabel(accessibilityLabel)
     }
 }
 
@@ -433,26 +437,20 @@ public struct TorrentRowView: View, Equatable {
 public struct QueuedTorrentsBannerView: View {
     public let items: [QueuedTorrentItem]
     public let compact: Bool
-    public let startButtonTitle: String
-    public let canStartVPN: Bool
-    public let onStartAndAdd: () -> Void
     public let onRemoveItem: (UUID) -> Void
     public let onClearAll: () -> Void
 
+    /// The banner lists what is held and offers discarding it. Starting the
+    /// VPN is the window's single primary action ("Start VPN & Add 2"), so
+    /// the banner no longer repeats a competing start button.
     public init(
         items: [QueuedTorrentItem],
         compact: Bool = false,
-        startButtonTitle: String,
-        canStartVPN: Bool = true,
-        onStartAndAdd: @escaping () -> Void,
         onRemoveItem: @escaping (UUID) -> Void,
         onClearAll: @escaping () -> Void
     ) {
         self.items = items
         self.compact = compact
-        self.startButtonTitle = startButtonTitle
-        self.canStartVPN = canStartVPN
-        self.onStartAndAdd = onStartAndAdd
         self.onRemoveItem = onRemoveItem
         self.onClearAll = onClearAll
     }
@@ -463,6 +461,7 @@ public struct QueuedTorrentsBannerView: View {
                 Image(systemName: "lock.shield.fill")
                     .font(.system(size: compact ? 14 : 16))
                     .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(
                         items.count == 1
@@ -471,18 +470,21 @@ public struct QueuedTorrentsBannerView: View {
                     )
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(.primary)
-                    Text("Will be added automatically once VPN verifies.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text("Added automatically once the VPN is verified.")
+                        .font(compact ? .caption : .subheadline)
+                        .foregroundStyle(.primary.opacity(0.75))
                 }
                 Spacer(minLength: 0)
+                Button("Discard All", role: .destructive, action: onClearAll)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
             }
 
             VStack(spacing: 4) {
                 ForEach(items) { queued in
                     HStack(spacing: 8) {
                         Text("\(queued.source.displayName) (\(queued.source.sourceLabel))")
-                            .font(.caption)
+                            .font(compact ? .caption : .subheadline)
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -490,34 +492,24 @@ public struct QueuedTorrentsBannerView: View {
                         Button {
                             onRemoveItem(queued.id)
                         } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 9, weight: .semibold))
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.borderless)
-                        .foregroundStyle(.secondary)
+                        .help("Discard")
                         .accessibilityLabel("Discard \(queued.source.displayName)")
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
+                    .padding(.leading, 8)
+                    .padding(.trailing, 2)
+                    .padding(.vertical, 2)
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(Color(nsColor: .windowBackgroundColor).opacity(0.85))
                     )
                 }
-            }
-
-            HStack(spacing: 10) {
-                Button(action: onStartAndAdd) {
-                    Label(startButtonTitle, systemImage: "play.fill")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(compact ? .small : .regular)
-                .disabled(!canStartVPN)
-
-                Button("Discard All", action: onClearAll)
-                    .buttonStyle(.link)
-                    .font(.caption)
-                Spacer(minLength: 0)
             }
         }
         .padding(compact ? 10 : 12)
@@ -542,7 +534,6 @@ private final class TorrentConnectCardModel: ObservableObject {
 public struct TorrentConnectCardView: View {
     public let reason: String?
     public let isSigningIn: Bool
-    public let compact: Bool
     public let onSignIn: (String) -> Void
 
     @StateObject private var model = TorrentConnectCardModel()
@@ -550,12 +541,10 @@ public struct TorrentConnectCardView: View {
     public init(
         reason: String?,
         isSigningIn: Bool,
-        compact: Bool = false,
         onSignIn: @escaping (String) -> Void
     ) {
         self.reason = reason
         self.isSigningIn = isSigningIn
-        self.compact = compact
         self.onSignIn = onSignIn
     }
 
@@ -563,19 +552,28 @@ public struct TorrentConnectCardView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "key.fill")
-                    .font(.system(size: compact ? 13 : 15))
+                    .font(.system(size: 15))
                     .foregroundStyle(.secondary)
                     .padding(.top, 2)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Connect Transfer HUD")
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Sign In to qBittorrent")
                         .font(.callout.weight(.semibold))
-                    Text(
-                        reason
-                            ?? "Enter your qBittorrent admin password (stored mode-600 locally)."
-                    )
-                    .font(.caption)
-                    .foregroundStyle(reason != nil ? .red : .secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    Text("Enter the qBittorrent admin password to see transfers here. It's saved in a file only your user account can read.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let reason {
+                        Label {
+                            Text(reason)
+                                .foregroundStyle(.primary)
+                        } icon: {
+                            Image(systemName: "exclamationmark.circle.fill")
+                                .foregroundStyle(.red)
+                        }
+                        .font(.subheadline)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
 
@@ -600,11 +598,10 @@ public struct TorrentConnectCardView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(compact ? .small : .regular)
                 .disabled(model.password.isEmpty || isSigningIn)
             }
         }
-        .padding(compact ? 10 : 14)
+        .padding(14)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(Color(nsColor: .windowBackgroundColor))
@@ -633,6 +630,9 @@ public struct AddTorrentSheetView: View {
     public let source: IncomingTorrentSource
     public let vpnIsReady: Bool
     public let trackerMode: TrackerMode
+    /// The Mac folder that the container's `/downloads` maps to, for example
+    /// `/Users/me/Downloads/Torrents`. Shown instead of the container path.
+    public let hostDownloadsPath: String?
     public let onCancel: () -> Void
     public let onSubmit: (AddTorrentOptions, Bool) -> Void
 
@@ -642,30 +642,45 @@ public struct AddTorrentSheetView: View {
         source: IncomingTorrentSource,
         vpnIsReady: Bool,
         trackerMode: TrackerMode = .publicTrackers,
+        hostDownloadsPath: String? = nil,
         onCancel: @escaping () -> Void,
         onSubmit: @escaping (AddTorrentOptions, Bool) -> Void
     ) {
         self.source = source
         self.vpnIsReady = vpnIsReady
         self.trackerMode = trackerMode
+        self.hostDownloadsPath = hostDownloadsPath
         self.onCancel = onCancel
         self.onSubmit = onSubmit
         _model = StateObject(wrappedValue: AddTorrentSheetModel(source: source))
+    }
+
+    /// `~/Downloads/Torrents/` for display, or a generic name when unknown.
+    public static func downloadsPrefix(hostPath: String?) -> String {
+        guard let hostPath, !hostPath.isEmpty else {
+            return "Downloads folder/"
+        }
+        let abbreviated = (hostPath as NSString).abbreviatingWithTildeInPath
+        return abbreviated.hasSuffix("/") ? abbreviated : abbreviated + "/"
     }
 
     private var trackerMismatchWarning: (title: String, message: String)? {
         if trackerMode == .publicTrackers && source.isPrivate == true {
             return (
                 "Private Torrent in Public Tracker Mode",
-                "Global DHT, PeX, and public tracker sync are active. Many private trackers require Private Trackers mode."
+                "Global DHT, PeX, and public tracker sync are active, and many private trackers require Private Trackers mode. To switch, cancel and change Tracker Mode in Settings → Transfers."
             )
         }
-        if trackerMode == .privateTrackers && (source.isMagnet || source.isPrivate == false) {
+        if trackerMode == .privateTrackers && source.isMagnet {
             return (
-                source.isMagnet
-                    ? "Magnet Link in Private Tracker Mode"
-                    : "Public Torrent in Private Tracker Mode",
-                "DHT, PeX, and automatic public tracker injection are disabled in Private Trackers mode."
+                "Magnet Link in Private Tracker Mode",
+                "DHT, PeX, and public tracker injection are off, so this magnet finds peers only through trackers listed in the link. If it lists none, add the .torrent file from your tracker instead."
+            )
+        }
+        if trackerMode == .privateTrackers && source.isPrivate == false {
+            return (
+                "Public Torrent in Private Tracker Mode",
+                "DHT, PeX, and public tracker injection are off, so this public torrent may find few peers. For public torrents, switch Tracker Mode to Public in Settings → Transfers."
             )
         }
         return nil
@@ -694,7 +709,7 @@ public struct AddTorrentSheetView: View {
                 Text("Add Torrent")
                     .font(.headline)
                 Text("\(source.displayName) · \(source.sourceLabel)")
-                    .font(.caption)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -715,16 +730,24 @@ public struct AddTorrentSheetView: View {
                 Text("Subfolder (optional)")
                     .font(.callout.weight(.medium))
                 HStack(spacing: 6) {
-                    Text("/downloads/")
-                        .font(.callout.monospaced())
+                    Text(Self.downloadsPrefix(hostPath: hostDownloadsPath))
+                        .font(.callout)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                        .help(hostDownloadsPath ?? "The downloads folder chosen in Settings → Transfers")
                     TextField("Linux ISOs", text: $model.subfolder)
                         .textFieldStyle(.roundedBorder)
                 }
                 if let err = subfolderValidationError {
-                    Text(err)
-                        .font(.caption)
-                        .foregroundStyle(.red)
+                    Label {
+                        Text(err)
+                            .foregroundStyle(.primary)
+                    } icon: {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .foregroundStyle(.red)
+                    }
+                    .font(.subheadline)
                 }
             }
 
@@ -732,26 +755,25 @@ public struct AddTorrentSheetView: View {
 
             if !source.files.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("Files")
+                            .font(.callout.weight(.medium))
                         Text(
-                            "FILES (\(model.selectedFileIndices.count) OF \(source.files.count) SELECTED · \(TorrentFormatters.formatBytes(selectedTotalBytes)))"
+                            "\(model.selectedFileIndices.count) of \(source.files.count) selected · \(TorrentFormatters.formatBytes(selectedTotalBytes))"
                         )
-                        .font(.caption2.weight(.semibold))
+                        .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.secondary)
                         Spacer()
-                        Button("All") {
+                        Button("Select All") {
                             model.selectedFileIndices = Set(source.files.map(\.index))
                         }
                         .buttonStyle(.link)
-                        .font(.caption)
-                        Text("·")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Button("None") {
+                        .font(.subheadline)
+                        Button("Select None") {
                             model.selectedFileIndices.removeAll()
                         }
                         .buttonStyle(.link)
-                        .font(.caption)
+                        .font(.subheadline)
                     }
 
                     ScrollView {
@@ -779,7 +801,7 @@ public struct AddTorrentSheetView: View {
                                     .toggleStyle(.checkbox)
                                     Spacer(minLength: 8)
                                     Text(TorrentFormatters.formatBytes(file.size))
-                                        .font(.caption.monospacedDigit())
+                                        .font(.subheadline.monospacedDigit())
                                         .foregroundStyle(.secondary)
                                 }
                                 .padding(.horizontal, 10)
@@ -881,14 +903,14 @@ public struct RemoveTorrentConfirmationSheet: View {
                         .foregroundStyle(.secondary)
                     ForEach(items.prefix(5)) { target in
                         Text("• \(target.name)")
-                            .font(.caption)
+                            .font(.subheadline)
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
                     if items.count > 5 {
                         Text("… and \(items.count - 5) more")
-                            .font(.caption)
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
                 }

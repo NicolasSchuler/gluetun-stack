@@ -906,7 +906,7 @@ public final class TorrentManager {
 
     private func presentOrAddIncoming(_ source: IncomingTorrentSource) {
         if stackProfile == .vpnOnly {
-            errorMessage = "Torrents are disabled in VPN-only profile. Switch to Full profile in Settings → General to add torrents."
+            errorMessage = "Torrents are disabled in VPN-only profile. Switch to Full profile in Settings → VPN to add torrents."
             return
         }
         errorMessage = nil

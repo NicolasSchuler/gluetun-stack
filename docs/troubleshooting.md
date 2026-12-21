@@ -54,8 +54,8 @@ echo "exit $?"
 > [Report security issues privately.](../SECURITY.md)
 
 To generate a redacted snapshot automatically (or export one from
-`Gluetun Stack.app` under **Settings → Advanced** or the **Activity Output**
-header), run:
+`Gluetun Stack.app` under **Settings → Advanced**, the **Activity Log**
+header or **Help → Export Diagnostics…**), run:
 
 ```sh
 ./gluetun-stack diagnose --output gluetun-stack-diagnostics.txt

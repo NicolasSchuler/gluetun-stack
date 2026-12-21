@@ -15,12 +15,24 @@ public final class DashboardViewModel {
     public var copiedExitIP: Bool = false
     public var lastExportedDiagnosticsURL: URL?
     @ObservationIgnored var copyExitIPTask: Task<Void, Never>?
+    @ObservationIgnored var copyProxyTask: Task<Void, Never>?
     public var torrentFilter: TorrentFilter = .active
     public var isDropTargeted: Bool = false
 
     public init(showActivityLog: Bool = false, isInspectorPresented: Bool = false) {
         self.showActivityLog = showActivityLog
         self.isInspectorPresented = isInspectorPresented
+    }
+
+    /// Shows a short confirmation in the proxy row, cleared after 2 seconds.
+    func flashProxyBadge(_ text: String) {
+        copyProxyTask?.cancel()
+        copiedProxyBadge = text
+        copyProxyTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.copiedProxyBadge = nil
+        }
     }
 }
 
@@ -33,7 +45,13 @@ public struct DashboardView: View {
     public var sharedSettingsModel: SettingsViewModel?
 
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var isSearchFocused: Bool
+    @FocusState private var isListFocused: Bool
+
+    private static let activityLogAnchor = "activity-log"
+    /// Label column width in the details card. Fits "Downloads" at 11 pt.
+    private static let detailLabelWidth: CGFloat = 58
 
     public init(
         controller: AppController,
@@ -67,59 +85,50 @@ public struct DashboardView: View {
         )
 
         VStack(spacing: 0) {
-            // Top status bar
-            HStack(spacing: 14) {
-                StatusIconBadge(
-                    symbol: appearance.symbolName,
-                    tint: appearance.tint,
-                    size: 44
-                )
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(appearance.title)
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    let flagPrefix = controller.status.state == .running
-                        ? (controller.countryFlagPrefix(for: controller.status.vpn.country).map { "\($0) " } ?? "")
-                        : ""
-                    Text("\(flagPrefix)\(appearance.subtitle)")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-
-                Spacer(minLength: 12)
-
-                primaryControl
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 15)
-            .background(Color(nsColor: .controlBackgroundColor))
+            statusHeader(appearance)
 
             Divider()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if controller.operationProgress.isVisible {
-                        OperationStepperCardView(
-                            tracker: controller.operationProgress,
-                            isRunning: controller.busyOperation != nil,
-                            onShowLog: { viewModel.showActivityLog = true },
-                            onDismiss: controller.busyOperation == nil
-                                ? { controller.operationProgress.reset() }
-                                : nil
-                        )
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if controller.operationProgress.isVisible {
+                            OperationStepperCardView(
+                                tracker: controller.operationProgress,
+                                isRunning: controller.busyOperation != nil,
+                                onShowLog: { setActivityLogVisible(true) },
+                                onDismiss: controller.busyOperation == nil
+                                    ? { controller.operationProgress.reset() }
+                                    : nil
+                            )
+                            .transition(Motion.banner(reduceMotion: reduceMotion))
+                        }
+                        bannersSection
+                        detailsSection
+                        if controller.status.profile == .full {
+                            transfersSection
+                        } else {
+                            vpnOnlySection
+                        }
+                        if viewModel.showActivityLog {
+                            activityLogSection
+                                .id(Self.activityLogAnchor)
+                                .transition(.opacity)
+                        }
                     }
-                    bannersSection
-                    detailsSection
-                    if controller.status.profile == .full {
-                        transfersSection
-                    }
-                    if viewModel.showActivityLog {
-                        activityLogSection
+                    .padding(20)
+                    .animation(Motion.stateChange, value: bannerInputs)
+                    .animation(Motion.stateChange, value: controller.operationProgress.isVisible)
+                    .animation(Motion.stateChange, value: viewModel.showActivityLog)
+                }
+                .onChange(of: viewModel.showActivityLog) { _, shown in
+                    guard shown else { return }
+                    DispatchQueue.main.async {
+                        withAnimation(reduceMotion ? nil : Motion.stateChange) {
+                            scrollProxy.scrollTo(Self.activityLogAnchor, anchor: .bottom)
+                        }
                     }
                 }
-                .padding(20)
             }
             .overlay {
                 if viewModel.isDropTargeted {
@@ -128,95 +137,19 @@ public struct DashboardView: View {
                         vpnReadyAndAuthed: torrents.isVPNReadyForTorrents && torrents.authState == .authenticated,
                         compact: false
                     )
+                    .transition(.opacity)
                 }
             }
+            .animation(Motion.feedback, value: viewModel.isDropTargeted)
             .onDrop(
                 of: [.fileURL, .url, .plainText],
                 isTargeted: $viewModel.isDropTargeted
             ) { providers in
                 handleTorrentDropProviders(providers, into: torrents)
             }
-
-            Divider()
-
-            // Bottom utility bar
-            HStack(spacing: 10) {
-                Button {
-                    Task { await controller.checkConnection() }
-                } label: {
-                    Label("Verify Now", systemImage: "checkmark.seal")
-                }
-                .keyboardShortcut("r", modifiers: .command)
-                .disabled(controller.busyOperation != nil || !controller.status.state.isActiveOrTransitioning)
-
-                Button {
-                    Task { _ = await controller.reconnectStack(detail: "Rotating exit IP…") }
-                } label: {
-                    Label("Rotate IP", systemImage: "arrow.triangle.2.circlepath")
-                }
-                .keyboardShortcut("r", modifiers: [.command, .shift])
-                .disabled(!controller.canMutateStack || !controller.status.state.isActiveOrTransitioning)
-
-                if controller.status.profile == .full {
-                    Button {
-                        controller.openWebUI()
-                    } label: {
-                        Label("Open qBittorrent", systemImage: "safari")
-                    }
-                    .keyboardShortcut("o", modifiers: [.command, .shift])
-                    .disabled(controller.status.state != .running)
-                }
-
-                if controller.status.proxy.enabled {
-                    Button {
-                        Task {
-                            if await controller.copyProxyURL() {
-                                viewModel.copiedProxyBadge = "Proxy URL copied"
-                            }
-                        }
-                    } label: {
-                        Label(
-                            viewModel.copiedProxyBadge ?? "Copy Proxy URL",
-                            systemImage: "doc.on.doc"
-                        )
-                    }
-                    .disabled(!controller.status.proxy.credentialsConfigured)
-                }
-
-                Spacer()
-
-                if controller.status.profile == .full && controller.status.state == .running {
-                    Button {
-                        viewModel.isInspectorPresented.toggle()
-                    } label: {
-                        Label("Inspector", systemImage: "sidebar.right")
-                    }
-                    .keyboardShortcut("i", modifiers: .command)
-                    .help("Toggle Torrent Inspector (⌘I)")
-                }
-
-                Button {
-                    viewModel.showActivityLog.toggle()
-                } label: {
-                    Label(
-                        viewModel.showActivityLog ? "Hide Log" : "Activity Log",
-                        systemImage: "terminal"
-                    )
-                }
-                .keyboardShortcut("l", modifiers: .command)
-
-                Button {
-                    openNativeSettings(tab: nil)
-                } label: {
-                    Label("Settings", systemImage: "gearshape")
-                }
-            }
-            .controlSize(.regular)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
-            .background(Color(nsColor: .windowBackgroundColor))
         }
         .frame(minWidth: 700, minHeight: 540)
+        .toolbar { dashboardToolbar }
         .inspector(isPresented: $viewModel.isInspectorPresented) {
             TorrentInspectorContentView(
                 torrents: torrents,
@@ -247,7 +180,7 @@ public struct DashboardView: View {
         }
         .onChange(of: controller.lastErrorMessage) { _, err in
             if err != nil {
-                viewModel.showActivityLog = true
+                setActivityLogVisible(true)
             }
         }
         .onChange(of: controller.status.state) { _, newState in
@@ -266,6 +199,7 @@ public struct DashboardView: View {
                     source: draft,
                     vpnIsReady: torrents.isVPNReadyForTorrents,
                     trackerMode: controller.status.trackerMode,
+                    hostDownloadsPath: torrents.downloadsPath ?? controller.status.config.downloadsPath,
                     onCancel: { torrents.pendingAddDraft = nil },
                     onSubmit: { options, startVpnIfNeeded in
                         torrents.pendingAddDraft = nil
@@ -312,6 +246,103 @@ public struct DashboardView: View {
         }
     }
 
+    private func setActivityLogVisible(_ visible: Bool) {
+        withAnimation(reduceMotion ? nil : Motion.stateChange) {
+            viewModel.showActivityLog = visible
+        }
+    }
+
+    // MARK: - Header
+
+    private func statusHeader(_ appearance: StatusAppearance) -> some View {
+        HStack(spacing: 14) {
+            StatusIconBadge(
+                icon: appearance.menuBarIcon,
+                tint: appearance.tint,
+                size: 44
+            )
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(appearance.title)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.primary)
+                let flagPrefix = controller.status.state == .running && controller.busyOperation == nil
+                    ? (controller.countryFlagPrefix(for: controller.status.vpn.country).map { "\($0) " } ?? "")
+                    : ""
+                Text("\(flagPrefix)\(appearance.subtitle)")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            .accessibilityElement(children: .combine)
+            .contentTransition(.opacity)
+
+            Spacer(minLength: 12)
+
+            primaryControl
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 15)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .animation(Motion.stateChange, value: appearance.title)
+    }
+
+    @ToolbarContentBuilder
+    private var dashboardToolbar: some ToolbarContent {
+        // Shortcuts live in the VPN & Transfers and View menus so each is
+        // defined once; the tooltips name them for discovery.
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                Task { await controller.checkConnection() }
+            } label: {
+                Label("Verify Connection", systemImage: "checkmark.shield")
+            }
+            .help("Verify Connection (⌘R)")
+            .disabled(controller.busyOperation != nil || !controller.status.state.isActiveOrTransitioning)
+
+            Button {
+                Task { _ = await controller.reconnectStack(detail: "Rotating exit IP…") }
+            } label: {
+                Label("Rotate Exit IP", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .help("Rotate Exit IP (⇧⌘R)")
+            .disabled(!controller.canMutateStack || !controller.status.state.isActiveOrTransitioning)
+
+            if controller.status.profile == .full {
+                Button {
+                    controller.openWebUI()
+                } label: {
+                    Label("Open qBittorrent Web UI", systemImage: "safari")
+                }
+                .help("Open qBittorrent Web UI (⇧⌘O)")
+                .disabled(controller.status.state != .running)
+            }
+
+            Button {
+                setActivityLogVisible(!viewModel.showActivityLog)
+            } label: {
+                Label(
+                    viewModel.showActivityLog ? "Hide Activity Log" : "Show Activity Log",
+                    systemImage: "terminal"
+                )
+            }
+            .help(viewModel.showActivityLog ? "Hide Activity Log (⌘L)" : "Show Activity Log (⌘L)")
+
+            if controller.status.profile == .full {
+                Button {
+                    viewModel.isInspectorPresented.toggle()
+                } label: {
+                    Label(
+                        viewModel.isInspectorPresented ? "Hide Torrent Inspector" : "Show Torrent Inspector",
+                        systemImage: "sidebar.right"
+                    )
+                }
+                .help("Torrent Inspector (⌘I)")
+                .disabled(controller.status.state != .running)
+            }
+        }
+    }
+
     @ViewBuilder
     private var primaryControl: some View {
         if let busy = controller.busyOperation {
@@ -323,46 +354,135 @@ public struct DashboardView: View {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
+                    .accessibilityLabel(busy.label)
                 if isCancellable {
                     Button {
                         controller.cancelActiveOperation()
                     } label: {
                         Label("Cancel", systemImage: "xmark")
                     }
-                    .controlSize(.regular)
                 }
             }
         } else if controller.status.state.isActiveOrTransitioning {
+            // Stopping is routine; red stays reserved for leaks and failures.
             Button {
                 Task { await controller.stopStack() }
             } label: {
                 Label("Stop VPN", systemImage: "stop.fill")
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.red)
+            .buttonStyle(.bordered)
             .disabled(!controller.canMutateStack)
         } else {
-            Button {
-                Task { await controller.startStack() }
-            } label: {
-                Label("Start VPN", systemImage: "play.fill")
+            let plan = VPNStartPlan(
+                runtime: controller.status.runtime,
+                queuedTorrentCount: torrents.queuedTorrents.count
+            )
+            let startDisabled = !controller.canMutateStack || diskGuard.isDriveDetachedWhileStopped
+            let start = {
+                Task { await controller.startStack(autoStartVM: plan.wakesVM) }
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(!controller.canMutateStack || diskGuard.isDriveDetachedWhileStopped)
+            // Until a safety alert is acknowledged, Start is an ordinary
+            // button so the alert's actions lead, not a restart.
+            if controller.unacknowledgedAlert != nil {
+                Button(action: { _ = start() }) {
+                    Label(plan.title, systemImage: "play.fill")
+                }
+                .buttonStyle(.bordered)
+                .disabled(startDisabled)
+                .help("Review the alert below before starting again.")
+            } else {
+                Button(action: { _ = start() }) {
+                    Label(plan.title, systemImage: "play.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(startDisabled)
+            }
         }
+    }
+
+    // MARK: - Banners
+
+    /// Inputs that add or remove a banner, so one implicit animation covers
+    /// every banner change.
+    private struct BannerInputs: Equatable {
+        let alertID: Int?
+        let state: StackState
+        let busy: Bool
+        let diskAlert: String
+        let autoStopCountdown: Bool
+        let batteryGuard: Bool
+        let lastError: String?
+        let torrentError: String?
+        let notice: String?
+        let queuedCount: Int
+        let lockActive: Bool
+        let versionSkew: Bool
+        let pendingRestart: Bool
+        let updateVersion: String?
+    }
+
+    private var bannerInputs: BannerInputs {
+        BannerInputs(
+            alertID: controller.unacknowledgedAlert?.id,
+            state: controller.status.state,
+            busy: controller.busyOperation != nil,
+            diskAlert: String(describing: diskGuard.alertState),
+            autoStopCountdown: powerGuard.autoStopState.remainingCountdownSeconds != nil,
+            batteryGuard: powerGuard.sleepBlockedByBatteryGuard,
+            lastError: controller.lastErrorMessage,
+            torrentError: torrents.errorMessage,
+            notice: torrents.noticeMessage,
+            queuedCount: torrents.queuedTorrents.count,
+            lockActive: controller.status.lifecycleLock.active,
+            versionSkew: controller.status.hasVersionSkew,
+            pendingRestart: controller.pendingRestartToApply,
+            updateVersion: controller.availableUpdate?.version
+        )
     }
 
     @ViewBuilder
     private var bannersSection: some View {
+        let bannerTransition = Motion.banner(reduceMotion: reduceMotion)
+
         if let alert = controller.unacknowledgedAlert {
+            let info = SafetyAlertPresentation(alert: alert)
             NoticeBanner(
-                symbol: alert.severity == "leak" ? "xmark.shield.fill" : "exclamationmark.triangle.fill",
-                tint: alert.severity == "leak" ? .red : .orange,
-                title: alert.severity == "leak" ? "Leak Protection Triggered" : "Safety Monitor Alert",
-                message: "\(alert.message) · \(formatAlertTimestamp(alert.timestamp))",
-                actionTitle: "Acknowledge",
-                onAction: { controller.acknowledgeAlert() }
+                symbol: info.symbolName,
+                tint: info.tint,
+                title: info.title,
+                message: info.message,
+                footnote: "Recorded \(info.recordedAt)",
+                actions: [
+                    NoticeAction("Open Monitor Log") { controller.openMonitorLog() },
+                    NoticeAction("Export Diagnostics…") {
+                        DiagnosticsExportHelper.presentSavePanel(controller: controller) { url in
+                            viewModel.lastExportedDiagnosticsURL = url
+                        }
+                    },
+                    NoticeAction("Acknowledge", isProminent: true) { controller.acknowledgeAlert() },
+                ]
             )
+            .help(alert.message)
+            .transition(bannerTransition)
+        }
+
+        if controller.status.state == .runningUnmonitored && controller.busyOperation == nil {
+            NoticeBanner(
+                symbol: "eye.slash.fill",
+                tint: .orange,
+                title: "Safety Monitor Isn't Watching",
+                message: "The containers are up, but no host monitor is checking the tunnel, so a failed check won't stop the stack automatically. Rechecking starts a new monitor; qBittorrent stops briefly.",
+                actions: [
+                    NoticeAction(
+                        "Recheck & Restart Monitor",
+                        isProminent: true,
+                        isDisabled: !controller.canMutateStack
+                    ) {
+                        Task { await controller.startStack() }
+                    },
+                ]
+            )
+            .transition(bannerTransition)
         }
 
         switch diskGuard.alertState {
@@ -375,6 +495,7 @@ public struct DashboardView: View {
                 actionTitle: "Re-check Drive",
                 onAction: { diskGuard.recheckNow() }
             )
+            .transition(bannerTransition)
         case let .driveDetachedWhileRunning(volumeName, reconnectedNeedsRestart):
             NoticeBanner(
                 symbol: "externaldrive.badge.xmark",
@@ -394,6 +515,7 @@ public struct DashboardView: View {
                     }
                 }
             )
+            .transition(bannerTransition)
         case let .lowDiskPaused(freeBytes, pausedCount):
             NoticeBanner(
                 symbol: "internaldrive.trianglebadge.exclamationmark",
@@ -405,6 +527,7 @@ public struct DashboardView: View {
                     Task { await controller.resumeDiskGuardPausedDownloads() }
                 } : nil
             )
+            .transition(bannerTransition)
         case let .lowDiskWarning(freeBytes):
             NoticeBanner(
                 symbol: "internaldrive.trianglebadge.exclamationmark",
@@ -412,6 +535,7 @@ public struct DashboardView: View {
                 title: "Low Disk Space Warning",
                 message: "Only \(TorrentFormatters.formatBytes(freeBytes)) free on the downloads volume (warning threshold \(diskGuard.warnThresholdGiB) GiB)."
             )
+            .transition(bannerTransition)
         case .healthy:
             EmptyView()
         }
@@ -425,6 +549,7 @@ public struct DashboardView: View {
                 actionTitle: "Cancel",
                 onAction: { powerGuard.cancelAutoStop() }
             )
+            .transition(bannerTransition)
         }
 
         if powerGuard.sleepBlockedByBatteryGuard {
@@ -435,6 +560,7 @@ public struct DashboardView: View {
                 title: "Sleep Prevention Paused (Battery Guard)",
                 message: "Mac battery is at \(pct) (threshold \(powerGuard.batteryGuardThresholdPercent)%). Idle sleep is allowed until plugged in or above threshold."
             )
+            .transition(bannerTransition)
         }
 
         if let err = controller.lastErrorMessage {
@@ -446,6 +572,7 @@ public struct DashboardView: View {
                 actionTitle: "Dismiss",
                 onAction: { controller.lastErrorMessage = nil }
             )
+            .transition(bannerTransition)
         }
 
         if let torrentErr = torrents.errorMessage {
@@ -457,6 +584,7 @@ public struct DashboardView: View {
                 actionTitle: "Dismiss",
                 onAction: { torrents.errorMessage = nil }
             )
+            .transition(bannerTransition)
         }
 
         if let notice = torrents.noticeMessage {
@@ -468,69 +596,47 @@ public struct DashboardView: View {
                 actionTitle: "Dismiss",
                 onAction: { torrents.noticeMessage = nil }
             )
+            .transition(bannerTransition)
         }
 
         if !torrents.queuedTorrents.isEmpty && controller.status.state != .running {
-            let needsWake = controller.status.runtime.available == false
-                && controller.status.runtime.supportsAutoWake
-            let count = torrents.queuedTorrents.count
-            let startTitle = needsWake
-                ? "Wake VM & Start VPN (\(count))"
-                : "Start VPN & Add (\(count))"
             QueuedTorrentsBannerView(
                 items: torrents.queuedTorrents,
                 compact: false,
-                startButtonTitle: startTitle,
-                canStartVPN: controller.canMutateStack && !controller.status.state.isActiveOrTransitioning,
-                onStartAndAdd: {
-                    Task { await controller.startStack(autoStartVM: needsWake) }
-                },
                 onRemoveItem: { id in torrents.removeQueuedTorrent(id: id) },
                 onClearAll: { torrents.clearQueuedTorrents() }
             )
+            .transition(bannerTransition)
         }
 
         if controller.status.configured.runtimeSaved
             && !controller.status.state.isActiveOrTransitioning
             && controller.status.runtime.available == false
             && controller.busyOperation == nil {
+            let runtimeName = controller.status.runtime.displayName
             let autoStartEnabled = (controller.configSnapshot?.value(for: "AUTO_START_VM") == "1")
                 || (controller.status.config.autoStartVm == "1")
-            if autoStartEnabled {
-                NoticeBanner(
-                    symbol: "power.circle",
-                    tint: .accentColor,
-                    title: "\(controller.status.runtime.displayName) Is Stopped",
-                    message: "Click Start VPN to wake it automatically and verify the tunnel."
-                )
-            } else if controller.status.runtime.supportsAutoWake {
-                NoticeBanner(
-                    symbol: "power.circle",
-                    tint: .orange,
-                    title: "\(controller.status.runtime.displayName) Is Stopped",
-                    message: "Start your container VM first, or wake it automatically for this start (you can also enable Auto-Start VM in Settings → Runtime).",
-                    actionTitle: "Wake VM & Start VPN",
-                    onAction: {
-                        Task { await controller.startStack(autoStartVM: true) }
-                    }
-                )
-            } else {
-                NoticeBanner(
-                    symbol: "power.circle",
-                    tint: .orange,
-                    title: "\(controller.status.runtime.displayName) Is Stopped",
-                    message: "Start your container runtime before clicking Start VPN."
-                )
-            }
+            NoticeBanner(
+                symbol: "power.circle",
+                tint: controller.status.runtime.supportsAutoWake ? StatusPalette.inProgress : .orange,
+                title: "\(runtimeName) Is Stopped",
+                message: autoStartEnabled
+                    ? "Starting the VPN wakes it automatically and verifies the tunnel."
+                    : controller.status.runtime.supportsAutoWake
+                        ? "Wake VM & Start wakes it for this start. To wake it on every start, turn on Start the Container VM When Needed in Settings → Runtime."
+                        : "Start your container runtime, then choose Start VPN."
+            )
+            .transition(bannerTransition)
         }
 
         if controller.status.lifecycleLock.active && controller.busyOperation == nil {
             NoticeBanner(
                 symbol: "lock.fill",
-                tint: .accentColor,
+                tint: StatusPalette.inProgress,
                 title: "Another Operation Is Active",
                 message: "A Terminal command currently holds the stack lifecycle lock. Controls unlock automatically when it finishes."
             )
+            .transition(bannerTransition)
         }
 
         if controller.status.hasVersionSkew {
@@ -538,14 +644,20 @@ public struct DashboardView: View {
                 symbol: "arrow.triangle.2.circlepath",
                 tint: .orange,
                 title: "Monitor Running Earlier Version",
-                message: "The active monitor was started by version \(controller.status.monitorCodeVersion ?? "unknown") (installed: \(controller.status.codeVersion)). Stop and restart the VPN to align."
+                message: "The active monitor was started by version \(controller.status.monitorCodeVersion ?? "unknown") (installed: \(controller.status.codeVersion)). Restart the VPN to align them.",
+                actions: [
+                    NoticeAction("Restart VPN", isDisabled: !controller.canMutateStack) {
+                        Task { await controller.restartStack() }
+                    },
+                ]
             )
+            .transition(bannerTransition)
         }
 
         if controller.pendingRestartToApply && controller.status.state.isActiveOrTransitioning {
             NoticeBanner(
                 symbol: "arrow.triangle.2.circlepath",
-                tint: .accentColor,
+                tint: StatusPalette.inProgress,
                 title: "Settings Saved — Restart VPN to Apply",
                 message: "Your updated mode, countries, timezone, or monitor settings will apply on the next verified start.",
                 actionTitle: "Restart VPN",
@@ -553,49 +665,40 @@ public struct DashboardView: View {
                     Task { await controller.restartStack() }
                 }
             )
+            .transition(bannerTransition)
         }
 
-        if let update = controller.availableUpdate {
+        // An update notice never competes with a safety alert.
+        if let update = controller.availableUpdate,
+           controller.unacknowledgedAlert == nil,
+           controller.status.state != .leak {
             NoticeBanner(
                 symbol: "arrow.down.circle.fill",
-                tint: .accentColor,
+                tint: StatusPalette.inProgress,
                 title: "Gluetun Stack \(update.version) Is Available",
                 message: "Before replacing the app, stop the VPN and quit Gluetun Stack first.",
                 actionTitle: "View Release",
                 onAction: { NSWorkspace.shared.open(update.releaseURL) }
             )
+            .transition(bannerTransition)
         }
     }
 
-    // MARK: - Compact 2-Column VPN & Stack Details
+    // MARK: - VPN & Stack Details
 
     private var detailsSection: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Text("VPN & Stack Details")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                Text("VPN & Stack")
+                    .font(.headline)
                 Spacer(minLength: 8)
                 if controller.status.profile == .full && controller.status.trackerMode == .privateTrackers {
-                    HStack(spacing: 4) {
-                        Image(systemName: "lock.fill")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text("Private Trackers")
-                            .font(.caption2.weight(.semibold))
-                    }
-                    .foregroundStyle(Color.indigo)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(Color.indigo.opacity(0.14))
-                    )
-                    .accessibilityLabel("Private Trackers mode active")
+                    PrivateTrackersPill()
                 }
             }
             .padding(.horizontal, 14)
             .padding(.top, 10)
-            .padding(.bottom, 6)
+            .padding(.bottom, 8)
 
             Divider()
 
@@ -607,7 +710,7 @@ public struct DashboardView: View {
             Divider()
             HStack(spacing: 0) {
                 compactDetailCell(
-                    symbol: "shield.lefthalf.filled",
+                    symbol: "eye",
                     label: "Monitor",
                     value: monitorSummary,
                     monospacedDigits: controller.status.monitor.pid != nil
@@ -634,7 +737,9 @@ public struct DashboardView: View {
                     compactDetailCell(
                         symbol: "folder",
                         label: "Downloads",
-                        value: controller.status.config.downloadsPath ?? "Not configured",
+                        value: controller.status.config.downloadsPath.map {
+                            ($0 as NSString).abbreviatingWithTildeInPath
+                        } ?? "Not configured",
                         monospacedDigits: false
                     )
                 }
@@ -642,72 +747,15 @@ public struct DashboardView: View {
                 Divider()
                 compactDetailCell(
                     symbol: "switch.2",
-                    label: "Stack Profile",
-                    value: "VPN Only (qBittorrent disabled)",
+                    label: "Profile",
+                    value: "VPN Only (qBittorrent off)",
                     monospacedDigits: false
                 )
             }
 
             if controller.status.proxy.enabled {
                 Divider()
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Image(systemName: "network")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 15, alignment: .center)
-                        Text("Shared VPN Proxy")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        let proxySummary = controller.status.proxy.socks5Enabled
-                            ? "\(controller.status.proxy.urlRedacted) · \(controller.status.proxy.socks5UrlRedacted)"
-                            : "\(controller.status.proxy.urlRedacted) · \(controller.status.proxy.reachable ? "Reachable" : "Authenticated")"
-                        Text(proxySummary)
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.primary)
-                            .textSelection(.enabled)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer(minLength: 6)
-                        if controller.status.proxy.socks5Enabled {
-                            Button("Copy SOCKS5h") {
-                                Task {
-                                    if await controller.copySocks5ProxyURL() {
-                                        viewModel.copiedProxyBadge = "SOCKS5h URL copied"
-                                    }
-                                }
-                            }
-                            .buttonStyle(.link)
-                            .font(.caption)
-                            .disabled(!controller.status.proxy.credentialsConfigured)
-                        }
-                        Button("Copy Env") {
-                            Task {
-                                if await controller.copyProxyShellExport() {
-                                    viewModel.copiedProxyBadge = "Shell export copied"
-                                }
-                            }
-                        }
-                        .buttonStyle(.link)
-                        .font(.caption)
-                        .disabled(!controller.status.proxy.credentialsConfigured)
-                    }
-                    if let telemetry = controller.status.proxy.telemetry {
-                        HStack(spacing: 8) {
-                            Spacer().frame(width: 15)
-                            Text(
-                                "\(telemetry.activeConnections) active · "
-                                    + "↑ \(TorrentFormatters.formatBytes(telemetry.bytesSent)) "
-                                    + "↓ \(TorrentFormatters.formatBytes(telemetry.bytesReceived)) · "
-                                    + "\(telemetry.ssrfBlocked) blocked"
-                            )
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
+                proxyDetailRow
             }
         }
         .background(
@@ -720,18 +768,101 @@ public struct DashboardView: View {
         )
     }
 
+    private var proxyDetailRow: some View {
+        let proxy = controller.status.proxy
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                detailIcon("network")
+                detailLabel("Proxy")
+                Text(
+                    proxy.socks5Enabled
+                        ? "\(proxy.urlRedacted) · \(proxy.socks5UrlRedacted)"
+                        : "\(proxy.urlRedacted) · \(proxy.reachable ? "Reachable" : "Authenticated")"
+                )
+                .font(.callout.monospacedDigit())
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: 12) {
+                Button("Copy URL") {
+                    Task {
+                        if await controller.copyProxyURL() {
+                            viewModel.flashProxyBadge("Proxy URL copied")
+                        }
+                    }
+                }
+                if proxy.socks5Enabled {
+                    Button("Copy SOCKS5h URL") {
+                        Task {
+                            if await controller.copySocks5ProxyURL() {
+                                viewModel.flashProxyBadge("SOCKS5h URL copied")
+                            }
+                        }
+                    }
+                }
+                Button("Copy Shell Export") {
+                    Task {
+                        if await controller.copyProxyShellExport() {
+                            viewModel.flashProxyBadge("Shell export copied")
+                        }
+                    }
+                }
+                if let badge = viewModel.copiedProxyBadge {
+                    Label {
+                        Text(badge).foregroundStyle(.secondary)
+                    } icon: {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    }
+                    .transition(.opacity)
+                }
+                Spacer(minLength: 0)
+                if let telemetry = proxy.telemetry {
+                    Text(
+                        "\(telemetry.activeConnections) active · "
+                            + "↑ \(TorrentFormatters.formatBytes(telemetry.bytesSent)) "
+                            + "↓ \(TorrentFormatters.formatBytes(telemetry.bytesReceived)) · "
+                            + "\(telemetry.ssrfBlocked) blocked"
+                    )
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+            }
+            // Indent the actions under the value column: icon, gap, label, gap.
+            .padding(.leading, 15 + 8 + Self.detailLabelWidth + 8)
+            .buttonStyle(.link)
+            .font(.subheadline)
+            .disabled(!proxy.credentialsConfigured)
+            .animation(Motion.feedback, value: viewModel.copiedProxyBadge)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+    }
+
+    private func detailIcon(_ symbol: String) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+            .frame(width: 15, alignment: .center)
+            .accessibilityHidden(true)
+    }
+
+    private func detailLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .frame(width: Self.detailLabelWidth, alignment: .leading)
+    }
+
     private var vpnExitDetailCell: some View {
         let flag = controller.countryFlagPrefix(for: controller.status.vpn.country)
         return HStack(alignment: .center, spacing: 8) {
-            Image(systemName: "globe")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .frame(width: 15, alignment: .center)
-                .accessibilityHidden(true)
-            Text("VPN Exit")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(width: 58, alignment: .leading)
+            detailIcon("globe")
+            detailLabel("VPN Exit")
             Button {
                 viewModel.showCountryPopover.toggle()
                 if viewModel.showCountryPopover {
@@ -744,22 +875,25 @@ public struct DashboardView: View {
             } label: {
                 HStack(spacing: 4) {
                     if let flag {
-                        Text(flag).font(.caption)
+                        Text(flag).font(.callout)
                     }
-                    Text(vpnExitSummary)
-                        .font(controller.status.vpn.exitIp != nil ? .caption.monospacedDigit() : .caption)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    // Narrow windows drop the IP first and keep the place.
+                    ViewThatFits(in: .horizontal) {
+                        Text(vpnExitSummary)
+                        Text(controller.status.vpn.locationLabel ?? vpnExitSummary)
+                    }
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 8, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(!controller.canMutateStack)
-            .help("Click to switch VPN exit country")
+            .help("\(vpnExitSummary). Click to switch the VPN exit country.")
             .popover(isPresented: $viewModel.showCountryPopover, arrowEdge: .bottom) {
                 QuickCountryPickerView(
                     controller: controller,
@@ -789,15 +923,18 @@ public struct DashboardView: View {
                 } label: {
                     if viewModel.copiedExitIP {
                         HStack(spacing: 3) {
-                            Image(systemName: "checkmark")
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
                             Text("Copied")
+                                .foregroundStyle(.secondary)
                         }
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.green)
+                        .font(.subheadline.weight(.medium))
                     } else {
                         Image(systemName: "doc.on.doc")
-                            .font(.system(size: 11))
+                            .font(.system(size: 12))
                             .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
                     }
                 }
                 .buttonStyle(.plain)
@@ -806,21 +943,14 @@ public struct DashboardView: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 7)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var portAndModeDetailCell: some View {
         HStack(alignment: .center, spacing: 8) {
-            Image(systemName: "arrow.left.arrow.right")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .frame(width: 15, alignment: .center)
-                .accessibilityHidden(true)
-            Text("Port")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(width: 44, alignment: .leading)
+            detailIcon("arrow.left.arrow.right")
+            detailLabel("Port")
             Menu {
                 ForEach(VpnModeOption.allCases) { option in
                     let isCurrent = controller.effectiveVpnMode == option
@@ -841,7 +971,7 @@ public struct DashboardView: View {
                 }
             } label: {
                 Text(forwardedPortSummary)
-                    .font(controller.status.vpn.forwardedPort != nil ? .caption.monospacedDigit() : .caption)
+                    .font(.callout.monospacedDigit())
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -863,7 +993,7 @@ public struct DashboardView: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 7)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -874,21 +1004,15 @@ public struct DashboardView: View {
         monospacedDigits: Bool
     ) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: symbol)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .frame(width: 15, alignment: .center)
-                .accessibilityHidden(true)
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(width: 58, alignment: .leading)
+            detailIcon(symbol)
+            detailLabel(label)
             Text(value)
-                .font(monospacedDigits ? .caption.monospacedDigit() : .caption)
+                .font(monospacedDigits ? .callout.monospacedDigit() : .callout)
                 .foregroundStyle(.primary)
                 .textSelection(.enabled)
                 .lineLimit(1)
                 .truncationMode(.middle)
+                .help(value)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 12)
@@ -896,7 +1020,87 @@ public struct DashboardView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    // MARK: - VPN-Only Profile
+
+    private var vpnOnlySection: some View {
+        let proxyEnabled = controller.status.proxy.enabled
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("VPN-Only Profile")
+                .font(.headline)
+            Text(
+                proxyEnabled
+                    ? "qBittorrent is off in this profile. Apps you point at the shared VPN proxy above send their traffic through the tunnel."
+                    : "qBittorrent is off in this profile, and so is the shared VPN proxy. Turn on the proxy to send other apps through the tunnel, or switch to the Full profile for torrents."
+            )
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            Button(proxyEnabled ? "VPN Settings…" : "Set Up Proxy or Profile…") {
+                openNativeSettings(tab: .vpn)
+            }
+            .padding(.top, 2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+        )
+    }
+
     // MARK: - Transfers HUD Card
+
+    private func speedLabel(
+        _ bytesPerSecond: Int64,
+        symbol: String,
+        tint: Color,
+        name: String
+    ) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: symbol)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(tint)
+            Text(TorrentFormatters.formatSpeed(bytesPerSecond))
+                .foregroundStyle(.primary)
+        }
+        .font(.callout.monospacedDigit())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(name) \(TorrentFormatters.formatSpeed(bytesPerSecond))")
+    }
+
+    /// Add… plus a one-click Paste Magnet when the clipboard holds one. The
+    /// title row hosts it while the list is offline, so adding (which queues
+    /// until the tunnel is verified) never sits alone on its own row.
+    @ViewBuilder
+    private var addTorrentControls: some View {
+        Menu {
+            Button("Open .torrent File…") { TorrentFilePicker.present(into: torrents) }
+            Button("Paste Magnet Link") { torrents.pasteMagnetFromClipboard() }
+        } label: {
+            Label("Add…", systemImage: "plus")
+        }
+        .menuStyle(.borderedButton)
+        .controlSize(.small)
+        .fixedSize()
+        .help("Add a torrent file (⌘O) or a magnet link (⌘V)")
+
+        if torrents.clipboardMagnet != nil {
+            Button {
+                if let clip = torrents.clipboardMagnet {
+                    torrents.pendingAddDraft = clip
+                }
+            } label: {
+                Label("Paste Magnet", systemImage: "doc.on.clipboard")
+            }
+            .buttonStyle(.bordered)
+            .tint(.accentColor)
+            .controlSize(.small)
+        }
+    }
 
     private var transfersSection: some View {
         let filtered = torrents.filteredTorrents(filter: viewModel.torrentFilter)
@@ -904,33 +1108,31 @@ public struct DashboardView: View {
         let selectedItems = torrents.selectedTorrents
 
         return VStack(alignment: .leading, spacing: 0) {
-            // Header: title, interactive Turtle Mode, sleep pill, auto-stop, live speed + 5m sparkline
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Text("Transfers")
-                        .font(.callout.weight(.semibold))
+                        .font(.headline)
 
                     if isAuthed {
                         Button {
                             Task { _ = try? await torrents.toggleTurtleMode() }
                         } label: {
                             Label(
-                                torrents.isTurtleModeEnabled ? "Turtle On" : "Turtle",
+                                torrents.isTurtleModeEnabled ? "Turtle Mode On" : "Turtle Mode",
                                 systemImage: "tortoise.fill"
                             )
-                            .font(.caption2.weight(.semibold))
                         }
                         .buttonStyle(.bordered)
-                        .tint(torrents.isTurtleModeEnabled ? .orange : .secondary)
-                        .controlSize(.mini)
-                        .help("Toggle Turtle Mode / Alternative Speed Limits (⇧⌘T)")
+                        .tint(torrents.isTurtleModeEnabled ? .orange : nil)
+                        .controlSize(.small)
+                        .help("Turtle Mode applies the alternative speed limits (⇧⌘T)")
                     }
 
                     if powerGuard.isPreventingSleep {
                         Label("Keeping Mac Awake", systemImage: "bolt.shield.fill")
-                            .font(.caption2.weight(.medium))
+                            .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
+                            .padding(.horizontal, 7)
                             .padding(.vertical, 2)
                             .background(
                                 Capsule(style: .continuous)
@@ -939,6 +1141,10 @@ public struct DashboardView: View {
                     }
 
                     Spacer()
+
+                    if !isAuthed {
+                        addTorrentControls
+                    }
 
                     if isAuthed {
                         HStack(spacing: 12) {
@@ -949,7 +1155,7 @@ public struct DashboardView: View {
                                 )
                             ) {
                                 Text("Stop VPN when done")
-                                    .font(.caption)
+                                    .font(.subheadline)
                                     .foregroundStyle(.secondary)
                             }
                             .toggleStyle(.checkbox)
@@ -961,12 +1167,19 @@ public struct DashboardView: View {
                                     : "Start a download first to arm automatic VPN stop."
                             )
 
-                            Text("↓ \(TorrentFormatters.formatSpeed(torrents.transferInfo.dlInfoSpeed))")
-                                .foregroundStyle(torrents.isTurtleModeEnabled ? Color.orange : Color.accentColor)
-                            Text("↑ \(TorrentFormatters.formatSpeed(torrents.transferInfo.upInfoSpeed))")
-                                .foregroundStyle(Color.green)
+                            speedLabel(
+                                torrents.transferInfo.dlInfoSpeed,
+                                symbol: "arrow.down",
+                                tint: torrents.isTurtleModeEnabled ? .orange : StatusPalette.download,
+                                name: "Download"
+                            )
+                            speedLabel(
+                                torrents.transferInfo.upInfoSpeed,
+                                symbol: "arrow.up",
+                                tint: StatusPalette.upload,
+                                name: "Upload"
+                            )
                         }
-                        .font(.caption.monospacedDigit().weight(.medium))
                     }
                 }
 
@@ -979,102 +1192,87 @@ public struct DashboardView: View {
                     )
                 }
 
-                // Filter segmented control + Search + Sort + Add + Context-aware Pause/Resume All + Overflow
-                HStack(spacing: 8) {
-                    Picker("", selection: $viewModel.torrentFilter) {
-                        Text("Active (\(torrents.activeCount))").tag(TorrentFilter.active)
-                        Text("All (\(torrents.torrents.count))").tag(TorrentFilter.all)
-                        Text("Completed (\(torrents.completedCount))").tag(TorrentFilter.completed)
-                        Text("Issues (\(torrents.issuesCount))").tag(TorrentFilter.issues)
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .controlSize(.small)
-                    .frame(maxWidth: 340)
+                // The filter counts, bulk controls and search appear only with a
+                // live list; while the tunnel is down they would describe
+                // torrents nobody can see, so Add… moves into the title row.
+                if isAuthed {
+                    HStack(spacing: 8) {
+                        Picker("Filter", selection: $viewModel.torrentFilter) {
+                            Text("Active (\(torrents.activeCount))").tag(TorrentFilter.active)
+                            Text("All (\(torrents.torrents.count))").tag(TorrentFilter.all)
+                            Text("Completed (\(torrents.completedCount))").tag(TorrentFilter.completed)
+                            Text("Issues (\(torrents.issuesCount))").tag(TorrentFilter.issues)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
+                        .frame(maxWidth: 360)
 
-                    Spacer(minLength: 4)
+                        Spacer(minLength: 4)
 
-                    Menu {
-                        Button("Open .torrent File…") { openTorrentFilePicker() }
-                        Button("Paste Magnet Link") { torrents.pasteMagnetFromClipboard() }
-                    } label: {
-                        Label("Add…", systemImage: "plus")
-                    }
-                    .menuStyle(.borderedButton)
-                    .controlSize(.small)
-                    .fixedSize()
+                        addTorrentControls
 
-                    if torrents.clipboardMagnet != nil {
                         Button {
-                            if let clip = torrents.clipboardMagnet {
-                                torrents.pendingAddDraft = clip
+                            Task {
+                                if torrents.hasAnyUnpausedTorrent {
+                                    await torrents.pauseAll()
+                                } else {
+                                    await torrents.resumeAll()
+                                }
                             }
                         } label: {
-                            Label("Paste Magnet", systemImage: "doc.on.clipboard")
+                            Label(
+                                torrents.hasAnyUnpausedTorrent ? "Pause All" : "Resume All",
+                                systemImage: torrents.hasAnyUnpausedTorrent ? "pause.fill" : "play.fill"
+                            )
                         }
                         .buttonStyle(.bordered)
-                        .tint(.accentColor)
                         .controlSize(.small)
-                    }
+                        .disabled(torrents.torrents.isEmpty)
 
-                    // Context-aware single Pause All / Resume All + Overflow menu
-                    Button {
-                        Task {
-                            if torrents.hasAnyUnpausedTorrent {
-                                await torrents.pauseAll()
-                            } else {
-                                await torrents.resumeAll()
-                            }
+                        Menu {
+                            Button("Pause All Torrents") { Task { await torrents.pauseAll() } }
+                            Button("Resume All Torrents") { Task { await torrents.resumeAll() } }
+                            Divider()
+                            Button("Force Reannounce All") { Task { _ = await torrents.reannounce(hashes: ["all"]) } }
+                            Button("Select All Visible (⌘A)") { torrents.selectAll(visibleOrder: filtered) }
+                                .disabled(filtered.isEmpty)
+                            Divider()
+                            Button("Speed & Seeding Settings…") { openNativeSettings(tab: .transfers) }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
                         }
-                    } label: {
-                        Label(
-                            torrents.hasAnyUnpausedTorrent ? "Pause All" : "Resume All",
-                            systemImage: torrents.hasAnyUnpausedTorrent ? "pause.fill" : "play.fill"
-                        )
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .frame(width: 26)
+                        .help("More Transfer Actions")
+                        .accessibilityLabel("More Transfer Actions")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!isAuthed || torrents.torrents.isEmpty)
-
-                    Menu {
-                        Button("Pause All Torrents") { Task { await torrents.pauseAll() } }
-                        Button("Resume All Torrents") { Task { await torrents.resumeAll() } }
-                        Divider()
-                        Button("Force Reannounce All") { Task { _ = await torrents.reannounce(hashes: ["all"]) } }
-                        Button("Select All Visible (⌘A)") { torrents.selectAll(visibleOrder: filtered) }
-                            .disabled(filtered.isEmpty)
-                        Divider()
-                        Button("Bandwidth & Seeding Settings…") { openNativeSettings(tab: .transfers) }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .frame(width: 24)
-                    .disabled(!isAuthed)
-                    .help("More Transfer Actions")
                 }
 
-                // Search bar + Sort picker row
                 if isAuthed {
                     HStack(spacing: 8) {
                         HStack(spacing: 6) {
                             Image(systemName: "magnifyingglass")
-                                .font(.caption)
+                                .font(.subheadline)
                                 .foregroundStyle(.secondary)
-                            TextField("Search transfers (⌘F)…", text: $torrents.searchQuery)
+                                .accessibilityHidden(true)
+                            TextField("Search transfers", text: $torrents.searchQuery)
                                 .textFieldStyle(.plain)
-                                .font(.caption)
+                                .font(.callout)
                                 .focused($isSearchFocused)
+                                .help("Search transfers (⌘F)")
                             if !torrents.searchQuery.isEmpty {
                                 Button {
                                     torrents.searchQuery = ""
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
-                                        .font(.caption)
+                                        .font(.subheadline)
                                         .foregroundStyle(.secondary)
                                 }
                                 .buttonStyle(.plain)
+                                .help("Clear Search")
+                                .accessibilityLabel("Clear Search")
                             }
                         }
                         .padding(.horizontal, 8)
@@ -1104,12 +1302,11 @@ public struct DashboardView: View {
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "arrow.up.arrow.down")
-                                    .font(.caption2)
                                 Text("Sort: \(torrents.sortOption.title)")
-                                    .font(.caption)
                                 Image(systemName: torrents.sortAscending ? "chevron.up" : "chevron.down")
-                                    .font(.system(size: 8, weight: .semibold))
+                                    .font(.caption2.weight(.semibold))
                             }
+                            .font(.callout)
                         }
                         .menuStyle(.borderedButton)
                         .controlSize(.small)
@@ -1125,62 +1322,58 @@ public struct DashboardView: View {
                 Divider()
                 HStack(spacing: 8) {
                     Text("\(selectedItems.count) selected")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color.accentColor)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.primary)
 
                     Button {
                         Task { await torrents.pause(hashes: selectedItems.map(\.hash)) }
                     } label: {
                         Label("Pause", systemImage: "pause.fill")
                     }
-                    .controlSize(.mini)
 
                     Button {
                         Task { await torrents.resume(hashes: selectedItems.map(\.hash)) }
                     } label: {
                         Label("Resume", systemImage: "play.fill")
                     }
-                    .controlSize(.mini)
 
                     Button {
                         Task { _ = await torrents.reannounce(hashes: selectedItems.map(\.hash)) }
                     } label: {
                         Label("Reannounce", systemImage: "antenna.radiowaves.left.and.right")
                     }
-                    .controlSize(.mini)
 
                     Button {
                         Task { _ = await torrents.recheck(hashes: selectedItems.map(\.hash)) }
                     } label: {
                         Label("Recheck", systemImage: "checkmark.arrow.trianglehead.counterclockwise")
                     }
-                    .controlSize(.mini)
 
                     Button {
                         viewModel.isInspectorPresented = true
                     } label: {
                         Label("Inspect", systemImage: "sidebar.right")
                     }
-                    .controlSize(.mini)
 
                     Button(role: .destructive) {
                         torrents.removeConfirmationTargets = selectedItems
                     } label: {
                         Label("Remove…", systemImage: "trash")
                     }
-                    .controlSize(.mini)
 
                     Spacer()
 
-                    Button("Clear") {
+                    Button("Clear Selection") {
                         torrents.clearSelection()
                     }
                     .buttonStyle(.link)
-                    .font(.caption)
+                    .font(.subheadline)
                 }
+                .controlSize(.small)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
                 .background(Color.accentColor.opacity(0.08))
+                .transition(.opacity)
             }
 
             Divider()
@@ -1189,19 +1382,24 @@ public struct DashboardView: View {
             hiddenShortcutControls(filtered: filtered, isAuthed: isAuthed)
 
             if controller.status.state != .running {
-                HStack(spacing: 8) {
-                    Image(systemName: "shield.slash")
+                let message = TransfersUnavailableMessage.forState(
+                    controller.status.state,
+                    busy: controller.busyOperation
+                )
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: message.symbolName)
                         .foregroundStyle(.secondary)
-                    Text("Start the VPN to view and manage live transfers. Any .torrent or magnet added now will queue safely.")
-                        .font(.caption)
+                        .accessibilityHidden(true)
+                    Text(message.text)
+                        .font(.callout)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(14)
             } else if case let .needsPassword(reason) = torrents.authState {
                 TorrentConnectCardView(
                     reason: reason,
                     isSigningIn: torrents.isSigningIn,
-                    compact: false,
                     onSignIn: { password in
                         Task { _ = await torrents.signInAndSave(password: password) }
                     }
@@ -1218,12 +1416,14 @@ public struct DashboardView: View {
                     )
                     .font(.callout.weight(.medium))
                     .foregroundStyle(.secondary)
-                    Text("Use + Add…, open a file (⌘O), paste a magnet link (⌘V), or drop a .torrent anywhere.")
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+                    Text("Choose Add…, open a .torrent file (⌘O), paste a magnet link (⌘V), or drop a .torrent anywhere in this window.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 22)
+                .padding(.horizontal, 14)
             } else {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(filtered.enumerated()), id: \.element.id) { idx, item in
@@ -1236,11 +1436,11 @@ public struct DashboardView: View {
 
                         TorrentRowView(
                             item: item,
-                            compact: false,
                             isSelected: rowSelected,
+                            isSelectionEmphasized: isListFocused,
                             revealActionsOnHover: true,
                             onSelect: { modifier in
-                                isSearchFocused = false
+                                isListFocused = true
                                 torrents.selectTorrent(
                                     hash: item.hash,
                                     modifier: modifier,
@@ -1248,7 +1448,7 @@ public struct DashboardView: View {
                                 )
                             },
                             onDoubleClick: {
-                                isSearchFocused = false
+                                isListFocused = true
                                 torrents.selectTorrent(hash: item.hash, modifier: .single, visibleOrder: filtered)
                                 if item.isCompleted {
                                     torrents.playTorrent(item: item)
@@ -1325,6 +1525,13 @@ public struct DashboardView: View {
                         .equatable()
                     }
                 }
+                // Focusable so ↑/↓, ⇧↑/⇧↓ and Space reach the key handlers
+                // below; selection color, not a ring, shows the focus.
+                .focusable()
+                .focused($isListFocused)
+                .focusEffectDisabled()
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Transfers")
             }
 
             Divider()
@@ -1333,24 +1540,26 @@ public struct DashboardView: View {
             HStack(spacing: 10) {
                 if isAuthed {
                     if let freeBytes = diskGuard.effectiveFreeBytes ?? torrents.transferInfo.freeSpaceOnDisk {
-                        Label(
-                            "\(TorrentFormatters.formatBytes(freeBytes)) free",
-                            systemImage: "internaldrive"
-                        )
-                        .foregroundStyle(diskGuard.isLowDiskWarningOrPaused ? Color.orange : Color.secondary)
+                        Label {
+                            Text("\(TorrentFormatters.formatBytes(freeBytes)) free")
+                                .foregroundStyle(diskGuard.isLowDiskWarningOrPaused ? .primary : .secondary)
+                        } icon: {
+                            Image(systemName: "internaldrive")
+                                .foregroundStyle(diskGuard.isLowDiskWarningOrPaused ? Color.orange : Color.secondary)
+                        }
                     }
 
-                    Text("·").foregroundStyle(.quaternary)
+                    Text("·").foregroundStyle(.secondary)
 
                     if controller.status.trackerMode == .privateTrackers {
-                        Text("DHT Off (Private)")
+                        Text("DHT off (private trackers)")
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("DHT: \(torrents.transferInfo.dhtNodes)")
+                        Text("DHT \(torrents.transferInfo.dhtNodes) nodes")
                             .foregroundStyle(.secondary)
                     }
 
-                    Text("·").foregroundStyle(.quaternary)
+                    Text("·").foregroundStyle(.secondary)
 
                     Text(
                         "Session ↓ \(TorrentFormatters.formatBytes(torrents.transferInfo.dlInfoData)) ↑ \(TorrentFormatters.formatBytes(torrents.transferInfo.upInfoData))"
@@ -1361,18 +1570,18 @@ public struct DashboardView: View {
 
                     if torrents.transferInfo.alltimeDl > 0 || torrents.transferInfo.alltimeUl > 0 {
                         Text(
-                            "All-time ↓ \(TorrentFormatters.formatBytes(torrents.transferInfo.alltimeDl)) ↑ \(TorrentFormatters.formatBytes(torrents.transferInfo.alltimeUl)) · R \(torrents.transferInfo.globalRatio)"
+                            "All-time ↓ \(TorrentFormatters.formatBytes(torrents.transferInfo.alltimeDl)) ↑ \(TorrentFormatters.formatBytes(torrents.transferInfo.alltimeUl)) · Ratio \(torrents.transferInfo.globalRatio)"
                         )
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                     }
                 } else {
                     Spacer()
-                    Text("Drop .torrent files or magnet links anywhere to add safely via VPN")
+                    Text("Drop .torrent files or magnet links anywhere to add them safely through the VPN.")
                         .foregroundStyle(.secondary)
                     Spacer()
                 }
             }
-            .font(.caption2.monospacedDigit())
+            .font(.caption.monospacedDigit())
             .lineLimit(1)
             .padding(.horizontal, 14)
             .padding(.vertical, 6)
@@ -1385,6 +1594,7 @@ public struct DashboardView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
         )
+        .animation(Motion.stateChange, value: selectedItems.count > 1)
         .onKeyPress(.upArrow) {
             guard !isSearchFocused else { return .ignored }
             let extend = NSEvent.modifierFlags.contains(.shift)
@@ -1418,6 +1628,9 @@ public struct DashboardView: View {
         }
     }
 
+    /// Window-level shortcuts that reuse text-editing keys. Each one hands
+    /// the key to a focused text field (search, sign-in password) instead of
+    /// acting on torrents, so ⌘V pastes into the field as expected.
     @ViewBuilder
     private func hiddenShortcutControls(filtered: [TorrentItem], isAuthed: Bool) -> some View {
         ZStack {
@@ -1427,48 +1640,42 @@ public struct DashboardView: View {
             .keyboardShortcut("f", modifiers: .command)
 
             Button("") {
-                openTorrentFilePicker()
+                TextInputFocus.perform(
+                    { torrents.pasteMagnetFromClipboard() },
+                    orForward: #selector(NSText.paste(_:))
+                )
             }
-            .keyboardShortcut("o", modifiers: .command)
+            .keyboardShortcut("v", modifiers: .command)
 
-            if !isSearchFocused {
-                Button("") {
-                    torrents.pasteMagnetFromClipboard()
-                }
-                .keyboardShortcut("v", modifiers: .command)
-
-                Button("") {
-                    torrents.selectAll(visibleOrder: filtered)
-                }
-                .keyboardShortcut("a", modifiers: .command)
-                .disabled(!isAuthed || filtered.isEmpty)
-
-                Button("") {
-                    let targets = torrents.selectedTorrents
-                    if !targets.isEmpty {
-                        torrents.removeConfirmationTargets = targets
-                    }
-                }
-                .keyboardShortcut(.delete, modifiers: .command)
-                .disabled(!isAuthed || torrents.selectedTorrentHashes.isEmpty)
+            Button("") {
+                TextInputFocus.perform(
+                    {
+                        if isAuthed && !filtered.isEmpty {
+                            isListFocused = true
+                            torrents.selectAll(visibleOrder: filtered)
+                        }
+                    },
+                    orForward: #selector(NSText.selectAll(_:))
+                )
             }
+            .keyboardShortcut("a", modifiers: .command)
+
+            Button("") {
+                TextInputFocus.perform(
+                    {
+                        let targets = torrents.selectedTorrents
+                        if isAuthed && !targets.isEmpty {
+                            torrents.removeConfirmationTargets = targets
+                        }
+                    },
+                    orForward: #selector(NSResponder.deleteToBeginningOfLine(_:))
+                )
+            }
+            .keyboardShortcut(.delete, modifiers: .command)
         }
         .frame(width: 0, height: 0)
         .opacity(0)
         .accessibilityHidden(true)
-    }
-
-    private func openTorrentFilePicker() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = true
-        if let torrentType = UTType("org.bittorrent.torrent") {
-            panel.allowedContentTypes = [torrentType]
-        }
-        if panel.runModal() == .OK {
-            torrents.handleIncomingURLs(panel.urls)
-        }
     }
 
     private var vpnExitSummary: String {
@@ -1485,7 +1692,7 @@ public struct DashboardView: View {
     private var forwardedPortSummary: String {
         let rawMode = controller.status.vpn.mode ?? controller.status.config.vpnMode
         let modeLabel = rawMode.map {
-            VpnModeOption(rawValue: $0)?.shortTitle ?? $0
+            VpnModeOption(rawValue: $0)?.menuBarShortTitle ?? $0
         }
         if let port = controller.status.vpn.forwardedPort {
             if let modeLabel {
@@ -1502,62 +1709,75 @@ public struct DashboardView: View {
     private var monitorSummary: String {
         if controller.status.monitor.running {
             let pid = controller.status.monitor.pid.map { "PID \($0)" } ?? "active"
-            let readiness = controller.status.monitor.ready ? "Ready" : "Initial check"
-            return "Watching (\(pid) · \(readiness))"
+            let readiness = controller.status.monitor.ready ? "ready" : "initial check"
+            return "Watching (\(pid), \(readiness))"
         }
         return "Not running"
     }
 
+    // MARK: - Activity Log
+
     private var activityLogSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 12) {
-                Label("Activity Output", systemImage: "terminal")
-                    .font(.callout.weight(.semibold))
-                Spacer()
-                if let exportedURL = viewModel.lastExportedDiagnosticsURL {
-                    HStack(spacing: 4) {
-                        Text("Saved")
-                            .font(.caption)
-                            .foregroundStyle(.green)
-                        Button("Reveal") {
-                            NSWorkspace.shared.activateFileViewerSelecting([exportedURL])
+        let lines = controller.liveLogLines
+        let firstFailure = lines.firstIndex { ActivityLogLineKind.classify($0) == .failure }
+
+        return ScrollViewReader { proxy in
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 12) {
+                    Text("Activity Log")
+                        .font(.headline)
+                    if let firstFailure {
+                        Button("Jump to First Failure") {
+                            withAnimation(reduceMotion ? nil : Motion.stateChange) {
+                                proxy.scrollTo(firstFailure, anchor: .center)
+                            }
                         }
                         .buttonStyle(.link)
-                        .font(.caption)
+                        .font(.subheadline)
                     }
-                }
-                Button {
-                    DiagnosticsExportHelper.presentSavePanel(controller: controller) { url in
-                        viewModel.lastExportedDiagnosticsURL = url
+                    Spacer()
+                    if let exportedURL = viewModel.lastExportedDiagnosticsURL {
+                        HStack(spacing: 4) {
+                            Label {
+                                Text("Saved").foregroundStyle(.secondary)
+                            } icon: {
+                                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                            }
+                            Button("Reveal") {
+                                NSWorkspace.shared.activateFileViewerSelecting([exportedURL])
+                            }
+                            .buttonStyle(.link)
+                        }
+                        .font(.subheadline)
                     }
-                } label: {
-                    Label("Export Diagnostics…", systemImage: "square.and.arrow.up")
+                    Button {
+                        DiagnosticsExportHelper.presentSavePanel(controller: controller) { url in
+                            viewModel.lastExportedDiagnosticsURL = url
+                        }
+                    } label: {
+                        Label("Export Diagnostics…", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.link)
+                    .font(.subheadline)
+                    .disabled(controller.busyOperation != nil)
+                    Button {
+                        controller.openMonitorLog()
+                    } label: {
+                        Label("Open Monitor Log", systemImage: "doc.text")
+                    }
+                    .buttonStyle(.link)
+                    .font(.subheadline)
                 }
-                .buttonStyle(.link)
-                .font(.callout)
-                .disabled(controller.busyOperation != nil)
-                Button {
-                    controller.openMonitorLog()
-                } label: {
-                    Label("Open Monitor Log", systemImage: "doc.text")
-                }
-                .buttonStyle(.link)
-                .font(.callout)
-            }
 
-            ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 3) {
-                        if controller.liveLogLines.isEmpty {
-                            Text("No output from this session yet. Click Open Monitor Log to view historical checks.")
-                                .font(.caption)
+                        if lines.isEmpty {
+                            Text("No output from this session yet. Open the monitor log to see earlier checks.")
+                                .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         } else {
-                            ForEach(Array(controller.liveLogLines.enumerated()), id: \.offset) { idx, line in
-                                Text(line)
-                                    .font(.system(.caption, design: .monospaced))
-                                    .foregroundStyle(.primary)
-                                    .textSelection(.enabled)
+                            ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
+                                ActivityLogLineView(line: line)
                                     .id(idx)
                             }
                         }
@@ -1565,26 +1785,82 @@ public struct DashboardView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
                 }
-                .onAppear {
-                    if let last = controller.liveLogLines.indices.last {
-                        proxy.scrollTo(last, anchor: .bottom)
-                    }
-                }
-                .onChange(of: controller.liveLogLines.count) { _, count in
-                    if count > 0 {
-                        proxy.scrollTo(count - 1, anchor: .bottom)
-                    }
+                .frame(height: 150)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color(nsColor: .textBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                )
+            }
+            .onAppear {
+                if let last = lines.indices.last {
+                    proxy.scrollTo(last, anchor: .bottom)
                 }
             }
-            .frame(height: 120)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color(nsColor: .textBackgroundColor))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-            )
+            .onChange(of: controller.liveLogLines.count) { _, count in
+                if count > 0 {
+                    proxy.scrollTo(count - 1, anchor: .bottom)
+                }
+            }
         }
+    }
+}
+
+/// One Activity Log line with its verdict marked: failures in bold with a red
+/// stop sign, warnings with an orange triangle, passes with a green check.
+private struct ActivityLogLineView: View {
+    let line: String
+
+    var body: some View {
+        let kind = ActivityLogLineKind.classify(line)
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Group {
+                switch kind {
+                case .failure:
+                    Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
+                case .warning:
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                case .pass:
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                case .plain:
+                    Color.clear
+                }
+            }
+            .font(.caption)
+            .frame(width: 12)
+            .accessibilityHidden(true)
+            Text(line)
+                .font(.system(.subheadline, design: .monospaced))
+                .fontWeight(kind == .failure ? .semibold : .regular)
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// The "Private Trackers" mode tag shown in the Dashboard and menu bar.
+struct PrivateTrackersPill: View {
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "lock.fill")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(Color.indigo)
+            Text("Private Trackers")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .background(
+            Capsule(style: .continuous)
+                .fill(Color.indigo.opacity(0.14))
+        )
+        .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Private Trackers mode active")
     }
 }

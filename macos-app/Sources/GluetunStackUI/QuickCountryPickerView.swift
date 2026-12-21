@@ -85,12 +85,20 @@ public struct QuickCountryPickerView: View {
                         Image(systemName: "xmark.circle.fill")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderless)
+                    .help("Clear Filter")
+                    .accessibilityLabel("Clear Filter")
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            // A fixed minimum height and trimmed padding keep the bar the
+            // same size whether or not the 24 pt clear button shows.
+            .frame(minHeight: 24)
+            .padding(.leading, 8)
+            .padding(.trailing, 2)
+            .padding(.vertical, 1)
             .background(Color(nsColor: .textBackgroundColor))
 
             Divider()
@@ -98,7 +106,7 @@ public struct QuickCountryPickerView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     if query.isEmpty && (!defaults.isEmpty || controller.hasDistinctSavedPool) {
-                        sectionHeader("PRESETS")
+                        sectionHeader("Presets")
                         if !defaults.isEmpty {
                             PresetPickerRowView(
                                 symbol: "globe",
@@ -139,21 +147,21 @@ public struct QuickCountryPickerView: View {
                     }
 
                     if !favoriteEntries.isEmpty {
-                        sectionHeader("FAVORITES")
+                        sectionHeader("Favorites")
                         ForEach(favoriteEntries) { entry in
                             countryRowView(entry, isPinned: selectedList == [entry.name], isRunning: isRunning)
                         }
                     }
 
                     if !recentEntries.isEmpty {
-                        sectionHeader("RECENT")
+                        sectionHeader("Recent")
                         ForEach(recentEntries) { entry in
                             countryRowView(entry, isPinned: selectedList == [entry.name], isRunning: isRunning)
                         }
                     }
 
                     if !otherEntries.isEmpty {
-                        sectionHeader("ALL COMPATIBLE")
+                        sectionHeader("All Compatible")
                         ForEach(otherEntries) { entry in
                             countryRowView(entry, isPinned: selectedList == [entry.name], isRunning: isRunning)
                         }
@@ -203,13 +211,16 @@ public struct QuickCountryPickerView: View {
         )
     }
 
+    /// Title Case like the rest of the app; one step above the 10 pt rows so
+    /// the header still stands out without capitals.
     private func sectionHeader(_ title: String) -> some View {
         Text(title)
-            .font(.system(size: 10, weight: .semibold))
+            .font(.subheadline.weight(.semibold))
             .foregroundStyle(.secondary)
             .padding(.horizontal, 10)
             .padding(.top, 6)
             .padding(.bottom, 2)
+            .accessibilityAddTraits(.isHeader)
     }
 
     private func countryRowView(_ entry: CountryEntry, isPinned: Bool, isRunning: Bool) -> some View {
@@ -280,15 +291,19 @@ private struct CountryPickerRowView: View {
     @State private var isHovered: Bool = false
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 2) {
             Button(action: onToggleFavorite) {
                 Image(systemName: isFavorite ? "star.fill" : "star")
                     .font(.system(size: 11))
                     .foregroundStyle(isFavorite ? Color.yellow : .secondary)
-                    .frame(width: 16, height: 18)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
             .help(isFavorite ? "Remove from Favorites" : "Pin to Favorites")
+            .accessibilityLabel(
+                isFavorite ? "Remove \(entry.name) from Favorites" : "Pin \(entry.name) to Favorites"
+            )
 
             Button(action: onSelect) {
                 HStack(spacing: 5) {
@@ -310,38 +325,52 @@ private struct CountryPickerRowView: View {
                             .foregroundStyle(Color.accentColor)
                     }
 
+                    // Badge tints stay on the fills; their text stays primary
+                    // for contrast.
                     if entry.isMixedRouting {
                         Text("Mixed")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.orange)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.primary)
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
                             .background(
                                 Capsule(style: .continuous)
                                     .fill(Color.orange.opacity(0.14))
                             )
+                            .help(
+                                entry.smartRoutingVia.map {
+                                    "Includes both physical servers and Smart Routing servers hosted in \($0)."
+                                } ?? "Includes both physical and Smart Routing servers."
+                            )
                     }
 
                     if let tier = entry.privacyTier {
                         let tierColor = privacyTierColor(tier)
                         Text(tier.uppercased())
-                            .font(.system(size: 9, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(tierColor)
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.primary)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(
                                 Capsule(style: .continuous)
                                     .fill(tierColor.opacity(0.14))
                             )
+                            .help("Privacy tier \(tier.uppercased())")
+                            .accessibilityLabel("Privacy tier \(tier.uppercased())")
                     }
 
                     if let count = entry.serverCount {
                         Text("\(count)")
-                            .font(.caption2.monospacedDigit())
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .frame(width: 24, alignment: .trailing)
+                            .help("\(count) \(count == 1 ? "server" : "servers")")
+                            .accessibilityLabel("\(count) \(count == 1 ? "server" : "servers")")
                     }
                 }
+                // Fills the row height so the whole row, not just the text
+                // line, selects the country.
+                .frame(minHeight: 24)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -351,8 +380,11 @@ private struct CountryPickerRowView: View {
                     : "Select \(entry.name) for next start"
             )
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 3.5)
+        // The 24 pt star target sets the row height, so the trimmed padding
+        // keeps rows as tall as before and names in line with preset titles.
+        .padding(.leading, 6)
+        .padding(.trailing, 10)
+        .padding(.vertical, 0.5)
         .background(
             RoundedRectangle(cornerRadius: 5, style: .continuous)
                 .fill(isHovered ? Color.primary.opacity(0.06) : Color.clear)

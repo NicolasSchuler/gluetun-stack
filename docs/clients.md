@@ -150,8 +150,8 @@ gluetun-stack config set --watch-path /Users/you/Torrents-Watch
 gluetun-stack config reset TORRENT_WATCH_PATH
 ```
 
-You can also configure **Watch Folder (Optional)** in `Gluetun Stack.app`
-under **Settings → General**.
+You can also set the **Watch Folder** in `Gluetun Stack.app` under
+**Settings → Transfers → Folders**.
 
 ### Path rules
 

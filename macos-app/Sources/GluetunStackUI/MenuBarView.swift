@@ -6,20 +6,29 @@ import SwiftUI
 @Observable
 private final class MenuBarViewModel {
     var isDropTargeted: Bool = false
-    var inlineRemoveTarget: TorrentItem?
-    var inlineDeleteFiles: Bool = false
     var isCountryDrawerOpen: Bool
     var countrySearch: String = ""
-    var copiedExitIP: Bool = false
-    var copiedProxy: Bool = false
-    @ObservationIgnored var copyExitIPTask: Task<Void, Never>?
-    @ObservationIgnored var copyProxyTask: Task<Void, Never>?
+    var copiedNotice: String?
+    @ObservationIgnored var copiedNoticeTask: Task<Void, Never>?
 
     init(isCountryDrawerOpen: Bool = false) {
         self.isCountryDrawerOpen = isCountryDrawerOpen
     }
+
+    func flashCopied(_ text: String) {
+        copiedNoticeTask?.cancel()
+        copiedNotice = text
+        copiedNoticeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.copiedNotice = nil
+        }
+    }
 }
 
+/// The menu bar popover answers two questions at a glance: am I protected,
+/// and where do I exit? It holds the status, one main button, and the exit
+/// country switcher. Everything else sits in the ⋯ menu or the Dashboard.
 public struct MenuBarView: View {
     var controller: AppController
     var torrents: TorrentManager
@@ -27,15 +36,18 @@ public struct MenuBarView: View {
     var diskGuard: DiskGuardManager
     public var onOpenDashboard: () -> Void
     public var onOpenVPNSettings: (() -> Void)?
+    public var onOpenSettings: (() -> Void)?
     public var onQuit: () -> Void
 
     @State private var viewModel: MenuBarViewModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(
         controller: AppController,
         initiallyOpenCountryDrawer: Bool = false,
         onOpenDashboard: @escaping () -> Void,
         onOpenVPNSettings: (() -> Void)? = nil,
+        onOpenSettings: (() -> Void)? = nil,
         onQuit: @escaping () -> Void
     ) {
         self.controller = controller
@@ -44,6 +56,7 @@ public struct MenuBarView: View {
         self.diskGuard = controller.diskGuard
         self.onOpenDashboard = onOpenDashboard
         self.onOpenVPNSettings = onOpenVPNSettings
+        self.onOpenSettings = onOpenSettings
         self.onQuit = onQuit
         self._viewModel = State(
             initialValue: MenuBarViewModel(isCountryDrawerOpen: initiallyOpenCountryDrawer)
@@ -55,222 +68,38 @@ public struct MenuBarView: View {
             controller.status, busy: controller.busyOperation
         )
 
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                StatusIconBadge(
-                    symbol: appearance.symbolName,
-                    tint: appearance.tint,
-                    size: 34
-                )
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(appearance.title)
-                            .font(.callout.weight(.semibold))
-                        if controller.status.profile == .full && controller.status.trackerMode == .privateTrackers {
-                            HStack(spacing: 3) {
-                                Image(systemName: "lock.fill")
-                                    .font(.system(size: 8, weight: .semibold))
-                                Text("Private Trackers")
-                                    .font(.caption2.weight(.semibold))
-                            }
-                            .foregroundStyle(Color.indigo)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(Color.indigo.opacity(0.14))
-                            )
-                        }
-                    }
-                    let flagPrefix = controller.countryFlagPrefix(for: controller.status.vpn.country).map { "\($0) " } ?? ""
-                    Text(controller.status.state == .running ? "\(flagPrefix)\(appearance.menuBarPrimaryLine)" : appearance.menuBarPrimaryLine)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                    if let secondary = appearance.menuBarSecondaryLine {
-                        Text(secondary)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(appearance.tint)
-                    }
-                }
-                Spacer(minLength: 0)
-            }
+        VStack(alignment: .leading, spacing: 12) {
+            statusHeader(appearance)
 
-            if let alert = controller.unacknowledgedAlert {
-                NoticeBanner(
-                    symbol: alert.severity == "leak" ? "xmark.shield.fill" : "exclamationmark.triangle.fill",
-                    tint: alert.severity == "leak" ? .red : .orange,
-                    title: alert.severity == "leak" ? "Leak Alert" : "Monitor Alert",
-                    message: alert.message
-                )
-            }
-
-            if let notice = controller.quickSwitchNotice {
-                NoticeBanner(
-                    symbol: "info.circle.fill",
-                    tint: .accentColor,
-                    title: "Quick Switch",
-                    message: notice,
-                    actionTitle: "Dismiss",
-                    onAction: { controller.quickSwitchNotice = nil }
-                )
-            }
-
-            if let remaining = powerGuard.autoStopState.remainingCountdownSeconds {
-                NoticeBanner(
-                    symbol: "timer",
-                    tint: .orange,
-                    title: "Stopping VPN in \(remaining)s",
-                    message: "Downloads finished. Cancel to keep the VPN running.",
-                    actionTitle: "Cancel",
-                    onAction: { powerGuard.cancelAutoStop() }
-                )
-            }
-
-            if case let .driveDetachedWhileRunning(vol, needsRestart) = diskGuard.alertState {
-                NoticeBanner(
-                    symbol: "externaldrive.badge.xmark",
-                    tint: .red,
-                    title: needsRestart ? "\(vol) Reconnected" : "\(vol) Disconnected",
-                    message: needsRestart
-                        ? "Restart VPN to reattach /downloads cleanly."
-                        : "Active downloads paused. Reconnect drive and restart VPN."
-                )
-            }
-
-            if let err = controller.lastErrorMessage {
-                NoticeBanner(
-                    symbol: "exclamationmark.circle.fill",
-                    tint: .red,
-                    title: "Action Failed",
-                    message: err,
-                    actionTitle: "Dismiss",
-                    onAction: { controller.lastErrorMessage = nil }
-                )
-            }
-
-            Divider()
+            alertsSection
 
             if controller.status.configured.isReadyForDashboard {
-                quickVPNControlsSection
+                exitLocationControls
             }
 
-            VStack(spacing: 6) {
-                if let busy = controller.busyOperation {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text(busy.label)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            Spacer(minLength: 0)
-                            if busy == .starting || isReconnectingBusy(busy) {
-                                Button("Cancel") {
-                                    controller.cancelActiveOperation()
-                                }
-                                .controlSize(.small)
-                            }
-                        }
-                        if isReconnectingBusy(busy) && torrents.activeCount > 0 {
-                            Text("Active transfers paused until verified")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                } else if controller.status.state.isActiveOrTransitioning {
-                    Button {
-                        Task { await controller.stopStack() }
-                    } label: {
-                        Label("Stop VPN", systemImage: "stop.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .disabled(!controller.canMutateStack)
-                } else {
-                    Button {
-                        Task { await controller.startStack() }
-                    } label: {
-                        Label("Start VPN", systemImage: "play.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(
-                        !controller.canMutateStack
-                            || !controller.status.configured.isReadyForDashboard
-                            || diskGuard.isDriveDetachedWhileStopped
-                    )
-                }
-
-                HStack(spacing: 6) {
-                    Button {
-                        Task { await controller.checkConnection() }
-                    } label: {
-                        Label("Verify Now", systemImage: "checkmark.seal")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(controller.busyOperation != nil || !controller.status.state.isActiveOrTransitioning)
-
-                    if controller.status.profile == .full {
-                        Button {
-                            controller.openWebUI()
-                        } label: {
-                            Label("Open qBittorrent", systemImage: "safari")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(controller.status.state != .running)
-                    }
-                }
-            }
+            primaryAction
 
             if !torrents.queuedTorrents.isEmpty && controller.status.state != .running {
-                let needsWake = controller.status.runtime.available == false
-                    && controller.status.runtime.supportsAutoWake
-                let count = torrents.queuedTorrents.count
                 QueuedTorrentsBannerView(
                     items: torrents.queuedTorrents,
                     compact: true,
-                    startButtonTitle: needsWake
-                        ? "Wake VM & Add (\(count))"
-                        : "Start VPN & Add (\(count))",
-                    canStartVPN: controller.canMutateStack && !controller.status.state.isActiveOrTransitioning,
-                    onStartAndAdd: {
-                        Task { await controller.startStack(autoStartVM: needsWake) }
-                    },
                     onRemoveItem: { id in torrents.removeQueuedTorrent(id: id) },
                     onClearAll: { torrents.clearQueuedTorrents() }
                 )
             }
 
             if controller.status.profile == .full && controller.status.state == .running {
-                Divider()
-                menuBarTransfersSection
+                transfersSummaryRow
             }
 
             Divider()
 
-            HStack {
-                Button(action: onOpenDashboard) {
-                    Label("Open Dashboard…", systemImage: "macwindow")
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(Color.accentColor)
-                Spacer()
-                Button(action: onQuit) {
-                    Label("Quit", systemImage: "power")
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-            }
-            .font(.callout)
+            footer
         }
         .padding(14)
         .frame(width: 336)
+        .animation(reduceMotion ? nil : Motion.stateChange, value: viewModel.isCountryDrawerOpen)
+        .animation(Motion.feedback, value: viewModel.copiedNotice)
         .overlay {
             if viewModel.isDropTargeted {
                 FrostedDropOverlayView(
@@ -278,8 +107,10 @@ public struct MenuBarView: View {
                     vpnReadyAndAuthed: torrents.isVPNReadyForTorrents && torrents.authState == .authenticated,
                     compact: true
                 )
+                .transition(.opacity)
             }
         }
+        .animation(Motion.feedback, value: viewModel.isDropTargeted)
         .onDrop(
             of: [.fileURL, .url, .plainText],
             isTargeted: $viewModel.isDropTargeted
@@ -298,110 +129,157 @@ public struct MenuBarView: View {
         }
         .onDisappear {
             torrents.setMenuBarOpen(false)
-            viewModel.inlineRemoveTarget = nil
-            viewModel.inlineDeleteFiles = false
             viewModel.isCountryDrawerOpen = false
             viewModel.countrySearch = ""
-            viewModel.copyExitIPTask?.cancel()
-            viewModel.copyExitIPTask = nil
-            viewModel.copyProxyTask?.cancel()
-            viewModel.copyProxyTask = nil
+            viewModel.copiedNoticeTask?.cancel()
+            viewModel.copiedNoticeTask = nil
+            viewModel.copiedNotice = nil
         }
     }
 
-    private func isReconnectingBusy(_ op: BusyOperation) -> Bool {
-        if case .reconnecting = op { return true }
-        return false
+    // MARK: - Status
+
+    private func statusHeader(_ appearance: StatusAppearance) -> some View {
+        let isRunning = controller.status.state == .running && controller.busyOperation == nil
+        let vpn = controller.status.vpn
+        return HStack(alignment: .top, spacing: 10) {
+            StatusIconBadge(
+                icon: appearance.menuBarIcon,
+                tint: appearance.tint,
+                size: 34
+            )
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(appearance.title)
+                        .font(.callout.weight(.semibold))
+                    if controller.status.profile == .full && controller.status.trackerMode == .privateTrackers {
+                        PrivateTrackersPill()
+                    }
+                }
+                if isRunning {
+                    let flag = controller.countryFlagPrefix(for: vpn.country).map { "\($0) " } ?? ""
+                    Text("\(flag)\(vpn.locationLabel ?? "Proton VPN")")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    let detail = [vpn.exitIp, vpn.forwardedPort.map { "Port \($0)" }]
+                        .compactMap { $0 }
+                        .joined(separator: " · ")
+                    if !detail.isEmpty {
+                        Text(detail)
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                } else {
+                    Text(appearance.menuBarPrimaryLine)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let secondary = appearance.menuBarSecondaryLine {
+                    Label {
+                        Text(secondary)
+                            .foregroundStyle(.secondary)
+                    } icon: {
+                        Image(systemName: "lock.shield.fill")
+                            .foregroundStyle(appearance.tint)
+                    }
+                    .font(.subheadline)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            Spacer(minLength: 0)
+        }
     }
 
     @ViewBuilder
-    private var quickVPNControlsSection: some View {
+    private var alertsSection: some View {
+        if let alert = controller.unacknowledgedAlert {
+            let info = SafetyAlertPresentation(alert: alert)
+            NoticeBanner(
+                symbol: info.symbolName,
+                tint: info.tint,
+                title: info.title,
+                message: info.message,
+                actionTitle: "Review…",
+                onAction: onOpenDashboard
+            )
+            .help(alert.message)
+        }
+
+        if controller.status.state == .runningUnmonitored && controller.busyOperation == nil {
+            NoticeBanner(
+                symbol: "eye.slash.fill",
+                tint: .orange,
+                title: "Safety Monitor Isn't Watching",
+                message: "Failed checks won't stop the stack automatically until a new monitor starts.",
+                actions: [
+                    NoticeAction(
+                        "Recheck & Restart Monitor",
+                        isProminent: true,
+                        isDisabled: !controller.canMutateStack
+                    ) {
+                        Task { await controller.startStack() }
+                    },
+                ]
+            )
+        }
+
+        if let notice = controller.quickSwitchNotice {
+            NoticeBanner(
+                symbol: "info.circle.fill",
+                tint: StatusPalette.inProgress,
+                title: "Quick Switch",
+                message: notice,
+                actionTitle: "Dismiss",
+                onAction: { controller.quickSwitchNotice = nil }
+            )
+        }
+
+        if let remaining = powerGuard.autoStopState.remainingCountdownSeconds {
+            NoticeBanner(
+                symbol: "timer",
+                tint: .orange,
+                title: "Stopping VPN in \(remaining)s",
+                message: "Downloads finished. Cancel to keep the VPN running.",
+                actionTitle: "Cancel",
+                onAction: { powerGuard.cancelAutoStop() }
+            )
+        }
+
+        if case let .driveDetachedWhileRunning(vol, needsRestart) = diskGuard.alertState {
+            NoticeBanner(
+                symbol: "externaldrive.badge.xmark",
+                tint: .red,
+                title: needsRestart ? "\(vol) Reconnected" : "\(vol) Disconnected",
+                message: needsRestart
+                    ? "Restart VPN to reattach /downloads cleanly."
+                    : "Active downloads paused. Reconnect drive and restart VPN."
+            )
+        }
+
+        if let err = controller.lastErrorMessage {
+            NoticeBanner(
+                symbol: "exclamationmark.circle.fill",
+                tint: .red,
+                title: "Action Failed",
+                message: err,
+                actionTitle: "Dismiss",
+                onAction: { controller.lastErrorMessage = nil }
+            )
+        }
+    }
+
+    // MARK: - Exit Location
+
+    @ViewBuilder
+    private var exitLocationControls: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if controller.status.state.isActiveOrTransitioning || controller.status.vpn.exitIp != nil {
-                HStack(spacing: 5) {
-                    Text(controller.status.vpn.exitIp ?? "No exit IP")
-                        .font(.system(.caption, design: .monospaced).weight(.medium))
-                        .foregroundStyle(controller.status.vpn.exitIp != nil ? .primary : .secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .textSelection(.enabled)
-
-                    Spacer(minLength: 4)
-
-                    Button {
-                        if controller.copyExitIP() {
-                            viewModel.copyExitIPTask?.cancel()
-                            viewModel.copiedExitIP = true
-                            viewModel.copyExitIPTask = Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                                guard !Task.isCancelled else { return }
-                                viewModel.copiedExitIP = false
-                            }
-                        }
-                    } label: {
-                        ZStack {
-                            Text("Copy")
-                                .opacity(viewModel.copiedExitIP ? 0 : 1)
-                            if viewModel.copiedExitIP {
-                                Image(systemName: "checkmark")
-                                    .foregroundStyle(.green)
-                            }
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("Copy Exit IP")
-                    .disabled(controller.status.vpn.exitIp == nil)
-
-                    if controller.status.proxy.enabled {
-                        Button {
-                            Task {
-                                if await controller.copyProxyURL() {
-                                    viewModel.copyProxyTask?.cancel()
-                                    viewModel.copiedProxy = true
-                                    viewModel.copyProxyTask = Task { @MainActor in
-                                        try? await Task.sleep(nanoseconds: 2_000_000_000)
-                                        guard !Task.isCancelled else { return }
-                                        viewModel.copiedProxy = false
-                                    }
-                                }
-                            }
-                        } label: {
-                            ZStack {
-                                let activeCount = controller.status.proxy.telemetry?.activeConnections ?? 0
-                                Text(activeCount > 0 ? "Proxy (\(activeCount))" : "Proxy")
-                                    .opacity(viewModel.copiedProxy ? 0 : 1)
-                                if viewModel.copiedProxy {
-                                    Image(systemName: "checkmark")
-                                        .foregroundStyle(.green)
-                                }
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .help("Copy Shared VPN Proxy URL")
-                        .disabled(controller.status.state != .running || !controller.status.proxy.credentialsConfigured)
-                    }
-
-                    Button {
-                        viewModel.isCountryDrawerOpen = false
-                        Task { _ = await controller.reconnectStack(detail: "Rotating exit IP…") }
-                    } label: {
-                        Label("Rotate", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("Rotate Exit IP (stop & verified restart)")
-                    .disabled(!controller.canMutateStack || !controller.status.state.isActiveOrTransitioning)
-                }
-            }
-
             HStack(spacing: 6) {
                 Button {
                     let opening = !viewModel.isCountryDrawerOpen
-                    withAnimation(.easeInOut(duration: 0.14)) {
-                        viewModel.isCountryDrawerOpen = opening
-                    }
+                    viewModel.isCountryDrawerOpen = opening
                     if opening {
                         Task {
                             async let c1: Void = controller.refreshConfig()
@@ -415,24 +293,24 @@ public struct MenuBarView: View {
                     HStack(spacing: 5) {
                         if let singleFlag {
                             Text(singleFlag)
-                                .font(.caption)
+                                .font(.subheadline)
                         } else {
                             Image(systemName: "globe")
-                                .font(.caption)
-                                .foregroundStyle(viewModel.isCountryDrawerOpen ? Color.accentColor : .secondary)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
                         }
                         Text(controller.currentCountrySummaryLabel)
-                            .font(.caption.weight(.medium))
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                             .truncationMode(.tail)
                         Spacer(minLength: 2)
                         Image(systemName: viewModel.isCountryDrawerOpen ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.caption2.weight(.semibold))
                             .foregroundStyle(viewModel.isCountryDrawerOpen ? Color.accentColor : .secondary)
                     }
                     .padding(.horizontal, 8)
-                    .frame(maxWidth: .infinity, minHeight: 26, maxHeight: 26)
+                    .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
                     .contentShape(Rectangle())
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -454,6 +332,8 @@ public struct MenuBarView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!controller.canMutateStack)
+                .help("Exit countries")
+                .accessibilityLabel("Exit countries: \(controller.currentCountrySummaryLabel)")
 
                 Menu {
                     ForEach(VpnModeOption.allCases) { option in
@@ -479,19 +359,19 @@ public struct MenuBarView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: controller.effectiveVpnMode.symbolName)
-                            .font(.caption)
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
                         Text(controller.effectiveVpnMode.menuBarShortTitle)
-                            .font(.caption.weight(.medium))
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                         Spacer(minLength: 2)
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 8)
-                    .frame(width: 124, height: 26)
+                    .frame(width: 124, height: 28)
                     .contentShape(Rectangle())
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -507,6 +387,7 @@ public struct MenuBarView: View {
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .disabled(!controller.canMutateStack)
+                .help("VPN mode")
             }
 
             if viewModel.isCountryDrawerOpen {
@@ -517,219 +398,287 @@ public struct MenuBarView: View {
                     onSelectDone: { viewModel.isCountryDrawerOpen = false },
                     onOpenVPNSettings: onOpenVPNSettings ?? onOpenDashboard
                 )
+                .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
             }
         }
     }
 
+    // MARK: - Primary Action
+
     @ViewBuilder
-    private var menuBarTransfersSection: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Button {
-                if viewModel.isCountryDrawerOpen {
-                    withAnimation(.easeInOut(duration: 0.14)) {
-                        viewModel.isCountryDrawerOpen = false
-                    }
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    if viewModel.isCountryDrawerOpen {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
+    private var primaryAction: some View {
+        if let busy = controller.busyOperation {
+            let detail = controller.operationProgress.statusDetail
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(detail.isEmpty ? busy.label : detail)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    if isReconnecting(busy) && torrents.activeCount > 0 {
+                        Text("Active transfers paused until verified")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    Text("Transfers · \(torrents.activeCount) active")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    if torrents.authState == .authenticated {
-                        HStack(spacing: 8) {
-                            Text("↓ \(TorrentFormatters.formatSpeed(torrents.transferInfo.dlInfoSpeed))")
-                                .foregroundStyle(torrents.isTurtleModeEnabled ? Color.orange : Color.accentColor)
-                            Text("↑ \(TorrentFormatters.formatSpeed(torrents.transferInfo.upInfoSpeed))")
-                                .foregroundStyle(Color.green)
-                        }
-                        .font(.caption2.monospacedDigit().weight(.medium))
-                    }
                 }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if !viewModel.isCountryDrawerOpen {
-
-                if let clip = torrents.clipboardMagnet {
-                    Button {
-                        torrents.pendingAddDraft = clip
-                        onOpenDashboard()
-                    } label: {
-                        Label("Add Magnet from Clipboard", systemImage: "doc.on.clipboard")
-                            .frame(maxWidth: .infinity)
+                Spacer(minLength: 0)
+                if busy == .starting || isReconnecting(busy) {
+                    Button("Cancel") {
+                        controller.cancelActiveOperation()
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.accentColor)
                     .controlSize(.small)
                 }
-
-                if let target = viewModel.inlineRemoveTarget {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Remove '\(target.name)'?")
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Toggle("Also delete files from disk", isOn: $viewModel.inlineDeleteFiles)
-                            .font(.caption2)
-                            .toggleStyle(.checkbox)
-                        HStack {
-                            Spacer()
-                            Button("Cancel") {
-                                viewModel.inlineRemoveTarget = nil
-                                viewModel.inlineDeleteFiles = false
-                            }
-                            .controlSize(.mini)
-                            Button("Remove", role: .destructive) {
-                                let del = viewModel.inlineDeleteFiles
-                                viewModel.inlineRemoveTarget = nil
-                                viewModel.inlineDeleteFiles = false
-                                Task { await torrents.remove(item: target, deleteFiles: del) }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.red)
-                            .controlSize(.mini)
-                        }
-                    }
-                    .padding(8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color.red.opacity(0.08))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(Color.red.opacity(0.3), lineWidth: 1)
-                    )
+            }
+            .padding(.vertical, 4)
+        } else if controller.status.state.isActiveOrTransitioning {
+            Button {
+                Task { await controller.stopStack() }
+            } label: {
+                Label("Stop VPN", systemImage: "stop.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+            .disabled(!controller.canMutateStack)
+        } else {
+            let plan = VPNStartPlan(
+                runtime: controller.status.runtime,
+                queuedTorrentCount: torrents.queuedTorrents.count
+            )
+            let disabled = !controller.canMutateStack
+                || !controller.status.configured.isReadyForDashboard
+                || diskGuard.isDriveDetachedWhileStopped
+            if controller.unacknowledgedAlert != nil {
+                Button {
+                    Task { await controller.startStack(autoStartVM: plan.wakesVM) }
+                } label: {
+                    Label(plan.title, systemImage: "play.fill")
+                        .frame(maxWidth: .infinity)
                 }
-
-                if case let .needsPassword(reason) = torrents.authState {
-                    TorrentConnectCardView(
-                        reason: reason,
-                        isSigningIn: torrents.isSigningIn,
-                        compact: true,
-                        onSignIn: { password in
-                            Task { _ = await torrents.signInAndSave(password: password) }
-                        }
-                    )
-                } else if torrents.torrents.isEmpty {
-                    Text("No active transfers. Drop a .torrent file here or open Dashboard to add.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, 6)
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            ForEach(Array(torrents.torrents.enumerated()), id: \.element.id) { idx, item in
-                                if idx > 0 { Divider().padding(.leading, 10) }
-                                TorrentRowView(
-                                    item: item,
-                                    compact: true,
-                                    onTogglePause: {
-                                        Task {
-                                            if item.state.isPaused {
-                                                await torrents.resume(hash: item.hash)
-                                            } else {
-                                                await torrents.pause(hash: item.hash)
-                                            }
-                                        }
-                                    },
-                                    onReveal: { torrents.revealInFinder(item: item) },
-                                    onInspect: {
-                                        torrents.openInspectorForTorrent(hash: item.hash)
-                                        onOpenDashboard()
-                                    },
-                                    onRemove: {
-                                        viewModel.inlineDeleteFiles = false
-                                        viewModel.inlineRemoveTarget = item
-                                    }
-                                )
-                                .equatable()
-                            }
-                        }
-                    }
-                    .frame(maxHeight: 205)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color(nsColor: .controlBackgroundColor))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-                    )
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .disabled(disabled)
+            } else {
+                Button {
+                    Task { await controller.startStack(autoStartVM: plan.wakesVM) }
+                } label: {
+                    Label(plan.title, systemImage: "play.fill")
+                        .frame(maxWidth: .infinity)
                 }
-
-                if torrents.authState == .authenticated {
-                    HStack(spacing: 6) {
-                        Button {
-                            Task { _ = try? await torrents.toggleTurtleMode() }
-                        } label: {
-                            Label(
-                                torrents.isTurtleModeEnabled ? "Turtle On" : "Turtle",
-                                systemImage: "tortoise.fill"
-                            )
-                            .font(.system(size: 10, weight: .semibold))
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(torrents.isTurtleModeEnabled ? .orange : .secondary)
-                        .controlSize(.mini)
-                        .help("Toggle Turtle Mode / Alternative Speed Limits (⇧⌘T)")
-
-                        ConnectionReachabilityPill(
-                            connectionStatus: torrents.transferInfo.connectionStatus,
-                            vpnMode: controller.effectiveVpnMode
-                        )
-
-                        Spacer(minLength: 4)
-
-                        if let freeBytes = diskGuard.effectiveFreeBytes ?? torrents.transferInfo.freeSpaceOnDisk {
-                            Text("\(TorrentFormatters.formatBytes(freeBytes)) free")
-                                .font(.system(size: 10).monospacedDigit())
-                                .foregroundStyle(diskGuard.isLowDiskWarningOrPaused ? Color.orange : Color.secondary)
-                        }
-                    }
-
-                    HStack(spacing: 6) {
-                        Toggle(
-                            isOn: Binding(
-                                get: { powerGuard.isAutoStopActive },
-                                set: { _ = powerGuard.setAutoStopWhenDone($0) }
-                            )
-                        ) {
-                            Text("Stop VPN when done")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        .toggleStyle(.checkbox)
-                        .controlSize(.small)
-                        .disabled(!powerGuard.isAutoStopActive && !powerGuard.canArmAutoStop)
-                        .help(
-                            powerGuard.canArmAutoStop || powerGuard.isAutoStopActive
-                                ? "Automatically stop the VPN after active downloads finish (15s grace window)."
-                                : "Start a download first to arm automatic VPN stop."
-                        )
-
-                        Spacer(minLength: 4)
-
-                        if powerGuard.isPreventingSleep {
-                            Label("Awake", systemImage: "bolt.shield.fill")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .help("Preventing idle Mac sleep while transfers are active")
-                        } else if powerGuard.sleepBlockedByBatteryGuard {
-                            Label("Low Battery", systemImage: "battery.25")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(.orange)
-                                .help("Battery Guard paused idle-sleep prevention")
-                        }
-                    }
-                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(disabled)
             }
         }
+    }
+
+    private func isReconnecting(_ op: BusyOperation) -> Bool {
+        if case .reconnecting = op { return true }
+        return false
+    }
+
+    // MARK: - Transfers Summary
+
+    /// One line that answers "is anything moving?" and opens the Dashboard,
+    /// where the full transfer list and its controls live.
+    private var transfersSummaryRow: some View {
+        Button(action: onOpenDashboard) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.up.arrow.down.circle")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                switch torrents.authState {
+                case .authenticated:
+                    // Fast speeds take more room; the count then shortens
+                    // instead of wrapping onto a second line.
+                    ViewThatFits(in: .horizontal) {
+                        Text(Self.activeTransfersText(torrents.activeCount))
+                        Text(Self.activeTransfersText(torrents.activeCount, short: true))
+                    }
+                    .lineLimit(1)
+                    .foregroundStyle(.primary)
+                    Spacer(minLength: 4)
+                    speedLabel(
+                        torrents.transferInfo.dlInfoSpeed,
+                        symbol: "arrow.down",
+                        tint: torrents.isTurtleModeEnabled ? .orange : StatusPalette.download,
+                        name: "Download"
+                    )
+                    speedLabel(
+                        torrents.transferInfo.upInfoSpeed,
+                        symbol: "arrow.up",
+                        tint: StatusPalette.upload,
+                        name: "Upload"
+                    )
+                case .needsPassword:
+                    Text("Sign in to qBittorrent to see transfers")
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 4)
+                default:
+                    Text("Transfers")
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 4)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            .font(.subheadline)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Open the Dashboard to manage transfers")
+    }
+
+    static func activeTransfersText(_ count: Int, short: Bool = false) -> String {
+        switch (count, short) {
+        case (0, false): return "No active transfers"
+        case (0, true): return "None active"
+        case (1, false): return "1 active transfer"
+        case (_, false): return "\(count) active transfers"
+        case (_, true): return "\(count) active"
+        }
+    }
+
+    private func speedLabel(
+        _ bytesPerSecond: Int64,
+        symbol: String,
+        tint: Color,
+        name: String
+    ) -> some View {
+        HStack(spacing: 2) {
+            Image(systemName: symbol)
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(tint)
+            Text(TorrentFormatters.formatSpeed(bytesPerSecond))
+                .foregroundStyle(.primary)
+        }
+        .font(.subheadline.monospacedDigit())
+        .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(name) \(TorrentFormatters.formatSpeed(bytesPerSecond))")
+    }
+
+    // MARK: - Footer
+
+    private var footer: some View {
+        HStack(spacing: 8) {
+            Button(action: onOpenDashboard) {
+                Label("Open Dashboard", systemImage: "macwindow")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            if let copied = viewModel.copiedNotice {
+                Label {
+                    Text(copied).foregroundStyle(.secondary)
+                } icon: {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                }
+                .font(.subheadline)
+                .lineLimit(1)
+                .transition(.opacity)
+            }
+
+            Spacer(minLength: 4)
+
+            moreActionsMenu
+        }
+    }
+
+    private var moreActionsMenu: some View {
+        let state = controller.status.state
+        let isAuthed = state == .running && torrents.authState == .authenticated
+        return Menu {
+            Button("Verify Connection") {
+                Task { await controller.checkConnection() }
+            }
+            .disabled(controller.busyOperation != nil || !state.isActiveOrTransitioning)
+
+            Button("Rotate Exit IP") {
+                viewModel.isCountryDrawerOpen = false
+                Task { _ = await controller.reconnectStack(detail: "Rotating exit IP…") }
+            }
+            .disabled(!controller.canMutateStack || !state.isActiveOrTransitioning)
+
+            Divider()
+
+            Button("Copy Exit IP") {
+                if controller.copyExitIP() {
+                    viewModel.flashCopied("Exit IP copied")
+                }
+            }
+            .disabled(controller.status.vpn.exitIp == nil)
+
+            if controller.status.proxy.enabled {
+                Button("Copy Proxy URL") {
+                    Task {
+                        if await controller.copyProxyURL() {
+                            viewModel.flashCopied("Proxy URL copied")
+                        }
+                    }
+                }
+                .disabled(state != .running || !controller.status.proxy.credentialsConfigured)
+            }
+
+            if controller.status.profile == .full {
+                Divider()
+                if isAuthed {
+                    Toggle(
+                        "Turtle Mode",
+                        isOn: Binding(
+                            get: { torrents.isTurtleModeEnabled },
+                            set: { _ in Task { _ = try? await torrents.toggleTurtleMode() } }
+                        )
+                    )
+                    Toggle(
+                        "Stop VPN When Downloads Finish",
+                        isOn: Binding(
+                            get: { powerGuard.isAutoStopActive },
+                            set: { _ = powerGuard.setAutoStopWhenDone($0) }
+                        )
+                    )
+                    .disabled(!powerGuard.isAutoStopActive && !powerGuard.canArmAutoStop)
+                }
+                if let clip = torrents.clipboardMagnet {
+                    Button("Add Magnet from Clipboard") {
+                        torrents.pendingAddDraft = clip
+                        onOpenDashboard()
+                    }
+                }
+                Button("Open qBittorrent Web UI") {
+                    controller.openWebUI()
+                }
+                .disabled(state != .running)
+            }
+
+            Divider()
+
+            if let onOpenSettings {
+                Button("Settings…", action: onOpenSettings)
+            }
+            Button("Quit Gluetun Stack", action: onQuit)
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 15))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("More Actions")
+        .accessibilityLabel("More Actions")
     }
 }

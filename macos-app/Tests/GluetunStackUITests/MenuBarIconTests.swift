@@ -115,8 +115,10 @@ struct MenuBarIconTests {
             let appearance = StatusAppearance.forStatus(StackStatus(state: state), busy: nil)
             #expect(appearance.menuBarIcon == expectedIcon)
 
+            // A leak keeps the colorized crimson glyph even in monochrome
+            // mode, so an emergency stop stands out in the menu bar.
             let mono = appearance.makeMenuBarImage(style: .monochrome)
-            #expect(mono.isTemplate)
+            #expect(mono.isTemplate == (expectedIcon != .leak))
             #expect(mono.size == MenuBarIconLoader.pointSize)
             #expect(mono.accessibilityDescription == appearance.menuBarAccessibilityLabel)
 

@@ -295,7 +295,7 @@ as root to prepare its profile, then runs as an unprivileged user.
   downloaded file locally. The checker sends no lookup requests to DB-IP.
 - **GitHub Releases API (opt-in, desktop app only)** · `Gluetun Stack.app`
   keeps automatic update checks disabled by default. When enabled or
-  triggered manually in **Settings → Updates**, it queries
+  triggered manually in **Settings → General → Updates**, it queries
   `api.github.com` directly from the Mac outside the VPN without
   following redirects or proxies. The CLI and `monitor-stack.sh` never
   make update requests.

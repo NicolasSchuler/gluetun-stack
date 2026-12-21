@@ -173,10 +173,20 @@ public struct StatusAppearance {
         "Gluetun Stack: \(title)"
     }
 
+    /// The menu bar style actually drawn for `style`. A leak always uses the
+    /// colorized crimson glyph, even in monochrome mode, so an emergency stop
+    /// stands out from the other template states at a glance.
+    public static func effectiveMenuBarStyle(
+        for icon: MenuBarIcon,
+        requested style: MenuBarIconStyle
+    ) -> MenuBarIconStyle {
+        icon == .leak ? .colorized : style
+    }
+
     public func makeMenuBarImage(style: MenuBarIconStyle = .monochrome) -> NSImage {
         MenuBarIconLoader.image(
             for: menuBarIcon,
-            style: style,
+            style: Self.effectiveMenuBarStyle(for: menuBarIcon, requested: style),
             accessibilityDescription: menuBarAccessibilityLabel
         )
     }
@@ -201,28 +211,40 @@ public struct StatusAppearance {
         self.tint = tint
     }
 
+    /// Title and subtitle for a running operation. The subtitle states what
+    /// stays protected meanwhile; the step tracker card owns the step detail,
+    /// so the header no longer repeats `busy.label` beneath it.
+    static func busyCopy(for busy: BusyOperation) -> (title: String, subtitle: String) {
+        switch busy {
+        case .starting:
+            return ("Starting VPN…", "Bringing up WireGuard, then verifying the kill switch.")
+        case .stopping:
+            return ("Stopping VPN…", "Shutting down qBittorrent and Gluetun, then verifying teardown.")
+        case .reconnecting:
+            return ("Reconnecting VPN…", "Transfers resume once the new tunnel is verified.")
+        case .checking:
+            return ("Verifying VPN…", "Running the live connection check.")
+        case .initializing:
+            return ("Preparing Stack…", "Saving configuration and running preflight checks.")
+        case .updatingSettings:
+            return ("Applying Setting…", busy.label)
+        case .upgradingImages:
+            return ("Updating Images…", "Pulling new container images, then verifying the stack.")
+        case .exportingDiagnostics:
+            return ("Exporting Diagnostics…", "Collecting redacted diagnostics.")
+        }
+    }
+
     public static func forStatus(_ status: StackStatus, busy: BusyOperation?) -> StatusAppearance {
         if let busy {
-            let busyTitle: String
-            switch busy {
-            case .stopping:
-                busyTitle = "Stopping VPN…"
-            case .reconnecting:
-                busyTitle = "Reconnecting VPN…"
-            case .upgradingImages:
-                busyTitle = "Updating Images…"
-            case .exportingDiagnostics:
-                busyTitle = "Exporting Diagnostics…"
-            default:
-                busyTitle = "Verifying VPN…"
-            }
+            let copy = busyCopy(for: busy)
             return StatusAppearance(
-                title: busyTitle,
-                subtitle: busy.label,
+                title: copy.title,
+                subtitle: copy.subtitle,
                 symbolName: "arrow.triangle.2.circlepath.circle.fill",
                 menuBarSymbol: "shield.lefthalf.filled",
                 menuBarIcon: .transitioning,
-                tint: .accentColor
+                tint: StatusPalette.inProgress
             )
         }
         switch status.state {
@@ -255,7 +277,7 @@ public struct StatusAppearance {
                 symbolName: "shield.lefthalf.filled",
                 menuBarSymbol: "shield.lefthalf.filled",
                 menuBarIcon: .transitioning,
-                tint: .accentColor
+                tint: StatusPalette.inProgress
             )
         case .notReady:
             return StatusAppearance(
@@ -287,7 +309,7 @@ public struct StatusAppearance {
         case .leak:
             return StatusAppearance(
                 title: "Leak Detected — Stack Stopped",
-                subtitle: "Emergency shutdown triggered. Review logs before restarting.",
+                subtitle: "Emergency shutdown complete. Review the monitor log before starting again.",
                 symbolName: "xmark.shield.fill",
                 menuBarSymbol: "xmark.shield.fill",
                 menuBarIcon: .leak,
@@ -315,27 +337,246 @@ public struct StatusAppearance {
     }
 }
 
+/// Fixed hues for status and data. They never follow the user's accent color:
+/// with a green accent "Starting" would read as "Connected", with graphite as
+/// "Stopped". The accent stays reserved for selection and controls.
+public enum StatusPalette {
+    /// Transitional states, informational notices, and in-progress work.
+    public static let inProgress: Color = .blue
+    /// Download rate series and downloading progress.
+    public static let download: Color = .blue
+    /// Upload rate series.
+    public static let upload: Color = .green
+}
+
+/// The Tunnel Crab state glyph in a tinted disc. It draws the same six glyphs
+/// as the menu bar, so the window and the menu bar share one icon language.
+/// Entering Connected plays a single ring pulse, the app's one authored
+/// moment; Reduce Motion keeps only the crossfade.
 public struct StatusIconBadge: View {
-    public let symbol: String
+    public let icon: MenuBarIcon
     public let tint: Color
     public let size: CGFloat
 
-    public init(symbol: String, tint: Color, size: CGFloat = 44) {
-        self.symbol = symbol
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulseTrigger = 0
+
+    public init(icon: MenuBarIcon, tint: Color, size: CGFloat = 44) {
+        self.icon = icon
         self.tint = tint
         self.size = size
     }
 
     public var body: some View {
+        // The glyph art is 18 pt with @3x (54 px) pixels, which stays sharp up
+        // to about 27 pt on a Retina display.
+        let glyphSize = min((size * 0.6).rounded(), 27)
         ZStack {
             Circle()
                 .fill(tint.opacity(0.14))
-                .frame(width: size, height: size)
-            Image(systemName: symbol)
-                .font(.system(size: round(size * 0.47), weight: .semibold))
+            Image(nsImage: MenuBarIconLoader.image(for: icon, style: .monochrome))
+                .renderingMode(.template)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: glyphSize, height: glyphSize)
                 .foregroundStyle(tint)
+                .id(icon)
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.86)))
+        }
+        .frame(width: size, height: size)
+        .overlay {
+            if !reduceMotion {
+                Circle()
+                    .stroke(tint, lineWidth: 2)
+                    .keyframeAnimator(initialValue: BadgePulseFrame(), trigger: pulseTrigger) { ring, frame in
+                        ring
+                            .scaleEffect(frame.scale)
+                            .opacity(frame.opacity)
+                    } keyframes: { _ in
+                        KeyframeTrack(\.scale) {
+                            LinearKeyframe(1.0, duration: 0.01)
+                            CubicKeyframe(1.5, duration: 0.75)
+                        }
+                        KeyframeTrack(\.opacity) {
+                            LinearKeyframe(0.55, duration: 0.01)
+                            CubicKeyframe(0, duration: 0.75)
+                        }
+                    }
+                    .allowsHitTesting(false)
+            }
+        }
+        .animation(.easeOut(duration: 0.25), value: icon)
+        .onChange(of: icon) { _, newIcon in
+            if newIcon == .connected {
+                pulseTrigger += 1
+            }
         }
         .accessibilityHidden(true)
+    }
+}
+
+private struct BadgePulseFrame {
+    var scale: CGFloat = 1
+    var opacity: Double = 0
+}
+
+/// The app icon, which the packaged app draws from the full-colour Tunnel
+/// Crab artwork. First-run and install screens lead with it because no stack
+/// state exists yet for a state glyph to report.
+public struct AppIconView: View {
+    public let size: CGFloat
+
+    public init(size: CGFloat = 48) {
+        self.size = size
+    }
+
+    public var body: some View {
+        let icon = NSApplication.shared.applicationIconImage
+            ?? NSWorkspace.shared.icon(for: .applicationBundle)
+        Image(nsImage: icon)
+            .resizable()
+            .interpolation(.high)
+            .aspectRatio(contentMode: .fit)
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
+/// The one Start button shared by the Dashboard header and the menu bar. It
+/// absorbs what used to be competing buttons ("Wake VM & Start VPN" in a
+/// banner, "Start VPN & Add (2)" in the queue banner) into a single label.
+public struct VPNStartPlan: Equatable {
+    public let title: String
+    /// Pass to `startStack(autoStartVM:)`: the container VM is stopped and
+    /// the runtime can wake it for this start.
+    public let wakesVM: Bool
+
+    public init(runtime: RuntimeInfo, queuedTorrentCount: Int) {
+        wakesVM = runtime.available == false && runtime.supportsAutoWake
+        if wakesVM {
+            title = "Wake VM & Start"
+        } else if queuedTorrentCount > 0 {
+            title = "Start VPN & Add \(queuedTorrentCount)"
+        } else {
+            title = "Start VPN"
+        }
+    }
+}
+
+/// Why the transfer list is hidden, worded for the actual state. Telling
+/// someone to "start the VPN" while it is reconnecting or running without its
+/// monitor sends them to the wrong control.
+public struct TransfersUnavailableMessage: Equatable {
+    public let symbolName: String
+    public let text: String
+
+    public static func forState(
+        _ state: StackState,
+        busy: BusyOperation?
+    ) -> TransfersUnavailableMessage {
+        switch busy {
+        case .starting?:
+            return Self.starting
+        case .reconnecting?:
+            return TransfersUnavailableMessage(
+                symbolName: "arrow.triangle.2.circlepath",
+                text: "Transfers resume once the new tunnel is verified."
+            )
+        case .stopping?:
+            return Self.stopping
+        default:
+            break
+        }
+        switch state {
+        case .stopped, .running:
+            return TransfersUnavailableMessage(
+                symbolName: "shield.slash",
+                text: "Start the VPN to see live transfers. Torrents you add now are queued safely and added once the tunnel is verified."
+            )
+        case .starting:
+            return Self.starting
+        case .notReady:
+            return TransfersUnavailableMessage(
+                symbolName: "arrow.triangle.2.circlepath",
+                text: "The tunnel is reconnecting. The kill switch keeps traffic blocked, so transfers wait until it recovers."
+            )
+        case .degraded:
+            return TransfersUnavailableMessage(
+                symbolName: "exclamationmark.triangle",
+                text: "Transfers are hidden while the health check is failing. The monitor stops the stack if the tunnel does not recover."
+            )
+        case .runningUnmonitored:
+            return TransfersUnavailableMessage(
+                symbolName: "eye.slash",
+                text: "Transfers are hidden until the safety monitor is watching again. Use Recheck & Restart Monitor above."
+            )
+        case .stopping:
+            return Self.stopping
+        case .leak:
+            return TransfersUnavailableMessage(
+                symbolName: "xmark.shield",
+                text: "Transfers are offline because leak protection stopped the stack. Review the alert above before starting again."
+            )
+        case .unknown:
+            return TransfersUnavailableMessage(
+                symbolName: "questionmark.circle",
+                text: "Transfers are hidden until the tunnel is verified. Choose Verify Connection (⌘R) to check again."
+            )
+        }
+    }
+
+    private static let starting = TransfersUnavailableMessage(
+        symbolName: "hourglass",
+        text: "Transfers appear once the tunnel is verified. Torrents you add now are queued safely."
+    )
+
+    private static let stopping = TransfersUnavailableMessage(
+        symbolName: "stop.circle",
+        text: "Transfers are shutting down with the stack."
+    )
+}
+
+/// One presentation of a monitor alert for the Dashboard and the menu bar,
+/// so the same event carries the same name, icon, and wording everywhere.
+public struct SafetyAlertPresentation: Equatable {
+    public let isLeak: Bool
+    public let title: String
+    public let message: String
+    public let symbolName: String
+    public let recordedAt: String
+
+    public init(alert: AlertRecord) {
+        isLeak = alert.severity == "leak"
+        title = isLeak ? "Leak Protection Triggered" : "Safety Monitor Alert"
+        symbolName = isLeak ? "xmark.shield.fill" : "exclamationmark.triangle.fill"
+        message = Self.humanizedMessage(alert.message)
+        recordedAt = formatAlertTimestamp(alert.timestamp)
+    }
+
+    public var tint: Color { isLeak ? .red : .orange }
+
+    /// Turns a monitor alert line such as
+    /// `LEAK: the live check detected a leak and stopped the stack (exit 3)`
+    /// into a sentence. The title already says "leak", and a trailing process
+    /// exit code helps only in the log, which keeps the raw line.
+    public static func humanizedMessage(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("LEAK:") {
+            text = String(text.dropFirst("LEAK:".count))
+                .trimmingCharacters(in: .whitespaces)
+        }
+        if let exitCode = text.range(of: #"\s*\(exit \d+\)$"#, options: .regularExpression) {
+            text.removeSubrange(exitCode)
+        }
+        guard let first = text.first else {
+            return raw
+        }
+        text = first.uppercased() + text.dropFirst()
+        if let last = text.last, !".!?".contains(last) {
+            text += "."
+        }
+        return text
     }
 }
 
@@ -400,17 +641,40 @@ public extension VpnModeOption {
 
 public struct VpnModePickerList: View {
     @Binding public var selection: VpnModeOption
+    /// False inside a grouped `Form`, whose section already draws the box.
+    public var framed: Bool
     public var onSelect: ((VpnModeOption) -> Void)?
 
     public init(
         selection: Binding<VpnModeOption>,
+        framed: Bool = true,
         onSelect: ((VpnModeOption) -> Void)? = nil
     ) {
         self._selection = selection
+        self.framed = framed
         self.onSelect = onSelect
     }
 
     public var body: some View {
+        if framed {
+            rows
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                )
+        } else {
+            // No clip here: inside a grouped Form a clip shape renders the
+            // selected radio glyph without its accent colour.
+            rows
+        }
+    }
+
+    private var rows: some View {
         VStack(spacing: 0) {
             ForEach(Array(VpnModeOption.allCases.enumerated()), id: \.element.id) { idx, option in
                 let isSelected = selection == option
@@ -444,7 +708,7 @@ public struct VpnModePickerList: View {
                                 if let badge = option.badgeText {
                                     Text(badge)
                                         .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(Color.accentColor)
+                                        .foregroundStyle(.primary)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 1.5)
                                         .background(
@@ -461,38 +725,52 @@ public struct VpnModePickerList: View {
                         Spacer(minLength: 0)
                     }
                     .contentShape(Rectangle())
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
+                    .padding(.horizontal, framed ? 12 : 0)
+                    .padding(.vertical, framed ? 9 : 7)
                     .background(
-                        isSelected ? Color.accentColor.opacity(0.06) : Color.clear
+                        framed && isSelected ? Color.accentColor.opacity(0.06) : Color.clear
                     )
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(isSelected ? [.isSelected] : [])
 
                 if idx < VpnModeOption.allCases.count - 1 {
-                    Divider().padding(.leading, 36)
+                    Divider().padding(.leading, framed ? 36 : 24)
                 }
             }
         }
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-        )
     }
 }
 
 public func privacyTierColor(_ tier: String) -> Color {
     switch tier.uppercased() {
     case "A": return .green
-    case "B": return .accentColor
+    case "B": return .blue
     case "C": return .orange
     default: return .secondary
+    }
+}
+
+/// A button offered by a `NoticeBanner`. At most one action per banner should
+/// be prominent: the step the user most likely wants next.
+public struct NoticeAction: Identifiable {
+    public let title: String
+    public let isProminent: Bool
+    public let isDisabled: Bool
+    public let perform: () -> Void
+
+    public var id: String { title }
+
+    public init(
+        _ title: String,
+        isProminent: Bool = false,
+        isDisabled: Bool = false,
+        perform: @escaping () -> Void
+    ) {
+        self.title = title
+        self.isProminent = isProminent
+        self.isDisabled = isDisabled
+        self.perform = perform
     }
 }
 
@@ -501,23 +779,52 @@ public struct NoticeBanner: View {
     public let tint: Color
     public let title: String
     public let message: String
-    public let actionTitle: String?
-    public let onAction: (() -> Void)?
+    public let footnote: String?
+    public let actions: [NoticeAction]
 
     public init(
         symbol: String,
         tint: Color,
         title: String,
         message: String,
+        footnote: String? = nil,
         actionTitle: String? = nil,
         onAction: (() -> Void)? = nil
+    ) {
+        var actions: [NoticeAction] = []
+        if let actionTitle, let onAction {
+            actions.append(NoticeAction(actionTitle, perform: onAction))
+        }
+        self.init(
+            symbol: symbol,
+            tint: tint,
+            title: title,
+            message: message,
+            footnote: footnote,
+            actions: actions
+        )
+    }
+
+    public init(
+        symbol: String,
+        tint: Color,
+        title: String,
+        message: String,
+        footnote: String? = nil,
+        actions: [NoticeAction]
     ) {
         self.symbol = symbol
         self.tint = tint
         self.title = title
         self.message = message
-        self.actionTitle = actionTitle
-        self.onAction = onAction
+        self.footnote = footnote
+        self.actions = actions
+    }
+
+    /// One action sits beside the text; several get their own row beneath it
+    /// so none of them squeezes the message.
+    private var actionsBelowText: Bool {
+        actions.count > 1
     }
 
     public var body: some View {
@@ -526,6 +833,7 @@ public struct NoticeBanner: View {
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(tint)
                 .padding(.top, 1)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -535,13 +843,26 @@ public struct NoticeBanner: View {
                     .font(.callout)
                     .foregroundStyle(.primary.opacity(0.84))
                     .fixedSize(horizontal: false, vertical: true)
+                if let footnote {
+                    Text(footnote)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary.opacity(0.7))
+                        .padding(.top, 1)
+                }
+                if actionsBelowText {
+                    HStack(spacing: 8) {
+                        ForEach(actions) { action in
+                            actionButton(action)
+                        }
+                    }
+                    .padding(.top, 6)
+                }
             }
 
             Spacer(minLength: 8)
 
-            if let actionTitle, let onAction {
-                Button(actionTitle, action: onAction)
-                    .controlSize(.small)
+            if !actionsBelowText, let action = actions.first {
+                actionButton(action)
             }
         }
         .padding(.horizontal, 12)
@@ -554,5 +875,21 @@ public struct NoticeBanner: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(tint.opacity(0.32), lineWidth: 1)
         )
+        .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder
+    private func actionButton(_ action: NoticeAction) -> some View {
+        if action.isProminent {
+            Button(action.title, action: action.perform)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(action.isDisabled)
+        } else {
+            Button(action.title, action: action.perform)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(action.isDisabled)
+        }
     }
 }

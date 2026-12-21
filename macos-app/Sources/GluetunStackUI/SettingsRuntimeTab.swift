@@ -11,7 +11,7 @@ struct SettingsRuntimeTab: View {
 
     var body: some View {
         let savedProvider = controller.configSnapshot?.value(for: .podmanComposeProvider) ?? ""
-        let providerChanged = model.podmanComposeProvider != savedProvider
+        let providerChanged = model.podmanComposeProvider.trimmingCharacters(in: .whitespaces) != savedProvider
         let providerLocked = stackIsRunning
             && (controller.configSnapshot?.requiresStop(for: .podmanComposeProvider) ?? true)
         let isPodmanSaved = controller.status.runtime.engine == "podman"
@@ -41,18 +41,16 @@ struct SettingsRuntimeTab: View {
                                     ? "checkmark.circle.fill"
                                     : (rt.running ? "circle" : "circle.dashed")
                             )
-                            .foregroundStyle(
-                                rt.saved ? Color.green : (rt.running ? Color.accentColor : Color.secondary)
-                            )
+                            .foregroundStyle(rt.saved ? Color.green : Color.secondary)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
                                     Text(rt.label)
                                         .font(.callout.weight(.medium))
                                     if rt.saved {
-                                        Text("Active")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(.green)
+                                        Text("In Use")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.primary)
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 1.5)
                                             .background(
@@ -67,7 +65,7 @@ struct SettingsRuntimeTab: View {
                                         : "Stopped · \(rt.engine): \(rt.name)"
                                 )
                                 .font(.caption)
-                                .foregroundStyle(rt.running ? Color.secondary : Color.orange)
+                                .foregroundStyle(.secondary)
                             }
 
                             Spacer()
@@ -76,6 +74,7 @@ struct SettingsRuntimeTab: View {
                                 EmptyView()
                             } else if rt.running {
                                 Button("Switch") {
+                                    model.runtimeSavedMessage = nil
                                     Task {
                                         if await controller.selectRuntime(rt) {
                                             model.runtimeSavedMessage = "Switched runtime to \(rt.label)."
@@ -104,9 +103,7 @@ struct SettingsRuntimeTab: View {
                     Spacer()
 
                     if let msg = model.runtimeSavedMessage {
-                        Text(msg)
-                            .font(.caption)
-                            .foregroundStyle(.green)
+                        SettingsFeedbackLabel(msg)
                     }
                 }
             }
@@ -134,8 +131,8 @@ struct SettingsRuntimeTab: View {
                     )
                 ) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Automatically Start Stopped Container VM")
-                        Text("Wakes the pinned Colima, Docker Desktop, or rootless Podman machine on Start VPN without switching runtimes or changing global defaults.")
+                        Text("Start the Container VM When Needed")
+                        Text("Start VPN wakes the pinned Colima, Docker Desktop or rootless Podman machine if it's stopped. It never switches runtimes or changes global defaults.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -189,13 +186,10 @@ struct SettingsRuntimeTab: View {
                     }
 
                     if let msg = model.imageUpgradeMessage {
-                        Text(msg)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(
-                                msg.contains("rolled back") || msg.contains("failed")
-                                    ? Color.orange
-                                    : Color.green
-                            )
+                        SettingsFeedbackLabel(
+                            msg,
+                            kind: msg.contains("rolled back") || msg.contains("failed") ? .warning : .success
+                        )
                     }
 
                     if let res = model.lastImageUpgradeResult {
@@ -215,9 +209,7 @@ struct SettingsRuntimeTab: View {
                                 }
                             }
                             if let hint = res.failure?.hint, !hint.isEmpty {
-                                Text(hint)
-                                    .font(.caption2)
-                                    .foregroundStyle(.orange)
+                                SettingsFeedbackLabel(hint, kind: .warning)
                             }
                         }
                         .padding(.top, 2)
@@ -257,6 +249,7 @@ struct SettingsRuntimeTab: View {
                                 .frame(width: 280)
                                 .disabled(providerLocked || !controller.canMutateStack)
                                 Button("Save") {
+                                    model.runtimeSavedMessage = nil
                                     Task {
                                         let update = StackConfigUpdate([
                                             (

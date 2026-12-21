@@ -4,28 +4,58 @@ import GluetunStackCore
 import GluetunStackUI
 import SwiftUI
 
+/// Real window sizes, so snapshots show what people see instead of a cropped
+/// layout below the window's minimum size.
+enum SnapshotSize {
+    /// The main window's default size (`defaultSize` in GluetunStackApp); the
+    /// Dashboard and the Setup Wizard share that window.
+    static let mainWindow = CGSize(width: 780, height: 660)
+    /// The Settings scene's fixed frame.
+    static let settingsWindow = CGSize(width: 680, height: 640)
+    /// The Torrent Inspector column's ideal width.
+    static let inspectorWidth: CGFloat = 340
+    /// The menu bar popover's fixed width; its height follows the content.
+    static let popoverWidth: CGFloat = 336
+}
+
+@MainActor
+enum SnapshotCounter {
+    static var rendered = 0
+}
+
 /// Renders every major SwiftUI view and state in Light and Dark Mode to PNGs
-/// for automated visual inspection.
+/// for automated visual inspection. Output is at Retina (2x) scale; leave
+/// `height` out to use the view's natural height, as popovers and sheets do.
 @MainActor
 func renderSnapshot<V: View>(
     _ view: V,
     width: CGFloat,
-    height: CGFloat,
+    height: CGFloat? = nil,
     dark: Bool,
-    to url: URL
+    to url: URL,
+    scale: CGFloat = 2
 ) throws {
     let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
+    let colorScheme: ColorScheme = dark ? .dark : .light
+    let resolvedHeight: CGFloat
+    if let height {
+        resolvedHeight = height
+    } else {
+        let probe = NSHostingView(rootView: view.frame(width: width).environment(\.colorScheme, colorScheme))
+        probe.appearance = appearance
+        resolvedHeight = ceil(probe.fittingSize.height)
+    }
     let wrapped = view
-        .frame(width: width, height: height)
+        .frame(width: width, height: resolvedHeight)
         .background(Color(nsColor: .windowBackgroundColor))
-        .environment(\.colorScheme, dark ? .dark : .light)
+        .environment(\.colorScheme, colorScheme)
 
     let hosting = NSHostingView(rootView: wrapped)
-    hosting.frame = NSRect(x: 0, y: 0, width: width, height: height)
+    hosting.frame = NSRect(x: 0, y: 0, width: width, height: resolvedHeight)
     hosting.appearance = appearance
 
     let window = NSWindow(
-        contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+        contentRect: NSRect(x: 0, y: 0, width: width, height: resolvedHeight),
         styleMask: [.borderless],
         backing: .buffered,
         defer: false
@@ -35,14 +65,27 @@ func renderSnapshot<V: View>(
     window.layoutIfNeeded()
     hosting.layoutSubtreeIfNeeded()
 
-    guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+    guard let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: Int(width * scale),
+        pixelsHigh: Int(resolvedHeight * scale),
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+    ) else {
         throw NSError(domain: "Snapshotter", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to allocate bitmap"])
     }
+    rep.size = NSSize(width: width, height: resolvedHeight)
     hosting.cacheDisplay(in: hosting.bounds, to: rep)
     guard let png = rep.representation(using: .png, properties: [:]) else {
         throw NSError(domain: "Snapshotter", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to encode PNG"])
     }
     try png.write(to: url)
+    SnapshotCounter.rendered += 1
     window.orderOut(nil)
 }
 
@@ -220,10 +263,22 @@ struct MenuBarIconsPreviewView: View {
     }
 }
 
+/// The packaged app's icon is generated from this artwork. A bare executable
+/// has no bundle icon, so the snapshots load it to show what people see.
+let appIconArtwork = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent() // GluetunStackSnapshotter
+    .deletingLastPathComponent() // Sources
+    .deletingLastPathComponent() // macos-app
+    .deletingLastPathComponent() // repository root
+    .appendingPathComponent("docs/assets/tunnel-crab.png")
+
 @MainActor
 func runAllSnapshots(outputDir: URL) throws {
     let app = NSApplication.shared
     app.setActivationPolicy(.prohibited)
+    if let icon = NSImage(contentsOf: appIconArtwork) {
+        app.applicationIconImage = icon
+    }
 
     try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
 
@@ -671,16 +726,15 @@ func runAllSnapshots(outputDir: URL) throws {
         infoHash: "0123456789abcdef0123456789abcdef01234567"
     )
 
-    var count = 0
     for (dark, suffix) in [(false, "light"), (true, "dark")] {
         try renderSnapshot(
             DashboardView(controller: connectedController),
-            width: 780, height: 660, dark: dark,
+            width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("dashboard-connected-\(suffix).png")
         )
         try renderSnapshot(
             DashboardView(controller: multiSelectController),
-            width: 780, height: 660, dark: dark,
+            width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("dashboard-multiselect-\(suffix).png")
         )
         try renderSnapshot(
@@ -688,7 +742,7 @@ func runAllSnapshots(outputDir: URL) throws {
                 DashboardView(controller: connectedController)
                 FrostedDropOverlayView(stackProfile: .full, vpnReadyAndAuthed: true)
             },
-            width: 780, height: 660, dark: dark,
+            width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("dashboard-drop-overlay-\(suffix).png")
         )
         try renderSnapshot(
@@ -702,7 +756,7 @@ func runAllSnapshots(outputDir: URL) throws {
                 initialPeers: samplePeers,
                 onClose: {}
             ),
-            width: 340, height: 660, dark: dark,
+            width: SnapshotSize.inspectorWidth, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("inspector-general-\(suffix).png")
         )
         try renderSnapshot(
@@ -716,7 +770,7 @@ func runAllSnapshots(outputDir: URL) throws {
                 initialPeers: samplePeers,
                 onClose: {}
             ),
-            width: 340, height: 660, dark: dark,
+            width: SnapshotSize.inspectorWidth, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("inspector-trackers-\(suffix).png")
         )
         try renderSnapshot(
@@ -730,7 +784,7 @@ func runAllSnapshots(outputDir: URL) throws {
                 initialPeers: samplePeers,
                 onClose: {}
             ),
-            width: 340, height: 660, dark: dark,
+            width: SnapshotSize.inspectorWidth, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("inspector-swarm-\(suffix).png")
         )
         try renderSnapshot(
@@ -740,72 +794,72 @@ func runAllSnapshots(outputDir: URL) throws {
                 showCountryFlags: true,
                 onClose: {}
             ),
-            width: 340, height: 660, dark: dark,
+            width: SnapshotSize.inspectorWidth, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("inspector-multiselect-\(suffix).png")
         )
         let transfersModel = SettingsViewModel(selectedTab: .transfers, controller: connectedController)
         try renderSnapshot(
             SettingsView(controller: connectedController, model: transfersModel, onDismiss: {}),
-            width: 660, height: 780, dark: dark,
+            width: SnapshotSize.settingsWindow.width, height: SnapshotSize.settingsWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("settings-transfers-\(suffix).png")
         )
         try renderSnapshot(
             MenuBarView(controller: connectedController, onOpenDashboard: {}, onQuit: {}),
-            width: 336, height: 500, dark: dark,
+            width: SnapshotSize.popoverWidth, dark: dark,
             to: outputDir.appendingPathComponent("menubar-hud-\(suffix).png")
         )
         try renderSnapshot(
             MenuBarView(controller: queuedController, onOpenDashboard: {}, onQuit: {}),
-            width: 336, height: 390, dark: dark,
+            width: SnapshotSize.popoverWidth, dark: dark,
             to: outputDir.appendingPathComponent("menubar-queue-\(suffix).png")
         )
         try renderSnapshot(
             AddTorrentSheetView(source: sampleAddSource, vpnIsReady: true, onCancel: {}, onSubmit: { _, _ in }),
-            width: 440, height: 380, dark: dark,
+            width: 440, dark: dark,
             to: outputDir.appendingPathComponent("sheet-add-torrent-\(suffix).png")
         )
         try renderSnapshot(
             DashboardView(controller: stoppedController),
-            width: 580, height: 390, dark: dark,
+            width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("dashboard-stopped-\(suffix).png")
         )
         try renderSnapshot(
             DashboardView(controller: stoppedVMController),
-            width: 580, height: 470, dark: dark,
+            width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("dashboard-stopped-vm-\(suffix).png")
         )
         try renderSnapshot(
             DashboardView(controller: startingController, initiallyShowLog: false),
-            width: 780, height: 540, dark: dark,
+            width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("dashboard-starting-\(suffix).png")
         )
         try renderSnapshot(
             DashboardView(controller: notReadyController),
-            width: 580, height: 390, dark: dark,
+            width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("dashboard-not-ready-\(suffix).png")
         )
         try renderSnapshot(
             DashboardView(controller: leakController),
-            width: 580, height: 530, dark: dark,
+            width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("dashboard-leak-\(suffix).png")
         )
 
         // All 5 Setup Wizard steps + No Runtime state
         try renderSnapshot(
             SetupWizardView(controller: wizardController, initialStep: 1),
-            width: 580, height: 450, dark: dark,
+            width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("setup-wizard-step1-\(suffix).png")
         )
         try renderSnapshot(
             SetupWizardView(controller: wizardNoRuntimeController, initialStep: 1),
-            width: 580, height: 450, dark: dark,
+            width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("setup-wizard-step1-noruntime-\(suffix).png")
         )
         let step2Model = SetupWizardViewModel(initialStep: 2)
         step2Model.downloadsPath = "/Users/alex/Torrents"
         try renderSnapshot(
             SetupWizardView(controller: wizardController, model: step2Model),
-            width: 580, height: 440, dark: dark,
+            width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("setup-wizard-step2-\(suffix).png")
         )
         let step3Model = SetupWizardViewModel(initialStep: 3)
@@ -813,12 +867,12 @@ func runAllSnapshots(outputDir: URL) throws {
         step3Model.wgConfPath = "/Users/alex/Downloads/wg-CH-42.conf"
         try renderSnapshot(
             SetupWizardView(controller: wizardController, model: step3Model),
-            width: 580, height: 440, dark: dark,
+            width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("setup-wizard-step3-\(suffix).png")
         )
         try renderSnapshot(
             SetupWizardView(controller: wizardController, initialStep: 4),
-            width: 580, height: 540, dark: dark,
+            width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("setup-wizard-step4-\(suffix).png")
         )
         let step5Model = SetupWizardViewModel(initialStep: 5)
@@ -828,7 +882,7 @@ func runAllSnapshots(outputDir: URL) throws {
         step5Model.qbtPasswordConfirm = "secret"
         try renderSnapshot(
             SetupWizardView(controller: wizardController, model: step5Model),
-            width: 580, height: 450, dark: dark,
+            width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("setup-wizard-step5-\(suffix).png")
         )
 
@@ -845,17 +899,17 @@ func runAllSnapshots(outputDir: URL) throws {
         )
         try renderSnapshot(
             MenuBarView(controller: connectedController, onOpenDashboard: {}, onQuit: {}),
-            width: 304, height: 230, dark: dark,
+            width: SnapshotSize.popoverWidth, dark: dark,
             to: outputDir.appendingPathComponent("menubar-connected-\(suffix).png")
         )
         try renderSnapshot(
             MenuBarView(controller: stoppedController, onOpenDashboard: {}, onQuit: {}),
-            width: 304, height: 220, dark: dark,
+            width: SnapshotSize.popoverWidth, dark: dark,
             to: outputDir.appendingPathComponent("menubar-stopped-\(suffix).png")
         )
         try renderSnapshot(
             MenuBarView(controller: leakController, onOpenDashboard: {}, onQuit: {}),
-            width: 304, height: 305, dark: dark,
+            width: SnapshotSize.popoverWidth, dark: dark,
             to: outputDir.appendingPathComponent("menubar-leak-\(suffix).png")
         )
 
@@ -952,7 +1006,7 @@ func runAllSnapshots(outputDir: URL) throws {
 
         try renderSnapshot(
             MenuBarView(controller: quickController, onOpenDashboard: {}, onQuit: {}),
-            width: 336, height: 420, dark: dark,
+            width: SnapshotSize.popoverWidth, dark: dark,
             to: outputDir.appendingPathComponent("menubar-quick-controls-default-\(suffix).png")
         )
         try renderSnapshot(
@@ -962,12 +1016,12 @@ func runAllSnapshots(outputDir: URL) throws {
                 onOpenDashboard: {},
                 onQuit: {}
             ),
-            width: 336, height: 624, dark: dark,
+            width: SnapshotSize.popoverWidth, dark: dark,
             to: outputDir.appendingPathComponent("menubar-quick-controls-drawer-\(suffix).png")
         )
         try renderSnapshot(
             MenuBarView(controller: leakController, onOpenDashboard: {}, onQuit: {}),
-            width: 336, height: 360, dark: dark,
+            width: SnapshotSize.popoverWidth, dark: dark,
             to: outputDir.appendingPathComponent("menubar-quick-controls-leak-\(suffix).png")
         )
 
@@ -976,7 +1030,7 @@ func runAllSnapshots(outputDir: URL) throws {
                 bundlePath: "/Volumes/Gluetun Stack/Gluetun Stack.app",
                 onQuit: {}
             ),
-            width: 480, height: 270, dark: dark,
+            width: 480, dark: dark,
             to: outputDir.appendingPathComponent("translocation-\(suffix).png")
         )
 
@@ -984,14 +1038,14 @@ func runAllSnapshots(outputDir: URL) throws {
         let generalModel = SettingsViewModel(selectedTab: .general, controller: connectedController)
         try renderSnapshot(
             SettingsView(controller: connectedController, model: generalModel, onDismiss: {}),
-            width: 660, height: 740, dark: dark,
+            width: SnapshotSize.settingsWindow.width, height: SnapshotSize.settingsWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("settings-general-\(suffix).png")
         )
 
         let vpnModel = SettingsViewModel(selectedTab: .vpn, controller: connectedController)
         try renderSnapshot(
             SettingsView(controller: connectedController, model: vpnModel, onDismiss: {}),
-            width: 660, height: 610, dark: dark,
+            width: SnapshotSize.settingsWindow.width, height: SnapshotSize.settingsWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("settings-vpn-\(suffix).png")
         )
 
@@ -999,7 +1053,7 @@ func runAllSnapshots(outputDir: URL) throws {
         vpnScModel.selectedVpnMode = .secureCore
         try renderSnapshot(
             SettingsView(controller: scMismatchController, model: vpnScModel, onDismiss: {}),
-            width: 660, height: 650, dark: dark,
+            width: SnapshotSize.settingsWindow.width, height: SnapshotSize.settingsWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("settings-vpn-securecore-\(suffix).png")
         )
 
@@ -1007,53 +1061,53 @@ func runAllSnapshots(outputDir: URL) throws {
         securityModel.showEnforcedProtections = true
         try renderSnapshot(
             SettingsView(controller: connectedController, model: securityModel, onDismiss: {}),
-            width: 660, height: 615, dark: dark,
+            width: SnapshotSize.settingsWindow.width, height: SnapshotSize.settingsWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("settings-security-\(suffix).png")
         )
 
         let runtimeModel = SettingsViewModel(selectedTab: .runtime, controller: connectedController)
         try renderSnapshot(
             SettingsView(controller: connectedController, model: runtimeModel, onDismiss: {}),
-            width: 660, height: 560, dark: dark,
+            width: SnapshotSize.settingsWindow.width, height: SnapshotSize.settingsWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("settings-runtime-\(suffix).png")
         )
 
         let podmanRuntimeModel = SettingsViewModel(selectedTab: .runtime, controller: podmanController)
         try renderSnapshot(
             SettingsView(controller: podmanController, model: podmanRuntimeModel, onDismiss: {}),
-            width: 660, height: 560, dark: dark,
+            width: SnapshotSize.settingsWindow.width, height: SnapshotSize.settingsWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("settings-runtime-podman-\(suffix).png")
         )
 
         let advancedModel = SettingsViewModel(selectedTab: .advanced, controller: connectedController)
         try renderSnapshot(
             SettingsView(controller: connectedController, model: advancedModel, onDismiss: {}),
-            width: 660, height: 650, dark: dark,
+            width: SnapshotSize.settingsWindow.width, height: SnapshotSize.settingsWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("settings-advanced-\(suffix).png")
         )
 
         // Private Tracker Mode views
         try renderSnapshot(
             DashboardView(controller: privateController),
-            width: 680, height: 620, dark: dark,
+            width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("dashboard-private-trackers-\(suffix).png")
         )
         try renderSnapshot(
             MenuBarView(controller: privateController, onOpenDashboard: {}, onQuit: {}),
-            width: 336, height: 500, dark: dark,
+            width: SnapshotSize.popoverWidth, dark: dark,
             to: outputDir.appendingPathComponent("menubar-private-trackers-\(suffix).png")
         )
         let privateGeneralModel = SettingsViewModel(selectedTab: .general, controller: privateController)
         try renderSnapshot(
             SettingsView(controller: privateController, model: privateGeneralModel, onDismiss: {}),
-            width: 660, height: 740, dark: dark,
+            width: SnapshotSize.settingsWindow.width, height: SnapshotSize.settingsWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("settings-general-private-\(suffix).png")
         )
         let privateSecurityModel = SettingsViewModel(selectedTab: .security, controller: privateController)
         privateSecurityModel.showEnforcedProtections = true
         try renderSnapshot(
             SettingsView(controller: privateController, model: privateSecurityModel, onDismiss: {}),
-            width: 660, height: 615, dark: dark,
+            width: SnapshotSize.settingsWindow.width, height: SnapshotSize.settingsWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("settings-security-private-\(suffix).png")
         )
         try renderSnapshot(
@@ -1064,12 +1118,11 @@ func runAllSnapshots(outputDir: URL) throws {
                 onCancel: {},
                 onSubmit: { _, _ in }
             ),
-            width: 440, height: 420, dark: dark,
+            width: 440, dark: dark,
             to: outputDir.appendingPathComponent("sheet-add-torrent-mismatch-\(suffix).png")
         )
-        count += 35
     }
-    print("PASS: rendered \(count) snapshots to \(outputDir.path)")
+    print("PASS: rendered \(SnapshotCounter.rendered) snapshots to \(outputDir.path)")
 }
 
 let args = CommandLine.arguments

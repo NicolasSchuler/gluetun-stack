@@ -24,10 +24,11 @@ The macOS desktop app renders the Tunnel Crab as a 6-state glyph (`18×18 pt` at
 `@1x`/`@2x`/`@3x` in `macos-app/Sources/GluetunStackUI/Resources/MenuBarIcons/`).
 By default it uses monochrome template icons that adapt automatically to light,
 dark, and wallpaper-tinted menu bars. An optional **Colorized** style in
-**Settings → General → Menu Bar** enforces high-contrast semantic status accents
-(emerald green connected, sky blue transitioning, cool slate stopped, amber
-warning, crimson leak, slate + amber unknown) while keeping the exact same crab
-alignment across transitions.
+**Settings → General → Menu Bar & Dock** enforces high-contrast semantic status
+accents (emerald green connected, sky blue transitioning, cool slate stopped,
+amber warning, crimson leak, slate + amber unknown) while keeping the exact same
+crab alignment across transitions. A leak always uses the crimson colorized
+glyph, even in monochrome mode, so an emergency stop stands out at a glance.
 
 <p align="center">
   <img src="assets/tunnel-crab-menubar-icons.png" width="600" alt="Six monochrome Tunnel Crab macOS menu bar template icons on light and dark menu bars: Connected, Transitioning, Stopped, Warning, Leak, and Unknown.">

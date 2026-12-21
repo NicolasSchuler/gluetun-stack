@@ -48,15 +48,11 @@ public struct SetupWizardView: View {
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                StatusIconBadge(
-                    symbol: stepSymbol,
-                    tint: .accentColor,
-                    size: 38
-                )
+                AppIconView(size: 44)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Set Up Gluetun Stack")
                         .font(.title3.weight(.semibold))
-                    Text("Step \(model.step) of \(totalSteps) — \(stepTitle)")
+                    Text("Step \(model.step) of \(totalSteps) — \(stepTitle(model.step))")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -64,7 +60,7 @@ public struct SetupWizardView: View {
                 ProgressView(value: Double(model.step), total: Double(totalSteps))
                     .frame(width: 110)
             }
-            .padding(.horizontal, 22)
+            .wizardColumn()
             .padding(.vertical, 16)
             .background(Color(nsColor: .controlBackgroundColor))
 
@@ -89,8 +85,12 @@ public struct SetupWizardView: View {
                     default: verifyStep
                     }
                 }
-                .padding(22)
+                .wizardColumn()
+                .padding(.vertical, 22)
             }
+            // A fresh scroll view per step, so a step reached with Continue,
+            // Back or Edit opens at its top instead of the previous offset.
+            .id(model.step)
 
             Divider()
 
@@ -127,7 +127,7 @@ public struct SetupWizardView: View {
                     .disabled(controller.busyOperation != nil || selectedRuntime == nil)
                 }
             }
-            .padding(.horizontal, 22)
+            .wizardColumn()
             .padding(.vertical, 14)
         }
         .frame(minWidth: 580, minHeight: 440)
@@ -138,23 +138,13 @@ public struct SetupWizardView: View {
         }
     }
 
-    private var stepTitle: String {
-        switch model.step {
-        case 1: return "Container Runtime & Pre-flight"
+    private func stepTitle(_ step: Int) -> String {
+        switch step {
+        case 1: return "Container Runtime"
         case 2: return "Downloads Folder"
         case 3: return "Proton WireGuard Key"
         case 4: return "VPN Mode & qBittorrent Login"
-        default: return "Preflight Verification"
-        }
-    }
-
-    private var stepSymbol: String {
-        switch model.step {
-        case 1: return "shippingbox"
-        case 2: return "folder"
-        case 3: return "key.fill"
-        case 4: return "network.badge.shield.half.filled"
-        default: return "checkmark.shield"
+        default: return "Review & Verify"
         }
     }
 
@@ -166,6 +156,12 @@ public struct SetupWizardView: View {
         case 4: return model.qbtPassword == model.qbtPasswordConfirm
         default: return true
         }
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.headline)
+            .accessibilityAddTraits(.isHeader)
     }
 
     private var runtimeStep: some View {
@@ -201,15 +197,7 @@ public struct SetupWizardView: View {
                                             Text(rt.label)
                                                 .font(.callout.weight(.medium))
                                                 .foregroundStyle(.primary)
-                                            Text(rt.running ? "Running" : "Stopped")
-                                                .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(rt.running ? .green : .orange)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 1.5)
-                                                .background(
-                                                    Capsule(style: .continuous)
-                                                        .fill((rt.running ? Color.green : Color.orange).opacity(0.14))
-                                                )
+                                            runtimeStateBadge(running: rt.running)
                                         }
                                         Text("\(rt.engine): \(rt.name)")
                                             .font(.caption)
@@ -262,22 +250,42 @@ public struct SetupWizardView: View {
                 symbol: "info.circle",
                 tint: .secondary,
                 title: "Before You Start",
-                message: "Disconnect other Mac VPN apps during setup, keep port 127.0.0.1:8080 free, and use public torrents only (automatic public tracker sync is enabled)."
+                message: "Disconnect other Mac VPN apps during setup and keep port 8080 free for the qBittorrent Web UI. By default, Gluetun Stack adds public trackers to new torrents. If you use private trackers, choose Private Trackers in step 4."
             )
         }
     }
 
+    /// Green and orange stay on the symbol and the capsule fill; the word
+    /// itself stays primary, because coloured text this small fails contrast.
+    private func runtimeStateBadge(running: Bool) -> some View {
+        let tint: Color = running ? .green : .orange
+        return HStack(spacing: 3) {
+            Image(systemName: running ? "checkmark.circle.fill" : "stop.circle.fill")
+                .foregroundStyle(tint)
+                .accessibilityHidden(true)
+            Text(running ? "Running" : "Stopped")
+                .foregroundStyle(.primary)
+        }
+        .font(.caption2.weight(.semibold))
+        .padding(.horizontal, 6)
+        .padding(.vertical, 1.5)
+        .background(
+            Capsule(style: .continuous)
+                .fill(tint.opacity(0.14))
+        )
+    }
+
     private var downloadsStep: some View {
         let isAbsolute = model.downloadsPath.hasPrefix("/")
+        let dataFolder = (controller.environment.stateDir.path as NSString).abbreviatingWithTildeInPath
         return VStack(alignment: .leading, spacing: 14) {
-            Text("Choose where qBittorrent saves completed downloads. Keep this folder inside your Mac home directory so your Linux VM can mount it.")
+            Text("Choose where qBittorrent saves your downloads. Keep this folder inside your Mac home folder so the Linux VM can access it.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             VStack(alignment: .leading, spacing: 10) {
-                Label("Downloads Folder", systemImage: "folder")
-                    .font(.callout.weight(.semibold))
+                sectionTitle("Downloads Folder")
                 HStack(spacing: 10) {
                     TextField("Downloads folder path", text: $model.downloadsPath)
                         .textFieldStyle(.roundedBorder)
@@ -298,15 +306,16 @@ public struct SetupWizardView: View {
                             ? "checkmark.circle.fill"
                             : "exclamationmark.triangle.fill"
                     )
-                    .foregroundStyle(isAbsolute ? .green : .orange)
+                    .foregroundStyle(isAbsolute ? Color.green : Color.orange)
+                    .accessibilityHidden(true)
                     Text(
                         isAbsolute
-                            ? "Mounted inside qBittorrent as /downloads."
-                            : "Enter an absolute path starting with /."
+                            ? "qBittorrent sees this folder as /downloads."
+                            : "Enter a full path that starts with /."
                     )
-                    .foregroundStyle(isAbsolute ? Color.secondary : Color.orange)
+                    .foregroundStyle(isAbsolute ? Color.secondary : Color.primary)
                 }
-                .font(.caption)
+                .font(.subheadline)
             }
             .padding(14)
             .background(
@@ -321,14 +330,16 @@ public struct SetupWizardView: View {
             NoticeBanner(
                 symbol: "internaldrive",
                 tint: .secondary,
-                title: "Separate State Directory",
-                message: "Configuration, secrets, and logs are stored separately in \(controller.environment.stateDir.path) so downloads never mix with credentials."
+                title: "Separate Data Folder",
+                message: "Configuration, secrets, and logs are stored separately in \(dataFolder) so downloads never mix with credentials."
             )
         }
     }
 
     private var wireguardStep: some View {
         let hasFile = !model.wgConfPath.isEmpty
+        let keyPath = controller.environment.stateDir
+            .appendingPathComponent("secrets/wireguard_private_key").path
         return VStack(alignment: .leading, spacing: 14) {
             Text("Download a GNU/Linux WireGuard configuration from your Proton VPN account. If you use the recommended Port Forwarding mode, enable NAT-PMP (Port Forwarding) before downloading.")
                 .font(.callout)
@@ -336,8 +347,7 @@ public struct SetupWizardView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             VStack(alignment: .leading, spacing: 10) {
-                Label("Proton WireGuard Configuration", systemImage: "doc.text")
-                    .font(.callout.weight(.semibold))
+                sectionTitle("Proton WireGuard Configuration")
                 HStack(spacing: 10) {
                     TextField("Path to proton-wg.conf", text: $model.wgConfPath)
                         .textFieldStyle(.roundedBorder)
@@ -360,32 +370,33 @@ public struct SetupWizardView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(.green)
+                            .accessibilityHidden(true)
                         Text("Selected: \(URL(fileURLWithPath: model.wgConfPath).lastPathComponent)")
                             .foregroundStyle(.secondary)
                     }
-                    .font(.caption)
+                    .font(.subheadline)
                 }
                 if let preflight = model.wgPreflight {
                     HStack(spacing: 8) {
                         if let nat = preflight.metadata.natPmp {
-                            Label(
-                                nat ? "NAT-PMP: On" : "NAT-PMP: Off",
-                                systemImage: nat ? "checkmark.shield" : "exclamationmark.triangle"
-                            )
-                            .font(.caption)
-                            .foregroundStyle(nat ? Color.green : Color.orange)
+                            Label {
+                                Text(nat ? "NAT-PMP: On" : "NAT-PMP: Off")
+                            } icon: {
+                                Image(systemName: nat ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
+                                    .foregroundStyle(nat ? Color.green : Color.orange)
+                            }
+                            .foregroundStyle(.secondary)
                         }
                         if let mod = preflight.metadata.moderateNat {
                             Text("Moderate NAT: \(mod ? "On" : "Off")")
-                                .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         if let ns = preflight.metadata.netshield {
                             Text("NetShield: \(ns)")
-                                .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .font(.subheadline)
                     ForEach(preflight.warnings) { warn in
                         NoticeBanner(
                             symbol: warn.severity == "warn"
@@ -393,9 +404,9 @@ public struct SetupWizardView: View {
                                 : "info.circle.fill",
                             tint: warn.severity == "warn" ? .orange : .secondary,
                             title: warn.severity == "warn"
-                                ? "Proton .conf Preflight Warning"
-                                : "Proton .conf Note",
-                            message: warn.message
+                                ? "WireGuard Configuration Warning"
+                                : "WireGuard Configuration Note",
+                            message: wizardMessage(for: warn)
                         )
                     }
                 }
@@ -412,11 +423,16 @@ public struct SetupWizardView: View {
 
             NoticeBanner(
                 symbol: "key.fill",
-                tint: .accentColor,
+                tint: StatusPalette.inProgress,
                 title: "Private Key Handling",
-                message: "Only the 44-character WireGuard PrivateKey is extracted into a mode-600 secret file and never logged. Delete the downloaded .conf from Downloads after your first successful start."
+                message: "Only the WireGuard private key is copied from this file. It is saved in a file readable only by your user account and never written to logs. Delete the downloaded .conf from Downloads after your first successful start."
             )
+            .help("The 44-character PrivateKey value is saved to \(keyPath) with file mode 600.")
         }
+    }
+
+    private func wizardMessage(for warning: WireGuardPreflightWarning) -> String {
+        WireGuardWarningText.message(for: warning, whereToChangeMode: "in step 4")
     }
 
     private var modeAndPasswordStep: some View {
@@ -425,19 +441,18 @@ public struct SetupWizardView: View {
 
         return VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 8) {
-                Text("VPN Mode")
-                    .font(.callout.weight(.semibold))
+                sectionTitle("VPN Mode")
                 VpnModePickerList(selection: $model.vpnMode)
                 Text("Starts with 13 privacy-ranked Proton countries. The full per-mode country catalog unlocks in Settings after your first connection.")
-                    .font(.caption)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Divider()
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Tracker Mode")
-                    .font(.callout.weight(.semibold))
+            VStack(alignment: .leading, spacing: 8) {
+                sectionTitle("Tracker Mode")
                 Picker("Tracker Mode", selection: $model.trackerMode) {
                     ForEach(TrackerMode.allCases) { mode in
                         Text(mode.title).tag(mode)
@@ -447,21 +462,23 @@ public struct SetupWizardView: View {
                 .pickerStyle(.segmented)
                 Text(
                     model.trackerMode == .privateTrackers
-                        ? "Disables tracker sync, DHT, PeX & Anonymous Mode; allows encrypted or plaintext peers (0 or 1)."
-                        : "Auto-syncs public trackers; enables DHT, PeX & Anonymous Mode with required peer encryption (1)."
+                        ? "Turns off public tracker sync, DHT, PeX and Anonymous Mode. Peers can connect with or without encryption."
+                        : "Adds public trackers to new torrents and turns on DHT, PeX and Anonymous Mode. Peers must use encryption."
                 )
-                .font(.caption)
+                .font(.callout)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .help(model.trackerMode.enforcedSummary)
             }
 
             Divider()
 
             VStack(alignment: .leading, spacing: 8) {
-                Label("qBittorrent Web UI Password (Username: admin)", systemImage: "lock")
-                    .font(.callout.weight(.semibold))
-                Text("Set your password now so you never need to look up a temporary password in container logs.")
-                    .font(.caption)
+                sectionTitle("qBittorrent Web UI Password")
+                Text("The username is admin. Set your password now so you never need to look up a temporary password in the container logs.")
+                    .font(.callout)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 SecureField("New password (recommended)", text: $model.qbtPassword)
                     .textFieldStyle(.roundedBorder)
                 SecureField("Confirm password", text: $model.qbtPasswordConfirm)
@@ -469,17 +486,21 @@ public struct SetupWizardView: View {
                 if passwordsMismatch {
                     HStack(spacing: 5) {
                         Image(systemName: "exclamationmark.circle.fill")
+                            .foregroundStyle(.red)
+                            .accessibilityHidden(true)
                         Text("Passwords do not match.")
+                            .foregroundStyle(.primary)
                     }
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                    .font(.subheadline)
                 } else if passwordsMatch {
                     HStack(spacing: 5) {
                         Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                            .accessibilityHidden(true)
                         Text("Passwords match.")
+                            .foregroundStyle(.secondary)
                     }
-                    .font(.caption)
-                    .foregroundStyle(.green)
+                    .font(.subheadline)
                 }
             }
         }
@@ -487,27 +508,41 @@ public struct SetupWizardView: View {
 
     private var verifyStep: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Review your configuration and run the static preflight check (no containers start yet).")
+            Text("Review your choices. Verify & Finish Setup saves them and checks your configuration without starting any containers.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             VStack(alignment: .leading, spacing: 0) {
-                summaryLine("shippingbox", "Runtime", selectedRuntime?.label ?? "Not selected")
+                summaryLine(
+                    "shippingbox", "Runtime",
+                    selectedRuntime?.label ?? "Not selected",
+                    editStep: 1
+                )
                 Divider().padding(.leading, 38)
-                summaryLine("folder", "Downloads", model.downloadsPath)
+                summaryLine("folder", "Downloads", model.downloadsPath, editStep: 2)
                 Divider().padding(.leading, 38)
-                summaryLine("key.fill", "WireGuard file", model.wgConfPath.isEmpty ? "Not selected" : model.wgConfPath)
+                summaryLine(
+                    "key.fill", "WireGuard file",
+                    model.wgConfPath.isEmpty ? "Not selected" : model.wgConfPath,
+                    editStep: 3
+                )
                 Divider().padding(.leading, 38)
-                summaryLine("network.badge.shield.half.filled", "VPN mode", model.vpnMode.displayTitle)
+                summaryLine(
+                    "network.badge.shield.half.filled", "VPN mode",
+                    model.vpnMode.displayTitle,
+                    editStep: 4
+                )
                 Divider().padding(.leading, 38)
-                summaryLine("lock.shield", "Tracker mode", model.trackerMode.title)
+                summaryLine("lock.shield", "Tracker mode", model.trackerMode.title, editStep: 4)
                 Divider().padding(.leading, 38)
                 summaryLine(
                     "lock",
                     "qBittorrent login",
                     model.qbtPassword.isEmpty
-                        ? "Temporary password (manual)"
-                        : "Username: admin (custom password)"
+                        ? "Username: admin (temporary password in the container logs)"
+                        : "Username: admin (custom password)",
+                    editStep: 4
                 )
             }
             .background(
@@ -521,9 +556,7 @@ public struct SetupWizardView: View {
 
             if !controller.liveLogLines.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Label("Preflight Output", systemImage: "terminal")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                    sectionTitle("Verification Log")
                     ScrollView {
                         VStack(alignment: .leading, spacing: 3) {
                             ForEach(Array(controller.liveLogLines.enumerated()), id: \.offset) { _, line in
@@ -548,7 +581,14 @@ public struct SetupWizardView: View {
         }
     }
 
-    private func summaryLine(_ symbol: String, _ key: String, _ val: String) -> some View {
+    /// One reviewed choice with an Edit link to the step that owns it. The
+    /// view model keeps every step's values, so going back loses nothing.
+    private func summaryLine(
+        _ symbol: String,
+        _ key: String,
+        _ val: String,
+        editStep: Int
+    ) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Image(systemName: symbol)
                 .font(.system(size: 13))
@@ -563,7 +603,13 @@ public struct SetupWizardView: View {
                 .font(.callout)
                 .lineLimit(1)
                 .truncationMode(.middle)
-            Spacer(minLength: 0)
+            Spacer(minLength: 8)
+            Button("Edit") { model.step = editStep }
+                .buttonStyle(.link)
+                .font(.callout)
+                .disabled(controller.busyOperation != nil)
+                .help("Go back to step \(editStep), \(stepTitle(editStep))")
+                .accessibilityLabel("Edit \(key)")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
@@ -580,5 +626,16 @@ public struct SetupWizardView: View {
             qbtPassword: model.qbtPassword,
             force: controller.status.configured.env || controller.status.configured.wireguardKey
         )
+    }
+}
+
+private extension View {
+    /// Caps content at the wizard's reading width and centres it, so the
+    /// header, the step and the navigation bar share one column at any window
+    /// size while their backgrounds still span the window.
+    func wizardColumn() -> some View {
+        frame(maxWidth: 600, alignment: .leading)
+            .padding(.horizontal, 22)
+            .frame(maxWidth: .infinity)
     }
 }

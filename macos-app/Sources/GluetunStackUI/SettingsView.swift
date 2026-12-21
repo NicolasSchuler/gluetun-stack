@@ -49,7 +49,6 @@ public final class SettingsViewModel {
     public var selectedTrackerMode: TrackerMode = .publicTrackers
     public var pendingTrackerModeSwitch: TrackerMode?
     public var showTrackerModeConfirmation: Bool = false
-    public var trackerModeSavedMessage: String?
     public var proxyEnabled: Bool = false
     public var proxyPort: String = "8888"
     public var socks5Enabled: Bool = false
@@ -58,9 +57,17 @@ public final class SettingsViewModel {
     public var customDnsResolvers: String = "cloudflare,quad9"
     public var dnsBlockAds: Bool = false
     public var dnsBlockSurveillance: Bool = false
-    public var dnsSavedMessage: String?
-    public var generalSavedMessage: String?
-    public var proxySavedMessage: String?
+
+    // Feedback shown in each pane's save bar.
+    public var vpnFeedback: SettingsFeedback?
+    public var transfersFeedback: SettingsFeedback?
+    public var advancedFeedback: SettingsFeedback?
+
+    // App preferences staged in panes that commit with Save, so a pane never
+    // mixes instant toggles with saved fields.
+    public var skipAddConfirmation: Bool = false
+    public var notifyOnDownloadComplete: Bool = true
+    public var showHostIPsInManualChecks: Bool = false
 
     // VPN & Countries
     public var selectedVpnMode: VpnModeOption = .portForwarding
@@ -70,7 +77,12 @@ public final class SettingsViewModel {
     public var wireguardMtu: String = ""
     public var countrySearch: String = ""
     public var countryFilter: CountryFilterMode = .all
-    public var vpnSavedMessage: String?
+
+    /// The country picker clears this when the selection changes.
+    public var vpnSavedMessage: String? {
+        get { vpnFeedback?.text }
+        set { vpnFeedback = newValue.map { SettingsFeedback($0) } }
+    }
 
     // Transfers (Live qBittorrent Web API; aligned with QbtPreferencesSnapshot defaults)
     public var globalDlLimitKiB: String = "0"
@@ -83,7 +95,6 @@ public final class SettingsViewModel {
     public var scheduleToHour: Int = 20
     public var scheduleToMin: Int = 0
     public var schedulerDays: SchedulerDays = .weekdays
-    public var bandwidthSavedMessage: String?
 
     public var maxRatioEnabled: Bool = false
     public var maxRatioText: String = "2.0"
@@ -94,14 +105,12 @@ public final class SettingsViewModel {
     public var maxRatioAction: ShareLimitAction = .stop
     public var globalShareLimitsMode: ShareLimitsMode = .matchAny
     public var showDestructiveGlobalShareConfirm: Bool = false
-    public var seedingSavedMessage: String?
 
     public var queueingEnabled: Bool = true
     public var maxActiveDownloads: String = "3"
     public var maxActiveUploads: String = "3"
     public var maxActiveTorrents: String = "5"
     public var preallocateAll: Bool = false
-    public var queueingSavedMessage: String?
 
     // Completion Hooks
     public var completeFinderTag: String = ""
@@ -111,7 +120,6 @@ public final class SettingsViewModel {
     public var completeWebhookUrlInput: String = ""
     public var completeCommand: String = ""
     public var completeTimeoutSeconds: String = "30"
-    public var hooksSavedMessage: String?
     public var hooksTestMessage: String?
     public var hooksTestSucceeded: Bool = true
     public var lastWgPreflight: WireGuardPreflightReport?
@@ -151,10 +159,11 @@ public final class SettingsViewModel {
     public var monitorAlertCommand: String = ""
     public var geoipMaxAgeDays: String = ""
     public var showAlertCommandSection: Bool = false
-    public var advancedSavedMessage: String?
 
     @ObservationIgnored private var hasSyncedSnapshot = false
     @ObservationIgnored private var hasSyncedCountries = false
+    @ObservationIgnored private var hasSyncedAppPreferences = false
+    @ObservationIgnored private var hasSyncedQbtPreferences = false
 
     public init(selectedTab: SettingsTab = .general, controller: AppController? = nil) {
         self.selectedTab = selectedTab
@@ -163,157 +172,352 @@ public final class SettingsViewModel {
         }
     }
 
+    /// Marks the model ready to resync fresh values when the Settings window
+    /// opens again (for example via ⌘, after a Menu Bar Quick Switch).
+    public func markUnsynced() {
+        hasSyncedSnapshot = false
+        hasSyncedCountries = false
+        hasSyncedAppPreferences = false
+        hasSyncedQbtPreferences = false
+        vpnFeedback = nil
+        transfersFeedback = nil
+        advancedFeedback = nil
+    }
+
     public func syncFromController(_ controller: AppController, force: Bool) {
         if let snap = controller.configSnapshot, force || !hasSyncedSnapshot {
             hasSyncedSnapshot = true
-            downloadsPath = snap.value(
-                for: .downloadsPath,
-                fallback: controller.status.config.downloadsPath ?? ""
-            )
-            torrentWatchPath = snap.value(
-                for: .torrentWatchPath,
-                fallback: controller.status.config.torrentWatchPath ?? ""
-            )
-            timezone = snap.value(for: .timezone, fallback: snap.localTz)
-            if let profile = StackProfile(
-                rawValue: snap.value(for: .stackProfile, fallback: "full")
-            ) {
-                selectedProfile = profile
-            }
-            if let trackerMode = TrackerMode(
-                rawValue: snap.value(for: .trackerMode, fallback: "public")
-            ) {
-                selectedTrackerMode = trackerMode
-            }
-            proxyEnabled = snap.value(for: .vpnProxyEnabled, fallback: "0") == "1"
-                || selectedProfile == .vpnOnly
-            proxyPort = snap.value(for: .vpnProxyPort, fallback: "8888")
-            socks5Enabled = snap.value(for: .vpnSocks5Enabled, fallback: "0") == "1"
-            socks5Port = snap.value(for: .vpnSocks5Port, fallback: "1080")
-            let rawResolvers = snap.value(
-                for: .dnsUpstreamResolvers,
-                fallback: snap.defaultValue(for: .dnsUpstreamResolvers, fallback: "cloudflare,quad9")
-            )
-            dnsPreset = DnsResolverPreset.from(resolvers: rawResolvers)
-            customDnsResolvers = rawResolvers
-            dnsBlockAds = snap.value(for: .dnsBlockAds, fallback: "off") == "on"
-            dnsBlockSurveillance = snap.value(for: .dnsBlockSurveillance, fallback: "off") == "on"
-            if let mode = VpnModeOption(
-                rawValue: snap.value(for: .vpnMode, fallback: "port-forwarding")
-            ) {
-                selectedVpnMode = mode
-            }
-            serverCities = snap.value(for: .serverCities)
-            serverHostnames = snap.value(for: .serverHostnames)
-            wireguardMtu = snap.value(for: .wireguardMtu)
-            completeFinderTag = snap.value(for: .completeFinderTag)
-            completeWebhookEnabled = snap.value(for: .completeWebhookEnabled, fallback: "0") == "1"
-            completeWebhookFormat = snap.value(for: .completeWebhookFormat, fallback: "generic")
-            completeWebhookViaProxy = snap.value(for: .completeWebhookViaProxy, fallback: "0") == "1"
-            completeCommand = snap.value(for: .completeCommand)
-            completeTimeoutSeconds = snap.value(for: .completeTimeoutSeconds, fallback: "30")
+            syncVpnSnapshot(snap, controller: controller)
+            syncTransfersSnapshot(snap, controller: controller)
+            syncAdvancedSnapshot(snap, controller: controller)
             podmanComposeProvider = snap.value(for: .podmanComposeProvider)
             autoStartVm = snap.value(for: .autoStartVm, fallback: "0") == "1"
-            hostIpCheckUrl = snap.value(for: .hostIpCheckUrl)
-            ipCheckUrl = snap.value(for: .ipCheckUrl, fallback: "https://api.ipify.org")
-            listenRecheckSeconds = snap.value(for: .listenRecheckSeconds, fallback: "2")
-            qbtUnforwardedPort = snap.value(for: .qbtUnforwardedPort, fallback: "6881")
-            startupTimeoutSeconds = snap.value(for: .startupTimeoutSeconds, fallback: "180")
-            monitorTickSeconds = snap.value(for: .monitorTickSeconds, fallback: "20")
-            monitorMinCheckIntervalSeconds = snap.value(
-                for: .monitorMinCheckIntervalSeconds, fallback: "60"
-            )
-            monitorUnhealthyGraceSeconds = snap.value(
-                for: .monitorUnhealthyGraceSeconds, fallback: "180"
-            )
-            monitorBackstopSeconds = snap.value(for: .monitorBackstopSeconds, fallback: "86400")
-            monitorBackstopJitterSeconds = snap.value(
-                for: .monitorBackstopJitterSeconds, fallback: "1800"
-            )
-            monitorMaxConsecutiveUnknown = snap.value(
-                for: .monitorMaxConsecutiveUnknown, fallback: "4"
-            )
-            monitorAlertCommand = snap.value(for: .monitorAlertCommand)
-            geoipMaxAgeDays = snap.value(for: .geoipDbMaxAgeDays, fallback: "35")
-            if !monitorAlertCommand.isEmpty {
-                showAlertCommandSection = true
-            }
         } else if !hasSyncedSnapshot {
-            downloadsPath = controller.status.config.downloadsPath ?? ""
-            torrentWatchPath = controller.status.config.torrentWatchPath ?? ""
+            syncVpnFallback(controller)
+            syncTransfersFallback(controller)
             timezone = controller.status.config.tz ?? TimeZone.current.identifier
-            selectedProfile = controller.status.profile
-            selectedTrackerMode = controller.status.trackerMode
-            proxyEnabled = controller.status.proxy.enabled
-            proxyPort = String(controller.status.proxy.port)
-            socks5Enabled = controller.status.proxy.socks5Enabled
-            socks5Port = String(controller.status.proxy.socks5Port)
-            if let rawResolvers = controller.status.config.dnsUpstreamResolvers,
-               !rawResolvers.isEmpty {
-                dnsPreset = DnsResolverPreset.from(resolvers: rawResolvers)
-                customDnsResolvers = rawResolvers
-            }
-            if let ads = controller.status.config.dnsBlockAds {
-                dnsBlockAds = ads == "on"
-            }
-            if let surv = controller.status.config.dnsBlockSurveillance {
-                dnsBlockSurveillance = surv == "on"
-            }
             autoStartVm = controller.status.config.autoStartVm == "1"
-            if let rawMode = controller.status.config.vpnMode,
-               let mode = VpnModeOption(rawValue: rawMode) {
-                selectedVpnMode = mode
-            }
-            serverCities = controller.status.config.serverCities ?? ""
-            serverHostnames = controller.status.config.serverHostnames ?? ""
-            wireguardMtu = controller.status.config.wireguardMtu ?? ""
-            completeFinderTag = controller.status.completionHooks.finderTag
-            completeWebhookEnabled = controller.status.completionHooks.webhookEnabled
-            completeWebhookFormat = controller.status.completionHooks.webhookFormat
-            completeWebhookViaProxy = controller.status.completionHooks.webhookViaProxy
-            completeTimeoutSeconds = String(controller.status.completionHooks.timeoutSeconds)
         }
 
         if let catalog = controller.countryCatalog, force || !hasSyncedCountries {
             hasSyncedCountries = true
             selectedCountries = Set(catalog.selected)
         }
+        if force || !hasSyncedAppPreferences {
+            hasSyncedAppPreferences = true
+            skipAddConfirmation = controller.torrents.skipAddConfirmation
+            notifyOnDownloadComplete = controller.torrents.notifyOnDownloadComplete
+            showHostIPsInManualChecks = controller.showHostIPsInManualChecks
+        }
+        if let prefs = controller.torrents.qbtPreferences, force || !hasSyncedQbtPreferences {
+            syncQbtPreferences(prefs)
+        }
+    }
+
+    public func syncVpnFromController(_ controller: AppController) {
+        if let snap = controller.configSnapshot {
+            hasSyncedSnapshot = true
+            syncVpnSnapshot(snap, controller: controller)
+        } else {
+            syncVpnFallback(controller)
+        }
+        if let catalog = controller.countryCatalog {
+            hasSyncedCountries = true
+            selectedCountries = Set(catalog.selected)
+        }
+    }
+
+    public func syncTransfersFromController(_ controller: AppController) {
+        if let snap = controller.configSnapshot {
+            hasSyncedSnapshot = true
+            syncTransfersSnapshot(snap, controller: controller)
+        } else {
+            syncTransfersFallback(controller)
+        }
+        skipAddConfirmation = controller.torrents.skipAddConfirmation
+        notifyOnDownloadComplete = controller.torrents.notifyOnDownloadComplete
         if let prefs = controller.torrents.qbtPreferences {
             syncQbtPreferences(prefs)
         }
     }
 
-    public func syncQbtPreferences(_ prefs: QbtPreferencesSnapshot) {
-        globalDlLimitKiB = String(prefs.dlLimitBytesPerSec / 1_024)
-        globalUlLimitKiB = String(prefs.upLimitBytesPerSec / 1_024)
-        altDlLimitKiB = String(prefs.altDlLimitBytesPerSec / 1_024)
-        altUlLimitKiB = String(prefs.altUpLimitBytesPerSec / 1_024)
-        schedulerEnabled = prefs.schedulerEnabled
-        scheduleFromHour = prefs.scheduleFromHour
-        scheduleFromMin = prefs.scheduleFromMin
-        scheduleToHour = prefs.scheduleToHour
-        scheduleToMin = prefs.scheduleToMin
-        schedulerDays = SchedulerDays(rawValue: prefs.schedulerDays) ?? .everyDay
+    public func syncAdvancedFromController(_ controller: AppController) {
+        if let snap = controller.configSnapshot {
+            hasSyncedSnapshot = true
+            syncAdvancedSnapshot(snap, controller: controller)
+        } else {
+            timezone = controller.status.config.tz ?? TimeZone.current.identifier
+        }
+        showHostIPsInManualChecks = controller.showHostIPsInManualChecks
+    }
 
-        maxRatioEnabled = prefs.maxRatioEnabled
-        maxRatioText = prefs.maxRatio >= 0 ? String(format: "%.2f", prefs.maxRatio) : "2.0"
-        maxSeedingTimeEnabled = prefs.maxSeedingTimeEnabled
-        maxSeedingTimeMinutes = prefs.maxSeedingTime >= 0 ? String(prefs.maxSeedingTime) : "10080"
-        maxInactiveSeedingTimeEnabled = prefs.maxInactiveSeedingTimeEnabled
-        maxInactiveSeedingTimeMinutes = prefs.maxInactiveSeedingTime >= 0
-            ? String(prefs.maxInactiveSeedingTime)
-            : "1440"
-        maxRatioAction = ShareLimitAction.fromMaxRatioAct(prefs.maxRatioAct)
+    private func syncVpnSnapshot(_ snap: ConfigSnapshot, controller: AppController) {
+        if let profile = StackProfile(
+            rawValue: snap.value(for: .stackProfile, fallback: "full")
+        ) {
+            selectedProfile = profile
+        }
+        proxyEnabled = snap.value(for: .vpnProxyEnabled, fallback: "0") == "1"
+            || selectedProfile == .vpnOnly
+        proxyPort = snap.value(for: .vpnProxyPort, fallback: "8888")
+        socks5Enabled = snap.value(for: .vpnSocks5Enabled, fallback: "0") == "1"
+        socks5Port = snap.value(for: .vpnSocks5Port, fallback: "1080")
+        let rawResolvers = snap.value(
+            for: .dnsUpstreamResolvers,
+            fallback: snap.defaultValue(for: .dnsUpstreamResolvers, fallback: "cloudflare,quad9")
+        )
+        dnsPreset = DnsResolverPreset.from(resolvers: rawResolvers)
+        customDnsResolvers = rawResolvers
+        dnsBlockAds = snap.value(for: .dnsBlockAds, fallback: "off") == "on"
+        dnsBlockSurveillance = snap.value(for: .dnsBlockSurveillance, fallback: "off") == "on"
+        if let mode = VpnModeOption(
+            rawValue: snap.value(for: .vpnMode, fallback: "port-forwarding")
+        ) {
+            selectedVpnMode = mode
+        }
+        serverCities = snap.value(for: .serverCities)
+        serverHostnames = snap.value(for: .serverHostnames)
+        wireguardMtu = snap.value(for: .wireguardMtu)
+    }
+
+    private func syncVpnFallback(_ controller: AppController) {
+        selectedProfile = controller.status.profile
+        proxyEnabled = controller.status.proxy.enabled
+        proxyPort = String(controller.status.proxy.port)
+        socks5Enabled = controller.status.proxy.socks5Enabled
+        socks5Port = String(controller.status.proxy.socks5Port)
+        if let rawResolvers = controller.status.config.dnsUpstreamResolvers,
+           !rawResolvers.isEmpty {
+            dnsPreset = DnsResolverPreset.from(resolvers: rawResolvers)
+            customDnsResolvers = rawResolvers
+        }
+        if let ads = controller.status.config.dnsBlockAds {
+            dnsBlockAds = ads == "on"
+        }
+        if let surv = controller.status.config.dnsBlockSurveillance {
+            dnsBlockSurveillance = surv == "on"
+        }
+        if let rawMode = controller.status.config.vpnMode,
+           let mode = VpnModeOption(rawValue: rawMode) {
+            selectedVpnMode = mode
+        }
+        serverCities = controller.status.config.serverCities ?? ""
+        serverHostnames = controller.status.config.serverHostnames ?? ""
+        wireguardMtu = controller.status.config.wireguardMtu ?? ""
+    }
+
+    private func syncTransfersSnapshot(_ snap: ConfigSnapshot, controller: AppController) {
+        downloadsPath = snap.value(
+            for: .downloadsPath,
+            fallback: controller.status.config.downloadsPath ?? ""
+        )
+        torrentWatchPath = snap.value(
+            for: .torrentWatchPath,
+            fallback: controller.status.config.torrentWatchPath ?? ""
+        )
+        if let trackerMode = TrackerMode(
+            rawValue: snap.value(for: .trackerMode, fallback: "public")
+        ) {
+            selectedTrackerMode = trackerMode
+        }
+        completeFinderTag = snap.value(for: .completeFinderTag)
+        completeWebhookEnabled = snap.value(for: .completeWebhookEnabled, fallback: "0") == "1"
+        completeWebhookFormat = snap.value(for: .completeWebhookFormat, fallback: "generic")
+        completeWebhookViaProxy = snap.value(for: .completeWebhookViaProxy, fallback: "0") == "1"
+        completeCommand = snap.value(for: .completeCommand)
+        completeTimeoutSeconds = snap.value(for: .completeTimeoutSeconds, fallback: "30")
+    }
+
+    private func syncTransfersFallback(_ controller: AppController) {
+        downloadsPath = controller.status.config.downloadsPath ?? ""
+        torrentWatchPath = controller.status.config.torrentWatchPath ?? ""
+        selectedTrackerMode = controller.status.trackerMode
+        completeFinderTag = controller.status.completionHooks.finderTag
+        completeWebhookEnabled = controller.status.completionHooks.webhookEnabled
+        completeWebhookFormat = controller.status.completionHooks.webhookFormat
+        completeWebhookViaProxy = controller.status.completionHooks.webhookViaProxy
+        completeTimeoutSeconds = String(controller.status.completionHooks.timeoutSeconds)
+    }
+
+    private func syncAdvancedSnapshot(_ snap: ConfigSnapshot, controller: AppController) {
+        timezone = snap.value(for: .timezone, fallback: snap.localTz)
+        hostIpCheckUrl = snap.value(for: .hostIpCheckUrl)
+        ipCheckUrl = snap.value(for: .ipCheckUrl, fallback: "https://api.ipify.org")
+        listenRecheckSeconds = snap.value(for: .listenRecheckSeconds, fallback: "2")
+        qbtUnforwardedPort = snap.value(for: .qbtUnforwardedPort, fallback: "6881")
+        startupTimeoutSeconds = snap.value(for: .startupTimeoutSeconds, fallback: "180")
+        monitorTickSeconds = snap.value(for: .monitorTickSeconds, fallback: "20")
+        monitorMinCheckIntervalSeconds = snap.value(
+            for: .monitorMinCheckIntervalSeconds, fallback: "60"
+        )
+        monitorUnhealthyGraceSeconds = snap.value(
+            for: .monitorUnhealthyGraceSeconds, fallback: "180"
+        )
+        monitorBackstopSeconds = snap.value(for: .monitorBackstopSeconds, fallback: "86400")
+        monitorBackstopJitterSeconds = snap.value(
+            for: .monitorBackstopJitterSeconds, fallback: "1800"
+        )
+        monitorMaxConsecutiveUnknown = snap.value(
+            for: .monitorMaxConsecutiveUnknown, fallback: "4"
+        )
+        monitorAlertCommand = snap.value(for: .monitorAlertCommand)
+        geoipMaxAgeDays = snap.value(for: .geoipDbMaxAgeDays, fallback: "35")
+        if !monitorAlertCommand.isEmpty {
+            showAlertCommandSection = true
+        }
+    }
+
+    public func syncQbtPreferences(_ prefs: QbtPreferencesSnapshot, force: Bool = true) {
+        guard force || !hasSyncedQbtPreferences else { return }
+        hasSyncedQbtPreferences = true
+        qbtFields = QbtPreferenceFields(snapshot: prefs, fallbackShareMode: globalShareLimitsMode)
+    }
+
+    /// The Transfers pane's qBittorrent fields as one value, so syncing and
+    /// unsaved-change checks share a single conversion from the live snapshot.
+    var qbtFields: QbtPreferenceFields {
+        get {
+            QbtPreferenceFields(
+                bandwidth: .init(
+                    globalDlLimitKiB: globalDlLimitKiB,
+                    globalUlLimitKiB: globalUlLimitKiB,
+                    altDlLimitKiB: altDlLimitKiB,
+                    altUlLimitKiB: altUlLimitKiB,
+                    schedulerEnabled: schedulerEnabled,
+                    scheduleFromHour: scheduleFromHour,
+                    scheduleFromMin: scheduleFromMin,
+                    scheduleToHour: scheduleToHour,
+                    scheduleToMin: scheduleToMin,
+                    schedulerDays: schedulerDays
+                ),
+                seeding: .init(
+                    maxRatioEnabled: maxRatioEnabled,
+                    maxRatioText: maxRatioText,
+                    maxSeedingTimeEnabled: maxSeedingTimeEnabled,
+                    maxSeedingTimeMinutes: maxSeedingTimeMinutes,
+                    maxInactiveSeedingTimeEnabled: maxInactiveSeedingTimeEnabled,
+                    maxInactiveSeedingTimeMinutes: maxInactiveSeedingTimeMinutes,
+                    maxRatioAction: maxRatioAction,
+                    globalShareLimitsMode: globalShareLimitsMode
+                ),
+                queueing: .init(
+                    queueingEnabled: queueingEnabled,
+                    maxActiveDownloads: maxActiveDownloads,
+                    maxActiveUploads: maxActiveUploads,
+                    maxActiveTorrents: maxActiveTorrents,
+                    preallocateAll: preallocateAll
+                )
+            )
+        }
+        set {
+            globalDlLimitKiB = newValue.bandwidth.globalDlLimitKiB
+            globalUlLimitKiB = newValue.bandwidth.globalUlLimitKiB
+            altDlLimitKiB = newValue.bandwidth.altDlLimitKiB
+            altUlLimitKiB = newValue.bandwidth.altUlLimitKiB
+            schedulerEnabled = newValue.bandwidth.schedulerEnabled
+            scheduleFromHour = newValue.bandwidth.scheduleFromHour
+            scheduleFromMin = newValue.bandwidth.scheduleFromMin
+            scheduleToHour = newValue.bandwidth.scheduleToHour
+            scheduleToMin = newValue.bandwidth.scheduleToMin
+            schedulerDays = newValue.bandwidth.schedulerDays
+            maxRatioEnabled = newValue.seeding.maxRatioEnabled
+            maxRatioText = newValue.seeding.maxRatioText
+            maxSeedingTimeEnabled = newValue.seeding.maxSeedingTimeEnabled
+            maxSeedingTimeMinutes = newValue.seeding.maxSeedingTimeMinutes
+            maxInactiveSeedingTimeEnabled = newValue.seeding.maxInactiveSeedingTimeEnabled
+            maxInactiveSeedingTimeMinutes = newValue.seeding.maxInactiveSeedingTimeMinutes
+            maxRatioAction = newValue.seeding.maxRatioAction
+            globalShareLimitsMode = newValue.seeding.globalShareLimitsMode
+            queueingEnabled = newValue.queueing.queueingEnabled
+            maxActiveDownloads = newValue.queueing.maxActiveDownloads
+            maxActiveUploads = newValue.queueing.maxActiveUploads
+            maxActiveTorrents = newValue.queueing.maxActiveTorrents
+            preallocateAll = newValue.queueing.preallocateAll
+        }
+    }
+}
+
+/// qBittorrent's global preferences as the Transfers pane edits them: limits
+/// as KiB/s text and durations as minutes text, in the groups the pane shows.
+struct QbtPreferenceFields: Equatable {
+    struct Bandwidth: Equatable {
+        var globalDlLimitKiB: String
+        var globalUlLimitKiB: String
+        var altDlLimitKiB: String
+        var altUlLimitKiB: String
+        var schedulerEnabled: Bool
+        var scheduleFromHour: Int
+        var scheduleFromMin: Int
+        var scheduleToHour: Int
+        var scheduleToMin: Int
+        var schedulerDays: SchedulerDays
+    }
+
+    struct Seeding: Equatable {
+        var maxRatioEnabled: Bool
+        var maxRatioText: String
+        var maxSeedingTimeEnabled: Bool
+        var maxSeedingTimeMinutes: String
+        var maxInactiveSeedingTimeEnabled: Bool
+        var maxInactiveSeedingTimeMinutes: String
+        var maxRatioAction: ShareLimitAction
+        var globalShareLimitsMode: ShareLimitsMode
+    }
+
+    struct Queueing: Equatable {
+        var queueingEnabled: Bool
+        var maxActiveDownloads: String
+        var maxActiveUploads: String
+        var maxActiveTorrents: String
+        var preallocateAll: Bool
+    }
+
+    var bandwidth: Bandwidth
+    var seeding: Seeding
+    var queueing: Queueing
+}
+
+extension QbtPreferenceFields {
+    /// `fallbackShareMode` stands in when qBittorrent predates share-limit modes.
+    init(snapshot prefs: QbtPreferencesSnapshot, fallbackShareMode: ShareLimitsMode) {
+        var shareMode = fallbackShareMode
         if let rawMode = prefs.shareLimitsMode {
             let parsed = ShareLimitsMode(apiString: rawMode)
-            globalShareLimitsMode = (parsed == .defaultMode) ? .matchAny : parsed
+            shareMode = (parsed == .defaultMode) ? .matchAny : parsed
         }
-
-        queueingEnabled = prefs.queueingEnabled
-        maxActiveDownloads = String(prefs.maxActiveDownloads)
-        maxActiveUploads = String(prefs.maxActiveUploads)
-        maxActiveTorrents = String(prefs.maxActiveTorrents)
-        preallocateAll = prefs.preallocateAll
+        self.init(
+            bandwidth: Bandwidth(
+                globalDlLimitKiB: String(prefs.dlLimitBytesPerSec / 1_024),
+                globalUlLimitKiB: String(prefs.upLimitBytesPerSec / 1_024),
+                altDlLimitKiB: String(prefs.altDlLimitBytesPerSec / 1_024),
+                altUlLimitKiB: String(prefs.altUpLimitBytesPerSec / 1_024),
+                schedulerEnabled: prefs.schedulerEnabled,
+                scheduleFromHour: prefs.scheduleFromHour,
+                scheduleFromMin: prefs.scheduleFromMin,
+                scheduleToHour: prefs.scheduleToHour,
+                scheduleToMin: prefs.scheduleToMin,
+                schedulerDays: SchedulerDays(rawValue: prefs.schedulerDays) ?? .everyDay
+            ),
+            seeding: Seeding(
+                maxRatioEnabled: prefs.maxRatioEnabled,
+                maxRatioText: prefs.maxRatio >= 0 ? String(format: "%.2f", prefs.maxRatio) : "2.0",
+                maxSeedingTimeEnabled: prefs.maxSeedingTimeEnabled,
+                maxSeedingTimeMinutes: prefs.maxSeedingTime >= 0 ? String(prefs.maxSeedingTime) : "10080",
+                maxInactiveSeedingTimeEnabled: prefs.maxInactiveSeedingTimeEnabled,
+                maxInactiveSeedingTimeMinutes: prefs.maxInactiveSeedingTime >= 0
+                    ? String(prefs.maxInactiveSeedingTime)
+                    : "1440",
+                maxRatioAction: ShareLimitAction.fromMaxRatioAct(prefs.maxRatioAct),
+                globalShareLimitsMode: shareMode
+            ),
+            queueing: Queueing(
+                queueingEnabled: prefs.queueingEnabled,
+                maxActiveDownloads: String(prefs.maxActiveDownloads),
+                maxActiveUploads: String(prefs.maxActiveUploads),
+                maxActiveTorrents: String(prefs.maxActiveTorrents),
+                preallocateAll: prefs.preallocateAll
+            )
+        )
     }
 }
 
@@ -355,50 +559,25 @@ public struct SettingsView: View {
         controller.status.isVerifiedForTorrents && torrents.authState == .authenticated
     }
 
-    private var tabNeedsStopFirstNotice: Bool {
+    /// Panes whose settings mostly need a stopped stack explain the lock once,
+    /// above the form. Transfers explains its few locked rows inline instead.
+    private func needsStopFirstNotice(_ tab: SettingsTab) -> Bool {
         guard stackIsRunning else { return false }
-        switch model.selectedTab {
-        case .general, .security, .runtime:
+        switch tab {
+        case .vpn, .security, .runtime:
             return true
-        case .vpn, .transfers, .advanced:
+        case .general, .transfers, .advanced:
             return false
         }
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            tabBarHeader
-            Divider()
-
-            globalBanners
-
-            Group {
-                switch model.selectedTab {
-                case .general:
-                    SettingsGeneralTab(
-                        controller: controller,
-                        powerGuard: powerGuard,
-                        model: model,
-                        onDismiss: onDismiss
-                    )
-                case .vpn:
-                    SettingsVpnTab(controller: controller, model: model)
-                case .transfers:
-                    SettingsTransfersTab(
-                        controller: controller,
-                        torrents: torrents,
-                        diskGuard: diskGuard,
-                        model: model
-                    )
-                case .security:
-                    SettingsSecurityTab(controller: controller, model: model)
-                case .runtime:
-                    SettingsRuntimeTab(controller: controller, model: model)
-                case .advanced:
-                    SettingsAdvancedTab(controller: controller, model: model)
-                }
+        TabView(selection: $model.selectedTab) {
+            ForEach(SettingsTab.allCases) { tab in
+                pane(for: tab)
+                    .tabItem { Label(tab.title, systemImage: tab.symbol) }
+                    .tag(tab)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .onAppear {
             model.syncFromController(controller, force: false)
@@ -418,12 +597,20 @@ public struct SettingsView: View {
                 model.syncFromController(controller, force: false)
             }
         }
+        .onDisappear {
+            model.markUnsynced()
+        }
         .onChange(of: model.selectedTab) { _, tab in
             if tab == .transfers && qbtLiveReady {
                 Task {
                     await torrents.loadQbtPreferences()
                     if let prefs = torrents.qbtPreferences {
-                        model.syncQbtPreferences(prefs)
+                        let draft = TransfersPaneDraft(
+                            controller: controller,
+                            torrents: torrents,
+                            model: model
+                        )
+                        model.syncQbtPreferences(prefs, force: !draft.qbtChanged)
                     }
                 }
             } else if tab == .runtime {
@@ -438,63 +625,67 @@ public struct SettingsView: View {
         }
         .onChange(of: torrents.qbtPreferences) { _, prefs in
             if let prefs {
-                model.syncQbtPreferences(prefs)
+                let draft = TransfersPaneDraft(
+                    controller: controller,
+                    torrents: torrents,
+                    model: model
+                )
+                model.syncQbtPreferences(prefs, force: !draft.qbtChanged)
             }
         }
     }
-
-    // MARK: - Toolbar Tab Strip
-
-    private var tabBarHeader: some View {
-        HStack(spacing: 4) {
-            ForEach(SettingsTab.allCases) { tab in
-                let isSelected = model.selectedTab == tab
-                Button {
-                    model.selectedTab = tab
-                } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: tab.symbol)
-                            .font(.system(size: 16, weight: isSelected ? .semibold : .regular))
-                        Text(tab.title)
-                            .font(.caption.weight(isSelected ? .semibold : .regular))
-                    }
-                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
-                    .frame(width: 74, height: 44)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(isSelected ? Color.accentColor.opacity(0.13) : Color.clear)
-                    )
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .overlay(alignment: .trailing) {
-            if let onDismiss {
-                Button("Done", action: onDismiss)
-                    .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(Color(nsColor: .controlBackgroundColor))
-    }
-
-    // MARK: - Global Banners (Outside Form — No Nested Cards)
 
     @ViewBuilder
-    private var globalBanners: some View {
+    private func pane(for tab: SettingsTab) -> some View {
+        VStack(spacing: 0) {
+            globalBanners(for: tab)
+
+            Group {
+                switch tab {
+                case .general:
+                    SettingsGeneralTab(
+                        controller: controller,
+                        torrents: torrents,
+                        powerGuard: powerGuard,
+                        diskGuard: diskGuard,
+                        model: model,
+                        onDismiss: onDismiss
+                    )
+                case .vpn:
+                    SettingsVpnTab(controller: controller, model: model)
+                case .transfers:
+                    SettingsTransfersTab(
+                        controller: controller,
+                        torrents: torrents,
+                        model: model
+                    )
+                case .security:
+                    SettingsSecurityTab(controller: controller, model: model)
+                case .runtime:
+                    SettingsRuntimeTab(controller: controller, model: model)
+                case .advanced:
+                    SettingsAdvancedTab(controller: controller, model: model)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    // MARK: - Pane Banners
+
+    @ViewBuilder
+    private func globalBanners(for tab: SettingsTab) -> some View {
         let hasPendingRestart = controller.pendingRestartToApply && stackIsRunning
         let hasError = controller.lastErrorMessage != nil
-        if hasPendingRestart || hasError || tabNeedsStopFirstNotice {
+        let needsStop = needsStopFirstNotice(tab)
+        if hasPendingRestart || hasError || needsStop {
             VStack(spacing: 8) {
                 if hasPendingRestart {
                     NoticeBanner(
                         symbol: "arrow.triangle.2.circlepath",
-                        tint: .accentColor,
+                        tint: StatusPalette.inProgress,
                         title: "Settings Saved — Restart VPN to Apply",
-                        message: "Your updated configuration is saved on disk and will take effect on the next verified start.",
+                        message: "Your changes are saved and take effect on the next verified start.",
                         actionTitle: "Restart VPN",
                         onAction: {
                             Task { await controller.restartStack() }
@@ -513,12 +704,12 @@ public struct SettingsView: View {
                     )
                 }
 
-                if tabNeedsStopFirstNotice {
+                if needsStop {
                     NoticeBanner(
-                        symbol: "info.circle",
-                        tint: .orange,
-                        title: "VPN Is Currently Running",
-                        message: stopFirstMessage(for: model.selectedTab),
+                        symbol: "lock.fill",
+                        tint: .secondary,
+                        title: "Some Settings Are Locked While the VPN Runs",
+                        message: stopFirstMessage(for: tab),
                         actionTitle: "Stop VPN",
                         onAction: { Task { await controller.stopStack() } }
                     )
@@ -532,14 +723,14 @@ public struct SettingsView: View {
 
     private func stopFirstMessage(for tab: SettingsTab) -> String {
         switch tab {
-        case .general:
-            return "Changing the downloads folder or running Setup Wizard requires stopping the VPN first. Timezone changes can be saved now."
+        case .vpn:
+            return "Stack profile, shared proxy and DNS need a stopped VPN. Mode, countries, servers and MTU save now and apply after a restart."
         case .security:
-            return "Replacing your WireGuard private key or qBittorrent password requires stopping the VPN first."
+            return "Replacing the WireGuard key, changing the qBittorrent password and rotating proxy credentials need a stopped VPN."
         case .runtime:
-            return "Switching container runtimes or Podman Compose provider requires stopping the VPN first. Auto-Start VM and image updates work anytime."
+            return "Switching runtimes or the Podman Compose binary needs a stopped VPN. Auto-start and image updates work anytime."
         default:
-            return "Stop the VPN first to modify locked host settings."
+            return "Stop the VPN to change locked settings."
         }
     }
 
