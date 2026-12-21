@@ -22,6 +22,8 @@ DEFAULT_COMPLETION_TIMEOUT = 30
 
 @dataclass(frozen=True, slots=True)
 class SettingSpec:
+    """Declarative metadata for one managed `.env` setting."""
+
     key: str
     cli_flag: str
     kind: str

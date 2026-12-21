@@ -1619,13 +1619,22 @@ class SharedProxyLifecycleTests(MonitorFixture):
             busy_proj, busy_env, _ = self.build_spawn_project(
                 busy_root, self.LIVE_MONITOR
             )
-            with (busy_proj / ".env").open("a", encoding="utf-8") as fh:
-                fh.write(f"VPN_PROXY_ENABLED=1\nVPN_PROXY_PORT={busy_port}\n")
+            # Use vpn-only so preflight checks the proxy port directly even if a
+            # live qBittorrent instance occupies 127.0.0.1:8080 on the host.
+            (busy_proj / ".env").write_text(
+                "TZ=Europe/Berlin\nSTACK_PROFILE=vpn-only\n"
+                "VPN_MODE=port-forwarding-off\n"
+                f"VPN_PROXY_ENABLED=1\nVPN_PROXY_PORT={busy_port}\n"
+            )
             (busy_proj / ".env").chmod(0o600)
             busy_res = subprocess.run(
                 [str(busy_proj / "start-stack.sh")],
                 cwd=busy_proj,
-                env={**busy_env, "FAKE_PS_MISSING": "1"},
+                env={
+                    **busy_env,
+                    "FAKE_PS_MISSING": "1",
+                    "VPN_MODE": "port-forwarding-off",
+                },
                 capture_output=True,
                 text=True,
                 timeout=30,

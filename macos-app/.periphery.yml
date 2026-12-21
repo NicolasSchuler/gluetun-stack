@@ -1,0 +1,12 @@
+# Periphery 3.x configuration for Gluetun Stack's internal SwiftPM workspace.
+# Run from macos-app/:
+#   swift build --build-tests --build-system native && \
+#     periphery scan --config .periphery.yml --skip-build \
+#       --index-store-path "$(swift build --build-system native --show-bin-path)/index/store"
+retain_public: false
+retain_swift_ui_previews: false
+retain_objc_accessible: true
+retain_codable_properties: true
+retain_equatable_properties: true
+disable_redundant_public_analysis: true
+strict: true

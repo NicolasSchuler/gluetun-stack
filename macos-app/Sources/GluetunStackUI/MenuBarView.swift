@@ -92,6 +92,10 @@ public struct MenuBarView: View {
                 transfersSummaryRow
             }
 
+            if controller.status.profile == .full, let clip = torrents.clipboardMagnet {
+                clipboardMagnetRow(clip)
+            }
+
             Divider()
 
             footer
@@ -118,6 +122,9 @@ public struct MenuBarView: View {
             handleTorrentDropProviders(providers, into: torrents)
         }
         .onAppear {
+            if torrents.onOpenDashboard == nil {
+                torrents.onOpenDashboard = onOpenDashboard
+            }
             torrents.setMenuBarOpen(true)
             if controller.countryCatalog == nil {
                 Task {
@@ -134,6 +141,15 @@ public struct MenuBarView: View {
             viewModel.copiedNoticeTask?.cancel()
             viewModel.copiedNoticeTask = nil
             viewModel.copiedNotice = nil
+        }
+        .background(
+            WindowVisibilityObserverView { isVisible in
+                torrents.setMenuBarOpen(isVisible)
+            }
+            .frame(width: 0, height: 0)
+        )
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            torrents.checkClipboardForMagnet()
         }
     }
 
@@ -332,7 +348,11 @@ public struct MenuBarView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!controller.canMutateStack)
-                .help("Exit countries")
+                .help(
+                    controller.effectiveSelectedCountries.isEmpty
+                        ? "Choose VPN exit countries"
+                        : "Exit countries: \(controller.effectiveSelectedCountries.joined(separator: ", ")). Click to switch."
+                )
                 .accessibilityLabel("Exit countries: \(controller.currentCountrySummaryLabel)")
 
                 Menu {
@@ -387,7 +407,7 @@ public struct MenuBarView: View {
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .disabled(!controller.canMutateStack)
-                .help("VPN mode")
+                .help("VPN mode: \(controller.effectiveVpnMode.displayTitle). Click to switch.")
             }
 
             if viewModel.isCountryDrawerOpen {
@@ -442,6 +462,11 @@ public struct MenuBarView: View {
             .buttonStyle(.bordered)
             .controlSize(.large)
             .disabled(!controller.canMutateStack)
+            .help(
+                controller.canMutateStack
+                    ? "Stop the VPN and verify teardown"
+                    : "Another stack operation is currently active."
+            )
         } else {
             let plan = VPNStartPlan(
                 runtime: controller.status.runtime,
@@ -450,6 +475,18 @@ public struct MenuBarView: View {
             let disabled = !controller.canMutateStack
                 || !controller.status.configured.isReadyForDashboard
                 || diskGuard.isDriveDetachedWhileStopped
+            let startHelp: String = {
+                if diskGuard.isDriveDetachedWhileStopped {
+                    return "Reconnect your external downloads drive before starting."
+                }
+                if !controller.status.configured.isReadyForDashboard {
+                    return "Finish initial setup in the Dashboard first."
+                }
+                if !controller.canMutateStack {
+                    return "Another stack operation is currently active."
+                }
+                return "Start the VPN and verify the kill switch"
+            }()
             if controller.unacknowledgedAlert != nil {
                 Button {
                     Task { await controller.startStack(autoStartVM: plan.wakesVM) }
@@ -460,6 +497,7 @@ public struct MenuBarView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.large)
                 .disabled(disabled)
+                .help("Review the safety alert above before starting again.")
             } else {
                 Button {
                     Task { await controller.startStack(autoStartVM: plan.wakesVM) }
@@ -470,6 +508,7 @@ public struct MenuBarView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .disabled(disabled)
+                .help(startHelp)
             }
         }
     }
@@ -572,6 +611,58 @@ public struct MenuBarView: View {
         .accessibilityLabel("\(name) \(TorrentFormatters.formatSpeed(bytesPerSecond))")
     }
 
+    private func clipboardMagnetRow(_ clip: IncomingTorrentSource) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                torrents.addClipboardMagnet()
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "doc.on.clipboard")
+                        .foregroundStyle(Color.accentColor)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Add Magnet from Clipboard")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Text(clip.displayName)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Add \"\(clip.displayName)\" from clipboard")
+
+            Button {
+                torrents.clearClipboardMagnet()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .help("Dismiss clipboard magnet")
+            .accessibilityLabel("Dismiss clipboard magnet")
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 4)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.accentColor.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(0.28), lineWidth: 1)
+        )
+    }
+
     // MARK: - Footer
 
     private var footer: some View {
@@ -652,12 +743,6 @@ public struct MenuBarView: View {
                         )
                     )
                     .disabled(!powerGuard.isAutoStopActive && !powerGuard.canArmAutoStop)
-                }
-                if let clip = torrents.clipboardMagnet {
-                    Button("Add Magnet from Clipboard") {
-                        torrents.pendingAddDraft = clip
-                        onOpenDashboard()
-                    }
                 }
                 Button("Open qBittorrent Web UI") {
                     controller.openWebUI()

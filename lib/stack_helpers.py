@@ -44,57 +44,52 @@ def check_python_version(
 
 check_python_version()
 
-from gluetun_stack.compose import (  # noqa: E402, F401
-    ALLOWED_DOT_RESOLVERS,
-    DEFAULT_DNS_UPSTREAM_RESOLVERS,
-    DOT_RESOLVER_PRESETS,
-    MAX_WIREGUARD_MTU,
-    MIN_WIREGUARD_MTU,
+from gluetun_stack.compose import (  # noqa: E402
     active_stack_services,
     build_compose_invocation,
-    compose_file_paths,
     load_dotenv_raw_optional,
     parse_dns_block_toggle,
     parse_dns_resolvers,
     parse_proxy_port,
     parse_socks5_port,
     parse_wireguard_mtu,
-    probe_loopback_ports_closed,
     resolve_compose_files_for_env,
     resolve_dns_config,
     resolve_socks5_config,
     resolve_stack_topology,
     resolve_tracker_mode,
-    resolve_trackers_sync_enabled,
     resolve_watch_enabled,
     resolve_wireguard_mtu,
     summarize_batched_inspect,
     verify_docker_loopback_version,
 )
-from gluetun_stack.constants import (  # noqa: E402, F401
-    ALL_SECRET_FILES,
+from gluetun_stack.compose import (  # noqa: E402
+    compose_file_paths as compose_file_paths,
+)
+from gluetun_stack.compose import (  # noqa: E402
+    resolve_trackers_sync_enabled as resolve_trackers_sync_enabled,
+)
+from gluetun_stack.constants import (  # noqa: E402
+    ALL_SECRET_FILES as ALL_SECRET_FILES,
+)
+from gluetun_stack.constants import (  # noqa: E402
     ALL_STACK_SERVICES,
     DEFAULT_TRACKER_MODE,
     DEFAULT_VPN_PROXY_PORT,
     DEFAULT_VPN_SOCKS5_PORT,
-    OPTIONAL_SECRET_FILES,
     PROXY_SECRET_FILES,
     RESERVED_INTERNAL_PORTS,
-    STACK_PROFILES,
     TRACKER_MODES,
-    VPN_MODE_SWITCH_MAP,
+    VPN_CLIENTS_NETWORK,
 )
-from gluetun_stack.dotenv import (  # noqa: E402, F401
-    DOTENV_ASSIGNMENT,
-    ENV_BANNER,
-    dotenv_lookup,
+from gluetun_stack.constants import (  # noqa: E402
+    STACK_PROFILES as STACK_PROFILES,
+)
+from gluetun_stack.dotenv import (  # noqa: E402
     dotenv_value,
-    parse_dotenv_raw,
-    parse_dotenv_value,
     update_dotenv_atomically,
 )
-from gluetun_stack.fs_security import (  # noqa: E402, F401
-    atomic_write_in_dir,
+from gluetun_stack.fs_security import (  # noqa: E402
     atomic_write_private,
     check_private_owner,
     open_parent_directory,
@@ -106,9 +101,6 @@ from gluetun_stack.fs_security import (  # noqa: E402, F401
 from gluetun_stack.fs_security import (  # noqa: E402
     ensure_owned_subdir as _ensure_owned_subdir,
 )
-from gluetun_stack.fs_security import (  # noqa: E402, F401
-    open_code_dir_fd as _open_code_dir_fd,
-)
 from gluetun_stack.fs_security import (  # noqa: E402
     open_dir_fd as _open_dir_fd,
 )
@@ -116,8 +108,8 @@ from gluetun_stack.fs_security import (  # noqa: E402
     write_secret_atomically as _write_secret_atomically,
 )
 from gluetun_stack.progress import emit_progress_event  # noqa: E402
-from gluetun_stack.text_sanitize import (  # noqa: E402, F401
-    format_bytes_human,
+from gluetun_stack.text_sanitize import (  # noqa: E402
+    annotate_benign_container_log_line,
     printable,
 )
 
@@ -717,7 +709,7 @@ def audit_proxy_clients(
     *,
     extra_network_internal: Mapping[str, bool],
     gluetun_id: str = "",
-    clients_network: str = "gluetun-vpn-clients",
+    clients_network: str = VPN_CLIENTS_NETWORK,
 ) -> dict[str, object]:
     """Audit containers attached to gluetun-vpn-clients for leak paths."""
     findings: list[dict[str, object]] = []
@@ -738,8 +730,10 @@ def audit_proxy_clients(
             seen_ids.add(cid)
         short_id = cid[:12] if cid else ""
         raw_name = str(item.get("Name") or "").lstrip("/")
-        config = item.get("Config") if isinstance(item.get("Config"), dict) else {}
-        labels = config.get("Labels") if isinstance(config.get("Labels"), dict) else {}
+        raw_config = item.get("Config")
+        config: dict[str, Any] = raw_config if isinstance(raw_config, dict) else {}
+        raw_labels = config.get("Labels")
+        labels: dict[str, Any] = raw_labels if isinstance(raw_labels, dict) else {}
         project = str(
             labels.get("com.docker.compose.project")
             or labels.get("io.podman.compose.project")
@@ -762,25 +756,25 @@ def audit_proxy_clients(
             )
             continue
 
-        state_obj = item.get("State") if isinstance(item.get("State"), dict) else {}
+        raw_state = item.get("State")
+        state_obj: dict[str, Any] = raw_state if isinstance(raw_state, dict) else {}
         running = bool(state_obj.get("Running", False))
         status_str = str(
             state_obj.get("Status") or ("running" if running else "exited")
         )
         image = str(config.get("Image") or "")
-        host_cfg = (
-            item.get("HostConfig") if isinstance(item.get("HostConfig"), dict) else {}
+        raw_host_cfg = item.get("HostConfig")
+        host_cfg: dict[str, Any] = (
+            raw_host_cfg if isinstance(raw_host_cfg, dict) else {}
         )
         net_mode = str(host_cfg.get("NetworkMode") or "")
-        net_settings = (
-            item.get("NetworkSettings")
-            if isinstance(item.get("NetworkSettings"), dict)
-            else {}
+        raw_net_settings = item.get("NetworkSettings")
+        net_settings: dict[str, Any] = (
+            raw_net_settings if isinstance(raw_net_settings, dict) else {}
         )
-        nets_map = (
-            net_settings.get("Networks")
-            if isinstance(net_settings.get("Networks"), dict)
-            else {}
+        raw_nets_map = net_settings.get("Networks")
+        nets_map: dict[str, Any] = (
+            raw_nets_map if isinstance(raw_nets_map, dict) else {}
         )
         attached_nets = sorted(str(k) for k in nets_map)
 
@@ -823,7 +817,8 @@ def audit_proxy_clients(
                 )
 
         # Redacted check for proxy env vars (never expose credentials)
-        env_list = config.get("Env") if isinstance(config.get("Env"), list) else []
+        raw_env_list = config.get("Env")
+        env_list: list[Any] = raw_env_list if isinstance(raw_env_list, list) else []
         proxy_env_keys: list[str] = []
         for entry in env_list:
             if not isinstance(entry, str) or "=" not in entry:
@@ -3801,10 +3796,6 @@ def gunzip_bounded(source: Path, destination: Path, limit: int) -> None:
         raise
 
 
-def copy_bounded(source: Path, destination: Path, limit: int) -> None:
-    gunzip_bounded(source, destination, limit)
-
-
 def geoip_install(source: Path, destination: Path) -> None:
     """Atomically install a validated database to exact non-dir/non-symlink path."""
     import secrets
@@ -5315,18 +5306,6 @@ def _dispatch(command: str, raw: list[str]) -> int:
                     f"{running_str}\t{item['health']}\t{item['restart_count']}\t"
                     f"{item['started_at']}\t{ports_str}"
                 )
-    elif command == "probe-ports-closed":
-        clean = _strip_separator(raw)
-        if len(clean) < 2:
-            raise ValueError("probe-ports-closed requires timeout and ports")
-        timeout_sec = float(clean[0])
-        ports = [int(p) for p in clean[1:]]
-        closed, open_ports = probe_loopback_ports_closed(
-            ports, timeout_seconds=timeout_sec
-        )
-        if not closed:
-            print(" ".join(str(p) for p in open_ports))
-            return 1
     elif command == "emit-progress":
         clean = _strip_separator(raw)
         if len(clean) not in (2, 3):
@@ -5999,14 +5978,21 @@ def _dispatch(command: str, raw: list[str]) -> int:
             finally:
                 os.close(directory)
     elif command == "sanitize-lines":
-        _expect_args(command, raw, 0)
+        annotate_benign = False
+        if raw == ["--annotate-benign"]:
+            annotate_benign = True
+        else:
+            _expect_args(command, raw, 0)
         raw_lines = (
             sys.stdin.buffer.read().decode("utf-8", errors="replace")
             if hasattr(sys.stdin, "buffer")
             else sys.stdin.read()
         )
         for line in raw_lines.splitlines():
-            print(printable(line))
+            if annotate_benign:
+                print(annotate_benign_container_log_line(line))
+            else:
+                print(printable(line))
     elif command == "ipv6-global-routes":
         _expect_args(command, raw, 0)
         routes = ipv6_global_routes(sys.stdin.read())
@@ -6198,7 +6184,7 @@ def _dispatch(command: str, raw: list[str]) -> int:
             socks5_failed=int(extra[8]) if len(extra) >= 10 else 0,
             socks5_unknown=int(extra[9]) if len(extra) >= 10 else 0,
         )
-    elif command in ("build-monitor-status", "write-monitor-status"):
+    elif command == "write-monitor-status":
         from pathlib import Path as _Path
 
         import stack_cli
@@ -6248,233 +6234,11 @@ def _dispatch(command: str, raw: list[str]) -> int:
         encoded = (json.dumps(status_obj, indent=2, sort_keys=True) + "\n").encode(
             "utf-8"
         )
-        if command == "write-monitor-status":
-            mon_fd = monitor_state.ensure_private_monitor_dir(state_path)
-            try:
-                monitor_state.write_status_json_bytes(mon_fd, encoded)
-            finally:
-                os.close(mon_fd)
-        else:
-            sys.stdout.buffer.write(encoded)
-    elif command == "stack-status":
-        from pathlib import Path as _Path
-
-        import stack_cli
-
-        clean = _strip_separator(raw)
-        if len(clean) < 2:
-            raise ValueError("stack-status requires code_dir and state_dir")
-        code_arg, state_arg = clean[0], clean[1]
-        as_json = False
-        do_probe = False
-        for item in clean[2:]:
-            if item == "--json":
-                as_json = True
-            elif item == "--probe":
-                do_probe = True
-            elif item in ("-h", "--help"):
-                print("Usage: gluetun-stack status [--json] [--probe]")
-                return 0
-            elif item.startswith("-"):
-                raise ValueError(f"unknown status option: {item}")
-            else:
-                raise ValueError(f"unexpected status argument: {item}")
-        status_obj = stack_cli.collect_stack_status(
-            _Path(code_arg), _Path(state_arg), probe=do_probe
-        )
-        if as_json:
-            print(json.dumps(status_obj, indent=2, sort_keys=True))
-        else:
-            print(stack_cli.format_status_human(status_obj))
-    elif command == "qbt-password":
-        import getpass
-        from pathlib import Path as _Path
-
-        import stack_cli
-
-        clean = _strip_separator(raw)
-        if len(clean) < 2:
-            raise ValueError("qbt-password requires code_dir and state_dir")
-        code_arg, state_arg = clean[0], clean[1]
-        from_stdin = False
-        skip_running_check = False
-        for item in clean[2:]:
-            if item == "--password-stdin":
-                from_stdin = True
-            elif item == "--no-running-check":
-                skip_running_check = True
-            elif item in ("-h", "--help"):
-                print("Usage: gluetun-stack qbt-password [--password-stdin]")
-                return 0
-            elif item.startswith("-"):
-                raise ValueError(f"unknown qbt-password option: {item}")
-            else:
-                raise ValueError(f"unexpected qbt-password argument: {item}")
-        if from_stdin:
-            password = sys.stdin.readline().rstrip("\r\n")
-        else:
-            if not sys.stdin.isatty():
-                raise ValueError(
-                    "pass --password-stdin when stdin is not a terminal"
-                )
-            password = getpass.getpass("New qBittorrent Web UI password (user admin): ")
-            confirm = getpass.getpass("Confirm password: ")
-            if password != confirm:
-                raise ValueError("passwords do not match")
-        stack_cli.set_qbt_password(
-            _Path(code_arg),
-            _Path(state_arg),
-            password,
-            check_running=not skip_running_check,
-        )
-        print("PASS: updated qBittorrent Web UI password (username: admin)")
-    elif command == "cli-init":
-        from pathlib import Path as _Path
-
-        import stack_cli
-
-        clean = _strip_separator(raw)
-        if len(clean) < 3:
-            raise ValueError("cli-init requires code_dir, state_dir, and python")
-        return stack_cli.run_init(
-            _Path(clean[0]), _Path(clean[1]), clean[2], clean[3:]
-        )
-    elif command == "cli-launchd":
-        from pathlib import Path as _Path
-
-        import stack_cli
-
-        clean = _strip_separator(raw)
-        if len(clean) < 3:
-            raise ValueError("cli-launchd requires code_dir, state_dir, and python")
-        return stack_cli.manage_launchd(
-            _Path(clean[0]), _Path(clean[1]), clean[2], clean[3:]
-        )
-    elif command == "cli-migrate":
-        from pathlib import Path as _Path
-
-        import stack_cli
-
-        clean = _strip_separator(raw)
-        if len(clean) < 2:
-            raise ValueError("cli-migrate requires code_dir and state_dir")
-        code_arg, state_arg = clean[0], clean[1]
-        rest_args = clean[2:]
-        force = False
-        old_arg = ""
-        for item in rest_args:
-            if item in ("-h", "--help"):
-                print("Usage: gluetun-stack migrate OLD_CHECKOUT_DIR [--force]")
-                return 0
-            if item == "--force":
-                force = True
-            elif item.startswith("-"):
-                raise ValueError(f"unknown migrate option: {item}")
-            elif not old_arg:
-                old_arg = item
-            else:
-                raise ValueError(f"unexpected migrate argument: {item}")
-        if not old_arg:
-            raise ValueError("migrate requires OLD_CHECKOUT_DIR")
-        return stack_cli.migrate_checkout(
-            _Path(old_arg), _Path(code_arg), _Path(state_arg), force=force
-        )
-    elif command == "cli-config":
-        from pathlib import Path as _Path
-
-        import stack_cli
-
-        clean = _strip_separator(raw)
-        if len(clean) < 2:
-            raise ValueError("cli-config requires code_dir and state_dir")
-        return stack_cli.manage_config(_Path(clean[0]), _Path(clean[1]), clean[2:])
-    elif command == "cli-countries":
-        from pathlib import Path as _Path
-
-        import stack_cli
-
-        clean = _strip_separator(raw)
-        if len(clean) < 1:
-            raise ValueError("cli-countries requires state_dir")
-        return stack_cli.manage_countries(_Path(clean[0]), clean[1:])
-    elif command == "cli-wireguard-key":
-        from pathlib import Path as _Path
-
-        import stack_cli
-
-        clean = _strip_separator(raw)
-        if len(clean) < 1:
-            raise ValueError("cli-wireguard-key requires state_dir")
-        return stack_cli.manage_wireguard_key(_Path(clean[0]), clean[1:])
-    elif command == "cli-runtime":
-        from pathlib import Path as _Path
-
-        import stack_cli
-
-        clean = _strip_separator(raw)
-        if len(clean) < 2:
-            raise ValueError("cli-runtime requires code_dir and state_dir")
-        return stack_cli.manage_runtime(_Path(clean[0]), _Path(clean[1]), clean[2:])
-    elif command == "cli-proxy":
-        from pathlib import Path as _Path
-
-        import stack_cli
-
-        clean = _strip_separator(raw)
-        if len(clean) < 2:
-            raise ValueError("cli-proxy requires code_dir and state_dir")
-        return stack_cli.manage_proxy(_Path(clean[0]), _Path(clean[1]), clean[2:])
-    elif command == "cli-run":
-        from pathlib import Path as _Path
-
-        import stack_cli
-
-        clean = _strip_separator(raw)
-        if len(clean) < 2:
-            raise ValueError("cli-run requires code_dir and state_dir")
-        return stack_cli.run_via_proxy(_Path(clean[0]), _Path(clean[1]), clean[2:])
-    elif command == "cli-torrent":
-        from pathlib import Path as _Path
-
-        import stack_cli
-
-        clean = _strip_separator(raw)
-        if len(clean) < 2:
-            raise ValueError("cli-torrent requires code_dir and state_dir")
-        return stack_cli.manage_torrent(_Path(clean[0]), _Path(clean[1]), clean[2:])
-    elif command == "cli-upgrade-images":
-        from pathlib import Path as _Path
-
-        import stack_cli
-
-        clean = _strip_separator(raw)
-        if len(clean) < 2:
-            raise ValueError("cli-upgrade-images requires code_dir and state_dir")
-        return stack_cli.manage_upgrade_images(
-            _Path(clean[0]), _Path(clean[1]), clean[2:]
-        )
-    elif command == "cli-reconnect":
-        from pathlib import Path as _Path
-
-        import stack_cli
-
-        clean = _strip_separator(raw)
-        if len(clean) < 2:
-            raise ValueError("cli-reconnect requires code_dir and state_dir")
-        return stack_cli.manage_reconnect(
-            _Path(clean[0]), _Path(clean[1]), clean[2:]
-        )
-    elif command == "cli-diagnose":
-        from pathlib import Path as _Path
-
-        import stack_cli
-
-        clean = _strip_separator(raw)
-        if len(clean) < 2:
-            raise ValueError("cli-diagnose requires code_dir and state_dir")
-        return stack_cli.manage_diagnose(
-            _Path(clean[0]), _Path(clean[1]), clean[2:]
-        )
+        mon_fd = monitor_state.ensure_private_monitor_dir(state_path)
+        try:
+            monitor_state.write_status_json_bytes(mon_fd, encoded)
+        finally:
+            os.close(mon_fd)
     else:
         return fail(f"unknown command: {command}", 2)
     return 0

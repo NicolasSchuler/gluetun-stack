@@ -1,0 +1,33 @@
+# Minimal high-signal SwiftLint ruleset for macos-app/.
+# Intentionally uses `only_rules` so CI catches real hygiene & invariant bugs
+# without noisy stylistic churn.
+included:
+  - Sources
+
+only_rules:
+  - duplicate_imports
+  - unused_control_flow_label
+  - redundant_discardable_let
+  - custom_rules
+
+custom_rules:
+  no_direct_pending_add_draft_mutation:
+    name: "Mutate pendingAddDraft through TorrentManager methods"
+    included: "Sources/GluetunStackUI/.*\\.swift"
+    regex: "\\btorrents\\.pendingAddDraft\\s*="
+    message: "Call torrents.addClipboardMagnet() / handleIncoming*() / dismissPendingAddDraft() instead of mutating pendingAddDraft directly."
+    severity: error
+
+  no_direct_selected_hashes_mutation:
+    name: "Mutate selectedTorrentHashes through TorrentManager selection methods"
+    included: "Sources/GluetunStackUI/.*\\.swift"
+    regex: "\\btorrents\\.selectedTorrentHashes\\s*="
+    message: "Use TorrentManager selection helpers so primarySelectedHash and selectionAnchorHash stay consistent."
+    severity: error
+
+  no_direct_clipboard_magnet_mutation:
+    name: "Mutate clipboardMagnet through TorrentManager clipboard methods"
+    included: "Sources/GluetunStackUI/.*\\.swift"
+    regex: "\\btorrents\\.clipboardMagnet\\s*="
+    message: "Use checkClipboardForMagnet() or clearClipboardMagnet() instead of mutating clipboardMagnet directly."
+    severity: error

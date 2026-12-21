@@ -8,8 +8,6 @@ let package = Package(
         .macOS(.v14),
     ],
     products: [
-        .library(name: "GluetunStackCore", targets: ["GluetunStackCore"]),
-        .library(name: "GluetunStackUI", targets: ["GluetunStackUI"]),
         .executable(name: "GluetunStack", targets: ["GluetunStack"]),
         .executable(name: "GluetunStackSnapshotter", targets: ["GluetunStackSnapshotter"]),
     ],

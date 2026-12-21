@@ -29,7 +29,6 @@ TORRENT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 TORRENT_REQUEST_TIMEOUT_SECONDS = 10.0
 TORRENT_MIN_HASH_PREFIX = 4
 
-TORRENT_PAUSED_STATES = frozenset({"pausedDL", "pausedUP", "stoppedDL", "stoppedUP"})
 TORRENT_ISSUE_STATES = frozenset({"error", "missingFiles"})
 TORRENT_COMPLETED_STATES = frozenset(
     {"uploading", "stalledUP", "forcedUP", "queuedUP", "pausedUP", "stoppedUP"}

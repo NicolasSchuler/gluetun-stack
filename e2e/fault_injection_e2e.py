@@ -404,7 +404,7 @@ def scenario_leak_tripwire_exit_3(
 
 
 def scenario_sigkill_no_restart(
-    engine: str, target: str, state_dir: Path
+    engine: str, target: str, _state_dir: Path
 ) -> ScenarioResult:
     """SIGKILL Gluetun and verify restart: 'no' prevents unverified auto-restart."""
     start = time.monotonic()

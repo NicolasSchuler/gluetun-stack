@@ -1,4 +1,16 @@
 #!/bin/sh
+# Synchronize public BitTorrent trackers into qBittorrent inside Gluetun's
+# network namespace. Executed as the entrypoint of `trackers-sync` (only when
+# STACK_PROFILE=full and TRACKER_MODE=public).
+#
+# Trust boundaries:
+# - Downloads the remote list over the VPN namespace via a byte-bounded FIFO so
+#   an oversized or slow upstream response cannot exhaust container memory/disk.
+# - Filters every tracker URL through `tracker_url_awk`, rejecting non-http/udp
+#   schemes and all loopback, RFC 1918, CGNAT, link-local, and non-global IPv6
+#   destinations (preventing SSRF/local-network announces).
+# - Exit codes: 0 on clean run-once sync, 1 on invalid configuration, 129/130/143
+#   on HUP/INT/TERM after cancelling active child PIDs and cleaning temp files.
 
 set -eu
 
@@ -287,6 +299,8 @@ preferences_file=$tmp_dir/preferences
 download_fifo=$tmp_dir/fifo
 download_status_file=$tmp_dir/download-status
 
+# Download a URL through a named FIFO capped at `bounded_limit + 1` bytes so
+# callers can detect oversized payloads (> bounded_limit) without buffering them.
 bounded_download() {
   bounded_url=$1
   bounded_destination=$2
@@ -333,6 +347,7 @@ bounded_download() {
   return 0
 }
 
+# Poll qBittorrent's loopback Web API until it accepts requests or hits max attempts.
 wait_for_qbittorrent() {
   qbt_ready_attempt=1
   while ! run_cancellable timeout -k 5 15 wget --no-config --no-proxy --no-hsts \
@@ -345,6 +360,7 @@ wait_for_qbittorrent() {
   done
 }
 
+# Fetch, SSRF-filter, push via `app/setPreferences`, and verify the active list.
 sync_trackers() {
   cleanup_files
 

@@ -164,12 +164,14 @@ def read_safe_code_bytes(
 
 
 def read_safe_text(path: Path, *, max_bytes: int) -> str:
+    """Read a symlink-free, owner-verified private file as bounded UTF-8 text."""
     return read_safe_bytes(path, max_bytes=max_bytes).decode("utf-8")
 
 
 def read_safe_code_text(
     path: Path, *, max_bytes: int, base_dir: Path | None = None
 ) -> str:
+    """Read a symlink-free bundled code/asset file as bounded UTF-8 text."""
     return read_safe_code_bytes(path, max_bytes=max_bytes, base_dir=base_dir).decode(
         "utf-8"
     )

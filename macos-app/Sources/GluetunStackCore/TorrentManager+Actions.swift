@@ -62,10 +62,6 @@ public extension TorrentManager {
         }
     }
 
-    func remove(item: TorrentItem, deleteFiles: Bool) async {
-        await remove(items: [item], deleteFiles: deleteFiles)
-    }
-
     func remove(items: [TorrentItem], deleteFiles: Bool) async {
         guard !items.isEmpty, let client = activeClient, authState == .authenticated else { return }
         let hashes = items.map(\.hash)
@@ -140,6 +136,7 @@ public extension TorrentManager {
             return false
         }
         services.clipboard.copyString(uri)
+        recordSelfClipboardWrite()
         if item.isPrivate == true {
             noticeMessage = "Copied magnet link (warning: private torrents may include your personal tracker passkey)."
         } else {
@@ -169,10 +166,6 @@ public extension TorrentManager {
         }
     }
 
-    func setSpeedLimits(hash: String, downloadKiBps: Int, uploadKiBps: Int) async -> Bool {
-        await setSpeedLimits(hashes: [hash], downloadKiBps: downloadKiBps, uploadKiBps: uploadKiBps)
-    }
-
     func setSpeedLimits(hashes: [String], downloadKiBps: Int, uploadKiBps: Int) async -> Bool {
         guard !hashes.isEmpty, let client = activeClient, authState == .authenticated else { return false }
         do {
@@ -193,10 +186,6 @@ public extension TorrentManager {
         }
     }
 
-    func toggleSequentialDownload(hash: String) async -> Bool {
-        await toggleSequentialDownload(hashes: [hash])
-    }
-
     func toggleSequentialDownload(hashes: [String]) async -> Bool {
         guard !hashes.isEmpty, let client = activeClient, authState == .authenticated else { return false }
         do {
@@ -207,10 +196,6 @@ public extension TorrentManager {
             errorMessage = error.localizedDescription
             return false
         }
-    }
-
-    func toggleFirstLastPiecePrio(hash: String) async -> Bool {
-        await toggleFirstLastPiecePrio(hashes: [hash])
     }
 
     func toggleFirstLastPiecePrio(hashes: [String]) async -> Bool {

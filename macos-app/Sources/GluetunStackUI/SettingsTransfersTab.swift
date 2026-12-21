@@ -166,6 +166,13 @@ struct SettingsTransfersTab: View {
                     !torrents.defaultHandlerStatus.isAppBundle
                         || torrents.defaultHandlerStatus.bothDefault
                 )
+                .help(
+                    !torrents.defaultHandlerStatus.isAppBundle
+                        ? "Install and run the bundled Gluetun Stack.app to register as default handler."
+                        : (torrents.defaultHandlerStatus.bothDefault
+                            ? "Gluetun Stack is already the default handler for magnet: links and .torrent files."
+                            : "Register Gluetun Stack as the default app for magnet: links and .torrent files.")
+                )
             } label: {
                 SettingLabel(
                     "Default Torrent App",

@@ -114,6 +114,7 @@ private final class PowerSourceCallbackBox {
 
 public final class IOKitPowerSourceProvider: PowerSourceProvider {
     private var runLoopSource: CFRunLoopSource?
+    // periphery:ignore - retained strongly for the unretained IOKit RunLoop context pointer
     private var callbackBox: PowerSourceCallbackBox?
 
     public init() {}
@@ -216,6 +217,14 @@ public struct PowerGuardInputs: Equatable, Sendable {
     }
 }
 
+/// Manages opt-in idle-sleep prevention, Battery Guard, and Auto-Stop When Done.
+///
+/// - Idle sleep is prevented via `ProcessInfo.beginActivity` only when enabled and
+///   transfers are active, and paused automatically when unplugged battery drops
+///   below `batteryGuardThresholdPercent`.
+/// - Auto-Stop When Done runs a 15-second grace countdown after active downloads
+///   reach zero (allowing final tracker announces) and cancels immediately if new
+///   downloads or queued/draft torrents appear.
 @MainActor
 @Observable
 public final class PowerGuardManager {

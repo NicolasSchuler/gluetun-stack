@@ -65,11 +65,13 @@ _IPV6_CANDIDATE_RE = re.compile(
 
 
 def strip_control_preserve_newlines(text: str) -> str:
+    """Remove ANSI escapes and non-printable control chars while keeping line breaks."""
     cleaned = _ANSI_ESCAPE_RE.sub("", text)
     return "\n".join(printable(line) for line in cleaned.splitlines())
 
 
 def safe_file_mode_octal(path: Path) -> str | None:
+    """Return the octal permission string of a non-symlink regular file, or None."""
     try:
         info = os.lstat(path)
     except OSError:
@@ -121,6 +123,7 @@ def build_diagnostic_path_replacements(
     *,
     dotenv_raw: dict[str, str] | None = None,
 ) -> list[tuple[str, str]]:
+    """Build longest-first (host_path, placeholder) pairs for diagnostic scrubbing."""
     pairs: list[tuple[str, str]] = []
     raw_map = dotenv_raw
     if raw_map is None:

@@ -39,24 +39,6 @@ public enum TorrentState: String, Codable, Equatable, Sendable {
         }
     }
 
-    public var isDownloading: Bool {
-        switch self {
-        case .downloading, .metaDL, .forcedDL, .forcedMetaDL, .stalledDL, .allocating:
-            return true
-        default:
-            return false
-        }
-    }
-
-    public var isSeeding: Bool {
-        switch self {
-        case .uploading, .forcedUP, .stalledUP:
-            return true
-        default:
-            return false
-        }
-    }
-
     public var isCompleted: Bool {
         switch self {
         case .uploading, .stalledUP, .forcedUP, .queuedUP, .pausedUP, .stoppedUP:

@@ -156,7 +156,7 @@ emergency_shutdown() {
     gluetun_leak_logs=$(stack_engine_bounded 5 16384 logs --tail 20 "$gluetun_id" 2>/dev/null) ||
       gluetun_leak_logs=''
     if [ -n "$gluetun_leak_logs" ]; then
-      sanitized_leak_logs=$(printf '%s\n' "$gluetun_leak_logs" | helper sanitize-lines 2>/dev/null) ||
+      sanitized_leak_logs=$(printf '%s\n' "$gluetun_leak_logs" | helper sanitize-lines --annotate-benign 2>/dev/null) ||
         sanitized_leak_logs=''
       if [ -n "$sanitized_leak_logs" ]; then
         printf 'Last Gluetun logs before removal:\n%s\n' "$sanitized_leak_logs" >&2

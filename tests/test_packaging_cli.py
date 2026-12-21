@@ -476,6 +476,32 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
         leak_status = CLI.collect_stack_status(code_dir, state_dir, probe=False)
         self.assertEqual(leak_status["state"], "leak")
         self.assertEqual(leak_status["last_alert"]["id"], 1)
+        leak_human = CLI.format_status_human(leak_status)
+        self.assertIn("[leak] LEAK: detected", leak_human)
+        self.assertNotIn("historical", leak_human)
+
+        # An older alert superseded by a newer verified passing check is labeled
+        # historical in human status output so it is not mistaken for active.
+        historical_status = {
+            **leak_status,
+            "state": "running",
+            "monitor": {
+                "running": True,
+                "pid": 12345,
+                "ready": True,
+                "last_check_at": "2026-12-21T10:19:48Z",
+                "last_exit_code": 0,
+            },
+            "last_alert": {
+                "id": 2,
+                "severity": "warn",
+                "timestamp": "2026-12-20T18:51:46Z",
+                "message": "the containers' state has been unreadable 4 times",
+            },
+        }
+        hist_human = CLI.format_status_human(historical_status)
+        self.assertIn("historical — superseded by passing check", hist_human)
+        self.assertIn("2026-12-20T18:51:46Z", hist_human)
 
     def test_qbt_password_generates_valid_pbkdf2_and_honors_lifecycle_lock(
         self,

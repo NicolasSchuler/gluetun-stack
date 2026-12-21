@@ -25,7 +25,6 @@ stack_socks5_port=1080
 stack_watch_enabled=0
 stack_tracker_mode=public
 stack_trackers_sync_enabled=1
-stack_mtu_enabled=0
 stack_wireguard_mtu=''
 stack_active_services='gluetun qbittorrent trackers-sync'
 
@@ -46,8 +45,8 @@ stack_resolve_topology() {
     IFS= read -r stack_tracker_mode || stack_tracker_mode='public'
     # shellcheck disable=SC2034
     IFS= read -r stack_trackers_sync_enabled || stack_trackers_sync_enabled='1'
-    # shellcheck disable=SC2034
-    IFS= read -r stack_mtu_enabled || stack_mtu_enabled='0'
+    # Line 8 reports mtu_enabled (unused by shell callers; consume to stay aligned).
+    IFS= read -r _ || :
     # shellcheck disable=SC2034
     IFS= read -r stack_wireguard_mtu || stack_wireguard_mtu=''
     # shellcheck disable=SC2034

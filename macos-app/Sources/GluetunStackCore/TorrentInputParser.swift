@@ -28,11 +28,16 @@ public enum TorrentInputError: LocalizedError, Equatable, Sendable {
     }
 }
 
+/// Validates magnet URIs and decodes `.torrent` bencode payloads with hard bounds.
+///
+/// Enforces `maxMagnetLength` (16 KiB), `maxTorrentBytes` (20 MiB), `O_NOFOLLOW`
+/// regular-file reads (refusing symlinks), and bounded bencode nesting depth (32)
+/// and node count (100,000) before computing v1 SHA-1 or v2 SHA-256 infohashes.
 public enum TorrentInputParser {
     public static let maxMagnetLength = 16 * 1024
     public static let maxTorrentBytes = 20 * 1024 * 1024
-    private static let maxBencodeDepth = 32
-    private static let maxBencodeNodes = 100_000
+    fileprivate static let maxBencodeDepth = 32
+    fileprivate static let maxBencodeNodes = 100_000
 
     public static func parseMagnetURI(_ raw: String) -> IncomingTorrentSource? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -304,11 +309,11 @@ private struct BencodeDecoder {
     }
 
     mutating func decodeValue(depth: Int = 0, captureInfoRange: Bool = false) throws -> BencodeValue {
-        guard depth <= 32 else {
+        guard depth <= TorrentInputParser.maxBencodeDepth else {
             throw TorrentInputError.invalidTorrent("nesting depth limit exceeded")
         }
         nodeCount += 1
-        guard nodeCount <= 100_000 else {
+        guard nodeCount <= TorrentInputParser.maxBencodeNodes else {
             throw TorrentInputError.invalidTorrent("structure exceeds safety limit")
         }
         guard cursor < data.endIndex else {

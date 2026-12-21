@@ -70,7 +70,28 @@ public final class PasteboardClipboardService: ClipboardService {
 
     @MainActor
     public func readString() -> String? {
-        NSPasteboard.general.string(forType: .string)
+        let pb = NSPasteboard.general
+        return Self.resolveClipboardString(
+            plain: pb.string(forType: .string),
+            url: pb.string(forType: .URL)
+        )
+    }
+
+    /// Prefers a `magnet:` target from `.URL` when browsers place link text in
+    /// `.string` alongside the actual magnet URI in `.URL`.
+    internal static func resolveClipboardString(plain: String?, url: String?) -> String? {
+        let trimmedURL = url?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedURL, trimmedURL.lowercased().hasPrefix("magnet:") {
+            return trimmedURL
+        }
+        let trimmedPlain = plain?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedPlain, !trimmedPlain.isEmpty {
+            return trimmedPlain
+        }
+        if let trimmedURL, !trimmedURL.isEmpty {
+            return trimmedURL
+        }
+        return nil
     }
 
     @MainActor
@@ -219,6 +240,11 @@ public final class NoOpLoginItemService: LoginItemService {
     public func setEnabled(_ enabled: Bool) throws {}
 }
 
+/// Dependency-injection boundary isolating AppKit/UserNotifications/SMAppService
+/// side effects from unit tests and `GluetunStackSnapshotter` previews.
+///
+/// Pass `.live` in the app bundle and `.preview` (or test fakes) everywhere else so
+/// background timers, pasteboard reads, and system notifications stay deterministic.
 public struct PlatformServices: Sendable {
     public let clipboard: any ClipboardService
     public let workspace: any WorkspaceLauncher

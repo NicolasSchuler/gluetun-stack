@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import fcntl
-import json
 import os
 import sys
 import time
@@ -32,21 +31,9 @@ open_directory = _ms.open_monitor_directory
 open_file = _ms.open_monitor_file
 _query_posix_write_lock = _ms.query_posix_write_lock
 rotate_log = _ms.rotate_log_fd
-write_status_json_bytes = _ms.write_status_json_bytes
 
 MONITOR_GUARD_FD = 8
 LIFECYCLE_GUARD_FD = 9
-
-
-def write_status_json(directory: int, payload: bytes) -> None:
-    """Atomically write mode-0600 status.json inside the private monitor dir."""
-    parsed = json.loads(payload.decode("utf-8"))
-    if not isinstance(parsed, dict):
-        raise TypeError("status.json payload must be a JSON object")
-    encoded = (json.dumps(parsed, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    if len(encoded) > 65536:
-        raise ValueError("status.json exceeds 64 KiB limit")
-    write_status_json_bytes(directory, encoded)
 
 
 def _is_posix_write_locked(descriptor: int) -> bool:
@@ -94,7 +81,6 @@ def _parse_monitor_args(argv: list[str]) -> tuple[str, str, bool, bool]:
         "clear-lock",
         "run",
         "rotate",
-        "write-status",
     ):
         raise ValueError(f"unsupported action: {action}")
     if detach and action != "run":
@@ -153,9 +139,6 @@ def main() -> int:
                     finally:
                         os.close(guard)
                 check_lock(directory)
-                return 0
-            if action == "write-status":
-                write_status_json(directory, sys.stdin.buffer.read(65537))
                 return 0
             check_lock(directory)
             descriptor = open_file(

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import fcntl
 import os
-import stat
 import struct
 import subprocess
 import sys
@@ -33,6 +32,7 @@ MAX_STATUS_BYTES = 128 * 1024
 
 
 def open_monitor_directory(path: str | Path, *, parent: int | None = None) -> int:
+    """Open `.monitor` without following symlinks, enforcing owner and mode 0700."""
     descriptor = os.open(
         path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
     )
@@ -49,6 +49,7 @@ def open_monitor_directory(path: str | Path, *, parent: int | None = None) -> in
 def open_monitor_file(
     directory: int, name: str, *, create: bool = False, append: bool = False
 ) -> int:
+    """Open a regular `.monitor` file via dir_fd, enforcing owner and mode 0600."""
     flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
     if create:
         flags |= os.O_CREAT
@@ -66,6 +67,7 @@ def open_monitor_file(
 
 
 def check_lock_files(directory: int) -> None:
+    """Validate ownership and non-symlink status of legacy `.monitor/lock/*` files."""
     try:
         lock = open_monitor_directory("lock", parent=directory)
     except FileNotFoundError:
@@ -82,6 +84,7 @@ def check_lock_files(directory: int) -> None:
 
 
 def clear_lock_files(directory: int) -> None:
+    """Remove stale `.monitor/lock/*` entries via dir_fd without following symlinks."""
     try:
         lock = open_monitor_directory("lock", parent=directory)
     except FileNotFoundError:
@@ -116,6 +119,7 @@ def rotate_log_fd(descriptor: int) -> None:
 
 
 def write_status_json_bytes(directory: int, payload: bytes) -> None:
+    """Atomically write bounded mode-0600 `status.json` inside `.monitor`."""
     if len(payload) > MAX_STATUS_BYTES:
         raise ValueError(f"status.json payload exceeds {MAX_STATUS_BYTES} bytes")
     atomic_write_in_dir(
@@ -327,10 +331,3 @@ def ensure_private_monitor_dir(state_dir: Path) -> int:
     if not monitor_dir.exists():
         monitor_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     return open_monitor_directory(monitor_dir)
-
-
-def safe_stat_mode(path: Path) -> int | None:
-    try:
-        return stat.S_IMODE(path.lstat().st_mode)
-    except OSError:
-        return None

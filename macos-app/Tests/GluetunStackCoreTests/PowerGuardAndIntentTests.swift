@@ -8,12 +8,11 @@ private final class FakeSleepAssertionClient: SleepAssertionClient {
     var beginCount = 0
     var endCount = 0
     var activeCount = 0
-    var lastReason: String?
 
     func beginIdleSleepPrevention(reason: String) -> NSObjectProtocol {
+        _ = reason
         beginCount += 1
         activeCount += 1
-        lastReason = reason
         return FakeSleepToken()
     }
 
@@ -25,7 +24,6 @@ private final class FakeSleepAssertionClient: SleepAssertionClient {
 
 private final class FakePowerSourceProvider: PowerSourceProvider {
     var snapshot: BatterySnapshot
-    private var handler: (@Sendable () -> Void)?
     var isObserving = false
 
     init(snapshot: BatterySnapshot = BatterySnapshot(hasBattery: true, powerSource: .acPower, percentage: 100, isCharging: true)) {
@@ -37,18 +35,12 @@ private final class FakePowerSourceProvider: PowerSourceProvider {
     }
 
     func startObserving(_ handler: @escaping @Sendable () -> Void) {
+        _ = handler
         isObserving = true
-        self.handler = handler
     }
 
     func stopObserving() {
         isObserving = false
-        handler = nil
-    }
-
-    func emitChange(_ newSnapshot: BatterySnapshot) {
-        snapshot = newSnapshot
-        handler?()
     }
 }
 
@@ -288,7 +280,9 @@ struct PowerGuardAndIntentTests {
                 hasQueuedOrDraftTorrents: false
             )
         )
-        try? await Task.sleep(nanoseconds: 120_000_000)
+        for _ in 0..<40 where stopTriggerCount == 0 {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
         #expect(stopTriggerCount == 1)
         #expect(manager.autoStopState == .off)
     }

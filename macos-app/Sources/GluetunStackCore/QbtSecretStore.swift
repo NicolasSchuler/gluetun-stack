@@ -18,11 +18,17 @@ public enum QbtSecretStoreError: LocalizedError, Equatable, Sendable {
     }
 }
 
+/// Symlink-safe, mode-0600 file store for the qBittorrent `admin` password under
+/// `secrets/qbt_webui_password`.
+///
+/// Uses `O_DIRECTORY | O_NOFOLLOW` + `fstat` ownership/link-count verification and
+/// `openat`/`fsync`/`renameat` so ad-hoc app updates never rely on macOS Keychain
+/// ACL prompts while remaining immune to symlink swaps or shared-file tampering.
 public enum QbtSecretStore {
     public static let secretFileName = "qbt_webui_password"
     private static let maxSecretBytes = 4096
 
-    public static func secretURL(stateDir: URL) -> URL {
+    internal static func secretURL(stateDir: URL) -> URL {
         stateDir.appendingPathComponent("secrets").appendingPathComponent(secretFileName)
     }
 

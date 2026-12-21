@@ -164,8 +164,6 @@ public struct StatusAppearance {
     public let subtitle: String
     public let menuBarPrimaryLine: String
     public let menuBarSecondaryLine: String?
-    public let symbolName: String
-    public let menuBarSymbol: String
     public let menuBarIcon: MenuBarIcon
     public let tint: Color
 
@@ -196,8 +194,6 @@ public struct StatusAppearance {
         subtitle: String,
         menuBarPrimaryLine: String? = nil,
         menuBarSecondaryLine: String? = nil,
-        symbolName: String,
-        menuBarSymbol: String,
         menuBarIcon: MenuBarIcon = .stopped,
         tint: Color
     ) {
@@ -205,8 +201,6 @@ public struct StatusAppearance {
         self.subtitle = subtitle
         self.menuBarPrimaryLine = menuBarPrimaryLine ?? subtitle
         self.menuBarSecondaryLine = menuBarSecondaryLine
-        self.symbolName = symbolName
-        self.menuBarSymbol = menuBarSymbol
         self.menuBarIcon = menuBarIcon
         self.tint = tint
     }
@@ -241,8 +235,6 @@ public struct StatusAppearance {
             return StatusAppearance(
                 title: copy.title,
                 subtitle: copy.subtitle,
-                symbolName: "arrow.triangle.2.circlepath.circle.fill",
-                menuBarSymbol: "shield.lefthalf.filled",
                 menuBarIcon: .transitioning,
                 tint: StatusPalette.inProgress
             )
@@ -256,8 +248,6 @@ public struct StatusAppearance {
                 subtitle: "\(loc)\(portText) · Kill switch active",
                 menuBarPrimaryLine: "\(loc)\(portText)",
                 menuBarSecondaryLine: "Kill switch active",
-                symbolName: "checkmark.shield.fill",
-                menuBarSymbol: "checkmark.shield.fill",
                 menuBarIcon: .connected,
                 tint: .green
             )
@@ -265,8 +255,6 @@ public struct StatusAppearance {
             return StatusAppearance(
                 title: "Running Without Monitor",
                 subtitle: "Containers are up, but the host safety monitor is not watching.",
-                symbolName: "exclamationmark.shield.fill",
-                menuBarSymbol: "exclamationmark.shield",
                 menuBarIcon: .warning,
                 tint: .orange
             )
@@ -274,8 +262,6 @@ public struct StatusAppearance {
             return StatusAppearance(
                 title: "Starting…",
                 subtitle: "Waiting for WireGuard handshake and initial monitor check.",
-                symbolName: "shield.lefthalf.filled",
-                menuBarSymbol: "shield.lefthalf.filled",
                 menuBarIcon: .transitioning,
                 tint: StatusPalette.inProgress
             )
@@ -283,8 +269,6 @@ public struct StatusAppearance {
             return StatusAppearance(
                 title: "Reconnecting Safely",
                 subtitle: "Kill switch active — traffic stays blocked while the tunnel recovers.",
-                symbolName: "clock.badge.checkmark",
-                menuBarSymbol: "shield.lefthalf.filled",
                 menuBarIcon: .transitioning,
                 tint: .orange
             )
@@ -292,8 +276,6 @@ public struct StatusAppearance {
             return StatusAppearance(
                 title: "Degraded",
                 subtitle: "Health check failed; monitor will stop the stack if it does not recover.",
-                symbolName: "exclamationmark.triangle.fill",
-                menuBarSymbol: "exclamationmark.shield",
                 menuBarIcon: .warning,
                 tint: .orange
             )
@@ -301,8 +283,6 @@ public struct StatusAppearance {
             return StatusAppearance(
                 title: "Stopping…",
                 subtitle: "Shutting down qBittorrent and Gluetun in order.",
-                symbolName: "stop.circle.fill",
-                menuBarSymbol: "shield.lefthalf.filled",
                 menuBarIcon: .transitioning,
                 tint: .secondary
             )
@@ -310,8 +290,6 @@ public struct StatusAppearance {
             return StatusAppearance(
                 title: "Leak Detected — Stack Stopped",
                 subtitle: "Emergency shutdown complete. Review the monitor log before starting again.",
-                symbolName: "xmark.shield.fill",
-                menuBarSymbol: "xmark.shield.fill",
                 menuBarIcon: .leak,
                 tint: .red
             )
@@ -319,8 +297,6 @@ public struct StatusAppearance {
             return StatusAppearance(
                 title: "Verification Inconclusive",
                 subtitle: "Could not complete the last external or engine check.",
-                symbolName: "questionmark.circle.fill",
-                menuBarSymbol: "questionmark.diamond",
                 menuBarIcon: .unknown,
                 tint: .orange
             )
@@ -328,8 +304,6 @@ public struct StatusAppearance {
             return StatusAppearance(
                 title: "Stopped",
                 subtitle: "No VPN or qBittorrent containers are running.",
-                symbolName: "shield.slash",
-                menuBarSymbol: "shield.slash",
                 menuBarIcon: .stopped,
                 tint: .secondary
             )

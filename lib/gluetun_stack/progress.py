@@ -18,6 +18,7 @@ PROGRESS_EVENT_PREFIX = "PROGRESS_EVENT: "
 
 
 def progress_events_enabled() -> bool:
+    """Return True when structured stderr progress events are opted in via env."""
     return os.environ.get(STACK_PROGRESS_EVENTS_ENV, "") == "1"
 
 

@@ -137,10 +137,17 @@ class ComposeTests(ScriptTestCase):
         self.assertNotIn("--retry-connrefused", down)
         # The up command runs while the stack is live, where Gluetun really can
         # hold a port before qBittorrent's Web API is listening. Retrying there
-        # is what keeps the two agreeing on the port.
-        self.assertIn(
-            "--retry-connrefused", environment["VPN_PORT_FORWARDING_UP_COMMAND"]
-        )
+        # is what keeps the two agreeing on the port. Both hooks capture wget
+        # stderr and only re-emit it on failure so Gluetun does not log a
+        # successful HTTP 200 progress line as ERROR. Literal `$` must be
+        # doubled (`$$`) so Compose does not interpolate `$out` to empty.
+        up = environment["VPN_PORT_FORWARDING_UP_COMMAND"]
+        self.assertIn("--retry-connrefused", up)
+        for hook in (up, down):
+            self.assertIn("out=$$(wget ", hook)
+            self.assertIn("2>&1)", hook)
+            self.assertIn('printf "%s\\n" "$$out" >&2; exit 1', hook)
+            self.assertNotIn('"$out"', hook)
 
     def test_compose_wrapper_pins_project_inputs_and_drops_controls(self) -> None:
         root = self.temporary_directory()

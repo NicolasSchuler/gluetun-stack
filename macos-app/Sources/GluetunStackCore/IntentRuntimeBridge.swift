@@ -126,6 +126,12 @@ public enum IntentActionError: LocalizedError, Equatable, Sendable {
     }
 }
 
+/// Fail-closed bridge between macOS AppIntents / Focus Filters and `AppController`.
+///
+/// Cold-started intents wait for bootstrap before mutating stack state, refuse
+/// unsafe operations (e.g. adding torrents in `.vpnOnly` or while unverified), and
+/// persist Focus Filter changes in `UserDefaults` so leaving a Focus mode reverts
+/// only the Turtle Mode or torrent pauses that the filter itself applied.
 @MainActor
 public final class IntentRuntimeBridge: @unchecked Sendable {
     public let controller: AppController

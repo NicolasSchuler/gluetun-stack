@@ -118,6 +118,7 @@ struct VPNCountryEntityQuery: EntityStringQuery {
 
 struct StartVPNIntent: AppIntent {
     static var title: LocalizedStringResource = "Start VPN"
+    // periphery:ignore - read statically by Apple AppIntents metadata processor
     static var description = IntentDescription(
         "Start Gluetun Stack and verify the WireGuard kill switch before returning."
     )
@@ -140,6 +141,7 @@ struct StartVPNIntent: AppIntent {
 
 struct StopVPNIntent: AppIntent {
     static var title: LocalizedStringResource = "Stop VPN"
+    // periphery:ignore - read statically by Apple AppIntents metadata processor
     static var description = IntentDescription(
         "Stop Gluetun Stack and verify clean teardown."
     )
@@ -159,6 +161,7 @@ struct StopVPNIntent: AppIntent {
 
 struct RotateVPNExitIPIntent: AppIntent {
     static var title: LocalizedStringResource = "Rotate VPN Exit IP"
+    // periphery:ignore - read statically by Apple AppIntents metadata processor
     static var description = IntentDescription(
         "Stop and reconnect Gluetun Stack with full leak verification to obtain a fresh Proton exit IP."
     )
@@ -178,6 +181,7 @@ struct RotateVPNExitIPIntent: AppIntent {
 
 struct SwitchVPNCountryIntent: AppIntent {
     static var title: LocalizedStringResource = "Switch VPN Country"
+    // periphery:ignore - read statically by Apple AppIntents metadata processor
     static var description = IntentDescription(
         "Switch the Proton VPN exit country (reconnects immediately if running, or saves for next start)."
     )
@@ -200,6 +204,7 @@ struct SwitchVPNCountryIntent: AppIntent {
 
 struct ToggleTurtleModeIntent: AppIntent {
     static var title: LocalizedStringResource = "Toggle Turtle Mode"
+    // periphery:ignore - read statically by Apple AppIntents metadata processor
     static var description = IntentDescription(
         "Toggle, enable, or disable qBittorrent alternative speed limits (Turtle Mode)."
     )
@@ -220,6 +225,7 @@ struct ToggleTurtleModeIntent: AppIntent {
 
 struct AddTorrentOrMagnetIntent: AppIntent {
     static var title: LocalizedStringResource = "Add Magnet or Torrent"
+    // periphery:ignore - read statically by Apple AppIntents metadata processor
     static var description = IntentDescription(
         "Add a magnet link or .torrent file safely through the verified VPN (queues in memory if the VPN is stopped)."
     )
@@ -261,6 +267,7 @@ struct AddTorrentOrMagnetIntent: AppIntent {
 
 struct GetVPNStatusIntent: AppIntent {
     static var title: LocalizedStringResource = "Get VPN Status & Exit IP"
+    // periphery:ignore - read statically by Apple AppIntents metadata processor
     static var description = IntentDescription(
         "Return the live Gluetun Stack VPN state, exit IP, location, and forwarded port."
     )
@@ -282,6 +289,7 @@ struct GetVPNStatusIntent: AppIntent {
 
 struct GluetunFocusFilterIntent: SetFocusFilterIntent {
     static var title: LocalizedStringResource = "Set Gluetun Stack Focus Behavior"
+    // periphery:ignore - read statically by Apple AppIntents metadata processor
     static var description = IntentDescription(
         "Throttle or pause torrents, or stop the VPN, when this Focus Mode is active."
     )

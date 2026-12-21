@@ -268,18 +268,6 @@ public struct StackEnvironment: Equatable, Sendable {
         return entries.joined(separator: ":")
     }
 
-    public static func detectPodmanComposeProvider(in searchPath: String) -> String? {
-        let fm = FileManager.default
-        for dir in searchPath.split(separator: ":") {
-            let candidate = URL(fileURLWithPath: String(dir))
-                .appendingPathComponent("docker-compose").path
-            if fm.isExecutableFile(atPath: candidate) {
-                return candidate
-            }
-        }
-        return nil
-    }
-
     public static func resolve(
         bundle: Bundle = .main,
         processEnvironment: [String: String] = ProcessInfo.processInfo.environment

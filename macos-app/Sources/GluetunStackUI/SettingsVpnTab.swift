@@ -40,8 +40,8 @@ struct SettingsVpnTab: View {
                 }
 
                 serversSection
-                profileAndProxySection(draft: draft)
-                dnsSection(draft: draft)
+                profileAndProxySection
+                dnsSection
                 mtuSection
             }
             .formStyle(.grouped)
@@ -90,7 +90,7 @@ struct SettingsVpnTab: View {
         }
     }
 
-    private func profileAndProxySection(draft: VpnPaneDraft) -> some View {
+    private var profileAndProxySection: some View {
         let locked = lockedWhileRunning(.stackProfile) || lockedWhileRunning(.vpnProxyEnabled)
         let isVpnOnly = model.selectedProfile == .vpnOnly
 
@@ -165,7 +165,7 @@ struct SettingsVpnTab: View {
         }
     }
 
-    private func dnsSection(draft: VpnPaneDraft) -> some View {
+    private var dnsSection: some View {
         let locked = lockedWhileRunning(.dnsUpstreamResolvers)
 
         return Section {

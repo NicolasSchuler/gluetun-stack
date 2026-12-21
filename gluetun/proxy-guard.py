@@ -764,6 +764,8 @@ class _SlotLimitedThreadingTCPServer(socketserver.ThreadingTCPServer):
 
 
 class ProxyGuardServer(_SlotLimitedThreadingTCPServer):
+    """HTTP/HTTPS CONNECT proxy server enforcing auth and SSRF destination filtering."""
+
     def __init__(
         self,
         server_address: tuple[str, int],
@@ -803,7 +805,9 @@ class ProxyGuardServer(_SlotLimitedThreadingTCPServer):
 
 
 class ProxyGuardHandler(socketserver.BaseRequestHandler):
-    server: ProxyGuardServer
+    """Per-connection HTTP/CONNECT request handler backed by non-blocking relay."""
+
+    server: ProxyGuardServer  # type: ignore[assignment]
 
     def handle(self) -> None:
         counted = False
@@ -1226,6 +1230,8 @@ def _send_socks5_reply(sock: socket.socket, rep: int) -> None:
 
 
 class Socks5GuardServer(_SlotLimitedThreadingTCPServer):
+    """RFC 1928/1929 SOCKS5h CONNECT-only server forwarding via Gluetun's proxy."""
+
     def __init__(
         self,
         server_address: tuple[str, int],
@@ -1270,7 +1276,9 @@ class Socks5GuardServer(_SlotLimitedThreadingTCPServer):
 
 
 class Socks5GuardHandler(socketserver.BaseRequestHandler):
-    server: Socks5GuardServer
+    """Per-connection SOCKS5h handler enforcing auth and SSRF rules."""
+
+    server: Socks5GuardServer  # type: ignore[assignment]
 
     def handle(self) -> None:
         counted = False
@@ -1449,6 +1457,7 @@ def _parse_listen_address(raw: str) -> tuple[str, int]:
 
 
 def main() -> int:
+    """Load secrets, bind HTTP/SOCKS5h listeners, drop privileges, and serve."""
     client_user = _read_secret_file(
         os.environ.get("PROXY_CLIENT_USER_FILE", "/run/secrets/proxy_client_user"),
         "proxy_client_user",

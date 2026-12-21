@@ -117,16 +117,8 @@ public struct ConfigSnapshot: Codable, Equatable, Sendable {
         return fallback
     }
 
-    public func rawValue(for key: String, fallback: String = "") -> String {
-        settings[key]?.value ?? fallback
-    }
-
     public func value(for key: StackConfigKey, fallback: String = "") -> String {
         value(for: key.rawValue, fallback: fallback)
-    }
-
-    public func rawValue(for key: StackConfigKey, fallback: String = "") -> String {
-        rawValue(for: key.rawValue, fallback: fallback)
     }
 
     public func defaultValue(for key: StackConfigKey, fallback: String = "") -> String {
@@ -135,10 +127,6 @@ public struct ConfigSnapshot: Codable, Equatable, Sendable {
 
     public func requiresStop(for key: StackConfigKey) -> Bool {
         settings[key.rawValue]?.requiresStop ?? key.fallbackRequiresStop
-    }
-
-    public func requiresRestart(for key: StackConfigKey) -> Bool {
-        settings[key.rawValue]?.requiresRestart ?? false
     }
 
     public init(
@@ -177,18 +165,6 @@ public struct ConfigSetResult: Codable, Equatable, Sendable {
         self.updated = try c.decode([String].self, forKey: .updated)
         self.requiresRestart = try c.decode(Bool.self, forKey: .requiresRestart)
         self.warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
-    }
-
-    public init(
-        schemaVersion: Int = 1,
-        updated: [String],
-        requiresRestart: Bool,
-        warnings: [String] = []
-    ) {
-        self.schemaVersion = schemaVersion
-        self.updated = updated
-        self.requiresRestart = requiresRestart
-        self.warnings = warnings
     }
 }
 

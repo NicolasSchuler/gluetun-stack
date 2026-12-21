@@ -17,8 +17,11 @@ services:
     # WireGuard/firewall need NET_ADMIN; DNS binds port 53. Gluetun
     # chowns its public-IP and forwarded-port files to PUID/PGID, then rewrites
     # those mode-644 files as root: both CHOWN and DAC_OVERRIDE are required.
-    # NET_RAW stays dropped; Gluetun supports a DNS healthcheck fallback when
-    # ICMP sockets are unavailable. No UID/GID switch is used for WireGuard.
+    # NET_RAW stays dropped; Gluetun logs benign ICMP socket-permission notices
+    # ("listening for ICMP packets: socket open not permitted", "reverting VPN
+    # interface tun0 MTU to 1320", and "permanently falling back to plain DNS
+    # over UDP checks") and uses DNS-over-UDP healthchecks cleanly. No UID/GID
+    # switch is used for WireGuard.
     cap_drop:
       - ALL
     cap_add:
@@ -75,8 +78,10 @@ services:
       # file below: its default routes report the exit address and can stop
       # the VPN without credentials.
       HTTP_CONTROL_SERVER_ADDRESS: 127.0.0.1:8000
-      # The checker expects an unauthenticated GET to return 401. See
-      # gluetun/control-server-auth.toml for why it cannot simply be empty.
+      # The checker probes /v1/vpn/status and /v1/publicip/ip without
+      # credentials and expects HTTP 401; those `401 GET` entries in Gluetun's
+      # HTTP server log are benign proof that the control server is locked down.
+      # See gluetun/control-server-auth.toml for why it cannot simply be empty.
       HTTP_CONTROL_SERVER_AUTH_CONFIG_FILEPATH: /gluetun-control/control-server-auth.toml
       DNS_UPSTREAM_RESOLVER_TYPE: dot
       DNS_UPSTREAM_RESOLVERS: "${DNS_UPSTREAM_RESOLVERS:-cloudflare,quad9}"

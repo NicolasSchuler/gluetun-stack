@@ -178,6 +178,9 @@ public struct DashboardView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             torrents.checkClipboardForMagnet()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            torrents.checkClipboardForMagnet()
+        }
         .onChange(of: controller.lastErrorMessage) { _, err in
             if err != nil {
                 setActivityLogVisible(true)
@@ -191,7 +194,7 @@ public struct DashboardView: View {
         .sheet(
             isPresented: Binding(
                 get: { torrents.pendingAddDraft != nil },
-                set: { if !$0 { torrents.pendingAddDraft = nil } }
+                set: { if !$0 { torrents.dismissPendingAddDraft() } }
             )
         ) {
             if let draft = torrents.pendingAddDraft {
@@ -200,9 +203,9 @@ public struct DashboardView: View {
                     vpnIsReady: torrents.isVPNReadyForTorrents,
                     trackerMode: controller.status.trackerMode,
                     hostDownloadsPath: torrents.downloadsPath ?? controller.status.config.downloadsPath,
-                    onCancel: { torrents.pendingAddDraft = nil },
+                    onCancel: { torrents.dismissPendingAddDraft() },
                     onSubmit: { options, startVpnIfNeeded in
-                        torrents.pendingAddDraft = nil
+                        torrents.dismissPendingAddDraft()
                         Task {
                             await torrents.submitOrQueue(
                                 source: draft,
@@ -372,6 +375,11 @@ public struct DashboardView: View {
             }
             .buttonStyle(.bordered)
             .disabled(!controller.canMutateStack)
+            .help(
+                controller.canMutateStack
+                    ? "Stop the VPN and verify teardown"
+                    : "Another stack operation is currently active."
+            )
         } else {
             let plan = VPNStartPlan(
                 runtime: controller.status.runtime,
@@ -381,6 +389,15 @@ public struct DashboardView: View {
             let start = {
                 Task { await controller.startStack(autoStartVM: plan.wakesVM) }
             }
+            let startHelp: String = {
+                if diskGuard.isDriveDetachedWhileStopped {
+                    return "Reconnect your external downloads drive before starting."
+                }
+                if !controller.canMutateStack {
+                    return "Another stack operation is currently active."
+                }
+                return "Start the VPN and verify the kill switch"
+            }()
             // Until a safety alert is acknowledged, Start is an ordinary
             // button so the alert's actions lead, not a restart.
             if controller.unacknowledgedAlert != nil {
@@ -396,6 +413,7 @@ public struct DashboardView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(startDisabled)
+                .help(startHelp)
             }
         }
     }
@@ -774,16 +792,16 @@ public struct DashboardView: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 detailIcon("network")
                 detailLabel("Proxy")
-                Text(
-                    proxy.socks5Enabled
-                        ? "\(proxy.urlRedacted) · \(proxy.socks5UrlRedacted)"
-                        : "\(proxy.urlRedacted) · \(proxy.reachable ? "Reachable" : "Authenticated")"
-                )
+                let proxyDisplay = proxy.socks5Enabled
+                    ? "\(proxy.urlRedacted) · \(proxy.socks5UrlRedacted)"
+                    : "\(proxy.urlRedacted) · \(proxy.reachable ? "Reachable" : "Authenticated")"
+                Text(proxyDisplay)
                 .font(.callout.monospacedDigit())
                 .foregroundStyle(.primary)
                 .textSelection(.enabled)
                 .lineLimit(1)
                 .truncationMode(.middle)
+                .help(proxyDisplay)
                 Spacer(minLength: 0)
             }
             HStack(spacing: 12) {
@@ -794,6 +812,7 @@ public struct DashboardView: View {
                         }
                     }
                 }
+                .help("Copy authenticated HTTP/HTTPS proxy URL")
                 if proxy.socks5Enabled {
                     Button("Copy SOCKS5h URL") {
                         Task {
@@ -802,6 +821,7 @@ public struct DashboardView: View {
                             }
                         }
                     }
+                    .help("Copy authenticated SOCKS5h proxy URL")
                 }
                 Button("Copy Shell Export") {
                     Task {
@@ -810,6 +830,7 @@ public struct DashboardView: View {
                         }
                     }
                 }
+                .help("Copy HTTP_PROXY, HTTPS_PROXY, and ALL_PROXY shell exports")
                 if let badge = viewModel.copiedProxyBadge {
                     Label {
                         Text(badge).foregroundStyle(.secondary)
@@ -829,6 +850,7 @@ public struct DashboardView: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .help("Active proxy connections, bytes transferred, and blocked private-network/SSRF requests.")
                 }
             }
             // Indent the actions under the value column: icon, gap, label, gap.
@@ -1088,17 +1110,16 @@ public struct DashboardView: View {
         .fixedSize()
         .help("Add a torrent file (⌘O) or a magnet link (⌘V)")
 
-        if torrents.clipboardMagnet != nil {
+        if let clip = torrents.clipboardMagnet {
             Button {
-                if let clip = torrents.clipboardMagnet {
-                    torrents.pendingAddDraft = clip
-                }
+                torrents.addClipboardMagnet()
             } label: {
                 Label("Paste Magnet", systemImage: "doc.on.clipboard")
             }
             .buttonStyle(.bordered)
             .tint(.accentColor)
             .controlSize(.small)
+            .help("Add \"\(clip.displayName)\" from clipboard")
         }
     }
 
@@ -1138,6 +1159,7 @@ public struct DashboardView: View {
                                 Capsule(style: .continuous)
                                     .fill(Color.secondary.opacity(0.12))
                             )
+                            .help("Preventing idle Mac sleep while transfers are active. Configure in Settings → General.")
                     }
 
                     Spacer()
@@ -1229,6 +1251,13 @@ public struct DashboardView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(torrents.torrents.isEmpty)
+                        .help(
+                            torrents.torrents.isEmpty
+                                ? "No torrents loaded"
+                                : (torrents.hasAnyUnpausedTorrent
+                                    ? "Pause every active torrent in qBittorrent"
+                                    : "Resume every paused torrent in qBittorrent")
+                        )
 
                         Menu {
                             Button("Pause All Torrents") { Task { await torrents.pauseAll() } }
@@ -1311,6 +1340,7 @@ public struct DashboardView: View {
                         .menuStyle(.borderedButton)
                         .controlSize(.small)
                         .fixedSize()
+                        .help("Change transfer sort order and direction")
                     }
                 }
             }
@@ -1330,36 +1360,42 @@ public struct DashboardView: View {
                     } label: {
                         Label("Pause", systemImage: "pause.fill")
                     }
+                    .help("Pause selected torrents")
 
                     Button {
                         Task { await torrents.resume(hashes: selectedItems.map(\.hash)) }
                     } label: {
                         Label("Resume", systemImage: "play.fill")
                     }
+                    .help("Resume selected torrents")
 
                     Button {
                         Task { _ = await torrents.reannounce(hashes: selectedItems.map(\.hash)) }
                     } label: {
                         Label("Reannounce", systemImage: "antenna.radiowaves.left.and.right")
                     }
+                    .help("Ask trackers immediately for fresh peers")
 
                     Button {
                         Task { _ = await torrents.recheck(hashes: selectedItems.map(\.hash)) }
                     } label: {
                         Label("Recheck", systemImage: "checkmark.arrow.trianglehead.counterclockwise")
                     }
+                    .help("Verify downloaded data against piece hashes")
 
                     Button {
                         viewModel.isInspectorPresented = true
                     } label: {
                         Label("Inspect", systemImage: "sidebar.right")
                     }
+                    .help("Open bulk limits and actions in Inspector (⌘I)")
 
                     Button(role: .destructive) {
                         torrents.removeConfirmationTargets = selectedItems
                     } label: {
                         Label("Remove…", systemImage: "trash")
                     }
+                    .help("Remove selected torrents (⌘⌫)")
 
                     Spacer()
 
@@ -1547,6 +1583,7 @@ public struct DashboardView: View {
                             Image(systemName: "internaldrive")
                                 .foregroundStyle(diskGuard.isLowDiskWarningOrPaused ? Color.orange : Color.secondary)
                         }
+                        .help("Free disk space on the downloads volume")
                     }
 
                     Text("·").foregroundStyle(.secondary)
@@ -1554,9 +1591,11 @@ public struct DashboardView: View {
                     if controller.status.trackerMode == .privateTrackers {
                         Text("DHT off (private trackers)")
                             .foregroundStyle(.secondary)
+                            .help("DHT is disabled in Private Trackers mode.")
                     } else {
                         Text("DHT \(torrents.transferInfo.dhtNodes) nodes")
                             .foregroundStyle(.secondary)
+                            .help("Connected Distributed Hash Table nodes for peer discovery.")
                     }
 
                     Text("·").foregroundStyle(.secondary)
@@ -1565,6 +1604,7 @@ public struct DashboardView: View {
                         "Session ↓ \(TorrentFormatters.formatBytes(torrents.transferInfo.dlInfoData)) ↑ \(TorrentFormatters.formatBytes(torrents.transferInfo.upInfoData))"
                     )
                     .foregroundStyle(.secondary)
+                    .help("Data downloaded and uploaded since qBittorrent started.")
 
                     Spacer(minLength: 4)
 
@@ -1573,6 +1613,7 @@ public struct DashboardView: View {
                             "All-time ↓ \(TorrentFormatters.formatBytes(torrents.transferInfo.alltimeDl)) ↑ \(TorrentFormatters.formatBytes(torrents.transferInfo.alltimeUl)) · Ratio \(torrents.transferInfo.globalRatio)"
                         )
                         .foregroundStyle(.secondary)
+                        .help("Cumulative downloaded, uploaded, and share ratio across all sessions.")
                     }
                 } else {
                     Spacer()
@@ -1860,6 +1901,7 @@ struct PrivateTrackersPill: View {
                 .fill(Color.indigo.opacity(0.14))
         )
         .fixedSize()
+        .help("Private Trackers mode: DHT, PeX, and automatic public trackers are disabled.")
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Private Trackers mode active")
     }

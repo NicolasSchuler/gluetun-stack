@@ -177,6 +177,11 @@ public struct CountryPickerSection: View {
                 }
                 .controlSize(.small)
                 .disabled(catalog.defaults.isEmpty)
+                .help(
+                    catalog.defaults.isEmpty
+                        ? "Start the VPN once to load mode defaults"
+                        : "Select defaults: \(catalog.defaults.joined(separator: ", "))"
+                )
 
                 Button("Select All (\(catalog.countries.count))") {
                     model.selectedCountries = offeredNames
@@ -266,6 +271,7 @@ public struct CountryPickerSection: View {
                             Capsule(style: .continuous)
                                 .fill(Color.secondary.opacity(0.14))
                         )
+                        .help("Included in this VPN mode's privacy-first default country pool.")
                 }
 
                 // Badge tints stay on the fills; their text stays primary for
@@ -300,6 +306,10 @@ public struct CountryPickerSection: View {
                         .background(
                             Capsule(style: .continuous)
                                 .fill(tierColor.opacity(0.14))
+                        )
+                        .help(
+                            "Privacy jurisdiction tier \(tier.uppercased())"
+                                + (entry.privacyScore.map { " (score \($0))" } ?? "")
                         )
                 }
 

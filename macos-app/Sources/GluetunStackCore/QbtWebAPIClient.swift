@@ -104,10 +104,6 @@ public actor QbtWebAPIClient {
         session.invalidateAndCancel()
     }
 
-    public func resetSyncState() {
-        syncReducer.reset()
-    }
-
     public func login(username: String = "admin", password: String) async throws {
         invalidateSession()
         let body = formEncode([
@@ -212,31 +208,6 @@ public actor QbtWebAPIClient {
             return syncReducer.apply(decoded)
         } catch {
             syncReducer.reset()
-            throw QbtAPIError.decodingError(error.localizedDescription)
-        }
-    }
-
-    public func fetchSnapshot() async throws -> (GlobalTransferInfo, [TorrentItem]) {
-        let infoReq = makeRequest(path: "/api/v2/transfer/info", method: "GET")
-        let torrentsReq = makeRequest(path: "/api/v2/torrents/info?sort=added_on&reverse=true", method: "GET")
-
-        let (infoData, infoResp) = try await perform(infoReq)
-        try ensureAuthorized(infoResp)
-        guard infoResp.statusCode == 200 else {
-            throw QbtAPIError.badResponse(statusCode: infoResp.statusCode, message: responseText(infoData))
-        }
-
-        let (torrentsData, torrentsResp) = try await perform(torrentsReq)
-        try ensureAuthorized(torrentsResp)
-        guard torrentsResp.statusCode == 200 else {
-            throw QbtAPIError.badResponse(statusCode: torrentsResp.statusCode, message: responseText(torrentsData))
-        }
-
-        do {
-            let transfer = try decoder.decode(GlobalTransferInfo.self, from: infoData)
-            let items = try decoder.decode([TorrentItem].self, from: torrentsData)
-            return (transfer, items)
-        } catch {
             throw QbtAPIError.decodingError(error.localizedDescription)
         }
     }
@@ -628,16 +599,6 @@ public actor QbtWebAPIClient {
     }
 
     // MARK: - Global Speed Limits Mode (Turtle Mode)
-
-    public func fetchSpeedLimitsMode() async throws -> Bool {
-        let req = makeRequest(path: "/api/v2/transfer/speedLimitsMode", method: "GET")
-        let (data, response) = try await perform(req)
-        try ensureAuthorized(response)
-        guard response.statusCode == 200 else {
-            throw QbtAPIError.badResponse(statusCode: response.statusCode, message: responseText(data))
-        }
-        return responseText(data) == "1"
-    }
 
     public func toggleSpeedLimitsMode() async throws {
         try await postForm(path: "/api/v2/transfer/toggleSpeedLimitsMode", fields: [])

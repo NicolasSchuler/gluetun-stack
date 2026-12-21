@@ -53,11 +53,6 @@ public struct RuntimeListResponse: Codable, Equatable, Sendable {
         self.schemaVersion = version
         self.runtimes = try c.decode([DetectedRuntime].self, forKey: .runtimes)
     }
-
-    public init(schemaVersion: Int = 1, runtimes: [DetectedRuntime]) {
-        self.schemaVersion = schemaVersion
-        self.runtimes = runtimes
-    }
 }
 
 public struct CountryCityEntry: Codable, Identifiable, Equatable, Sendable {
@@ -71,12 +66,6 @@ public struct CountryCityEntry: Codable, Identifiable, Equatable, Sendable {
         case name
         case serverCount = "server_count"
         case hostnames
-    }
-
-    public init(name: String, serverCount: Int = 0, hostnames: [String] = []) {
-        self.name = name
-        self.serverCount = serverCount
-        self.hostnames = hostnames
     }
 }
 
@@ -220,24 +209,6 @@ public struct ImageUpgradeEntry: Codable, Equatable, Sendable {
         case afterDigest = "after_digest"
         case changed
     }
-
-    public init(
-        image: String,
-        services: [String],
-        beforeId: String? = nil,
-        beforeDigest: String? = nil,
-        afterId: String? = nil,
-        afterDigest: String? = nil,
-        changed: Bool
-    ) {
-        self.image = image
-        self.services = services
-        self.beforeId = beforeId
-        self.beforeDigest = beforeDigest
-        self.afterId = afterId
-        self.afterDigest = afterDigest
-        self.changed = changed
-    }
 }
 
 public struct ImageUpgradeRollback: Codable, Equatable, Sendable {
@@ -251,18 +222,6 @@ public struct ImageUpgradeRollback: Codable, Equatable, Sendable {
         case tagsRestored = "tags_restored"
         case configRestored = "config_restored"
         case verifiedRunning = "verified_running"
-    }
-
-    public init(
-        attempted: Bool,
-        tagsRestored: Bool,
-        configRestored: Bool? = nil,
-        verifiedRunning: Bool
-    ) {
-        self.attempted = attempted
-        self.tagsRestored = tagsRestored
-        self.configRestored = configRestored
-        self.verifiedRunning = verifiedRunning
     }
 }
 
@@ -279,20 +238,6 @@ public struct ImageUpgradeFailure: Codable, Equatable, Sendable {
         case summary
         case hint
         case matchedLines = "matched_lines"
-    }
-
-    public init(
-        stage: String,
-        category: String,
-        summary: String,
-        hint: String? = nil,
-        matchedLines: [String] = []
-    ) {
-        self.stage = stage
-        self.category = category
-        self.summary = summary
-        self.hint = hint
-        self.matchedLines = matchedLines
     }
 }
 
@@ -329,26 +274,6 @@ public struct ImageUpgradeResult: Codable, Equatable, Sendable {
         self.images = try c.decodeIfPresent([ImageUpgradeEntry].self, forKey: .images) ?? []
         self.rollback = try c.decode(ImageUpgradeRollback.self, forKey: .rollback)
         self.failure = try c.decodeIfPresent(ImageUpgradeFailure.self, forKey: .failure)
-    }
-
-    public init(
-        schemaVersion: Int = 1,
-        status: String,
-        wasRunning: Bool,
-        pullOnly: Bool,
-        profile: String? = nil,
-        images: [ImageUpgradeEntry] = [],
-        rollback: ImageUpgradeRollback,
-        failure: ImageUpgradeFailure? = nil
-    ) {
-        self.schemaVersion = schemaVersion
-        self.status = status
-        self.wasRunning = wasRunning
-        self.pullOnly = pullOnly
-        self.profile = profile
-        self.images = images
-        self.rollback = rollback
-        self.failure = failure
     }
 }
 
@@ -409,41 +334,5 @@ public struct ReconnectResult: Codable, Equatable, Sendable {
         self.revertedConfig = try container.decodeIfPresent(Bool.self, forKey: .revertedConfig) ?? false
         self.cancelled = try container.decodeIfPresent(Bool.self, forKey: .cancelled) ?? false
         self.error = try container.decodeIfPresent(String.self, forKey: .error)
-    }
-
-    public init(
-        schemaVersion: Int = 1,
-        status: String,
-        previousExitIp: String? = nil,
-        exitIp: String? = nil,
-        ipChanged: Bool? = nil,
-        mode: String? = nil,
-        countries: [String] = [],
-        previousMode: String? = nil,
-        previousCountries: [String] = [],
-        trackerMode: String? = nil,
-        previousTrackerMode: String? = nil,
-        warnings: [String] = [],
-        configChanged: Bool = false,
-        revertedConfig: Bool = false,
-        cancelled: Bool = false,
-        error: String? = nil
-    ) {
-        self.schemaVersion = schemaVersion
-        self.status = status
-        self.previousExitIp = previousExitIp
-        self.exitIp = exitIp
-        self.ipChanged = ipChanged
-        self.mode = mode
-        self.countries = countries
-        self.previousMode = previousMode
-        self.previousCountries = previousCountries
-        self.trackerMode = trackerMode
-        self.previousTrackerMode = previousTrackerMode
-        self.warnings = warnings
-        self.configChanged = configChanged
-        self.revertedConfig = revertedConfig
-        self.cancelled = cancelled
-        self.error = error
     }
 }

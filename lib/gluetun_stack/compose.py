@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import socket
-import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -197,6 +195,7 @@ def resolve_dns_config(
 
 
 def parse_proxy_port(raw: str) -> int:
+    """Validate an unprivileged non-reserved TCP port for VPN_PROXY_PORT."""
     if not raw or not raw.isascii() or not raw.isdigit() or raw.startswith("0"):
         raise ValueError("VPN_PROXY_PORT must be an integer from 1024 to 65535")
     port = int(raw)
@@ -210,6 +209,7 @@ def parse_proxy_port(raw: str) -> int:
 
 
 def parse_socks5_port(raw: str) -> int:
+    """Validate an unprivileged non-reserved TCP port for VPN_SOCKS5_PORT."""
     if not raw or not raw.isascii() or not raw.isdigit() or raw.startswith("0"):
         raise ValueError("VPN_SOCKS5_PORT must be an integer from 1024 to 65535")
     port = int(raw)
@@ -404,6 +404,7 @@ def active_stack_services(
     proxy_enabled: bool,
     trackers_sync_enabled: bool = True,
 ) -> tuple[str, ...]:
+    """Return the ordered Compose service names active for the resolved topology."""
     if profile == "vpn-only":
         return ("gluetun", "vpn-proxy") if proxy_enabled else ("gluetun",)
     services: list[str] = ["gluetun", "qbittorrent"]
@@ -552,18 +553,14 @@ def summarize_batched_inspect(raw_json: str) -> dict[str, dict[str, Any]]:
     by_id: dict[str, dict[str, Any]] = {}
     for item in items:
         cid = str(item.get("Id") or "")
-        state = item.get("State") if isinstance(item.get("State"), dict) else {}
-        health = state.get("Health") if isinstance(state.get("Health"), dict) else {}
-        net_settings = (
-            item.get("NetworkSettings")
-            if isinstance(item.get("NetworkSettings"), dict)
-            else {}
-        )
-        ports_map = (
-            net_settings.get("Ports")
-            if isinstance(net_settings.get("Ports"), dict)
-            else {}
-        )
+        raw_state = item.get("State")
+        state: dict[str, Any] = raw_state if isinstance(raw_state, dict) else {}
+        raw_health = state.get("Health")
+        health: dict[str, Any] = raw_health if isinstance(raw_health, dict) else {}
+        raw_net = item.get("NetworkSettings")
+        net_settings: dict[str, Any] = raw_net if isinstance(raw_net, dict) else {}
+        raw_ports = net_settings.get("Ports")
+        ports_map: dict[str, Any] = raw_ports if isinstance(raw_ports, dict) else {}
         port_lines: list[str] = []
         for container_port in sorted(ports_map):
             bindings = ports_map[container_port]
@@ -594,26 +591,3 @@ def summarize_batched_inspect(raw_json: str) -> dict[str, dict[str, Any]]:
             if len(cid) >= 12:
                 by_id[cid[:12]] = entry_summary
     return by_id
-
-
-def probe_loopback_ports_closed(
-    ports: Sequence[int], *, timeout_seconds: float = 10.0
-) -> tuple[bool, list[int]]:
-    """Wait with short adaptive backoff until all listed 127.0.0.1 TCP ports close."""
-    deadline = time.monotonic() + max(0.0, timeout_seconds)
-    delay = 0.05
-    while True:
-        still_open: list[int] = []
-        for port in ports:
-            try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                    still_open.append(port)
-            except OSError:
-                continue
-        if not still_open:
-            return True, []
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False, still_open
-        time.sleep(min(delay, remaining))
-        delay = min(0.5, delay * 2.0)

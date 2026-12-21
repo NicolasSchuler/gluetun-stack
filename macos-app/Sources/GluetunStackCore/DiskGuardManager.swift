@@ -127,6 +127,12 @@ public struct DiskGuardInputs: Equatable, Sendable {
     }
 }
 
+/// Guards downloads against low disk space and detached external volumes.
+///
+/// Combines host `URLResourceValues` volume probes with qBittorrent's reported
+/// `/downloads` free space (`min(host, container)`), applies a 2 GiB hysteresis
+/// band before clearing warnings, and auto-pauses active downloads if an external
+/// `/Volumes/...` mount detaches while the container bind mount is live.
 @MainActor
 @Observable
 public final class DiskGuardManager {

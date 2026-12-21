@@ -187,9 +187,9 @@ public final class SettingsViewModel {
     public func syncFromController(_ controller: AppController, force: Bool) {
         if let snap = controller.configSnapshot, force || !hasSyncedSnapshot {
             hasSyncedSnapshot = true
-            syncVpnSnapshot(snap, controller: controller)
+            syncVpnSnapshot(snap)
             syncTransfersSnapshot(snap, controller: controller)
-            syncAdvancedSnapshot(snap, controller: controller)
+            syncAdvancedSnapshot(snap)
             podmanComposeProvider = snap.value(for: .podmanComposeProvider)
             autoStartVm = snap.value(for: .autoStartVm, fallback: "0") == "1"
         } else if !hasSyncedSnapshot {
@@ -217,7 +217,7 @@ public final class SettingsViewModel {
     public func syncVpnFromController(_ controller: AppController) {
         if let snap = controller.configSnapshot {
             hasSyncedSnapshot = true
-            syncVpnSnapshot(snap, controller: controller)
+            syncVpnSnapshot(snap)
         } else {
             syncVpnFallback(controller)
         }
@@ -244,14 +244,14 @@ public final class SettingsViewModel {
     public func syncAdvancedFromController(_ controller: AppController) {
         if let snap = controller.configSnapshot {
             hasSyncedSnapshot = true
-            syncAdvancedSnapshot(snap, controller: controller)
+            syncAdvancedSnapshot(snap)
         } else {
             timezone = controller.status.config.tz ?? TimeZone.current.identifier
         }
         showHostIPsInManualChecks = controller.showHostIPsInManualChecks
     }
 
-    private func syncVpnSnapshot(_ snap: ConfigSnapshot, controller: AppController) {
+    private func syncVpnSnapshot(_ snap: ConfigSnapshot) {
         if let profile = StackProfile(
             rawValue: snap.value(for: .stackProfile, fallback: "full")
         ) {
@@ -339,7 +339,7 @@ public final class SettingsViewModel {
         completeTimeoutSeconds = String(controller.status.completionHooks.timeoutSeconds)
     }
 
-    private func syncAdvancedSnapshot(_ snap: ConfigSnapshot, controller: AppController) {
+    private func syncAdvancedSnapshot(_ snap: ConfigSnapshot) {
         timezone = snap.value(for: .timezone, fallback: snap.localTz)
         hostIpCheckUrl = snap.value(for: .hostIpCheckUrl)
         ipCheckUrl = snap.value(for: .ipCheckUrl, fallback: "https://api.ipify.org")
@@ -528,15 +528,6 @@ public struct SettingsView: View {
     @Bindable var diskGuard: DiskGuardManager
     @State private var model: SettingsViewModel
     public var onDismiss: (() -> Void)?
-
-    public init(controller: AppController, onDismiss: (() -> Void)? = nil) {
-        self.controller = controller
-        self.torrents = controller.torrents
-        self.powerGuard = controller.powerGuard
-        self.diskGuard = controller.diskGuard
-        self._model = State(initialValue: SettingsViewModel(selectedTab: .general, controller: controller))
-        self.onDismiss = onDismiss
-    }
 
     public init(
         controller: AppController,
@@ -732,9 +723,5 @@ public struct SettingsView: View {
         default:
             return "Stop the VPN to change locked settings."
         }
-    }
-
-    static func defaultDiagnosticsFilename() -> String {
-        DiagnosticsExportHelper.defaultFilename()
     }
 }

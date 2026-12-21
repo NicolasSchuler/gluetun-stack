@@ -233,40 +233,6 @@ public struct ProxyTelemetry: Codable, Equatable, Sendable {
         case upstreamErrors = "upstream_errors"
         case socks5Enabled = "socks5_enabled"
     }
-
-    public init(
-        schemaVersion: Int = 1,
-        startedAt: String? = nil,
-        uptimeSeconds: Int = 0,
-        activeConnections: Int = 0,
-        activeHttpConnections: Int = 0,
-        activeSocks5Connections: Int = 0,
-        totalConnections: Int = 0,
-        totalHttpConnections: Int = 0,
-        totalSocks5Connections: Int = 0,
-        bytesSent: Int64 = 0,
-        bytesReceived: Int64 = 0,
-        ssrfBlocked: Int = 0,
-        authFailures: Int = 0,
-        upstreamErrors: Int = 0,
-        socks5Enabled: Bool = false
-    ) {
-        self.schemaVersion = schemaVersion
-        self.startedAt = startedAt
-        self.uptimeSeconds = uptimeSeconds
-        self.activeConnections = activeConnections
-        self.activeHttpConnections = activeHttpConnections
-        self.activeSocks5Connections = activeSocks5Connections
-        self.totalConnections = totalConnections
-        self.totalHttpConnections = totalHttpConnections
-        self.totalSocks5Connections = totalSocks5Connections
-        self.bytesSent = bytesSent
-        self.bytesReceived = bytesReceived
-        self.ssrfBlocked = ssrfBlocked
-        self.authFailures = authFailures
-        self.upstreamErrors = upstreamErrors
-        self.socks5Enabled = socks5Enabled
-    }
 }
 
 public struct ProxyInfo: Codable, Equatable, Sendable {

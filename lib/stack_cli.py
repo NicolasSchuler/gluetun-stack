@@ -53,14 +53,15 @@ from gluetun_stack.constants import (  # noqa: E402
     LAUNCHD_LABEL,
     QBT_PASSWORD_SECRET_NAME,
     SCHEMA_VERSION,
+    STACK_CHECKER_ENV_PREFIX,
+    VPN_CLIENTS_NETWORK,
     VPN_MODE_SWITCH_MAP,
 )
-from gluetun_stack.diagnose_redact import (  # noqa: E402, F401
+from gluetun_stack.diagnose_redact import (  # noqa: E402
     DIAGNOSE_DEFAULT_LOG_LINES,
     DIAGNOSE_MAX_LOG_LINES,
     DIAGNOSE_VERDICT_MAP,
     MAX_DIAGNOSTIC_LOG_BYTES,
-    MAX_DIAGNOSTIC_SECRET_BYTES,
     redact_diagnostic_data,
     redact_diagnostic_text,
 )
@@ -72,9 +73,6 @@ from gluetun_stack.diagnose_redact import (  # noqa: E402
 )
 from gluetun_stack.diagnose_redact import (  # noqa: E402
     safe_file_mode_octal as _safe_file_mode_octal,
-)
-from gluetun_stack.diagnose_redact import (  # noqa: E402, F401
-    strip_control_preserve_newlines as _strip_control_preserve_newlines,
 )
 from gluetun_stack.dotenv import (  # noqa: E402
     dotenv_lookup,
@@ -89,34 +87,20 @@ from gluetun_stack.lifecycle_tx import verify_pinned_docker_version  # noqa: E40
 from gluetun_stack.monitor_state import (  # noqa: E402
     probe_monitor_live as _probe_monitor_live,
 )
-from gluetun_stack.monitor_state import (  # noqa: E402, F401
-    query_posix_write_lock as _query_posix_write_lock,
-)
 from gluetun_stack.progress import emit_progress_event  # noqa: E402
-from gluetun_stack.qbt_client import (  # noqa: E402, F401
-    ALLOWED_QBT_PREF_KEYS as _ALLOWED_QBT_PREF_KEYS,
-)
 from gluetun_stack.qbt_client import (  # noqa: E402
     TORRENT_COMPLETED_STATES as _TORRENT_COMPLETED_STATES,
 )
 from gluetun_stack.qbt_client import (  # noqa: E402
     TORRENT_ISSUE_STATES as _TORRENT_ISSUE_STATES,
 )
-from gluetun_stack.qbt_client import (  # noqa: E402, F401
-    TORRENT_MAX_FILE_BYTES,
-    TORRENT_MAX_MAGNET_BYTES,
-    TORRENT_MAX_RESPONSE_BYTES,
+from gluetun_stack.qbt_client import (  # noqa: E402
     TORRENT_MAX_STDIN_BYTES,
     TORRENT_MAX_STDIN_ITEMS,
-    TORRENT_MAX_SUBFOLDER_BYTES,
     TORRENT_MIN_HASH_PREFIX,
-    TORRENT_REQUEST_TIMEOUT_SECONDS,
     TORRENT_WEBUI_PORT,
     QbtClientError,
     QbtLoopbackClient,
-)
-from gluetun_stack.qbt_client import (  # noqa: E402, F401
-    TORRENT_PAUSED_STATES as _TORRENT_PAUSED_STATES,
 )
 from gluetun_stack.qbt_client import (  # noqa: E402
     read_qbt_password_secret as _read_qbt_password_secret,
@@ -405,17 +389,19 @@ def build_monitor_status(
     tracker_mode: str = helpers.DEFAULT_TRACKER_MODE,
 ) -> dict[str, Any]:
     previous = _load_existing_status(state_dir)
-    prev_vpn = previous.get("vpn") if isinstance(previous.get("vpn"), dict) else {}
-    prev_webui = (
-        previous.get("webui") if isinstance(previous.get("webui"), dict) else {}
+    raw_prev_vpn = previous.get("vpn")
+    prev_vpn: dict[str, Any] = raw_prev_vpn if isinstance(raw_prev_vpn, dict) else {}
+    raw_prev_webui = previous.get("webui")
+    prev_webui: dict[str, Any] = (
+        raw_prev_webui if isinstance(raw_prev_webui, dict) else {}
     )
-    prev_proxy = (
-        previous.get("proxy") if isinstance(previous.get("proxy"), dict) else {}
+    raw_prev_proxy = previous.get("proxy")
+    prev_proxy: dict[str, Any] = (
+        raw_prev_proxy if isinstance(raw_prev_proxy, dict) else {}
     )
-    prev_alert = (
-        previous.get("last_alert")
-        if isinstance(previous.get("last_alert"), dict)
-        else None
+    raw_prev_alert = previous.get("last_alert")
+    prev_alert: dict[str, Any] | None = (
+        raw_prev_alert if isinstance(raw_prev_alert, dict) else None
     )
     report = _read_fragment(checker_report_path)
     effective_profile = (
@@ -582,7 +568,7 @@ def build_monitor_status(
             "socks5_enabled": effective_socks5_enabled,
             "socks5_port": effective_socks5_port,
             "socks5_url_redacted": f"socks5h://127.0.0.1:{effective_socks5_port}",
-            "clients_network": "gluetun-vpn-clients",
+            "clients_network": VPN_CLIENTS_NETWORK,
             "reachable": proxy_reachable,
             "socks5_reachable": socks5_reachable,
             "credentials_configured": _proxy_credentials_configured(state_dir),
@@ -719,24 +705,23 @@ def collect_stack_status(
     }
 
     saved_state = saved_status.get("state") if isinstance(saved_status, dict) else None
-    saved_monitor = (
-        saved_status.get("monitor")
-        if isinstance(saved_status.get("monitor"), dict)
-        else {}
+    raw_saved_monitor = saved_status.get("monitor")
+    saved_monitor: dict[str, Any] = (
+        raw_saved_monitor if isinstance(raw_saved_monitor, dict) else {}
     )
-    saved_vpn = (
-        saved_status.get("vpn") if isinstance(saved_status.get("vpn"), dict) else {}
+    raw_saved_vpn = saved_status.get("vpn")
+    saved_vpn: dict[str, Any] = raw_saved_vpn if isinstance(raw_saved_vpn, dict) else {}
+    raw_saved_webui = saved_status.get("webui")
+    saved_webui: dict[str, Any] = (
+        raw_saved_webui if isinstance(raw_saved_webui, dict) else {}
     )
-    saved_webui = (
-        saved_status.get("webui") if isinstance(saved_status.get("webui"), dict) else {}
+    raw_saved_proxy = saved_status.get("proxy")
+    saved_proxy: dict[str, Any] = (
+        raw_saved_proxy if isinstance(raw_saved_proxy, dict) else {}
     )
-    saved_proxy = (
-        saved_status.get("proxy") if isinstance(saved_status.get("proxy"), dict) else {}
-    )
-    last_alert = (
-        saved_status.get("last_alert")
-        if isinstance(saved_status.get("last_alert"), dict)
-        else None
+    raw_last_alert = saved_status.get("last_alert")
+    last_alert: dict[str, Any] | None = (
+        raw_last_alert if isinstance(raw_last_alert, dict) else None
     )
 
     try:
@@ -872,7 +857,7 @@ def collect_stack_status(
             ),
             "socks5_port": effective_socks5_port,
             "socks5_url_redacted": f"socks5h://127.0.0.1:{effective_socks5_port}",
-            "clients_network": "gluetun-vpn-clients",
+            "clients_network": VPN_CLIENTS_NETWORK,
             "reachable": (
                 bool(saved_proxy.get("reachable"))
                 if monitor_running and effective_proxy_enabled
@@ -898,6 +883,56 @@ def collect_stack_status(
         },
         "last_alert": last_alert,
     }
+
+
+def _parse_utc_iso_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _alert_is_historical(status: dict[str, Any]) -> bool:
+    """Return True when last_alert predates a later verified passing check."""
+    alert = status.get("last_alert")
+    monitor = status.get("monitor")
+    if (
+        not isinstance(alert, dict)
+        or not isinstance(monitor, dict)
+        or status.get("state") != "running"
+        or not monitor.get("running")
+        or not monitor.get("ready")
+    ):
+        return False
+    last_exit = monitor.get("last_exit_code")
+    if isinstance(last_exit, bool) or last_exit != 0:
+        return False
+    alert_ts = _parse_utc_iso_timestamp(alert.get("timestamp"))
+    check_ts = _parse_utc_iso_timestamp(monitor.get("last_check_at"))
+    if alert_ts is None or check_ts is None:
+        return False
+    return check_ts > alert_ts
+
+
+def _format_alert_summary(status: dict[str, Any]) -> str:
+    alert = status["last_alert"]
+    severity = alert.get("severity", "warn")
+    timestamp = alert.get("timestamp")
+    message = alert.get("message", "")
+    tags = [str(severity)]
+    if _alert_is_historical(status):
+        tags.append("historical — superseded by passing check")
+    if isinstance(timestamp, str) and timestamp:
+        tags.append(timestamp)
+    return f"[{', '.join(tags)}] {message}"
 
 
 def format_status_human(status: dict[str, Any]) -> str:
@@ -943,11 +978,8 @@ def format_status_human(status: dict[str, Any]) -> str:
         )
     if status["lifecycle_lock"]["active"]:
         lines.append("Lock:      another stack lifecycle operation is running")
-    if status["last_alert"]:
-        alert = status["last_alert"]
-        lines.append(
-            f"Alert:     [{alert.get('severity', 'warn')}] {alert.get('message', '')}"
-        )
+    if isinstance(status.get("last_alert"), dict):
+        lines.append(f"Alert:     {_format_alert_summary(status)}")
     return "\n".join(lines)
 
 
@@ -1208,12 +1240,6 @@ def extract_wireguard_conf_info(conf_path: Path) -> tuple[str, dict[str, Any]]:
         )
     metadata = helpers.parse_wireguard_conf_metadata(text)
     return keys[0], metadata
-
-
-def extract_wireguard_private_key(conf_path: Path) -> str:
-    """Extract and validate one 44-char base64 PrivateKey without echoing it."""
-    key, _ = extract_wireguard_conf_info(conf_path)
-    return key
 
 
 def detect_available_runtimes() -> list[dict[str, str]]:
@@ -3316,6 +3342,8 @@ def _pinned_engine_cmd(state_dir: Path) -> tuple[list[str], dict[str, str]] | No
         record = helpers.runtime_load(runtime_path)
     except (OSError, ValueError):
         return None
+    if record is None:
+        return None
     engine = record["engine"]
     name = record["name"]
     expected = record.get("endpoint")
@@ -3426,7 +3454,7 @@ def _audit_external_proxy_clients(state_dir: Path) -> dict[str, Any]:
             "or start your container VM first"
         )
     cmd, clean_env = pinned
-    clients_network = "gluetun-vpn-clients"
+    clients_network = VPN_CLIENTS_NETWORK
     try:
         net_rc, net_raw = helpers._run_bounded(
             [*cmd, "network", "inspect", clients_network],
@@ -3509,15 +3537,13 @@ def _audit_external_proxy_clients(state_dir: Path) -> dict[str, Any]:
 
     extra_networks: set[str] = set()
     for item in containers:
-        net_settings = (
-            item.get("NetworkSettings")
-            if isinstance(item.get("NetworkSettings"), dict)
-            else {}
+        raw_net_settings = item.get("NetworkSettings")
+        net_settings: dict[str, Any] = (
+            raw_net_settings if isinstance(raw_net_settings, dict) else {}
         )
-        nets_map = (
-            net_settings.get("Networks")
-            if isinstance(net_settings.get("Networks"), dict)
-            else {}
+        raw_nets_map = net_settings.get("Networks")
+        nets_map: dict[str, Any] = (
+            raw_nets_map if isinstance(raw_nets_map, dict) else {}
         )
         for net_name in nets_map:
             if net_name != clients_network:
@@ -4521,7 +4547,7 @@ def _run_diagnostic_check(
         return {"ran": False, "reason": "stack is not running"}
     env = os.environ.copy()
     env["SHOW_IPS"] = "0"
-    for checker_key in [k for k in env if k.startswith("STACK_CHECKER_")]:
+    for checker_key in [k for k in env if k.startswith(STACK_CHECKER_ENV_PREFIX)]:
         env.pop(checker_key, None)
     if code_dir.resolve() != state_dir.resolve():
         env["GLUETUN_STACK_HOME"] = str(state_dir)
@@ -4842,6 +4868,11 @@ def format_diagnostics_text(snapshot: dict[str, Any]) -> str:
             f"port={status['proxy']['port']} "
             f"credentials_configured={status['proxy']['credentials_configured']}",
             f"- Lifecycle lock active: {status['lifecycle_lock']['active']}",
+            *(
+                [f"- Last alert: {_format_alert_summary(status)}"]
+                if isinstance(status.get("last_alert"), dict)
+                else []
+            ),
             "",
             "## Configuration & Secret Health",
             f"- .env present: {cfg['env']['present']} "
@@ -8495,6 +8526,9 @@ def manage_torrent(
         else:
             positionals.append(arg)
         idx += 1
+
+    prepared: list[tuple[str, Any]] = []
+    save_path = "/downloads"
 
     # Validate arguments before connecting so malformed inputs never hit the API.
     if subcmd == "list":

@@ -1,8 +1,14 @@
 # shellcheck shell=sh
 # shellcheck disable=SC2034  # runtime fields are shared by the entry points
-
-# One engine target per process. The saved selection is independent of Compose
-# and .env so even a broken project can still be stopped on the correct engine.
+#
+# Shared container-runtime, pinned-endpoint, and lifecycle-lock helpers.
+# Sourced by root entry points (`start-stack.sh`, `stop-stack.sh`,
+# `check-connection.sh`, `monitor-stack.sh`, `stack-compose.sh`); never executed
+# directly.
+#
+# Invariant: every process pins to one verified `(engine, name, endpoint)` from
+# `.runtime.json` (never altering global docker/podman defaults) and serializes
+# mutations via FD 9 on `.monitor/lifecycle.guard`.
 if [ -z "${code_dir:-}" ]; then
   code_dir=${project_dir:?container-runtime.sh must be sourced by a stack entry point}
 fi
@@ -25,6 +31,7 @@ stack_compose_provider=''
 stack_compose_no_trunc=0
 stack_podman_machine=''
 
+# Resolve and validate the Python 3.11+ interpreter (honoring GLUETUN_STACK_PYTHON).
 stack_require_python() {
   if [ -n "${GLUETUN_STACK_PYTHON:-}" ]; then
     if [ -f "$GLUETUN_STACK_PYTHON" ] && [ -x "$GLUETUN_STACK_PYTHON" ]; then
@@ -53,10 +60,7 @@ stack_require_python() {
   return 1
 }
 
-stack_py() {
-  "$stack_python" "$@"
-}
-
+# Return the cached-bytecode launcher when present, falling back to stack_helpers.py.
 stack_helper_script() {
   if [ -r "$code_dir/lib/stack_entry.py" ]; then
     printf '%s/lib/stack_entry.py\n' "$code_dir"
@@ -65,6 +69,7 @@ stack_helper_script() {
   fi
 }
 
+# Invoke a lib/stack_helpers.py subcommand with the resolved Python interpreter.
 stack_runtime_helper() {
   "$stack_python" "$(stack_helper_script)" "$@"
 }

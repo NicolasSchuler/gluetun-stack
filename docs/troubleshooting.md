@@ -411,9 +411,32 @@ catalog hasn’t been created yet. Read the final verdict.
 - `qBittorrent has no automatic tracker list yet` means the initial sync may
   still be pending. [Check tracker synchronization](maintenance.md#tracker-synchronization).
 
-In Gluetun’s port-forwarding log, `[0/0] -> "-" [1]` can appear under
-`ERROR` on a successful startup request. A connection refusal during
-shutdown can be expected because qBittorrent stops before Gluetun.
+The following upstream container log lines and status fields are also expected
+under this stack’s hardened defaults (when `stop-stack.sh` or
+`check-connection.sh` prints container logs, it labels them `[benign: …]`):
+
+- **Gluetun `401 GET /v1/vpn/status` and `401 GET /v1/publicip/ip`** · Expected
+  on every live check: `check-connection.sh` probes the control server without
+  credentials to prove it refuses unauthenticated requests.
+- **Gluetun `listening for ICMP packets: socket open not permitted`,
+  `reverting VPN interface tun0 MTU to 1320`, and `permanently falling back to
+  plain DNS over UDP checks`** · Expected because `NET_RAW` is intentionally
+  dropped; Gluetun falls back cleanly to MTU 1320 and DNS-over-UDP health
+  checks.
+- **Gluetun port-forwarding `[0/0] -> "-" [1]` (older images/configs) or
+  shutdown connection refusal** · A `[0/0] -> "-" [1]` line under `ERROR` was
+  `wget -nv` printing its normal HTTP 200 summary to stderr (suppressed on
+  success in current `compose.qbittorrent.yaml`). A connection refusal during
+  shutdown is expected because qBittorrent stops before Gluetun.
+- **qBittorrent `LocalPeer: failed to listen on local socket. Error:
+  QLocalServer::listen: Unknown error 22`** · Benign Qt single-instance socket
+  warning inside containerized `qbittorrent-nox`.
+- **`status.json` `last_alert` from an earlier run** · Historical monitor
+  alerts stay recorded in `.monitor/status.json` until superseded or
+  acknowledged so past warnings are not silently lost. When a newer passing
+  check has verified the running stack, `gluetun-stack status` and
+  `gluetun-stack diagnose` mark the alert as `historical — superseded by
+  passing check`.
 
 ## A monitor alert, or the stack stopped by itself
 

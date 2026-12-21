@@ -90,7 +90,7 @@ public final class AppController {
         }
     }
     public var quickSwitchNotice: String?
-    public private(set) var wakeEventCount: Int = 0
+    internal private(set) var wakeEventCount: Int = 0
     public var operationProgress: OperationProgressTracker = OperationProgressTracker()
     public var showCountryFlags: Bool {
         didSet {

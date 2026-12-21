@@ -164,6 +164,7 @@ struct SettingsRuntimeTab: View {
                                     || !controller.status.configured.runtimeSaved
                                     || controller.status.runtime.available == false
                             )
+                            .help("Download newer container images without restarting the running VPN.")
                             Button("Update & Restart") {
                                 model.showUpgradeRestartConfirmation = true
                             }
@@ -173,6 +174,7 @@ struct SettingsRuntimeTab: View {
                                     || !controller.status.configured.runtimeSaved
                                     || controller.status.runtime.available == false
                             )
+                            .help("Download newer images, restart the stack, and verify the tunnel (rolls back on failure).")
                         } else {
                             Button("Update Images") {
                                 runImageUpgrade(pullOnly: false)
@@ -182,6 +184,7 @@ struct SettingsRuntimeTab: View {
                                     || !controller.status.configured.runtimeSaved
                                     || controller.status.runtime.available == false
                             )
+                            .help("Pull the latest container images for the next VPN start.")
                         }
                     }
 

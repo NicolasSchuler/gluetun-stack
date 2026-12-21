@@ -263,7 +263,7 @@ struct TorrentTests {
         // Valid login sets cookie and sends Origin/Referer
         let validCred = ["go", "od"].joined()
         try await client.login(username: "admin", password: validCred)
-        let (transfer, items) = try await client.fetchSnapshot()
+        let (transfer, items) = try await client.syncMaindata()
         #expect(transfer.dlInfoSpeed == 1_234)
         #expect(items.count == 1)
         #expect(server.sawOriginHeader)
@@ -585,14 +585,166 @@ struct TorrentTests {
         #expect(stalledZeroSeeds.isIssue)
         #expect(missingFiles.isIssue)
     }
+
+    @MainActor
+    @Test("Clipboard magnet detection caches by changeCount, honors skipAddConfirmation, clears after add, and ignores self-copy")
+    func clipboardMagnetDetectionAndQuickAddFlow() async throws {
+        let stateDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: stateDir) }
+        let defaults = UserDefaults(suiteName: "clipboard-test-\(UUID().uuidString)")!
+        let clipboard = FakeClipboardService()
+        let services = PlatformServices(
+            clipboard: clipboard,
+            workspace: NoOpWorkspaceLauncher(),
+            notifications: NoOpNotificationService(),
+            loginItem: NoOpLoginItemService(),
+            isLiveEnvironment: true
+        )
+        let manager = TorrentManager(
+            stateDir: stateDir,
+            defaults: defaults,
+            services: services
+        )
+        defer { manager.shutdown() }
+
+        var openDashboardCount = 0
+        manager.onOpenDashboard = { openDashboardCount += 1 }
+
+        let magnetA = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Debian+ISO"
+        clipboard.set(magnetA)
+        manager.checkClipboardForMagnet()
+        #expect(manager.clipboardMagnet?.displayName == "Debian ISO")
+
+        // Dismissing clears the prompt and does not reappear while changeCount is unchanged.
+        manager.clearClipboardMagnet()
+        #expect(manager.clipboardMagnet == nil)
+        manager.checkClipboardForMagnet()
+        #expect(manager.clipboardMagnet == nil)
+
+        // A new clipboard write re-triggers detection.
+        let magnetB = "magnet:?xt=urn:btih:fedcba9876543210fedcba9876543210fedcba98&dn=Ubuntu+ISO"
+        clipboard.set(magnetB)
+        manager.checkClipboardForMagnet()
+        #expect(manager.clipboardMagnet?.displayName == "Ubuntu ISO")
+
+        // Default confirmation flow opens Dashboard with pendingAddDraft.
+        manager.addClipboardMagnet()
+        #expect(manager.pendingAddDraft?.displayName == "Ubuntu ISO")
+        #expect(openDashboardCount == 1)
+
+        // Submitting clears both the draft and the matching clipboard prompt.
+        let draft = try #require(manager.pendingAddDraft)
+        manager.dismissPendingAddDraft()
+        await manager.submitOrQueue(source: draft, options: AddTorrentOptions(), startVpnIfNeeded: false)
+        #expect(manager.pendingAddDraft == nil)
+        #expect(manager.clipboardMagnet == nil)
+        #expect(manager.queuedTorrents.count == 1)
+
+        // With skipAddConfirmation enabled, addClipboardMagnet queues directly without opening a draft.
+        let magnetC = "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&dn=Fedora+ISO"
+        clipboard.set(magnetC)
+        manager.checkClipboardForMagnet()
+        #expect(manager.clipboardMagnet?.displayName == "Fedora ISO")
+        manager.skipAddConfirmation = true
+        manager.addClipboardMagnet()
+        for _ in 0..<20 where manager.queuedTorrents.count < 2 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(manager.pendingAddDraft == nil)
+        #expect(manager.clipboardMagnet == nil)
+        #expect(manager.queuedTorrents.count == 2)
+
+        // Copying a magnet link out of the app does not re-trigger the clipboard prompt.
+        let existing = TorrentItem(
+            hash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            name: "Existing ISO",
+            size: 1024,
+            progress: 1.0,
+            state: .uploading,
+            magnetUri: "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&dn=Existing+ISO"
+        )
+        #expect(manager.copyMagnetLink(item: existing))
+        manager.checkClipboardForMagnet()
+        #expect(manager.clipboardMagnet == nil)
+
+        // Non-magnet clipboard text clears any previously detected magnet.
+        clipboard.set(magnetA)
+        manager.checkClipboardForMagnet()
+        #expect(manager.clipboardMagnet != nil)
+        clipboard.set("https://example.com/not-a-magnet")
+        manager.checkClipboardForMagnet()
+        #expect(manager.clipboardMagnet == nil)
+
+        // VPN-only profile refuses addClipboardMagnet() fail-closed.
+        clipboard.set(magnetA)
+        manager.checkClipboardForMagnet()
+        manager.handleStackStatusChange(StackStatus(profile: .vpnOnly, state: .stopped))
+        manager.addClipboardMagnet()
+        #expect(manager.errorMessage?.contains("VPN-only") == true)
+        #expect(manager.pendingAddDraft == nil)
+
+        // Pasteboard resolution prefers a magnet URI in `.URL` even when browsers
+        // put anchor text in `.string`, and falls back past whitespace `.string`.
+        #expect(
+            PasteboardClipboardService.resolveClipboardString(
+                plain: "Download Debian ISO",
+                url: "  \(magnetA)\n"
+            ) == magnetA
+        )
+        #expect(
+            PasteboardClipboardService.resolveClipboardString(
+                plain: "   \n",
+                url: "https://example.com/file"
+            ) == "https://example.com/file"
+        )
+        #expect(
+            PasteboardClipboardService.resolveClipboardString(
+                plain: "  hello  ",
+                url: "https://example.com"
+            ) == "hello"
+        )
+        #expect(
+            PasteboardClipboardService.resolveClipboardString(plain: "  ", url: " ") == nil
+        )
+    }
+}
+
+final class FakeClipboardService: ClipboardService, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _string: String?
+    private var _changeCount: Int = 0
+
+    func set(_ value: String?) {
+        lock.lock()
+        _string = value
+        _changeCount += 1
+        lock.unlock()
+    }
+
+    @MainActor
+    func copyString(_ value: String) {
+        set(value)
+    }
+
+    @MainActor
+    func readString() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _string
+    }
+
+    @MainActor
+    func changeCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _changeCount
+    }
 }
 
 // MARK: - Ephemeral Loopback Fake qBittorrent Server
 
 struct RecordedQbtRequest: Sendable {
-    let method: String
     let path: String
-    let query: String
     let body: String
 }
 
@@ -689,11 +841,6 @@ final class FakeQbtLoopbackServer: @unchecked Sendable {
         _queuedMaindataResponses.append(json)
     }
 
-    func enqueuePeersResponse(_ json: String) {
-        lock.lock(); defer { lock.unlock() }
-        _queuedPeersResponses.append(json)
-    }
-
     init(webapiVersion: String) throws {
         self.webapiVersion = webapiVersion
         let fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -785,11 +932,9 @@ final class FakeQbtLoopbackServer: @unchecked Sendable {
         guard let requestLine = lines.first else { return }
         let parts = requestLine.split(separator: " ")
         guard parts.count >= 2 else { return }
-        let method = String(parts[0])
         let fullTarget = String(parts[1])
         let targetSplit = fullTarget.split(separator: "?", maxSplits: 1)
         let pathOnly = String(targetSplit[0])
-        let queryOnly = targetSplit.count > 1 ? String(targetSplit[1]) : ""
 
         var contentLength = 0
         var cookieHeader = ""
@@ -817,7 +962,7 @@ final class FakeQbtLoopbackServer: @unchecked Sendable {
         lock.lock()
         _recordedPaths.append(pathOnly)
         _recordedRequests.append(
-            RecordedQbtRequest(method: method, path: pathOnly, query: queryOnly, body: bodyString)
+            RecordedQbtRequest(path: pathOnly, body: bodyString)
         )
         lock.unlock()
 

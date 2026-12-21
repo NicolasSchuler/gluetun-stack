@@ -14,19 +14,23 @@ target-version = "py311"
 
 [lint]
 select = [
-  "F",    # pyflakes
-  "E",    # pycodestyle errors
-  "W",    # pycodestyle warnings
-  "I",    # import ordering
-  "UP",   # pyupgrade
-  "B",    # bugbear
-  "C4",   # comprehensions
-  "SIM",  # simplifications
-  "RET",  # return-path clarity
-  "EXE",  # shebang and executable bit must agree
-  "TRY",  # exception antipatterns
-  "S",    # bandit security checks
-  "PTH",  # prefer pathlib over os.path
+  "F",     # pyflakes
+  "E",     # pycodestyle errors
+  "W",     # pycodestyle warnings
+  "I",     # import ordering
+  "UP",    # pyupgrade
+  "B",     # bugbear
+  "C4",    # comprehensions
+  "SIM",   # simplifications
+  "RET",   # return-path clarity
+  "EXE",   # shebang and executable bit must agree
+  "TRY",   # exception antipatterns
+  "S",     # bandit security checks
+  "PTH",   # prefer pathlib over os.path
+  "ARG",   # unused function/method arguments
+  "D100",  # module docstring on non-test modules
+  "D101",  # class docstring on core package & security helpers
+  "D103",  # public function docstring on core package & security helpers
   "RUF",
 ]
 ignore = [
@@ -39,8 +43,20 @@ ignore = [
 # The suite asserts, shells out to the scripts under test, and resolves them
 # through PATH so the fakes can intercept — all three are the point of it. S104
 # likewise: the 0.0.0.0 fixture *is* the wildcard bind under test, the failure
-# the checker has to catch.
-"tests/*" = ["S101", "S603", "S607", "S104"]
+# the checker has to catch. Fake callbacks routinely accept unused parameters.
+"tests/*" = ["S101", "S603", "S607", "S104", "ARG", "D100", "D101", "D103"]
+# Keep D101/D103 scoped to lib/gluetun_stack/*, gluetun/*, and lib/geoip-lookup.py;
+# legacy entry scripts and E2E harnesses still require module docstrings (D100).
+"e2e/*" = ["D101", "D103"]
+"packaging/*" = ["D101", "D103"]
+"lib/cli_main.py" = ["D101", "D103"]
+"lib/completion_hooks.py" = ["D101", "D103"]
+"lib/country_ranking.py" = ["D101", "D103"]
+"lib/monitor-files.py" = ["D101", "D103"]
+"lib/select-countries.py" = ["D101", "D103"]
+"lib/stack_cli.py" = ["D101", "D103"]
+"lib/stack_entry.py" = ["D101", "D103"]
+"lib/stack_helpers.py" = ["D101", "D103"]
 
 [lint.isort]
 required-imports = ["from __future__ import annotations"]

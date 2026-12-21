@@ -1,0 +1,28 @@
+# Development tooling environment for Gluetun Stack.
+# Production scripts under lib/, gluetun/, and packaging/ remain stdlib-only
+# Python 3.11+ with zero runtime dependencies.
+#
+# Usage:
+#   uv sync
+#   uv run ruff check .
+#   uv run pyright
+#   uv run vulture lib gluetun packaging vulture_whitelist.py --min-confidence 80
+#   uv run yamllint -c .yamllint.yml compose*.yaml .github/workflows/*.yml
+
+[project]
+name = "gluetun-stack-dev"
+version = "0.0.0"
+description = "Development and static-analysis tooling for gluetun-stack (runtime scripts remain stdlib-only)."
+requires-python = ">=3.11"
+dependencies = []
+
+[dependency-groups]
+dev = [
+  "pyright>=1.1.390",
+  "ruff>=0.11.0",
+  "vulture>=2.14",
+  "yamllint>=1.35.1",
+]
+
+[tool.uv]
+package = false

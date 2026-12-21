@@ -230,6 +230,7 @@ public struct TorrentRowView: View, Equatable {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .help(item.name)
                     if item.forceStart {
                         Image(systemName: "bolt.fill")
                             .font(.caption)
@@ -269,6 +270,7 @@ public struct TorrentRowView: View, Equatable {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                        .help(metadataLine)
                 }
             }
 
@@ -797,6 +799,7 @@ public struct AddTorrentSheetView: View {
                                             .font(.callout)
                                             .lineLimit(1)
                                             .truncationMode(.middle)
+                                            .help(file.path)
                                     }
                                     .toggleStyle(.checkbox)
                                     Spacer(minLength: 8)
@@ -865,16 +868,6 @@ public struct RemoveTorrentConfirmationSheet: View {
     public let onConfirm: (Bool) -> Void
 
     @StateObject private var model = RemoveTorrentConfirmationModel()
-
-    public init(
-        item: TorrentItem,
-        onCancel: @escaping () -> Void,
-        onConfirm: @escaping (Bool) -> Void
-    ) {
-        self.items = [item]
-        self.onCancel = onCancel
-        self.onConfirm = onConfirm
-    }
 
     public init(
         items: [TorrentItem],

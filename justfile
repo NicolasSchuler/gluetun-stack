@@ -34,36 +34,67 @@ install *args:
   fi; \
   printf 'PASS: installed /Applications/Gluetun Stack.app\n'
 
-# Run Python and shell linters
+# Run Python, shell, YAML, and Swift linters (uses uv virtualenv when available)
 lint:
-  ruff check .
-  shellcheck -s sh ./*.sh gluetun-stack lib/*.sh qbittorrent/sync-trackers.sh packaging/*.sh
+  @if command -v uv >/dev/null 2>&1; then \
+    uv run ruff check . && \
+    uv run pyright && \
+    uv run vulture lib gluetun packaging vulture_whitelist.py --min-confidence 80 && \
+    uv run yamllint -c .yamllint.yml compose*.yaml .github/workflows/*.yml; \
+  else \
+    ruff check . && \
+    if command -v pyright >/dev/null 2>&1; then pyright; fi; \
+  fi
+  shellcheck -s sh ./*.sh gluetun-stack lib/*.sh qbittorrent/sync-trackers.sh packaging/*.sh .githooks/pre-commit
+  @if command -v swiftlint >/dev/null 2>&1; then (cd macos-app && swiftlint lint --strict --config .swiftlint.yml); fi
+
+# Run Periphery dead-code scan on macos-app/
+lint-swift-deadcode:
+  @xcode_dev="/Applications/Xcode.app/Contents/Developer"; \
+  if [ -z "${DEVELOPER_DIR:-}" ] && [ -x "$xcode_dev/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift" ]; then \
+    export DEVELOPER_DIR="$xcode_dev"; \
+  fi; \
+  cd macos-app; \
+  if swift build --build-tests --build-system native >/dev/null 2>&1; then \
+    bin_path="$(swift build --build-system native --show-bin-path)"; \
+  else \
+    swift build --build-tests >/dev/null; \
+    bin_path="$(swift build --show-bin-path)"; \
+  fi; \
+  periphery scan --config .periphery.yml --skip-build --index-store-path "${bin_path}/index/store"
 
 # Run the Podman fake-engine regression test suite (parallel)
 test:
   python3 tests/run_tests.py
 
-# Run the Docker fake-engine safety regression suite
+# Run the Docker fake-engine safety regression suite (kept in sync with ci.yml)
 test-docker:
-  PYTHONPATH=tests TEST_CONTAINER_ENGINE=docker python3 -m unittest \
+  PYTHONPATH=tests TEST_CONTAINER_ENGINE=docker python3 tests/run_tests.py -v \
     test_checker test_lifecycle test_monitor test_compose \
-    test_runtime.ProductionHelperTests test_packaging_cli -v
+    test_runtime.ProductionHelperTests test_packaging_cli test_proxy_guard \
+    test_torrent_cli test_dns_and_socks5 test_wireguard_tuning test_completion_hooks
 
-# Run macOS app Swift tests
+# Run macOS app Swift tests with warnings-as-errors
 test-swift:
   @clt_plugin="/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing/libTestingMacros.dylib"; \
   xcode_dev="/Applications/Xcode.app/Contents/Developer"; \
   if [ -z "${DEVELOPER_DIR:-}" ] \
     && [ "$(xcode-select -p 2>/dev/null || :)" = "/Library/Developer/CommandLineTools" ] \
     && [ -x "$xcode_dev/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift" ]; then \
-    cd macos-app && DEVELOPER_DIR="$xcode_dev" swift test; \
+    cd macos-app && DEVELOPER_DIR="$xcode_dev" swift test -Xswiftc -warnings-as-errors; \
   elif [ -z "${DEVELOPER_DIR:-}" ] \
     && [ "$(xcode-select -p 2>/dev/null || :)" = "/Library/Developer/CommandLineTools" ] \
     && [ -f "$clt_plugin" ]; then \
-    cd macos-app && swift test -Xswiftc -load-plugin-library -Xswiftc "$clt_plugin"; \
+    cd macos-app && swift test -Xswiftc -warnings-as-errors -Xswiftc -load-plugin-library -Xswiftc "$clt_plugin"; \
   else \
-    cd macos-app && swift test; \
+    cd macos-app && swift test -Xswiftc -warnings-as-errors; \
   fi
+
+# Install optional fast local pre-commit hooks (.githooks/pre-commit)
+install-hooks:
+  chmod +x .githooks/pre-commit
+  git config core.hooksPath .githooks
+  printf 'PASS: enabled git hooks in .githooks/\n'
 
 # Run linters and all automated test suites
 check: lint test test-docker test-swift

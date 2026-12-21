@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Offline MaxMind DB (MMDB) GeoIP reader and city-database validator."""
 
 from __future__ import annotations
 
@@ -35,10 +36,12 @@ UINT_MAX_BYTES = {5: 2, 6: 4, 9: 8, 10: 16}
 
 
 class InvalidDatabaseError(ValueError):
-    pass
+    """Raised when an MMDB file is malformed, truncated, or exceeds decode bounds."""
 
 
 class Decoder:
+    """Bounded MaxMind DB data-section decoder defending against pointer loops."""
+
     def __init__(
         self,
         data: bytes | mmap.mmap,
@@ -179,6 +182,8 @@ def _open_database_view(path: Path) -> tuple[bytes | mmap.mmap, mmap.mmap | None
 
 
 class MmdbReader:
+    """Read-only, symlink-safe memory-mapped MaxMind DB lookup reader."""
+
     def __init__(self, path: Path) -> None:
         self._mmap: mmap.mmap | None = None
         self.data, self._mmap = _open_database_view(path)
@@ -296,6 +301,7 @@ class MmdbReader:
 
 
 def english_name(value: Any) -> str:
+    """Extract and sanitize the English display name from an MMDB name map."""
     if not isinstance(value, dict):
         return ""
     names = value.get("names")
@@ -307,6 +313,7 @@ def english_name(value: Any) -> str:
 
 
 def subdivision_name(record: dict[str, Any]) -> str:
+    """Extract the primary subdivision (state/province) English name."""
     subdivisions = record.get("subdivisions")
     if isinstance(subdivisions, list) and subdivisions:
         return english_name(subdivisions[0])
@@ -316,6 +323,7 @@ def subdivision_name(record: dict[str, Any]) -> str:
 
 
 def format_location(record: dict[str, Any]) -> str:
+    """Format an MMDB city record into a sanitized human-readable label."""
     candidates = [
         english_name(record.get("city")),
         subdivision_name(record),
@@ -332,8 +340,10 @@ def format_location(record: dict[str, Any]) -> str:
         latitude = location.get("latitude")
         longitude = location.get("longitude")
         if (
-            type(latitude) in (int, float)
-            and type(longitude) in (int, float)
+            isinstance(latitude, (int, float))
+            and not isinstance(latitude, bool)
+            and isinstance(longitude, (int, float))
+            and not isinstance(longitude, bool)
             and math.isfinite(latitude)
             and math.isfinite(longitude)
             and -90.0 <= latitude <= 90.0
@@ -380,6 +390,7 @@ def describe_address(reader: MmdbReader, address_text: str) -> str:
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse CLI arguments for MMDB validation or single-IP lookup."""
     parser = argparse.ArgumentParser(
         description="Look up an IP in a local MMDB GeoIP database"
     )
@@ -397,6 +408,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    """CLI entry point for offline GeoIP lookups and database validation."""
     import json
 
     args = parse_args()

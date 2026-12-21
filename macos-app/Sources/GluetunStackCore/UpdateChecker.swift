@@ -87,13 +87,6 @@ public struct UpdateChecker: Sendable {
         return url.standardized
     }
 
-    public func checkLatest(currentVersion: String) async -> UpdateRelease? {
-        if case let .updateAvailable(release) = await checkLatestResult(currentVersion: currentVersion) {
-            return release
-        }
-        return nil
-    }
-
     public func checkLatestResult(currentVersion: String) async -> UpdateCheckOutcome {
         var request = URLRequest(url: endpoint)
         request.timeoutInterval = 8

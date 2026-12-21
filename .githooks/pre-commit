@@ -1,0 +1,30 @@
+#!/bin/sh
+# Fast local pre-commit checks (<3s): Python lint/types/dead-code/YAML via uv,
+# ShellCheck, SwiftLint (if installed), and stdlib reachability/doc-link checks.
+# Enable with: `just install-hooks`.
+
+set -eu
+
+if command -v uv >/dev/null 2>&1; then
+  uv run ruff check .
+  uv run pyright
+  uv run vulture lib gluetun packaging vulture_whitelist.py --min-confidence 80
+  uv run yamllint -c .yamllint.yml compose*.yaml .github/workflows/*.yml
+else
+  if command -v ruff >/dev/null 2>&1; then
+    ruff check .
+  fi
+  if command -v pyright >/dev/null 2>&1; then
+    pyright
+  fi
+fi
+
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck -s sh ./*.sh gluetun-stack lib/*.sh qbittorrent/sync-trackers.sh packaging/*.sh .githooks/pre-commit
+fi
+
+if command -v swiftlint >/dev/null 2>&1; then
+  (cd macos-app && swiftlint lint --strict --config .swiftlint.yml)
+fi
+
+PYTHONPATH=tests python3 -m unittest test_dead_code

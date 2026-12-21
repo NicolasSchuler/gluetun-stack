@@ -154,7 +154,6 @@ public struct TorrentInspectorContentView: View {
             MultiTorrentInspectorView(
                 items: selected,
                 torrents: torrents,
-                trackerMode: trackerMode,
                 onClose: onClose
             )
         } else {
@@ -491,18 +490,24 @@ private struct SingleTorrentInspectorView: View {
                 inspectorSectionHeader("Swarm & Progress")
                 HStack {
                     statPair("Seeds", "\(item.numSeeds) (\(item.numComplete))")
+                        .help("Connected seeds (total seeds reported in swarm)")
                     Spacer()
                     statPair("Peers", "\(item.numLeechs) (\(item.numIncomplete))")
+                        .help("Connected peers/leechers (total reported in swarm)")
                     Spacer()
                     statPair("Ratio", TorrentFormatters.formatRatio(item.ratio))
+                        .help("Uploaded divided by downloaded for this torrent")
                 }
                 HStack {
                     statPair("Seeded", TorrentFormatters.formatDurationSeconds(item.seedingTime))
+                        .help("Total active seeding time")
                     Spacer()
                     let avail = item.availability >= 0 ? String(format: "%.2f", item.availability) : "—"
                     statPair("Availability", avail)
+                        .help("Distributed copies available in the swarm. Below 1.00 means no complete copy is currently reachable.")
                     Spacer()
                     statPair("Queue", item.priority > 0 ? "#\(item.priority)" : "—")
+                        .help("Position in qBittorrent's transfer queue")
                 }
             }
 
@@ -597,6 +602,7 @@ private struct SingleTorrentInspectorView: View {
                             .monospacedDigit()
                     }
                 }
+                .help("Stop seeding after this long with no upload activity.")
 
                 HStack(spacing: 6) {
                     Text("Action")
@@ -610,6 +616,7 @@ private struct SingleTorrentInspectorView: View {
                     .labelsHidden()
                     .controlSize(.small)
                 }
+                .help("What qBittorrent does once share limits are met.")
 
                 HStack(spacing: 6) {
                     Text("Match")
@@ -623,6 +630,7 @@ private struct SingleTorrentInspectorView: View {
                     .labelsHidden()
                     .controlSize(.small)
                 }
+                .help("Whether reaching any single limit or all configured limits triggers the action.")
 
                 if hasHitAndRunRisk {
                     inspectorWarning(
@@ -662,6 +670,7 @@ private struct SingleTorrentInspectorView: View {
                     )
                 )
                 .controlSize(.small)
+                .help("Download pieces in order. Useful for streaming, but can slow swarm distribution.")
 
                 Toggle(
                     "Prioritize first & last pieces",
@@ -678,6 +687,7 @@ private struct SingleTorrentInspectorView: View {
                     )
                 )
                 .controlSize(.small)
+                .help("Download file headers and footers first for faster media previews.")
 
                 Toggle(
                     "Force start (bypass queue)",
@@ -694,6 +704,7 @@ private struct SingleTorrentInspectorView: View {
                     )
                 )
                 .controlSize(.small)
+                .help("Start immediately, ignoring qBittorrent's active-transfer queue limits.")
 
                 HStack(spacing: 6) {
                     Text("Queue")
@@ -733,6 +744,7 @@ private struct SingleTorrentInspectorView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .controlSize(.small)
+                    .help("Ask trackers immediately for fresh peers")
 
                     Button {
                         Task {
@@ -745,6 +757,7 @@ private struct SingleTorrentInspectorView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .controlSize(.small)
+                    .help("Re-verify downloaded files against torrent piece hashes")
                 }
 
                 HStack(spacing: 6) {
@@ -760,6 +773,11 @@ private struct SingleTorrentInspectorView: View {
                     }
                     .controlSize(.small)
                     .disabled((item.magnetUri ?? "").isEmpty)
+                    .help(
+                        (item.magnetUri ?? "").isEmpty
+                            ? "Magnet link unavailable for this torrent"
+                            : "Copy this torrent's magnet URI to the clipboard"
+                    )
 
                     Button {
                         exportTorrentWithSavePanel()
@@ -768,6 +786,7 @@ private struct SingleTorrentInspectorView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .controlSize(.small)
+                    .help("Save a copy of the .torrent metadata file")
                 }
 
                 HStack(spacing: 6) {
@@ -778,6 +797,7 @@ private struct SingleTorrentInspectorView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .controlSize(.small)
+                    .help("Reveal downloaded files in Finder")
 
                     if item.isCompleted {
                         Button {
@@ -787,6 +807,7 @@ private struct SingleTorrentInspectorView: View {
                                 .frame(maxWidth: .infinity)
                         }
                         .controlSize(.small)
+                        .help("Open completed media in your default player")
                     }
 
                     Button(role: .destructive) {
@@ -796,6 +817,7 @@ private struct SingleTorrentInspectorView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .controlSize(.small)
+                    .help("Remove torrent from qBittorrent (optionally deleting files)")
                 }
             }
         }
@@ -894,6 +916,7 @@ private struct SingleTorrentInspectorView: View {
                                     .font(.caption)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
+                                    .help(file.name)
                             }
                             .toggleStyle(.checkbox)
                             Spacer(minLength: 4)
@@ -1027,6 +1050,7 @@ private struct SingleTorrentInspectorView: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .textSelection(.enabled)
+                            .help(tr.url)
                         Spacer(minLength: 4)
                         trackerStatusBadge(tr)
                     }
@@ -1046,6 +1070,7 @@ private struct SingleTorrentInspectorView: View {
                             .font(.caption)
                             .foregroundStyle(tr.status.isFailure ? .primary : .secondary)
                             .lineLimit(2)
+                            .help(tr.msg)
                     }
                 }
                 .padding(.horizontal, 8)
@@ -1139,14 +1164,20 @@ private struct SingleTorrentInspectorView: View {
                         if idx > 0 { Divider() }
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 5) {
+                                let peerCountryLabel = peer.country.isEmpty
+                                    ? peer.countryCode.uppercased()
+                                    : peer.country
                                 if showCountryFlags,
                                    let flag = CountryFlagLookup.flag(forISOCode: peer.countryCode)
                                        ?? CountryFlagLookup.flag(forCountryName: peer.country) {
-                                    Text(flag).font(.caption)
+                                    Text(flag)
+                                        .font(.caption)
+                                        .help(peerCountryLabel)
                                 } else if !peer.countryCode.isEmpty {
                                     Text(peer.countryCode.uppercased())
                                         .font(.caption.monospaced())
                                         .foregroundStyle(.secondary)
+                                        .help(peerCountryLabel)
                                 }
                                 Text(peer.client.isEmpty ? "Unknown client" : peer.client)
                                     .font(.caption.weight(.medium))
@@ -1319,7 +1350,6 @@ private final class MultiInspectorModel {
 private struct MultiTorrentInspectorView: View {
     let items: [TorrentItem]
     var torrents: TorrentManager
-    let trackerMode: TrackerMode
     let onClose: () -> Void
 
     @State private var model = MultiInspectorModel()

@@ -1,0 +1,12 @@
+{
+  "include": [
+    "lib",
+    "gluetun",
+    "packaging"
+  ],
+  "extraPaths": [
+    "lib"
+  ],
+  "pythonVersion": "3.11",
+  "typeCheckingMode": "basic"
+}

@@ -1540,6 +1540,47 @@ class SmallHelperTests(ScriptTestCase):
         self.assertEqual(san_res.returncode, 0, san_res.stderr)
         self.assertIn(b"ok[31mred", san_res.stdout)
 
+        # sanitize-lines --annotate-benign labels known harmless container lines
+        # while leaving unrelated error lines untouched.
+        benign_input = (
+            "2026-12-21 INFO [http server] 401 GET /v1/vpn/status wrote 13B\n"
+            "2026-12-21 INFO [MTU discovery] listening for ICMP packets: "
+            "socket open not permitted\n"
+            "2026-12-21 INFO [MTU discovery] reverting VPN interface tun0 MTU "
+            "to 1320 (due to: PMTUD failed with both ICMP and TCP)\n"
+            "2026-12-21 INFO [healthcheck] permanently falling back to plain "
+            "DNS over UDP checks\n"
+            "2026-12-21 ERROR [port forwarding] up command: "
+            'URL:http://127.0.0.1:8080/api/v2/app/setPreferences [0/0] -> "-" [1]\n'
+            "LocalPeer: failed to listen on local socket. Error: Unknown error 22\n"
+            "ERROR: real failure\n"
+        )
+        ann_res = subprocess.run(
+            [
+                sys.executable,
+                str(REPO / "lib/stack_helpers.py"),
+                "sanitize-lines",
+                "--annotate-benign",
+            ],
+            input=benign_input.encode("utf-8"),
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(ann_res.returncode, 0, ann_res.stderr)
+        ann_lines = ann_res.stdout.decode("utf-8").splitlines()
+        self.assertEqual(len(ann_lines), 7)
+        self.assertIn(
+            "[benign: expected monitor control-server lockout probe]", ann_lines[0]
+        )
+        self.assertIn("[benign: NET_RAW is intentionally dropped]", ann_lines[1])
+        self.assertIn("[benign: NET_RAW is intentionally dropped]", ann_lines[2])
+        self.assertIn("[benign: NET_RAW is intentionally dropped]", ann_lines[3])
+        self.assertIn("[benign: HTTP 200 port sync", ann_lines[4])
+        self.assertIn(
+            "[benign: harmless Qt single-instance socket warning", ann_lines[5]
+        )
+        self.assertEqual(ann_lines[6], "ERROR: real failure")
+
         hdr = "  sl  local_address rem_address   st"
         tcp_wild_8000 = (
             f"{hdr}\n"

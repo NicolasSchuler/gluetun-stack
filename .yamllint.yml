@@ -1,0 +1,7 @@
+extends: relaxed
+
+rules:
+  line-length: disable
+  truthy: disable
+  document-start: disable
+  key-duplicates: enable

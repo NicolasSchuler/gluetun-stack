@@ -24,11 +24,11 @@ public final class TorrentManager {
     public private(set) var speedHistory: SpeedHistoryBuffer = SpeedHistoryBuffer()
     public private(set) var authState: TorrentAuthState = .unknown
     public private(set) var queuedTorrents: [QueuedTorrentItem] = []
-    public var pendingAddDraft: IncomingTorrentSource?
-    public var selectedTorrentHashes: Set<String> = []
+    public private(set) var pendingAddDraft: IncomingTorrentSource?
+    public internal(set) var selectedTorrentHashes: Set<String> = []
     public private(set) var primarySelectedHash: String?
     public var removeConfirmationTargets: [TorrentItem] = []
-    public var clipboardMagnet: IncomingTorrentSource?
+    public private(set) var clipboardMagnet: IncomingTorrentSource?
     public var noticeMessage: String?
     public var errorMessage: String?
     public private(set) var isLoading: Bool = false
@@ -226,22 +226,9 @@ public final class TorrentManager {
         }
     }
 
-    public var inspectingTorrent: TorrentItem? {
-        guard selectedTorrentHashes.count == 1,
-              let hash = primarySelectedHash ?? selectedTorrentHashes.first else {
-            return nil
-        }
-        return torrents.first(where: { $0.hash == hash })
-    }
-
     public var selectedTorrents: [TorrentItem] {
         guard !selectedTorrentHashes.isEmpty else { return [] }
         return torrents.filter { selectedTorrentHashes.contains($0.hash) }
-    }
-
-    public var removeConfirmationTarget: TorrentItem? {
-        get { removeConfirmationTargets.first }
-        set { removeConfirmationTargets = newValue.map { [$0] } ?? [] }
     }
 
     public var activeCount: Int { summaryCounts.activeCount }
@@ -677,10 +664,6 @@ public final class TorrentManager {
 
     /// Used by regression tests to verify `reschedulePolling()` does not churn
     /// the polling task when the desired cadence has not changed.
-    internal var activePollIntervalForTesting: UInt64? {
-        currentPollInterval
-    }
-
     internal private(set) var pollScheduleRestartCount: Int = 0
 
     internal func reschedulePolling() {
@@ -920,6 +903,10 @@ public final class TorrentManager {
         }
     }
 
+    public func dismissPendingAddDraft() {
+        pendingAddDraft = nil
+    }
+
     public func submitOrQueue(
         source: IncomingTorrentSource,
         options: AddTorrentOptions,
@@ -940,6 +927,9 @@ public final class TorrentManager {
             defer { isLoading = false }
             do {
                 try await client.addTorrent(source: source, options: options)
+                if clipboardMagnet == source {
+                    clearClipboardMagnet()
+                }
                 noticeMessage = "Added \(source.displayName)."
                 await refreshNow()
             } catch {
@@ -949,6 +939,9 @@ public final class TorrentManager {
         }
 
         queuedTorrents.append(QueuedTorrentItem(source: source, options: options))
+        if clipboardMagnet == source {
+            clearClipboardMagnet()
+        }
         noticeMessage = "Queued \(source.displayName) until the VPN is verified."
         onTransferStateChanged?()
         if startVpnIfNeeded && !stackState.isActiveOrTransitioning {
@@ -1031,6 +1024,23 @@ public final class TorrentManager {
         clipboardMagnet = nil
     }
 
+    /// Synchronizes pasteboard tracking after the app itself writes a magnet link
+    /// so we do not immediately prompt the user to re-add a torrent they just copied.
+    internal func recordSelfClipboardWrite() {
+        lastPasteboardChangeCount = services.clipboard.changeCount()
+        clipboardMagnet = nil
+    }
+
+    /// Routes the detected clipboard magnet through the standard incoming flow so
+    /// `skipAddConfirmation` and `.vpnOnly` checks are always honored.
+    public func addClipboardMagnet() {
+        guard let clip = clipboardMagnet else {
+            pasteMagnetFromClipboard()
+            return
+        }
+        presentOrAddIncoming(clip)
+    }
+
     public func pasteMagnetFromClipboard() {
         guard let str = services.clipboard.readString() else {
             errorMessage = "Clipboard does not contain a magnet link."
@@ -1040,10 +1050,6 @@ public final class TorrentManager {
     }
 
     // MARK: - Default Handler Registration
-
-    public func refreshDefaultHandlerStatus() {
-        refreshDefaultHandlerStatusAsync()
-    }
 
     private func refreshDefaultHandlerStatusAsync() {
         let bundleURL = Bundle.main.bundleURL.standardizedFileURL

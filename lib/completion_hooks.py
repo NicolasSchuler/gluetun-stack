@@ -61,7 +61,6 @@ MAX_COMMAND_OUTPUT_BYTES = 16384
 MAX_DEDUP_HASHES = 500
 MAX_DEDUP_FILE_BYTES = 262144
 FINDER_TAG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,31}\Z")
-TORRENT_HASH_RE = re.compile(r"[0-9a-fA-F]{40}\Z")
 CONTAINER_DOWNLOADS_ROOT = "/downloads"
 FINDER_TAGS_XATTR = "com.apple.metadata:_kMDItemUserTags"
 
@@ -560,7 +559,7 @@ def apply_finder_tag(
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(  # type: ignore[override]
-        self, req, fp, code, msg, headers, newurl
+        self, req, fp, code, _msg, headers, _newurl
     ):
         raise urllib.error.HTTPError(
             req.full_url,

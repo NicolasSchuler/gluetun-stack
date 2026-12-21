@@ -122,6 +122,7 @@ public struct QuickCountryPickerView: View {
                                     )
                                 }
                             }
+                            .help("Privacy Defaults: \(defaults.joined(separator: ", "))")
                         }
                         if controller.hasDistinctSavedPool {
                             let pool = offeredNames.isEmpty
@@ -142,6 +143,7 @@ public struct QuickCountryPickerView: View {
                                         )
                                     }
                                 }
+                                .help("Saved Pool: \(pool.joined(separator: ", "))")
                             }
                         }
                     }

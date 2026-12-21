@@ -156,6 +156,11 @@ public struct SpeedSparklineView: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Transfer speed, last 5 minutes")
         .accessibilityValue(peakText ?? "No traffic yet")
+        .help(
+            isTurtleMode
+                ? "Last 5 minutes: orange = download (Turtle Mode), green = upload, dashed = speed cap."
+                : "Last 5 minutes: blue = download, green = upload, dashed = speed cap."
+        )
     }
 }
 

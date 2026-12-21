@@ -4,6 +4,39 @@ from __future__ import annotations
 
 import unicodedata
 
+# Upstream container log substrings that look like warnings/errors but are
+# expected under this stack's hardened defaults and active verification probes.
+_BENIGN_CONTAINER_LOG_NOTES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (
+        ("401 GET /v1/vpn/status",),
+        "benign: expected monitor control-server lockout probe",
+    ),
+    (
+        ("401 GET /v1/publicip/ip",),
+        "benign: expected monitor control-server lockout probe",
+    ),
+    (
+        ("listening for ICMP packets: socket open not permitted",),
+        "benign: NET_RAW is intentionally dropped",
+    ),
+    (
+        ("reverting VPN interface tun0 MTU to", "PMTUD failed"),
+        "benign: NET_RAW is intentionally dropped",
+    ),
+    (
+        ("permanently falling back to plain DNS over UDP checks",),
+        "benign: NET_RAW is intentionally dropped",
+    ),
+    (
+        ("/api/v2/app/setPreferences", '[0/0] -> "-" [1]'),
+        "benign: HTTP 200 port sync; wget wrote progress to stderr",
+    ),
+    (
+        ("LocalPeer: failed to listen on local socket",),
+        "benign: harmless Qt single-instance socket warning in container",
+    ),
+)
+
 
 def printable(value: object) -> str:
     """Strip Unicode control/format/surrogate/unassigned characters."""
@@ -11,6 +44,15 @@ def printable(value: object) -> str:
     return "".join(
         ch for ch in text if unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Cn")
     )
+
+
+def annotate_benign_container_log_line(line: str) -> str:
+    """Append a concise [benign: ...] note to known-harmless container log lines."""
+    clean = printable(line)
+    for needles, note in _BENIGN_CONTAINER_LOG_NOTES:
+        if all(needle in clean for needle in needles):
+            return f"{clean} [{note}]"
+    return clean
 
 
 def format_bytes_human(num_bytes: int, *, short: bool = False) -> str:

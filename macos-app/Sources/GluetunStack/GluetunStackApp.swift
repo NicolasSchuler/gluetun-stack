@@ -5,6 +5,11 @@ import GluetunStackUI
 import SwiftUI
 import UserNotifications
 
+/// Bridges macOS app lifecycle events (URL opens, notification responses, and quit
+/// confirmation) into the SwiftUI-owned `AppController`.
+///
+/// Incoming `magnet:`/`.torrent` URLs and notification actions that arrive before
+/// the main window attaches are queued in memory and drained once `attach(...)` runs.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     private struct PendingNotificationAction {
