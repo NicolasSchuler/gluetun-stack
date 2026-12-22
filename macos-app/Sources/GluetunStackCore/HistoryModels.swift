@@ -26,10 +26,12 @@ public struct HistoryRecord: Decodable, Equatable, Sendable {
     public let cause: String?
     public let severity: String?
     public let message: String?
+    public let result: String?
+    public let failed: String?
     public let checks: [HistoryCheckResult]
 
     enum CodingKeys: String, CodingKey {
-        case time, event, exit, trigger, reason, country, server, by, cause, severity, message, checks
+        case time, event, exit, trigger, reason, country, server, by, cause, severity, message, result, failed, checks
     }
 
     public init(from decoder: Decoder) throws {
@@ -50,6 +52,8 @@ public struct HistoryRecord: Decodable, Equatable, Sendable {
         cause = text(.cause)
         severity = text(.severity)
         message = text(.message)
+        result = text(.result)
+        failed = text(.failed)
         let rows = (try? c.decode([[String]].self, forKey: .checks)) ?? []
         checks = rows.filter { $0.count >= 2 }.map {
             HistoryCheckResult(kind: $0[0], message: LogLineSanitizer.sanitize($0[1]))
@@ -136,7 +140,7 @@ public struct HistoryEntry: Identifiable, Equatable, Sendable {
         switch filter {
         case .all: return true
         case .problems: return severity.isProblem
-        case .checks: return event == "check"
+        case .checks: return event == "check" || event == "self-test"
         case .startsAndStops: return event == "start" || event == "stop"
         }
     }
@@ -179,6 +183,7 @@ public struct HistoryEntry: Identifiable, Equatable, Sendable {
     private static func describe(_ record: HistoryRecord, monitorWasWatching: Bool) -> Words {
         switch record.event {
         case "check": return describeCheck(record)
+        case "self-test": return describeSelfTest(record)
         case "start":
             guard record.exit == 0 else {
                 return (.failure, "Start failed", "Everything that had started was stopped again.")
@@ -226,6 +231,37 @@ public struct HistoryEntry: Identifiable, Equatable, Sendable {
         case 4: return (.leak, "Leak detected, stopping wasn’t confirmed", detail)
         case 5: return (.warning, "Stack wasn’t ready to be checked", detail)
         default: return (.warning, "Check ended unexpectedly", detail)
+        }
+    }
+
+    private static func describeSelfTest(_ record: HistoryRecord) -> Words {
+        switch record.result {
+        case "pass":
+            return (.success, "Kill switch test passed", "Every attempt to send data around the VPN was blocked.")
+        case "fail":
+            let detail: String
+            if let failed = record.failed {
+                let readable = failed
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "_", with: " ") }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: ", ")
+                detail = readable.isEmpty
+                    ? "Data could leave outside the VPN tunnel."
+                    : "Failed checks: \(readable)."
+            } else if let msg = record.message {
+                detail = CLIMessageText.sentence(from: msg)
+            } else {
+                detail = "Data could leave outside the VPN tunnel."
+            }
+            return (.leak, "Kill switch test failed", detail)
+        default:
+            if (record.exit ?? 0) != 0 {
+                let detail = (record.message ?? record.reason).map(CLIMessageText.sentence(from:))
+                return (.leak, "Kill switch test failed", detail)
+            }
+            let detail = (record.message ?? record.reason).map(CLIMessageText.sentence(from:))
+            return (.warning, "Kill switch test couldn’t complete", detail)
         }
     }
 

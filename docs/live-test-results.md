@@ -14,12 +14,12 @@ This table shows current live coverage by container runtime.
 
 | Area | Colima | Rootless Podman | Docker Desktop |
 | --- | --- | --- | --- |
-| Startup | [December 2026](#run-colima-december-2026-22) | Not run | Not run |
-| Isolation | [December 2026](#run-colima-december-2026-22) | Not run | Not run |
-| Leak containment | [December 2026](#run-colima-december-2026-22) | Not run | Not run |
-| Reconnect | [December 2026](#run-colima-december-2026-22) | Not run | Not run |
-| Monitor | [December 2026](#run-colima-december-2026-22) | Not run | Not run |
-| Teardown | [December 2026](#run-colima-december-2026-22) | Not run | Not run |
+| Startup | [December 2026](#run-colima-december-2026-22-post-review) | Not run | Not run |
+| Isolation | [December 2026](#run-colima-december-2026-22-post-review) | Not run | Not run |
+| Leak containment | [December 2026](#run-colima-december-2026-22-post-review) | Not run | Not run |
+| Reconnect | [December 2026](#run-colima-december-2026-22-post-review) | Not run | Not run |
+| Monitor | [December 2026](#run-colima-december-2026-22-post-review) | Not run | Not run |
+| Teardown | [December 2026](#run-colima-december-2026-22-post-review) | Not run | Not run |
 
 Isolation covers steps 2–7 of the [live procedure](#how-a-live-run-is-performed),
 plus the shared HTTP/SOCKS5h `vpn-proxy` guard (UID `65534`, `CapEff 0`,
@@ -54,11 +54,13 @@ for a fresh checkout. Record skipped steps explicitly.
 1. **Startup.** `CHECK_ONLY=1 ./start-stack.sh` passes, a complete start
    prints `PASS: stack started and passed the live connection check`, and a
    later `./check-connection.sh` exits 0.
-2. **Namespace and capabilities.** All three containers share one network
-   namespace, each with only the capabilities `compose.yaml` grants.
+2. **Namespace and capabilities.** All active stack containers (`gluetun`,
+   `qbittorrent`, and `trackers-sync` in default `full`/`public` mode) share
+   one network namespace, each with only the capabilities the active Compose
+   files grant.
 3. **Secrets and mounts.** The WireGuard key, control-server auth file,
    `gluetun/post-rules.txt`, and `qbittorrent/sync-trackers.sh` are read-only.
-   Other mounts match `compose.yaml`.
+   Other mounts match the active Compose files.
 4. **Writes and tracker sync.** qBittorrent writes config and downloads as its
    own user. The tracker sync applies its list.
 5. **Web UI from the host.** Unauthenticated requests get `403`.
@@ -91,6 +93,42 @@ change summary above. Mirror only the month and year in the README
 [project status](../README.md#project-status).
 
 ## Runs
+
+<a id="run-colima-december-2026-22-post-review"></a>
+
+### Colima, December 2026 (pre-release full run after security review)
+
+Run on 2026-12-22 on commit `4fed767` with the pre-merge review fixes
+(`git status --short` non-empty), using all three runners in
+[`e2e/`](../e2e/README.md) with isolated homes under
+`~/.cache/gluetun-stack-e2e/` (removed after the run). All 25 scenarios passed.
+
+Setup: Colima VM (macOS Virtualization.Framework, virtiofs), Docker 29.5.2 on
+Linux/arm64, Compose 5.8.1, default route on `en0` (no Mac VPN active). Images:
+
+- `docker.io/qmcgaw/gluetun:latest`: `qmcgaw/gluetun@sha256:6de0e8b9654e44b83eb74b78777b5d8acd05d157362bdd990086745a7412a468`
+- `docker.io/qbittorrentofficial/qbittorrent-nox:latest` (`v5.3.1`): `qbittorrentofficial/qbittorrent-nox@sha256:e1f616788e97894585e831da5a104aa09c6d91526fd00d5d931fff047dc3d8bf`
+- `docker.io/library/python:3-alpine`: `python@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b`
+
+| Suite | Observed result |
+| --- | --- |
+| Real engine, no VPN (`6/6`) | Compose overlay validation matrix, isolated `vpn-proxy` + SOCKS5h guard (UID `65534`, `CapEff 0`, zero-URL telemetry, dual-homed `leak_risk` audit), isolated qBittorrent v5.3.1 contract, Gluetun binary smoke, `observer.py` open/closed/single-port firewall detection, and in-flight connection containment (`post-rules.txt`) all passed. |
+| Live Proton VPN (`12/12`) | Isolated init, `CHECK_ONLY=1` dry run, full start with HTTP/SOCKS5h proxy + `/watch` + `WIREGUARD_MTU=1380` + `quad9,libredns`, standalone `check-connection.sh`, `gluetun-stack self-test`, `run` / `run --socks5` + `proxy clients`, completion hooks + redacted `diagnose --check` + `upgrade-images --pull-only`, `reconnect` across `private` / `secure-core` / `port-forwarding-off`, `vpn-only` profile, and clean teardowns all passed. Monitor logs confirmed live startup-check handoff (`accepted the check that startup has just made`) on all 5 starts and reconnects. |
+| Deliberate faults (`7/7`) | PTY `SIGHUP` monitor survival, parked-state `exit 5` + recovery, DNS containment under `raw` drop, 45s WireGuard UDP `51820` cut + recovery, deterministic leak tripwire `exit 3`, open-firewall `gluetun-stack self-test` drill (`exit 1`, `emergency_stop: pass`, zero containers remaining), and Gluetun `SIGKILL` `restart: "no"` all passed. |
+
+#### Observation limits
+
+- The initial real-engine attempt caught that Linux `tcp_connect()` swallows
+  `OUTPUT DROP` (`EPERM`) and returns `EINPROGRESS` on non-blocking TCP sockets;
+  `gluetun/observer.py` was kept on UDP bypass probes (with TCP `OUTPUT` rules
+  enforced by the companion live firewall check), and the full 25/25 suite then
+  passed cleanly.
+- No active torrent peer reported an address during the short run, so
+  `torrent_address` remained `unknown` as allowed.
+- Rootless Podman and Docker Desktop were not installed on the test Mac and
+  remain offline-verified only. Live `upgrade-images` rollback and interactive
+  macOS Shortcuts/Focus execution remain verified via offline regressions and
+  AppIntents metadata checks.
 
 <a id="run-colima-december-2026-22"></a>
 

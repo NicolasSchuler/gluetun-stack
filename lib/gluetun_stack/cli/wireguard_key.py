@@ -151,7 +151,7 @@ def manage_wireguard_key(
         return 0
 
     effective_code_dir = (
-        code_dir if code_dir is not None else Path(__file__).resolve().parents[1]
+        code_dir if code_dir is not None else Path(__file__).resolve().parents[3]
     )
     state_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
     guard = lifecycle_guard(state_dir, create=True)

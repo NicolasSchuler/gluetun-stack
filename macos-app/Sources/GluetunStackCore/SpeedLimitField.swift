@@ -72,3 +72,34 @@ public struct SpeedLimitField: Equatable, Sendable {
         return max(Int(kibibytes), 1) * kibibyte
     }
 }
+
+/// Share-ratio parsing and formatting that accepts both ASCII decimal points
+/// and locale decimal commas (e.g. `1,5` and `1.5`), never falling back silently.
+public enum RatioLimitField {
+    /// Parses a non-negative share ratio, accepting `.` or `,` as the decimal
+    /// separator regardless of locale. Returns `nil` when empty or invalid.
+    public static func parse(_ text: String, locale: Locale = .autoupdatingCurrent) -> Double? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard trimmed.allSatisfy({ ("0"..."9").contains($0) || $0 == "." || $0 == "," }) else {
+            return nil
+        }
+        let parts = trimmed.split(omittingEmptySubsequences: false) { $0 == "." || $0 == "," }
+        guard parts.count <= 2 else { return nil }
+        if parts.count == 2 && parts[0].isEmpty && parts[1].isEmpty { return nil }
+        let separator = trimmed.first { $0 == "." || $0 == "," }.map(String.init)
+        let isGrouping = parts.count == 2 && parts[1].count == 3 && parts[0].count <= 3
+            && (Int(parts[0]) ?? 0) > 0
+            && separator == locale.groupingSeparator && separator != locale.decimalSeparator
+        let normalized = isGrouping ? parts.joined() : parts.joined(separator: ".")
+        guard let value = Double(normalized), value.isFinite, value >= 0 else { return nil }
+        return value
+    }
+
+    /// Formats a non-negative share ratio for display in the user's locale.
+    public static func format(_ ratio: Double, locale: Locale = .autoupdatingCurrent) -> String {
+        max(ratio, 0).formatted(
+            .number.precision(.fractionLength(1...2)).grouping(.never).locale(locale)
+        )
+    }
+}

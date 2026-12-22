@@ -148,14 +148,19 @@ struct SettingsDraftTests {
         #expect(draft.configUpdate().isEmpty)
     }
 
-    @Test("The Advanced pane sends only the field that changed")
+    @Test("The Advanced pane sends only the field that changed, and keeps alert commands off argv")
     func advancedPaneSendsOnlyChangedKeys() {
         let controller = makeController(settings: savedVpn)
         let model = SettingsViewModel(selectedTab: .advanced, controller: controller)
         model.monitorBackstopSeconds = "0"
-        let draft = AdvancedPaneDraft(controller: controller, model: model)
+        var draft = AdvancedPaneDraft(controller: controller, model: model)
         #expect(keys(draft.configUpdate()) == [.monitorBackstopSeconds])
         #expect(draft.pendingFeedback(stackIsRunning: false) == nil)
+
+        model.monitorAlertCommand = " /bin/alert --token secret "
+        draft = AdvancedPaneDraft(controller: controller, model: model)
+        #expect(draft.newMonitorAlertCommand == "/bin/alert --token secret")
+        #expect(!keys(draft.configUpdate()).contains(.monitorAlertCommand))
     }
 
     // MARK: - Transfers pane
@@ -260,6 +265,21 @@ struct SettingsDraftTests {
         #expect(invalid.bandwidthChanged)
         #expect(!invalid.canSave(canMutate: true, foldersLocked: false, qbtLiveReady: true))
         #expect(invalid.pendingFeedback(foldersLocked: false)?.kind == .warning)
+
+        // Ratio limit accepts decimal commas (1,5 -> 1.5) and rejects invalid input without falling back to 2.0.
+        model.globalDlLimit.text = "5"
+        model.maxRatioEnabled = true
+        model.maxRatioText = "1,5"
+        let commaDraft = TransfersPaneDraft(controller: controller, torrents: controller.torrents, model: model)
+        #expect(commaDraft.seedingChanged)
+        #expect(commaDraft.canSave(canMutate: true, foldersLocked: false, qbtLiveReady: true))
+        #expect(commaDraft.qbtPatch(model.qbtFields).maxRatio == 1.5)
+
+        model.maxRatioText = "abc"
+        let badRatioDraft = TransfersPaneDraft(controller: controller, torrents: controller.torrents, model: model)
+        #expect(badRatioDraft.seedingChanged)
+        #expect(!badRatioDraft.canSave(canMutate: true, foldersLocked: false, qbtLiveReady: true))
+        #expect(badRatioDraft.pendingFeedback(foldersLocked: false)?.kind == .warning)
     }
 
     @Test("Closing Settings marks the model unsynced so reopening picks up fresh values")

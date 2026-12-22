@@ -114,7 +114,7 @@ out, it can take about three minutes before the monitor sees the result.
 
 - If a service stops or disappears, or Gluetun becomes unhealthy, the
   monitor allows 180 seconds to recover. A persistent problem triggers
-  teardown. If all three containers are gone, the monitor exits.
+  teardown. If all active stack containers are gone, the monitor exits.
 - If the engine is unreadable, the monitor alerts after four consecutive
   unsuccessful polls. That alone doesn’t cause shutdown.
 - Three things aren’t part of the 20-second poll, so only the next live
@@ -168,7 +168,8 @@ The location is an estimate. Neither label determines whether you pass.
 <details>
 <summary>Shared VPN proxy checks (when VPN_PROXY_ENABLED=1)</summary>
 
-- `vpn-proxy` publishes exclusively `8888/tcp -> 127.0.0.1:${VPN_PROXY_PORT}`.
+- `vpn-proxy` publishes exclusively `8888/tcp -> 127.0.0.1:${VPN_PROXY_PORT}`
+  (plus `1080/tcp -> 127.0.0.1:${VPN_SOCKS5_PORT}` when `VPN_SOCKS5_ENABLED=1`).
 - Both `proxy-upstream` and `gluetun-vpn-clients` are verified `Internal: true`.
   `gluetun` must be attached to `proxy-upstream` and must not be attached to
   `gluetun-vpn-clients`.
@@ -235,8 +236,10 @@ The location is an estimate. Neither label determines whether you pass.
 
 The only published host ports are the local Web UI (`127.0.0.1:8080` in `full`)
 and, when opted in, the authenticated HTTP/HTTPS `CONNECT` proxy guard
-(`127.0.0.1:${VPN_PROXY_PORT:-8888}`). Proton’s forwarded port exists on the
-VPN side. The Gluetun control API has a deny-all policy.
+(`127.0.0.1:${VPN_PROXY_PORT:-8888}`) plus the optional SOCKS5h listener
+(`127.0.0.1:${VPN_SOCKS5_PORT:-1080}` when `VPN_SOCKS5_ENABLED=1`). Proton’s
+forwarded port exists on the VPN side. The Gluetun control API has a deny-all
+policy.
 
 Compose tracks `:latest` for all images (`gluetun`, `qbittorrent-nox`, and
 `python:3-alpine` when `VPN_PROXY_ENABLED=1`), and every pull or start is
@@ -277,8 +280,11 @@ as root to prepare its profile, then runs as an unprivileged user.
   from the Gluetun image, the same image they inspect. A malicious image
   could report a safe state. The public address comparisons also run
   requests from your Mac, which that image doesn’t control.
-  [`gluetun-stack self-test`](#try-to-break-out) tries from a different image,
-  when you ask for it.
+  [`gluetun-stack self-test`](#try-to-break-out) tries from a separate
+  `python:3-alpine` image on demand, testing UDP (ports 443, 53, 80, 51820,
+  6881) bypass attempts alongside the live `iptables`/`ip6tables` check (which
+  covers TCP rules); it does not cover arbitrary ports, ICMP, `vpn-proxy`, or
+  tunnel reconnect windows.
 - **Catch every change.** A short-lived event can fall between polls.
   A live check can also be delayed by rate limiting.
 - **Guarantee monitoring across sessions.** The monitor outlives the terminal
@@ -341,8 +347,15 @@ as root to prepare its profile, then runs as an unprivileged user.
 
 ### Try to break out
 
-`gluetun-stack self-test` tries to send data around the running VPN and reports
-whether it was blocked. [What it does](commands.md#gluetun-stack-self-test)
+`gluetun-stack self-test` tries to send UDP (ports 443, 53, 80, 51820, 6881)
+packets around the running VPN and runs the live firewall check (covering TCP
+rules) to report whether every path stays blocked. As an explicit on-demand
+exception to the normal namespace boundary, it temporarily joins an
+unprivileged, read-only, capability-free `python:3-alpine` container (an
+unpinned `:latest` upstream tag) to Gluetun’s network namespace for the
+duration of the check; it does not probe arbitrary ports, ICMP, `vpn-proxy`, or
+reconnect windows.
+[What it does](commands.md#gluetun-stack-self-test)
 
 ### Look back at what happened
 

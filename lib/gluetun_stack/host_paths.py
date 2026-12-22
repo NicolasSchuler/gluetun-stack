@@ -213,7 +213,8 @@ def _is_cloud_synced(resolved: Path) -> bool:
     from itertools import pairwise
 
     return any(
-        first == "Library" and second in ("Mobile Documents", "CloudStorage")
+        first.lower() == "library"
+        and second.lower() in ("mobile documents", "cloudstorage")
         for first, second in pairwise(resolved.parts)
     )
 

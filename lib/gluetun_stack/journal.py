@@ -18,12 +18,17 @@ import os
 import re
 import sys
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from gluetun_stack.diagnose_redact import redact_diagnostic_text
+from gluetun_stack.diagnose_redact import (
+    build_diagnostic_path_replacements,
+    collect_local_secret_scrub_values,
+    redact_diagnostic_text,
+)
 from gluetun_stack.monitor_state import (
     ensure_private_monitor_dir,
     open_monitor_directory,
@@ -59,8 +64,19 @@ _CHECK_TITLES = {
 }
 
 
-def _clean_text(value: object) -> str:
-    text = printable(redact_diagnostic_text(str(value)))
+def _clean_text(
+    value: object,
+    *,
+    secret_literals: Collection[str] = (),
+    path_replacements: Sequence[tuple[str, str]] = (),
+) -> str:
+    text = printable(
+        redact_diagnostic_text(
+            str(value),
+            path_replacements=path_replacements,
+            secret_literals=secret_literals,
+        )
+    )
     return text if len(text) <= MAX_TEXT_CHARS else text[: MAX_TEXT_CHARS - 1] + "…"
 
 
@@ -102,12 +118,17 @@ def _append_locked(directory: int, record: dict[str, Any], now: datetime) -> Non
     name = max([current, *names[-1:]])
     previous = b""
     complete = True
-    if names:
-        newest = open_monitor_file(directory, names[-1])
+    for idx, candidate in enumerate(reversed(names)):
+        opened = open_monitor_file(directory, candidate)
         try:
-            previous, complete = _last_line(newest)
+            line, is_complete = _last_line(opened)
         finally:
-            os.close(newest)
+            os.close(opened)
+        if idx == 0:
+            complete = is_complete
+        if line:
+            previous = line
+            break
     record["prev"] = _digest(previous) if previous else None
 
     descriptor = open_monitor_file(directory, name, create=True, append=True)
@@ -121,7 +142,12 @@ def _append_locked(directory: int, record: dict[str, Any], now: datetime) -> Non
         # A crash can leave half a line. End it, so only that record is lost.
         if name in names and not complete:
             encoded = b"\n" + encoded
-        os.write(descriptor, encoded)
+        view = memoryview(encoded)
+        while view:
+            written = os.write(descriptor, view)
+            if written <= 0:
+                raise OSError("short write to history file")
+            view = view[written:]
     finally:
         os.close(descriptor)
     if name not in names:
@@ -143,14 +169,36 @@ def append_event(
 ) -> bool:
     """Record one event. Returns False instead of raising when it cannot."""
     now = datetime.now(UTC)
+    secret_literals: set[str] = set()
+    path_replacements: list[tuple[str, str]] = []
+    with suppress(OSError, ValueError):
+        secret_literals = collect_local_secret_scrub_values(state_dir)
+    with suppress(OSError, ValueError):
+        path_replacements = build_diagnostic_path_replacements(state_dir, state_dir)
     record: dict[str, Any] = {"time": f"{now:%Y-%m-%dT%H:%M:%SZ}", "event": event}
     for key, value in (fields or {}).items():
         if value is None or value == "":
             continue
-        record[key] = value if isinstance(value, int) else _clean_text(value)
+        record[key] = (
+            value
+            if isinstance(value, int)
+            else _clean_text(
+                value,
+                secret_literals=secret_literals,
+                path_replacements=path_replacements,
+            )
+        )
     if checks:
         record["checks"] = [
-            [kind, _clean_text(text)] for kind, text in checks[:MAX_CHECKS]
+            [
+                kind,
+                _clean_text(
+                    text,
+                    secret_literals=secret_literals,
+                    path_replacements=path_replacements,
+                ),
+            ]
+            for kind, text in checks[:MAX_CHECKS]
         ]
     try:
         directory = ensure_private_monitor_dir(state_dir)
@@ -367,7 +415,12 @@ def manage_history(state_dir: Path, args: Sequence[str]) -> int:
             as_json = True
         elif flag == "--verify":
             verify = True
-        elif flag == "--days" and remaining and remaining[0].isdigit():
+        elif (
+            flag == "--days"
+            and remaining
+            and remaining[0].isascii()
+            and remaining[0].isdigit()
+        ):
             days = min(int(remaining.pop(0)), 36500)
         elif flag == "--days":
             raise ValueError("--days requires a whole number")
@@ -402,6 +455,8 @@ def verb_journal_append(raw: list[str]) -> int:
     journal_fields: dict[str, object] = {}
     for item in clean[2:]:
         key, _, value = item.partition("=")
-        journal_fields[key] = int(value) if value.isdigit() else value
+        journal_fields[key] = (
+            int(value) if value.isascii() and value.isdigit() else value
+        )
     recorded = append_event(Path(clean[0]), clean[1], journal_fields)
     return 0 if recorded else 2

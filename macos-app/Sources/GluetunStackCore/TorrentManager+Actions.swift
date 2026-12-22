@@ -133,7 +133,11 @@ public extension TorrentManager {
             errorMessage = "Magnet link is not available for \(item.name)."
             return false
         }
-        services.clipboard.copyString(uri)
+        if item.isPrivate == true {
+            services.clipboard.copySecret(uri)
+        } else {
+            services.clipboard.copyString(uri)
+        }
         recordSelfClipboardWrite()
         if item.isPrivate == true {
             noticeMessage = "Copied magnet link (warning: private torrents may include your personal tracker passkey)."

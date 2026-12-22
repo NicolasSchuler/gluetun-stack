@@ -264,13 +264,19 @@ def stream_lifecycle_script(
     return rc, "".join(chunks)
 
 
-def confirm_stack_stopped(code_dir: Path, state_dir: Path) -> bool:
+def confirm_stack_stopped(
+    code_dir: Path,
+    state_dir: Path,
+    *,
+    stream_fn: Any = None,
+) -> bool:
     """Stop again after a start that failed or was cut short; True once verified.
 
     start-stack.sh rolls itself back, but a script that was killed can't. Only
     stop-stack.sh's own verdict may back the claim that the stack is stopped.
     """
-    status, _ = stream_lifecycle_script(
+    runner = stream_lifecycle_script if stream_fn is None else stream_fn
+    status, _ = runner(
         code_dir / "stop-stack.sh",
         ["--timeout", "0"],
         code_dir=code_dir,

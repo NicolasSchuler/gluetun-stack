@@ -116,12 +116,18 @@ def open_parent_directory(
     return opener(parent), path.name
 
 
-def read_safe_bytes(path: Path, *, max_bytes: int, tail: bool = False) -> bytes:
+def read_safe_bytes(
+    path: Path,
+    *,
+    max_bytes: int,
+    tail: bool = False,
+    base_dir: Path | None = None,
+) -> bytes:
     """Read a regular, unshared, user-owned file without following symlinks.
 
     A larger file raises, or yields its last max_bytes when tail is set.
     """
-    directory, name = open_parent_directory(path)
+    directory, name = open_parent_directory(path, base_dir=base_dir)
     try:
         descriptor = os.open(
             name,
@@ -169,9 +175,13 @@ def read_safe_code_bytes(
         os.close(directory)
 
 
-def read_safe_text(path: Path, *, max_bytes: int) -> str:
+def read_safe_text(
+    path: Path, *, max_bytes: int, base_dir: Path | None = None
+) -> str:
     """Read a symlink-free, owner-verified private file as bounded UTF-8 text."""
-    return read_safe_bytes(path, max_bytes=max_bytes).decode("utf-8")
+    return read_safe_bytes(
+        path, max_bytes=max_bytes, base_dir=base_dir
+    ).decode("utf-8")
 
 
 def read_safe_code_text(
@@ -229,10 +239,16 @@ def atomic_write_in_dir(
             os.unlink(temp_name, dir_fd=directory_fd)
 
 
-def atomic_write_private(path: Path, data: bytes, mode: int = 0o600) -> None:
+def atomic_write_private(
+    path: Path,
+    data: bytes,
+    mode: int = 0o600,
+    *,
+    base_dir: Path | None = None,
+) -> None:
     """Atomically write a private user-owned file at path."""
     path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    directory, name = open_parent_directory(path)
+    directory, name = open_parent_directory(path, base_dir=base_dir)
     try:
         atomic_write_in_dir(directory, name, data, mode=mode)
     finally:

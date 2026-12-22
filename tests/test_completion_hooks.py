@@ -397,6 +397,108 @@ class CompletionHooksTests(ScriptTestCase):
         self.assertEqual(webhook_res["status"], "error")
         self.assertIn("VPN_PROXY_ENABLED", webhook_res["error"])
 
+    def test_webhook_url_validation_and_http_exception_handling(self) -> None:
+        import http.client
+        import socket
+
+        for bad_url in (
+            "https://user:TOP_SECRET_PASS@ntfy.sh/topic",
+            "https://tok_SECRET@ntfy.sh/topic",
+            "https://ntfy.sh:badport/topic",
+            "https://ntfy.sh:99999/topic",
+        ):
+            with self.subTest(bad_url=bad_url), self.assertRaises(ValueError):
+                hooks.validate_webhook_url(bad_url)
+
+        # post_webhook must reject userinfo without leaking the password.
+        res = hooks.post_webhook(
+            "https://user:TOP_SECRET_PASS@ntfy.sh/topic",
+            b"hi",
+            {},
+            fmt="generic",
+            timeout=1.0,
+        )
+        self.assertEqual(res["status"], "error")
+        self.assertNotIn("TOP_SECRET_PASS", str(res))
+
+        # post_webhook must catch http.client.HTTPException (e.g. BadStatusLine).
+        fake_opener = unittest.mock.Mock()
+        fake_opener.open.side_effect = http.client.BadStatusLine("garbage")
+        with unittest.mock.patch.object(
+            hooks, "_webhook_opener", return_value=fake_opener
+        ):
+            res = hooks.post_webhook(
+                "https://ntfy.example/topic", b"hi", {}, fmt="generic", timeout=1.0
+            )
+        self.assertEqual(res["status"], "error")
+
+        # NO_PROXY="*" and proxy_bypass=True must NOT bypass an explicit proxy_url.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as unused_sock:
+            unused_sock.bind(("127.0.0.1", 0))
+            unused_port = unused_sock.getsockname()[1]
+        with (
+            unittest.mock.patch.dict(os.environ, {"NO_PROXY": "*", "no_proxy": "*"}),
+            unittest.mock.patch(
+                "urllib.request.proxy_bypass", return_value=True
+            ),
+        ):
+            proxy_res = hooks.post_webhook(
+                "https://ntfy.example/topic",
+                b"hi",
+                {},
+                fmt="generic",
+                timeout=1.0,
+                proxy_url=f"http://u:p@127.0.0.1:{unused_port}",
+            )
+        self.assertEqual(proxy_res["status"], "error")
+        # Confirm _AlwaysProxyHandler actually forces req.set_proxy on the request.
+        import urllib.request
+
+        opener = hooks._webhook_opener(
+            {"https": f"http://cli:sec@127.0.0.1:{unused_port}"}
+        )
+        proxy_handler = next(
+            h for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler)
+        )
+        probe_req = urllib.request.Request("https://ntfy.example/topic", method="POST")
+        with (
+            unittest.mock.patch.dict(os.environ, {"NO_PROXY": "*", "no_proxy": "*"}),
+            unittest.mock.patch(
+                "urllib.request.proxy_bypass", return_value=True
+            ),
+        ):
+            proxy_handler.proxy_open(
+                probe_req, f"http://cli:sec@127.0.0.1:{unused_port}", "https"
+            )
+        self.assertEqual(probe_req.host, f"127.0.0.1:{unused_port}")
+        self.assertEqual(probe_req._tunnel_host, "ntfy.example")  # type: ignore[attr-defined]
+        self.assertTrue(probe_req.has_header("Proxy-authorization"))
+
+    def test_monitor_alert_command_stdin_and_removed_cli_webhook_url_flag(self) -> None:
+        from gluetun_stack.cli import completion as CLI_COMPLETION
+        from gluetun_stack.config_schema import format_config_usage
+
+        self.assertNotIn("--complete-webhook-url ", format_config_usage())
+        self.assertIn("--monitor-alert-command-stdin", format_config_usage())
+        self.assertNotIn("--complete-webhook-url", CLI_COMPLETION.WORDS["config"])
+        self.assertIn("--monitor-alert-command-stdin", CLI_COMPLETION.WORDS["config"])
+
+        old_stdin = sys.stdin
+        sys.stdin = io.StringIO("curl -sS https://alerts.example/hook-secret\n")
+        try:
+            rc = CLI_CONFIG.manage_config(
+                REPO,
+                self.state_dir,
+                ["set", "--monitor-alert-command-stdin", "--json"],
+            )
+        finally:
+            sys.stdin = old_stdin
+        self.assertEqual(rc, 0)
+        self.assertIn(
+            "MONITOR_ALERT_COMMAND='curl -sS https://alerts.example/hook-secret'",
+            (self.state_dir / ".env").read_text(encoding="utf-8"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

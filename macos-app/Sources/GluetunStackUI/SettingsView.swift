@@ -502,7 +502,7 @@ extension QbtPreferenceFields {
             ),
             seeding: Seeding(
                 maxRatioEnabled: prefs.maxRatioEnabled,
-                maxRatioText: prefs.maxRatio >= 0 ? String(format: "%.2f", prefs.maxRatio) : "2.0",
+                maxRatioText: prefs.maxRatio >= 0 ? RatioLimitField.format(prefs.maxRatio) : RatioLimitField.format(2.0),
                 maxSeedingTimeEnabled: prefs.maxSeedingTimeEnabled,
                 maxSeedingTimeMinutes: prefs.maxSeedingTime >= 0 ? String(prefs.maxSeedingTime) : "10080",
                 maxInactiveSeedingTimeEnabled: prefs.maxInactiveSeedingTimeEnabled,

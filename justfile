@@ -72,7 +72,9 @@ test-docker:
   PYTHONPATH=tests TEST_CONTAINER_ENGINE=docker python3 tests/run_tests.py -v \
     test_checker test_lifecycle test_monitor test_compose \
     test_runtime.ProductionHelperTests test_packaging_cli test_proxy_guard \
-    test_torrent_cli test_dns_and_socks5 test_wireguard_tuning test_completion_hooks
+    test_torrent_cli test_dns_and_socks5 test_wireguard_tuning \
+    test_completion_hooks test_self_test test_observe test_safety_alerts \
+    test_journal test_images
 
 # Run macOS app Swift tests with warnings-as-errors
 test-swift:

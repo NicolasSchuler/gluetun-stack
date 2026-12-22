@@ -198,6 +198,11 @@ public extension AppController {
         await changeCompletionSecret(["--complete-command-stdin"], stdinText: command + "\n")
     }
 
+    /// `MONITOR_ALERT_COMMAND` may carry a webhook URL or bearer token, so it travels on stdin.
+    func saveMonitorAlertCommand(_ command: String) async -> Bool {
+        await changeCompletionSecret(["--monitor-alert-command-stdin"], stdinText: command + "\n")
+    }
+
     /// One secret per call: each `-stdin` flag reads the whole input.
     private func changeCompletionSecret(_ flags: [String], stdinText: String?) async -> Bool {
         guard canMutateStack else { return false }
@@ -252,6 +257,9 @@ public extension AppController {
         }
         if !item.savePath.isEmpty {
             args.append(contentsOf: ["--save-path", item.savePath])
+        }
+        if !item.category.isEmpty {
+            args.append(contentsOf: ["--category", item.category])
         }
         _ = try? await runner.run(arguments: args, streamStdout: false)
     }

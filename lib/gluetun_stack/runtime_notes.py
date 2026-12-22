@@ -11,7 +11,7 @@ import re
 
 from gluetun_stack.errors import CommandTimeout
 from gluetun_stack.process import clean_routing_env, run_bounded
-from gluetun_stack.runtime import engine_command, podman_machine_name
+from gluetun_stack.runtime import podman_machine_name, verified_engine_command
 from gluetun_stack.verb_args import expect_args
 
 # Docker Desktop 4.97.0 fixed CVE-2026-99999: a container with a TUN device could
@@ -49,11 +49,15 @@ def runtime_note(engine: str, name: str, endpoint: str) -> str | None:
             return "OrbStack has not been tested with this stack"
         if name != "desktop-linux" and "/.docker/" not in endpoint:
             return None
-        platform = _answer(
-            engine_command(
-                engine, name, ["version", "--format", "{{.Server.Platform.Name}}"]
-            )
+        verify_rc, cmd = verified_engine_command(
+            engine,
+            name,
+            endpoint,
+            ["version", "--format", "{{.Server.Platform.Name}}"],
         )
+        if verify_rc != 0:
+            return None
+        platform = _answer(cmd)
         found = re.match(r"Docker Desktop (\d{1,3})\.(\d{1,3})\.\d{1,3}\b", platform)
         if found and (int(found[1]), int(found[2])) < SAFE_DOCKER_DESKTOP:
             return (

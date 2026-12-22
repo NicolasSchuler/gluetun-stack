@@ -11,7 +11,7 @@ This repository runs Gluetun and qBittorrent over Proton WireGuard using rootles
 There is no application build step. Run from the repository root:
 
 - `python3 -m unittest discover -s tests`: run regression tests (default Podman fake engine), including `test_dead_code.py` (stdlib reachability, CI/justfile sync, and operator doc-link checks).
-- `PYTHONPATH=tests TEST_CONTAINER_ENGINE=docker python3 -m unittest test_checker test_lifecycle test_monitor test_compose test_runtime.ProductionHelperTests test_packaging_cli test_proxy_guard test_torrent_cli test_dns_and_socks5 test_wireguard_tuning test_completion_hooks -v`: run Docker fake-engine safety regressions.
+- `PYTHONPATH=tests TEST_CONTAINER_ENGINE=docker python3 -m unittest test_checker test_lifecycle test_monitor test_compose test_runtime.ProductionHelperTests test_packaging_cli test_proxy_guard test_torrent_cli test_dns_and_socks5 test_wireguard_tuning test_completion_hooks test_self_test test_observe test_safety_alerts test_journal test_images -v`: run Docker fake-engine safety regressions.
 - `ruff check .`: lint Python helpers and tests (includes `ARG` unused-argument checks, `D100` module docstrings, and `D101`/`D103` on `lib/gluetun_stack/`, `gluetun/`, and `lib/geoip-lookup.py`).
 - `pyright`: static type check `lib/`, `gluetun/`, and `packaging/` (configured via `pyrightconfig.json`).
 - `shellcheck -s sh ./*.sh gluetun-stack lib/*.sh qbittorrent/sync-trackers.sh packaging/*.sh`: lint all shell scripts together so sourced helpers resolve.

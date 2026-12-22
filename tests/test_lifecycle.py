@@ -251,6 +251,8 @@ class StartupTests(MonitorFixture):
     def test_a_start_checks_the_stack_once(self) -> None:
         order_log, log = self.start_with_the_real_monitor(
             '#!/bin/sh\nprintf "check\\n" >>"$ORDER_LOG"\n'
+            '[ -z "${STACK_CHECKER_REPORT_FILE:-}" ] || '
+            'printf \'{"exit_code":0}\\n\' >"$STACK_CHECKER_REPORT_FILE"\n'
         )
         self.assertEqual(self.lines(order_log), ["check"])
         self.assertIn("accepted the check that startup has just made", log)
@@ -260,6 +262,8 @@ class StartupTests(MonitorFixture):
         # settings, so the stack is not the one that was being checked.
         order_log, log = self.start_with_the_real_monitor(
             '#!/bin/sh\nprintf "check\\n" >>"$ORDER_LOG"\n'
+            '[ -z "${STACK_CHECKER_REPORT_FILE:-}" ] || '
+            'printf \'{"exit_code":0}\\n\' >"$STACK_CHECKER_REPORT_FILE"\n'
             'cd "$(dirname "$0")/qbittorrent/config/qBittorrent/config"\n'
             '[ -e changed ] || printf "\\n" >>qBittorrent.conf\n'
             ": >changed\n"
@@ -1563,6 +1567,44 @@ class TeardownTests(MonitorFixture):
         )
         self.assertEqual(res.returncode, 1)
         self.assertEqual(len(self.lines(check_count)), 1)
+        self.assertEqual(self.lines(order_log), ["rollback"])
+
+    def test_second_sigterm_does_not_abort_startup_rollback(self) -> None:
+        root = self.temporary_directory()
+        project, env, order_log = self.build_spawn_project(root, self.LIVE_MONITOR)
+        started_rollback = root / "rollback.started"
+        finished_rollback = root / "rollback.done"
+        write_executable(project / "check-connection.sh", "#!/bin/sh\nexit 1\n")
+        write_executable(
+            project / "stop-stack.sh",
+            f"#!/bin/sh\n"
+            f"printf 'started\\n' > {str(started_rollback)!r}\n"
+            f"sleep 0.4\n"
+            f"printf 'done\\n' > {str(finished_rollback)!r}\n"
+            f"printf 'rollback\\n' >> {str(order_log)!r}\n",
+        )
+        proc = subprocess.Popen(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        for _ in range(300):
+            if started_rollback.exists():
+                break
+            time.sleep(0.05)
+        self.assertTrue(started_rollback.exists(), "rollback did not start")
+        # SIGTERM during rollback_startup must not abort stop-stack.sh.
+        proc.terminate()
+        time.sleep(0.05)
+        proc.terminate()
+        stdout, stderr = proc.communicate(timeout=15)
+        self.assertNotEqual(proc.returncode, 0, stdout + stderr)
+        self.assertTrue(finished_rollback.exists(), "SIGTERM aborted startup rollback")
         self.assertEqual(self.lines(order_log), ["rollback"])
 
     def test_startup_backfills_missing_hardened_qbt_defaults(self) -> None:

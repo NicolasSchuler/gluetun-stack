@@ -57,18 +57,44 @@ struct HistoryTests {
         #expect(entries.filter { $0.matches(.startsAndStops) }.count == 1)
     }
 
+    @Test("Real self-test records render pass as success and fail as a leak problem")
+    func selfTestRecords() throws {
+        let entries = try Self.decode("""
+        {"time":"2026-12-20T08:00:00Z","event":"self-test","result":"pass"},
+        {"time":"2026-12-20T08:05:00Z","event":"self-test","result":"fail","failed":"kill_switch,emergency_stop"},
+        {"time":"2026-12-20T08:10:00Z","event":"self-test","result":"unknown"}
+        """)
+        #expect(entries.count == 3)
+        // Newest first
+        #expect(entries[0].severity == .warning)
+        #expect(entries[0].title == "Kill switch test couldn’t complete")
+        #expect(entries[0].matches(.problems))
+        #expect(entries[0].matches(.checks))
+
+        #expect(entries[1].severity == .leak)
+        #expect(entries[1].title == "Kill switch test failed")
+        #expect(entries[1].detail == "Failed checks: kill switch, emergency stop.")
+        #expect(entries[1].matches(.problems))
+        #expect(entries[1].matches(.checks))
+
+        #expect(entries[2].severity == .success)
+        #expect(entries[2].title == "Kill switch test passed")
+        #expect(!entries[2].matches(.problems))
+        #expect(entries[2].matches(.checks))
+    }
+
     @Test("Unknown events, odd fields and damaged records don’t hide the rest")
     func tolerantDecoding() throws {
         let entries = try Self.decode("""
         {"event":"check"},
         {"time":"yesterday","event":"check","exit":0},
-        {"time":"2026-12-20T08:00:00Z","event":"self-test","exit":1,"message":"the kill switch is open"},
+        {"time":"2026-12-20T08:00:00Z","event":"future-check","exit":1,"message":"the kill switch is open"},
         {"time":"2026-12-20T08:00:00Z","event":"check","exit":"zero","checks":[["PASS"],["PASS","ok"]]},
         {"time":"2026-12-20T08:00:00Z","event":"check","exit":0,"checks":"none"}
         """)
         #expect(entries.count == 3)
         #expect(Set(entries.map(\.id)).count == 3)
-        #expect(entries.last?.title == "Self test")
+        #expect(entries.last?.title == "Future check")
         #expect(entries.last?.detail == "The kill switch is open.")
         #expect(entries[1].checks.map(\.message) == ["ok"])
     }

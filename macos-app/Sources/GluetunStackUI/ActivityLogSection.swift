@@ -57,7 +57,7 @@ struct ActivityLogSection: View {
 
         return ScrollViewReader { proxy in
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 12) {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
                     Text("Activity Log")
                         .font(.headline)
                     if isShortWindow {
@@ -87,7 +87,7 @@ struct ActivityLogSection: View {
                     }
                     Spacer()
                     if let exportedURL = viewModel.lastExportedDiagnosticsURL {
-                        HStack(spacing: 4) {
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
                             Label {
                                 Text("Saved").foregroundStyle(Color.supportingText)
                             } icon: {
@@ -105,7 +105,11 @@ struct ActivityLogSection: View {
                             viewModel.lastExportedDiagnosticsURL = url
                         }
                     } label: {
-                        Label("Export Diagnostics…", systemImage: "square.and.arrow.up")
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Image(systemName: "square.and.arrow.up")
+                                .imageScale(.small)
+                            Text("Export Diagnostics…")
+                        }
                     }
                     .buttonStyle(.link)
                     .font(.subheadline)
@@ -113,7 +117,11 @@ struct ActivityLogSection: View {
                     Button {
                         controller.openMonitorLog()
                     } label: {
-                        Label("Open Monitor Log", systemImage: "doc.text")
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Image(systemName: "doc.text")
+                                .imageScale(.small)
+                            Text("Open Monitor Log")
+                        }
                     }
                     .buttonStyle(.link)
                     .font(.subheadline)

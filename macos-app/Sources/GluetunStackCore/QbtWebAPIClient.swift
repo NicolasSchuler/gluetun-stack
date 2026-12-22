@@ -284,6 +284,7 @@ public actor QbtWebAPIClient {
             body.append(Data("\(value)\r\n".utf8))
         }
 
+        appendField("autoTMM", "false")
         appendField("savepath", savePath)
         if !category.isEmpty {
             appendField("category", category)

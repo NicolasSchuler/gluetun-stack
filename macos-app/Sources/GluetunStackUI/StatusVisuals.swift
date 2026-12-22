@@ -249,14 +249,16 @@ public struct StatusAppearance {
         forStatus(
             controller.status,
             busy: controller.busyOperation,
-            freshness: controller.statusFreshness
+            freshness: controller.statusFreshness,
+            uncontainedKillSwitchFailure: controller.hasUncontainedKillSwitchFailure
         )
     }
 
     public static func forStatus(
         _ status: StackStatus,
         busy: BusyOperation?,
-        freshness: StatusFreshness = .current
+        freshness: StatusFreshness = .current,
+        uncontainedKillSwitchFailure: Bool = false
     ) -> StatusAppearance {
         if let busy {
             let copy = busyCopy(for: busy)
@@ -265,6 +267,14 @@ public struct StatusAppearance {
                 subtitle: copy.subtitle,
                 menuBarIcon: .transitioning,
                 tint: StatusPalette.inProgress
+            )
+        }
+        if uncontainedKillSwitchFailure {
+            return StatusAppearance(
+                title: "Leak Detected — Stop Not Confirmed",
+                subtitle: StackStatus.leakStopUnconfirmedExplanation,
+                menuBarIcon: .leak,
+                tint: .red
             )
         }
         switch freshness {

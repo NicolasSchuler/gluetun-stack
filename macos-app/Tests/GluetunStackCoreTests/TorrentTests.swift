@@ -810,6 +810,24 @@ struct TorrentTests {
             magnetUri: "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&dn=Existing+ISO"
         )
         #expect(manager.copyMagnetLink(item: existing))
+        #expect(clipboard.copyStringCount == 1)
+        #expect(clipboard.copySecretCount == 0)
+        manager.checkClipboardForMagnet()
+        #expect(manager.clipboardMagnet == nil)
+
+        // Private-tracker magnet links use copySecret() so clipboard managers ignore passkeys.
+        let privateItem = TorrentItem(
+            hash: "cccccccccccccccccccccccccccccccccccccccc",
+            name: "Private ISO",
+            size: 1024,
+            progress: 1.0,
+            state: .uploading,
+            magnetUri: "magnet:?xt=urn:btih:cccccccccccccccccccccccccccccccccccccccc&tr=https%3A%2F%2Fprivate.example%2Fsecretpasskey%2Fannounce",
+            isPrivate: true
+        )
+        #expect(manager.copyMagnetLink(item: privateItem))
+        #expect(clipboard.copySecretCount == 1)
+        #expect(clipboard.copyStringCount == 1)
         manager.checkClipboardForMagnet()
         #expect(manager.clipboardMagnet == nil)
 
@@ -859,6 +877,11 @@ final class FakeClipboardService: ClipboardService, @unchecked Sendable {
     private let lock = NSLock()
     private var _string: String?
     private var _changeCount: Int = 0
+    private var _copyStringCount: Int = 0
+    private var _copySecretCount: Int = 0
+
+    var copyStringCount: Int { lock.withLock { _copyStringCount } }
+    var copySecretCount: Int { lock.withLock { _copySecretCount } }
 
     func set(_ value: String?) {
         lock.lock()
@@ -869,11 +892,13 @@ final class FakeClipboardService: ClipboardService, @unchecked Sendable {
 
     @MainActor
     func copyString(_ value: String) {
+        lock.withLock { _copyStringCount += 1 }
         set(value)
     }
 
     @MainActor
     func copySecret(_ value: String) {
+        lock.withLock { _copySecretCount += 1 }
         set(value)
     }
 

@@ -136,66 +136,74 @@ def set_qbt_password(
     password: str,
     *,
     check_running: bool = True,
+    already_locked: bool = False,
 ) -> None:
     """Safely seed (if needed) and set WebUI\\Password_PBKDF2 under lifecycle lock."""
     pbkdf2_value = generate_qbt_pbkdf2_value(password)
     state_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+
+    def _apply() -> None:
+        if check_running:
+            ensure_qbt_not_running(state_dir, code_dir=code_dir)
+        seed = code_dir / "qbittorrent/defaults/qBittorrent.conf"
+        prev_cwd = Path.cwd()
+        os.chdir(state_dir)
+        try:
+            env_path = state_dir / ".env"
+            tracker_mode = (
+                resolve_tracker_mode(env_path, environ={})
+                if env_path.is_file()
+                else DEFAULT_TRACKER_MODE
+            )
+            _, problems = qbt_prepare_config(
+                QBT_CONFIG_ROOT,
+                QBT_CONFIG_REL,
+                seed,
+                tracker_mode=tracker_mode,
+            )
+            if problems:
+                raise ValueError("; ".join(problems))
+            conf_path = state_dir / QBT_CONFIG_FULL
+            current = read_safe_text(
+                conf_path, max_bytes=MAX_QBT_CONFIG_BYTES
+            )
+            updated = update_qbt_password_text(current, pbkdf2_value)
+            post_problems = qbt_config_problems(
+                updated, tracker_mode=tracker_mode
+            )
+            if post_problems:
+                raise ValueError("; ".join(post_problems))
+            atomic_write_private(conf_path, updated.encode("utf-8"), mode=0o600)
+
+            new_conf_path = conf_path.with_name("qBittorrent_new.conf")
+            if new_conf_path.exists() or new_conf_path.is_symlink():
+                new_current = read_safe_text(
+                    new_conf_path, max_bytes=MAX_QBT_CONFIG_BYTES
+                )
+                if new_current.strip():
+                    new_updated = update_qbt_password_text(
+                        new_current, pbkdf2_value
+                    )
+                    new_problems = qbt_config_problems(
+                        new_updated, tracker_mode=tracker_mode
+                    )
+                    if new_problems:
+                        raise ValueError("; ".join(new_problems))
+                    atomic_write_private(
+                        new_conf_path, new_updated.encode("utf-8"), mode=0o600
+                    )
+            _write_qbt_password_secret(state_dir, password)
+        finally:
+            os.chdir(prev_cwd)
+
+    if already_locked:
+        _apply()
+        return
     guard = lifecycle_guard(state_dir, create=True)
     try:
         acquire_lifecycle_flock(guard)
         try:
-            if check_running:
-                ensure_qbt_not_running(state_dir, code_dir=code_dir)
-            seed = code_dir / "qbittorrent/defaults/qBittorrent.conf"
-            prev_cwd = Path.cwd()
-            os.chdir(state_dir)
-            try:
-                env_path = state_dir / ".env"
-                tracker_mode = (
-                    resolve_tracker_mode(env_path, environ={})
-                    if env_path.is_file()
-                    else DEFAULT_TRACKER_MODE
-                )
-                _, problems = qbt_prepare_config(
-                    QBT_CONFIG_ROOT,
-                    QBT_CONFIG_REL,
-                    seed,
-                    tracker_mode=tracker_mode,
-                )
-                if problems:
-                    raise ValueError("; ".join(problems))
-                conf_path = state_dir / QBT_CONFIG_FULL
-                current = read_safe_text(
-                    conf_path, max_bytes=MAX_QBT_CONFIG_BYTES
-                )
-                updated = update_qbt_password_text(current, pbkdf2_value)
-                post_problems = qbt_config_problems(
-                    updated, tracker_mode=tracker_mode
-                )
-                if post_problems:
-                    raise ValueError("; ".join(post_problems))
-                atomic_write_private(conf_path, updated.encode("utf-8"), mode=0o600)
-
-                new_conf_path = conf_path.with_name("qBittorrent_new.conf")
-                if new_conf_path.exists() or new_conf_path.is_symlink():
-                    new_current = read_safe_text(
-                        new_conf_path, max_bytes=MAX_QBT_CONFIG_BYTES
-                    )
-                    if new_current.strip():
-                        new_updated = update_qbt_password_text(
-                            new_current, pbkdf2_value
-                        )
-                        new_problems = qbt_config_problems(
-                            new_updated, tracker_mode=tracker_mode
-                        )
-                        if new_problems:
-                            raise ValueError("; ".join(new_problems))
-                        atomic_write_private(
-                            new_conf_path, new_updated.encode("utf-8"), mode=0o600
-                        )
-                _write_qbt_password_secret(state_dir, password)
-            finally:
-                os.chdir(prev_cwd)
+            _apply()
         finally:
             fcntl.flock(guard, fcntl.LOCK_UN)
     finally:

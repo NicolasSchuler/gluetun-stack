@@ -6,12 +6,15 @@ Comprehensive audit of `gluetun-stack` covering **Performance**, **Architecture,
 - **Purpose:** Actionable, checklist-driven remediation backlog designed for iterative execution (e.g., via `/goal`) while preserving every fail-closed security invariant in [`docs/architecture.md`](../docs/architecture.md) and [`AGENTS.md`](../AGENTS.md).
 - **Live execution note:** All three E2E suites (`e2e/engine_integration_e2e.py` `4/4`, `e2e/live_vpn_e2e.py` `11/11`, and `e2e/fault_injection_e2e.py` `6/6`) were executed and passed on Colima (`Docker 29.5.2`, `linux/aarch64`, 2026-12-20; recorded in [`docs/live-test-results.md`](../docs/live-test-results.md)). Rootless Podman and Docker Desktop were not installed on the host and remain offline-verified.
 
-> **Correction, 2026-12-22.** A later review compared the ticks below with the code. Entries marked `[~]` were ticked as done but are only partly done:
->
-> - **Startup verification:** a start still runs two full live checks, one by `start-stack.sh` and one by the monitor. The external IPv4 requests run one after another, not in parallel.
-> - **Module split:** `lib/cli_main.py` and `lib/gluetun_stack/` exist, but `stack_cli.py` and `stack_helpers.py` still hold most of the backend, still import each other, and `_dispatch` is still one long `if`/`elif` chain. `lifecycle_tx.py` contains one version check, not a shared transaction.
-> - **App split:** `AppController`, `TorrentManager` and `DashboardView` were divided into extension files. The coordinator types named in the entry don't exist.
-> - **Proxy upstream cache:** replaced. `vpn-proxy` now resolves Gluetun once and pins the address, because a refreshed name could have pointed outside the tunnel.
+> **Correction, 2026-12-22 (historical):** A review on 2026-12-22 noted that
+> several entries marked `[~]` below were only partly done at that point. A
+> subsequent refactor completed the startup-check handoff, parallel external
+> IPv4 probes, and the `lib/gluetun_stack/` package split (replacing the
+> monolithic `stack_cli.py`/`stack_helpers.py` dispatch), while keeping the
+> pinned single-resolution upstream strategy in `vpn-proxy` (because refreshing
+> DNS could have pointed outside the tunnel). The Swift app remains organized
+> via extension files around `AppController`, `TorrentManager`, and
+> `DashboardView`.
 
 ---
 

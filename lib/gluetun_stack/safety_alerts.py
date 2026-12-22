@@ -17,6 +17,8 @@ import datetime as _dt
 import json
 import sys
 import urllib.parse
+from collections.abc import Collection, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +33,11 @@ from gluetun_stack.completion_hooks import (
     sanitize_single_line,
     validate_webhook_url,
 )
-from gluetun_stack.diagnose_redact import redact_diagnostic_text
+from gluetun_stack.diagnose_redact import (
+    build_diagnostic_path_replacements,
+    collect_local_secret_scrub_values,
+    redact_diagnostic_text,
+)
 from gluetun_stack.dotenv import dotenv_lookup, parse_dotenv_raw
 from gluetun_stack.verb_args import expect_args
 
@@ -72,12 +78,23 @@ def alert_config(state_dir: Path) -> dict[str, Any]:
 
 
 def build_alert_request(
-    url: str, fmt: str, severity: str, message: str
+    url: str,
+    fmt: str,
+    severity: str,
+    message: str,
+    *,
+    secret_literals: Collection[str] = (),
+    path_replacements: Sequence[tuple[str, str]] = (),
 ) -> tuple[str, bytes, dict[str, str]]:
     """Build one alert for a webhook format, with the message redacted."""
     title, ntfy_priority, ntfy_tag, pushover_priority = SEVERITIES[severity]
     text = sanitize_single_line(
-        redact_diagnostic_text(message), max_len=MAX_ALERT_CHARACTERS
+        redact_diagnostic_text(
+            message,
+            path_replacements=path_replacements,
+            secret_literals=secret_literals,
+        ),
+        max_len=MAX_ALERT_CHARACTERS,
     )
     headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
     payload: dict[str, Any]
@@ -140,8 +157,21 @@ def send_safety_alert(
                     "error": "webhooks are set to use the shared proxy, "
                     "but the proxy is off",
                 }
+        secret_literals: set[str] = set()
+        path_replacements: list[tuple[str, str]] = []
+        with suppress(OSError, ValueError):
+            secret_literals = collect_local_secret_scrub_values(state_dir)
+        with suppress(OSError, ValueError):
+            path_replacements = build_diagnostic_path_replacements(
+                state_dir, state_dir
+            )
         target, body, headers = build_alert_request(
-            validate_webhook_url(url), config["format"], severity, message
+            validate_webhook_url(url),
+            config["format"],
+            severity,
+            message,
+            secret_literals=secret_literals,
+            path_replacements=path_replacements,
         )
         return post_webhook(
             target,
@@ -152,7 +182,11 @@ def send_safety_alert(
             proxy_url=proxy_url,
         )
     except (OSError, ValueError) as exc:
-        return {"status": "error", "error": sanitize_single_line(str(exc), max_len=160)}
+        redacted_err = redact_diagnostic_text(str(exc))
+        return {
+            "status": "error",
+            "error": sanitize_single_line(redacted_err, max_len=160),
+        }
 
 
 def verb_safety_alert(raw: list[str]) -> int:

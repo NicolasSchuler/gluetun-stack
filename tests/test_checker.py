@@ -142,10 +142,21 @@ class CheckerTests(CheckerFixture):
             {"FAKE_GLUETUN_IMAGE": ""},
         ):
             with self.subTest(**extra):
-                run = self.run_connection_checker("8080/tcp -> 127.0.0.1:8080", **extra)
+                project = self.checker_project()
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080", project=project, **extra
+                )
                 self.assertEqual(run.result.returncode, 2, run.result.stderr)
                 self.assertIn("container VM", run.result.stderr)
                 self.assertNotIn("stop", [call[0] for call in run.podman_calls if call])
+                event = JOURNAL.read_events(project)[-1]
+                self.assertTrue(
+                    any(
+                        kind == "UNKNOWN" and "container VM" in msg
+                        for kind, msg in event.get("checks", [])
+                    ),
+                    event,
+                )
         # The baseline runs after the Mac comparison, so failing to measure it
         # never hides a leak that comparison already proves.
         leak = self.run_connection_checker(
@@ -2077,6 +2088,7 @@ class SharedProxyCheckerTests(CheckerFixture):
             "web_ui_csrf_protection_enabled": True,
             "web_ui_clickjacking_protection_enabled": True,
             "web_ui_host_header_validation_enabled": True,
+            "web_ui_domain_list": "127.0.0.1;localhost",
             "bypass_auth_subnet_whitelist_enabled": False,
             "web_ui_upnp": False,
             "web_ui_reverse_proxy_enabled": False,

@@ -29,9 +29,9 @@ A working backlog of proposed enhancements for `gluetun-stack` (CLI, container s
 | [Proton WireGuard Config Preflight, City Selection & WireGuard MTU Tuning](#proton-wireguard-config-preflight-city-selection--wireguard-mtu-tuning) | VPN & Networking | Short spec + verification plan | [x] Implemented |
 | [Opt-In Gluetun DNS Content Blocking & DoT Upstream Presets](#opt-in-gluetun-dns-content-blocking--dot-upstream-presets) | Networking & Privacy | Short spec + verification plan | [x] Implemented |
 | [Guarded SOCKS5h Listener, Zero-URL Proxy Telemetry & External Client Audit](#guarded-socks5h-listener-zero-url-proxy-telemetry--external-client-audit) | Networking & XDCC | Short spec + security verification plan | [x] Implemented |
-| [Secret-Safe Backup/Restore, Image Pruning & Media-Stack Operations](#secret-safe-backuprestore-image-pruning--media-stack-operations) | Operations & Media | Short spec + verification plan | Proposed |
+| [Secret-Safe Backup/Restore, Image Pruning & Media-Stack Operations](#secret-safe-backuprestore-image-pruning--media-stack-operations) | Operations & Media | Short spec + verification plan | Partial (`prune-images` implemented) |
 | [Global Bandwidth Controls, Turtle Mode & Speed Scheduler](#global-bandwidth-controls-turtle-mode--speed-scheduler) | Torrenting & UX | `/grill-me` + visual draft | [x] Implemented |
-| [Categories, Tags, Auto-TMM & Safe Relocate](#categories-tags-auto-tmm--safe-relocate) | Torrenting & UX | `/grill-me` + visual draft | Proposed |
+| [Categories, Tags, Auto-TMM & Safe Relocate](#categories-tags-auto-tmm--safe-relocate) | Torrenting & UX | `/grill-me` + visual draft | Partial (Categories & Tags implemented) |
 | [Seeding Governance (Share Ratio & Seeding-Time Limits)](#seeding-governance-share-ratio--seeding-time-limits) | Torrenting & Privacy | `/grill-me` (pairs with Private Trackers) | [x] Implemented |
 | [Swarm & Tracker Health Inspector, Incremental Sync & Disk Guardrails](#swarm--tracker-health-inspector-incremental-sync--disk-guardrails) | Torrenting & Observability | `/grill-me` + visual draft | [x] Implemented |
 | [Batch & Season-Pack File Tree, Partial Streaming, Play in IINA & CRC32 Check](#batch--season-pack-file-tree-partial-streaming-play-in-iina--crc32-check) | Anime & Torrenting UX | `/grill-me` + visual draft | Proposed |
@@ -178,7 +178,7 @@ A working backlog of proposed enhancements for `gluetun-stack` (CLI, container s
 
 ### [x] Proton WireGuard Config Preflight, City Selection & WireGuard MTU Tuning
 
-**Status:** Implemented (offline verified on Podman + Docker fake engines, `ruff`, `shellcheck`, and Swift unit tests; live verified on Colima Docker with `SERVER_CITIES=Zurich`, `WIREGUARD_MTU=1320`, verified `tun0` MTU `1320`, Proton `CH#4` port-forwarding handshake, monitor handoff, and clean teardown; Docker Desktop and Podman live runs remain unrun).
+**Status:** Implemented (offline verified on Podman + Docker fake engines, `ruff`, `shellcheck`, and Swift unit tests; live verified on Colima Docker with `SERVER_CITIES=Zurich`, `WIREGUARD_MTU=1320`, verified `tun0` MTU `1320`, Proton Zurich port-forwarding handshake, monitor handoff, and clean teardown; Docker Desktop and Podman live runs remain unrun).
 
 **Goal:** Eliminate common Proton WireGuard setup pitfalls and give power users finer control over exit latency and VM tunnel reliability.
 
@@ -229,7 +229,7 @@ A working backlog of proposed enhancements for `gluetun-stack` (CLI, container s
 
 **Proposed Design:**
 - **`gluetun-stack backup export|restore`:** Package `.env`, `qBittorrent.conf`, `watched_folders.json`, and `BT_backup`—**omitting `secrets/` by default** (or requiring passphrase encryption if secrets are opted in)—and re-validating `QBT_SETTINGS` and `0600` file modes before starting after restore.
-- **`gluetun-stack prune-images` (and post-upgrade prompt):** After a newly upgraded stack passes live verification, offer a scoped cleanup removing only dangling/superseded `gluetun-stack` images without touching unrelated containers or user volumes.
+- **`gluetun-stack prune-images` (implemented):** Removes superseded `gluetun-stack` images while keeping the previous version for rollback (unless `--all` is passed) and never touching unrelated containers, volumes, or Python images.
 - **Managed VueTorrent helper:** Optional verified install/update/revert command (checksum-checked, `QBT_SETTINGS`-safe) to toggle VueTorrent cleanly across qBittorrent 5.2 and 5.3+ config layouts.
 - **Verified media-stack guide (`docs/clients.md`):** Add a tested recipe routing `Prowlarr` strictly over `gluetun-vpn-clients` → `vpn-proxy` while connecting `Sonarr` to `127.0.0.1:8080` with shared-mount APFS hardlinks so seeding continues with zero duplicate storage.
 

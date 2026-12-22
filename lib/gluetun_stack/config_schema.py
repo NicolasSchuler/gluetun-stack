@@ -460,12 +460,12 @@ def format_config_usage() -> str:
     ]
     flag_lines.extend(
         [
-            (
-                "  --complete-webhook-url URL    "
-                "Store mode-600 secrets/completion_webhook_url"
-            ),
             "  --complete-webhook-url-stdin  Read webhook URL from stdin",
             "  --complete-command-stdin  Read the completion command from stdin",
+            (
+                "  --monitor-alert-command-stdin  "
+                "Read the monitor alert command from stdin"
+            ),
             "  --clear-complete-webhook-url  Remove secrets/completion_webhook_url",
         ]
     )

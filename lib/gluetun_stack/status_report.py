@@ -260,7 +260,9 @@ def qbt_password_configured_at(state_dir: Path) -> bool:
     if not conf_path.is_file():
         return False
     try:
-        text = read_safe_text(conf_path, max_bytes=MAX_QBT_CONFIG_BYTES)
+        text = read_safe_text(
+            conf_path, max_bytes=MAX_QBT_CONFIG_BYTES, base_dir=state_dir
+        )
     except (OSError, ValueError):
         return False
     if not qbt_password_configured(text):
@@ -269,7 +271,7 @@ def qbt_password_configured_at(state_dir: Path) -> bool:
     if new_conf_path.exists() or new_conf_path.is_symlink():
         try:
             new_text = read_safe_text(
-                new_conf_path, max_bytes=MAX_QBT_CONFIG_BYTES
+                new_conf_path, max_bytes=MAX_QBT_CONFIG_BYTES, base_dir=state_dir
             )
         except (OSError, ValueError):
             return False

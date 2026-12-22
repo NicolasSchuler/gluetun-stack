@@ -338,12 +338,27 @@ def ensure_private_monitor_dir(state_dir: Path) -> int:
 
 def verb_save_container_log(raw: list[str]) -> int:
     """`save-container-log STATE_DIR`: keep stdin's redacted log."""
-    from gluetun_stack.diagnose_redact import redact_diagnostic_text
+    from gluetun_stack.diagnose_redact import (
+        build_diagnostic_path_replacements,
+        collect_local_secret_scrub_values,
+        redact_diagnostic_text,
+    )
 
     (state_arg,) = expect_args("save-container-log", raw, 1)
-    log_text = redact_diagnostic_text(sys.stdin.read(262144)).strip()
+    state_dir = Path(state_arg)
+    secret_literals: set[str] = set()
+    path_replacements: list[tuple[str, str]] = []
+    with suppress(OSError, ValueError):
+        secret_literals = collect_local_secret_scrub_values(state_dir)
+    with suppress(OSError, ValueError):
+        path_replacements = build_diagnostic_path_replacements(state_dir, state_dir)
+    log_text = redact_diagnostic_text(
+        sys.stdin.read(262144),
+        path_replacements=path_replacements,
+        secret_literals=secret_literals,
+    ).strip()
     if log_text:
-        mon_fd = ensure_private_monitor_dir(Path(state_arg))
+        mon_fd = ensure_private_monitor_dir(state_dir)
         try:
             atomic_write_in_dir(
                 mon_fd,

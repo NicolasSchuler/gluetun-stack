@@ -479,4 +479,149 @@ struct PowerGuardAndIntentTests {
         #expect(try status("335").wireguardKeyNeedsRenewal)
         #expect(!StackStatus().wireguardKeyNeedsRenewal)
     }
+
+    @Test("Shortcuts fail closed when status cannot be read on cold or warm refresh")
+    @MainActor
+    func intentBridgeFailsClosedOnStatusError() async throws {
+        let runningStatus = try makeStatus(state: .running, profile: .full)
+        let runningJSON = String(decoding: try JSONEncoder().encode(runningStatus), as: UTF8.self)
+        final class SyncFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Bool
+            init(_ initial: Bool) { self.value = initial }
+            func get() -> Bool { lock.withLock { value } }
+            func set(_ newValue: Bool) { lock.withLock { value = newValue } }
+        }
+        let failStatus = SyncFlag(true)
+        let cli = RecordingCLI { arguments in
+            if arguments.first == "status" {
+                if failStatus.get() {
+                    return ProcessResult(exitCode: 1, stdout: "", stderr: "FAIL: engine unreachable")
+                }
+                return ProcessResult(exitCode: 0, stdout: runningJSON, stderr: "")
+            }
+            return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        let env = StackEnvironment(
+            codeDir: FileManager.default.temporaryDirectory,
+            stateDir: FileManager.default.temporaryDirectory,
+            pythonExecutable: "/usr/bin/python3",
+            bundlePath: "/Applications/Gluetun Stack.app",
+            runtimePath: "/usr/bin:/bin",
+            isRunningFromDiskImageOrTranslocation: false
+        )
+        let liveServices = PlatformServices(
+            clipboard: NoOpClipboardService(),
+            workspace: NoOpWorkspaceLauncher(),
+            notifications: NoOpNotificationService(),
+            loginItem: NoOpLoginItemService(),
+            isLiveEnvironment: true
+        )
+        let defaults = makeIsolatedDefaults()
+        let controller = AppController(
+            environment: env,
+            cliRunner: cli,
+            services: liveServices,
+            defaults: defaults,
+            initialStatus: nil,
+            meteredNetwork: MeteredNetworkGuard(defaults: defaults, provider: NoOpNetworkPathProvider())
+        )
+        defer { controller.shutdown() }
+        let bridge = IntentRuntimeBridge(controller: controller)
+
+        // Cold failure: getStatus and startVPN must fail closed, never return placeholder stopped.
+        await #expect(throws: IntentActionError.self) {
+            _ = try await bridge.getStatus()
+        }
+        await #expect(throws: IntentActionError.self) {
+            _ = try await bridge.startVPN()
+        }
+
+        // Metered Stop VPN before any status is loaded stays .notReady instead of claiming .nothingToDo.
+        let coldMetered = await controller.performMeteredNetworkAction(.stopVPN)
+        #expect(coldMetered == .notReady)
+
+        // Warm load succeeds once, then subsequent status reads fail -> stale must also fail closed.
+        failStatus.set(false)
+        let ok = try await bridge.getStatus()
+        #expect(ok.isRunning)
+
+        failStatus.set(true)
+        await #expect(throws: IntentActionError.self) {
+            _ = try await bridge.getStatus()
+        }
+        await #expect(throws: IntentActionError.self) {
+            _ = try await bridge.stopVPN()
+        }
+        await #expect(throws: IntentActionError.self) {
+            _ = try await bridge.addTorrent(
+                magnetURI: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Blocked"
+            )
+        }
+    }
+
+    @Test("Clearing busyOperation retries a pending metered-network stop action")
+    @MainActor
+    func clearingBusyOperationDrainsPendingMeteredAction() async throws {
+        final class SyncFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func get() -> Bool { lock.withLock { value } }
+            func set(_ newValue: Bool) { lock.withLock { value = newValue } }
+        }
+        let runningStatus = try makeStatus(state: .running, profile: .full)
+        let stoppedStatus = try makeStatus(state: .stopped, profile: .full)
+        let encoder = JSONEncoder()
+        let runningJSON = String(decoding: try encoder.encode(runningStatus), as: UTF8.self)
+        let stoppedJSON = String(decoding: try encoder.encode(stoppedStatus), as: UTF8.self)
+        let stopped = SyncFlag()
+        let cli = RecordingCLI { arguments in
+            switch arguments.first {
+            case "stop":
+                stopped.set(true)
+                return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+            case "status":
+                return ProcessResult(exitCode: 0, stdout: stopped.get() ? stoppedJSON : runningJSON, stderr: "")
+            default:
+                return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+            }
+        }
+        let defaults = makeIsolatedDefaults()
+        let liveServices = PlatformServices(
+            clipboard: NoOpClipboardService(),
+            workspace: NoOpWorkspaceLauncher(),
+            notifications: NoOpNotificationService(),
+            loginItem: NoOpLoginItemService(),
+            isLiveEnvironment: true
+        )
+        let controller = AppController(
+            environment: StackEnvironment(
+                codeDir: FileManager.default.temporaryDirectory,
+                stateDir: FileManager.default.temporaryDirectory,
+                pythonExecutable: "/usr/bin/python3",
+                bundlePath: "/Applications/Gluetun Stack.app",
+                runtimePath: "/usr/bin:/bin",
+                isRunningFromDiskImageOrTranslocation: false
+            ),
+            cliRunner: cli,
+            services: liveServices,
+            defaults: defaults,
+            initialStatus: runningStatus,
+            meteredNetwork: MeteredNetworkGuard(defaults: defaults, provider: NoOpNetworkPathProvider())
+        )
+        defer { controller.shutdown() }
+        controller.meteredNetwork.action = .stopVPN
+        controller.meteredNetwork.startMonitoring()
+        controller.meteredNetwork.pathChanged(to: NetworkPathSnapshot(isExpensive: false))
+        controller.busyOperation = .checking
+        // Switching to a metered path while busy records a pending action (.notReady).
+        controller.meteredNetwork.pathChanged(to: NetworkPathSnapshot(isExpensive: true))
+        for _ in 0..<20 { await Task.yield() }
+        #expect(!cli.calls.contains { $0.arguments.first == "stop" })
+
+        // Clearing busyOperation triggers runPendingAction() and stops the VPN.
+        controller.busyOperation = nil
+        await waitUntil { cli.calls.contains { $0.arguments.first == "stop" } }
+        #expect(cli.calls.contains { $0.arguments.first == "stop" })
+    }
 }

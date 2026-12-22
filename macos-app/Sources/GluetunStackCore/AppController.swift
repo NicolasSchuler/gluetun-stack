@@ -46,7 +46,13 @@ public final class AppController {
     /// Why the latest read failed; `nil` once a read succeeds again.
     public private(set) var statusLoadError: String?
     public private(set) var isRetryingStatusRead = false
-    public internal(set) var busyOperation: BusyOperation?
+    public internal(set) var busyOperation: BusyOperation? {
+        didSet {
+            if oldValue != nil && busyOperation == nil {
+                meteredNetwork.runPendingAction()
+            }
+        }
+    }
     /// The latest kill switch test of this session; `nil` before and during a test.
     public internal(set) var killSwitchTest: KillSwitchTestReport?
     public var liveLogEntries: [LiveLogEntry] {
@@ -474,14 +480,14 @@ public final class AppController {
     /// Starting needs a known state; the stack may already be running otherwise. After a
     /// leak it also needs a confirmed stop.
     public var canStartStack: Bool {
-        canMutateStack && statusFreshness.hasStatus && !status.isLeakStopUnconfirmed
+        canMutateStack && statusFreshness.hasStatus && !requiresEmergencyStop
     }
 
     /// Like `canMutateStack`, except that a lifecycle lock doesn't hold back the stop
     /// after an uncontained leak. The stop script takes that lock itself and reports it
     /// if another command holds it.
     public var canStopStack: Bool {
-        guard status.isLeakStopUnconfirmed else { return canMutateStack }
+        guard requiresEmergencyStop else { return canMutateStack }
         return busyOperation == nil && !environment.isRunningFromDiskImageOrTranslocation
     }
 

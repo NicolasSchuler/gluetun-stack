@@ -96,7 +96,7 @@ public struct MenuBarView: View {
                 transfersSummaryRow
             }
 
-            if controller.status.profile == .full, let clip = torrents.clipboardMagnet {
+            if controller.status.profile == .full, !controller.requiresEmergencyStop, let clip = torrents.clipboardMagnet {
                 clipboardMagnetRow(clip)
             }
 
@@ -118,6 +118,7 @@ public struct MenuBarView: View {
                 FrostedDropOverlayView(
                     stackProfile: controller.status.profile,
                     vpnReadyAndAuthed: torrents.isVPNReadyForTorrents && torrents.authState == .authenticated,
+                    isLeakStopUnconfirmed: controller.requiresEmergencyStop,
                     compact: true
                 )
                 .transition(.opacity)
@@ -128,7 +129,8 @@ public struct MenuBarView: View {
             of: [.fileURL, .url, .plainText],
             isTargeted: $viewModel.isDropTargeted
         ) { providers in
-            handleTorrentDropProviders(providers, into: torrents)
+            guard !controller.requiresEmergencyStop else { return false }
+            return handleTorrentDropProviders(providers, into: torrents)
         }
         .onAppear {
             if torrents.onOpenDashboard == nil {

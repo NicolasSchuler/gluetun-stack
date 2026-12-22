@@ -140,7 +140,15 @@ def validate_webhook_url(raw: str) -> str:
         raise ValueError(
             "webhook URL must not contain whitespace or control characters"
         )
-    parsed = urllib.parse.urlsplit(cleaned)
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        raise ValueError("webhook URL is malformed or has an invalid port") from None
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("webhook URL must not include embedded credentials")
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("webhook URL port must be between 1 and 65535")
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").lower()
     if scheme not in ("https", "http") or not host:
@@ -555,10 +563,12 @@ def apply_finder_tag(
 
 
 def _webhook_opener(proxies: dict[str, str]) -> Any:
-    """Build an opener that never follows a redirect to another host."""
+    """Build an opener that never follows redirects and never honors proxy_bypass."""
     # Imported here because every CLI command loads this module, and the HTTP
     # client is most of its start-up cost.
+    import base64
     import urllib.error
+    import urllib.parse as _urlparse
     import urllib.request
 
     class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -573,9 +583,35 @@ def _webhook_opener(proxies: dict[str, str]) -> Any:
                 fp,
             )
 
-    return urllib.request.build_opener(
-        urllib.request.ProxyHandler(proxies), NoRedirectHandler()
+    class AlwaysProxyHandler(urllib.request.ProxyHandler):
+        """Force configured proxies without consulting NO_PROXY or macOS bypass."""
+
+        def proxy_open(  # type: ignore[override]
+            self, req, proxy, _type
+        ):
+            orig_type = req.type
+            parsed = _urlparse.urlsplit(proxy)
+            proxy_type = parsed.scheme or orig_type
+            host = parsed.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            hostport = f"{host}:{parsed.port}" if parsed.port is not None else host
+            if parsed.username is not None or parsed.password is not None:
+                user_pass = (
+                    f"{_urlparse.unquote(parsed.username or '')}:"
+                    f"{_urlparse.unquote(parsed.password or '')}"
+                )
+                creds = base64.b64encode(user_pass.encode("utf-8")).decode("ascii")
+                req.add_header("Proxy-authorization", f"Basic {creds}")
+            req.set_proxy(hostport, proxy_type)
+            if orig_type in (proxy_type, "https"):
+                return None
+            return self.parent.open(req, timeout=req.timeout)
+
+    proxy_handler = (
+        AlwaysProxyHandler(proxies) if proxies else urllib.request.ProxyHandler({})
     )
+    return urllib.request.build_opener(proxy_handler, NoRedirectHandler())
 
 
 def build_webhook_request(
@@ -721,13 +757,22 @@ def post_webhook(
     proxy_url: str | None = None,
 ) -> dict[str, Any]:
     """Post one prepared request without following redirects, and report the result."""
+    import http.client
     from urllib import error as urllib_error
     from urllib import request as urllib_request
 
+    try:
+        validated_url = validate_webhook_url(target_url)
+    except ValueError as exc:
+        return {
+            "status": "error",
+            "format": fmt,
+            "error": sanitize_single_line(str(exc), max_len=160),
+        }
     req = urllib_request.Request(  # noqa: S310
-        target_url, data=body, headers=headers, method="POST"
+        validated_url, data=body, headers=headers, method="POST"
     )
-    parsed_target = urllib.parse.urlsplit(target_url)
+    parsed_target = urllib.parse.urlsplit(validated_url)
     is_loopback = (parsed_target.hostname or "").lower() in (
         "127.0.0.1",
         "localhost",
@@ -751,19 +796,30 @@ def post_webhook(
     except urllib_error.HTTPError as exc:
         with suppress(OSError):
             exc.read(MAX_WEBHOOK_RESPONSE_BYTES)
+        with suppress(OSError):
+            exc.close()
         return {
             "status": "error",
             "format": fmt,
             "http_status": int(exc.code),
             "error": f"webhook returned HTTP {exc.code}",
         }
-    except (urllib_error.URLError, TimeoutError, OSError) as exc:
-        reason = getattr(exc, "reason", exc)
+    except (
+        urllib_error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+    ) as exc:
+        if isinstance(exc, http.client.InvalidURL):
+            detail = "invalid webhook URL"
+        else:
+            reason = getattr(exc, "reason", exc)
+            detail = type(exc).__name__ if not str(reason) else str(reason)
         return {
             "status": "error",
             "format": fmt,
             "error": sanitize_single_line(
-                f"webhook request failed: {reason}", max_len=160
+                f"webhook request failed: {detail}", max_len=160
             ),
         }
 

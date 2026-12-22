@@ -73,13 +73,24 @@ public struct KillSwitchTestReport: Equatable, Sendable {
 }
 
 public extension AppController {
+    /// True when the kill switch test proved data can escape and containers may still be up.
+    var hasUncontainedKillSwitchFailure: Bool {
+        killSwitchTest?.verdict == .open && status.mayHaveRunningContainers
+    }
+
+    /// True whenever an emergency stop is needed (either `status.json` or `self-test`
+    /// reports an uncontained leak).
+    var requiresEmergencyStop: Bool {
+        status.isLeakStopUnconfirmed || hasUncontainedKillSwitchFailure
+    }
+
     /// The test joins the network of a running stack, so there has to be one.
     var canTestKillSwitch: Bool {
         canMutateStack && [.running, .runningUnmonitored].contains(status.state)
     }
 
     /// Runs the test and keeps its result in `killSwitchTest`. The first run downloads a
-    /// small image, which can take more than a minute.
+    /// small image, and an emergency stop on failure has its own 180s budget.
     func testKillSwitch() async {
         guard canTestKillSwitch else { return }
         busyOperation = .testingKillSwitch
@@ -88,7 +99,7 @@ public extension AppController {
         do {
             let res = try await runner.run(
                 arguments: ["self-test", "--json"],
-                timeoutSeconds: 240,
+                timeoutSeconds: 330,
                 streamStdout: false
             )
             killSwitchTest = KillSwitchTestReport(
@@ -100,5 +111,8 @@ public extension AppController {
             killSwitchTest = KillSwitchTestReport(verdict: .unknown, failure: error.localizedDescription)
         }
         await refreshStatus(probe: true)
+        if hasUncontainedKillSwitchFailure {
+            torrents.setUncontainedLeak(true)
+        }
     }
 }

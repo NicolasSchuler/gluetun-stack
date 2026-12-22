@@ -410,6 +410,7 @@ struct GluetunStackApp: App {
                 .disabled(
                     controller.status.profile != .full
                         || !controller.statusFreshness.hasStatus
+                        || controller.requiresEmergencyStop
                         || controller.shouldShowSetupWizard
                         || controller.environment.isRunningFromDiskImageOrTranslocation
                 )

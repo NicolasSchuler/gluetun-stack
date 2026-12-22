@@ -208,7 +208,8 @@ public final class IntentRuntimeBridge: @unchecked Sendable {
         controller.bootstrap()
         let shouldProbe = probe || !controller.hasFreshMonitorStatus(within: 15)
         await controller.refreshStatus(probe: shouldProbe)
-        if !controller.hasLoadedStatus, let reason = controller.statusLoadError {
+        if !controller.hasLoadedStatus || controller.statusLoadError != nil {
+            let reason = controller.statusLoadError ?? "The status hasn’t loaded yet."
             throw IntentActionError.operationFailed("Couldn’t read the stack status. \(reason)")
         }
         if !controller.status.configured.isReadyForDashboard {
@@ -238,6 +239,10 @@ public final class IntentRuntimeBridge: @unchecked Sendable {
         }
         controller.bootstrap()
         await controller.refreshStatus(probe: !controller.hasFreshMonitorStatus(within: 15))
+        if !controller.hasLoadedStatus || controller.statusLoadError != nil {
+            let reason = controller.statusLoadError ?? "The status hasn’t loaded yet."
+            throw IntentActionError.operationFailed("Couldn’t read the stack status. \(reason)")
+        }
         if controller.status.isVerifiedForTorrents {
             if controller.torrents.authState != .authenticated {
                 await controller.torrents.attemptAutomaticLoginOnce()

@@ -610,6 +610,19 @@ def summarize_batched_inspect(raw_json: str) -> dict[str, dict[str, Any]]:
                         if host_ip
                         else f"{container_port} -> {host_port}"
                     )
+        raw_networks = net_settings.get("Networks")
+        networks_map: dict[str, Any] = (
+            raw_networks if isinstance(raw_networks, dict) else {}
+        )
+        network_lines: list[str] = []
+        for net_name in sorted(networks_map):
+            net_info = networks_map[net_name]
+            net_id = (
+                str(net_info.get("NetworkID") or "")
+                if isinstance(net_info, dict)
+                else ""
+            )
+            network_lines.append(f"{net_name}={net_id}" if net_id else net_name)
         raw_config = item.get("Config")
         labels = raw_config.get("Labels") if isinstance(raw_config, dict) else None
         entry_summary = {
@@ -620,6 +633,7 @@ def summarize_batched_inspect(raw_json: str) -> dict[str, dict[str, Any]]:
             "restart_count": int(item.get("RestartCount") or 0),
             "started_at": str(state.get("StartedAt") or ""),
             "ports": port_lines,
+            "networks": network_lines,
             "labels": labels if isinstance(labels, dict) else {},
         }
         if cid:

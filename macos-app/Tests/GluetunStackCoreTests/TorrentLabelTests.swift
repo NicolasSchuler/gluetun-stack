@@ -64,7 +64,7 @@ struct TorrentLabelTests {
             return false
         }
         #expect(accepts(TorrentInputParser.validateCategoryName(" Video/Talks ")))
-        for bad in ["", "  ", "/a", "a/", "a//b", "a\\b", "a\nb", String(repeating: "x", count: 121)] {
+        for bad in ["", "  ", "/a", "a/", "a//b", "a/ /b", "a\\b", "a\nb", String(repeating: "x", count: 65)] {
             #expect(!accepts(TorrentInputParser.validateCategoryName(bad)), "\(bad)")
         }
         #expect(accepts(TorrentInputParser.validateTag("a/b")))
@@ -106,6 +106,7 @@ struct TorrentLabelTests {
         #expect(bodies("addTags") == ["hashes=aa&tags=to%20watch"])
         #expect(bodies("removeTags") == ["hashes=aa&tags=to%20watch"])
         #expect(bodies("add").count == 1)
+        #expect(bodies("add").first?.contains("name=\"autoTMM\"\r\n\r\nfalse\r\n") == true)
         #expect(bodies("add").first?.contains("name=\"category\"\r\n\r\nLinux ISOs\r\n") == true)
     }
 

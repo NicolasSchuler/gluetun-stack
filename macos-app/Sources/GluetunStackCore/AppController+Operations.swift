@@ -71,11 +71,12 @@ public extension AppController {
 
     func startStack(autoStartVM: Bool = false) async {
         guard canMutateStack else { return }
-        guard !status.isLeakStopUnconfirmed else {
+        guard !requiresEmergencyStop else {
             lastErrorMessage = "The VPN can’t start after an unconfirmed stop. \(StackStatus.leakStopUnconfirmedExplanation)"
             return
         }
         busyOperation = .starting
+        killSwitchTest = nil
         lastErrorMessage = nil
         clearLiveLogs()
         startCancelled = false
@@ -139,7 +140,7 @@ public extension AppController {
     /// grace period. After an uncontained leak every stop is immediate, whoever asks.
     func stopStack(timeoutSeconds: Int? = nil) async {
         guard canStopStack else { return }
-        let timeoutSeconds = status.isLeakStopUnconfirmed ? 0 : timeoutSeconds
+        let timeoutSeconds = requiresEmergencyStop ? 0 : timeoutSeconds
         busyOperation = .stopping
         lastErrorMessage = nil
         clearLiveLogs()
@@ -167,6 +168,10 @@ public extension AppController {
                 lastErrorMessage = firstActionableError(from: result)
             }
             await refreshStatus(probe: true)
+            if !status.mayHaveRunningContainers {
+                killSwitchTest = nil
+                torrents.setUncontainedLeak(false)
+            }
         } catch {
             lastErrorMessage = error.localizedDescription
         }
@@ -187,6 +192,7 @@ public extension AppController {
     ) async -> ReconnectResult? {
         guard canMutateStack, status.state.isActiveOrTransitioning else { return nil }
         busyOperation = .reconnecting(detail: detail)
+        killSwitchTest = nil
         lastErrorMessage = nil
         quickSwitchNotice = nil
         clearLiveLogs()

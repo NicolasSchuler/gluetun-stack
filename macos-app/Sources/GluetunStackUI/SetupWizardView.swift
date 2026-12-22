@@ -683,7 +683,7 @@ public struct SetupWizardView: View {
 
     private func runFinalSetup() async {
         guard let runtime = selectedRuntime else { return }
-        _ = await controller.runSetup(
+        let succeeded = await controller.runSetup(
             runtime: runtime,
             downloadsPath: model.downloadsPath,
             wgConfPath: model.wgConfPath,
@@ -692,6 +692,10 @@ public struct SetupWizardView: View {
             qbtPassword: model.qbtPassword,
             force: controller.status.configured.env || controller.status.configured.wireguardKey
         )
+        if succeeded {
+            model.qbtPassword = ""
+            model.qbtPasswordConfirm = ""
+        }
     }
 }
 

@@ -323,7 +323,8 @@ startup_deadline_reached() {
 # promises a verified stack, not a running stack whose verdict is unknown.
 rollback_startup() {
   startup_status=$?
-  trap - EXIT HUP INT TERM
+  trap - EXIT
+  trap '' HUP INT TERM
 
   if [ -n "${check_child_pid:-}" ]; then
     kill "$check_child_pid" 2>/dev/null || :
@@ -628,7 +629,15 @@ run_connection_check() {
   done
   if [ -n "$startup_report" ]; then
     if [ -n "$signature_before" ] && [ "$signature_before" = "$(read_stack_signature)" ]; then
-      helper startup-check-save "$state_dir" "$signature_before" "$startup_report" || :
+      VPN_MODE="$vpn_mode" \
+        STACK_PROFILE="$stack_profile" \
+        VPN_PROXY_ENABLED="$stack_proxy_enabled" \
+        VPN_PROXY_PORT="$stack_proxy_port" \
+        VPN_SOCKS5_ENABLED="$stack_socks5_enabled" \
+        VPN_SOCKS5_PORT="$stack_socks5_port" \
+        WIREGUARD_MTU="$stack_wireguard_mtu" \
+        TRACKER_MODE="$stack_tracker_mode" \
+        helper startup-check-save "$state_dir" "$signature_before" "$startup_report" || :
     fi
     rm -f "$startup_report"
     startup_report=

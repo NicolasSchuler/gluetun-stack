@@ -90,15 +90,19 @@ def dotenv_value(
 
 
 def format_dotenv_assignment(key: str, value: str) -> str:
-    """Format a safe single-line dotenv assignment."""
+    """Format a safe single-line dotenv assignment that round-trips cleanly."""
     if not value:
         return f"{key}="
     needs_quotes = any(ch.isspace() or ch in ("#", "'", '"', "$", "\\") for ch in value)
     if needs_quotes:
         if "'" not in value:
             return f"{key}='{value}'"
-        escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
-        return f'{key}="{escaped}"'
+        if any(ch in value for ch in ('"', "$", "\\")):
+            raise ValueError(
+                f"{key}: value cannot combine a single quote with "
+                "double quotes, '$', or '\\'"
+            )
+        return f'{key}="{value}"'
     return f"{key}={value}"
 
 

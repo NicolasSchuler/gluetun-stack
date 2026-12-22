@@ -103,8 +103,11 @@ A variable exported in your shell overrides the same setting in `.env`, and
 `.env` overrides the Compose default. This applies to `start`, `check`, `stop`,
 `monitor` and `compose` in that shell. The other `gluetun-stack` commands and the
 Mac app read only `.env`, so save a setting that you want to keep. Startup prints
-a `NOTE:` when the two differ. Most script settings belong in your shell.
-The two IPv4 echo URLs below can also live in `.env`.
+a `NOTE:` when any of the eight per-start overridable settings
+(`STACK_PROFILE`, `TRACKER_MODE`, `VPN_PROXY_ENABLED`, `VPN_PROXY_PORT`,
+`VPN_SOCKS5_ENABLED`, `VPN_SOCKS5_PORT`, `WIREGUARD_MTU`, or
+`TORRENT_WATCH_PATH`) differs from `.env`. Most script settings belong in your
+shell. The two IPv4 echo URLs below can also live in `.env`.
 
 ### Your own IP echo service
 
@@ -327,9 +330,9 @@ Keep alert contents private.
 ### `sync-trackers.sh`
 
 These settings belong to the `trackers-sync` service inside
-[`compose.yaml`](../compose.yaml). Its `environment` block sets the first
-four. Add overrides for the others there. Editing the Mac’s shell or
-`.env` alone has no effect on these values.
+[`compose.trackers.yaml`](../compose.trackers.yaml). Its `environment` block
+sets the first four. Add overrides for the others there. Editing the Mac’s
+shell or `.env` alone has no effect on these values.
 
 - `TRACKERS_URL` · HTTPS URL without spaces. Defaults to
   [ngosang’s public list](https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt).
@@ -424,7 +427,8 @@ cannot override them.
 
 - Only publish `127.0.0.1:8080:8080/tcp` on `gluetun` in `full` (no host
   ports on `gluetun` in `vpn-only`). When `VPN_PROXY_ENABLED=1`, only
-  `vpn-proxy` publishes `127.0.0.1:${VPN_PROXY_PORT:-8888}:8888/tcp`.
+  `vpn-proxy` publishes `127.0.0.1:${VPN_PROXY_PORT:-8888}:8888/tcp` (plus
+  `127.0.0.1:${VPN_SOCKS5_PORT:-1080}:1080/tcp` when `VPN_SOCKS5_ENABLED=1`).
 - Keep `restart: "no"` on each service so [reboots require a verified start](maintenance.md#after-a-reboot-or-vm-restart).
 - Use `protonvpn`, `wireguard` and `tun0` for `VPN_SERVICE_PROVIDER`,
   `VPN_TYPE` and `VPN_INTERFACE`. Leave `QBT_TORRENTING_PORT` unset

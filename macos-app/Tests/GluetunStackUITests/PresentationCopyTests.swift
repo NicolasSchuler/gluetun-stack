@@ -157,6 +157,28 @@ struct PresentationCopyTests {
         let transfers = TransfersUnavailableMessage.forState(.leak, busy: nil, isLeakStopUnconfirmed: true)
         #expect(transfers.text.contains("Stop Everything Now"))
         #expect(!transfers.text.contains("stopped the stack"))
+
+        // An uncontained kill switch failure renders the same red unconfirmed-stop appearance.
+        let uncontainedAppearance = StatusAppearance.forStatus(
+            StackStatus(state: .running),
+            busy: nil,
+            uncontainedKillSwitchFailure: true
+        )
+        #expect(uncontainedAppearance.title == "Leak Detected — Stop Not Confirmed")
+        #expect(uncontainedAppearance.menuBarIcon == .leak)
+        #expect(uncontainedAppearance.tint == .red)
+
+        let autoStoppedReport = KillSwitchTestReport(
+            verdict: .open,
+            checks: [
+                KillSwitchTestCheck(id: "kill_switch", status: "fail", message: "escaped"),
+                KillSwitchTestCheck(id: "emergency_stop", status: "pass", message: "stopped"),
+            ]
+        )
+        let autoStoppedCopy = KillSwitchTestPresentation(report: autoStoppedReport, stillRunning: false)
+        #expect(autoStoppedCopy.message.contains("stopped automatically"))
+        let stillRunningCopy = KillSwitchTestPresentation(report: autoStoppedReport, stillRunning: true)
+        #expect(stillRunningCopy.message.contains("Stop everything now"))
     }
 
     @Test("Supporting text meets 4.5:1 on window and card backgrounds")

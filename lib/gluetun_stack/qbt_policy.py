@@ -485,7 +485,27 @@ def qbt_config_problems(
             problems.append(
                 f"unsafe qBittorrent setting must be None: [{section}] {key}"
             )
+    for section, key in (
+        ("WebUI", "ServerDomains"),
+        ("Preferences", "WebUI\\ServerDomains"),
+    ):
+        entry = normalized.get((section.lower(), key.lower()))
+        if entry is not None and (
+            entry[0] != key or _has_wildcard_or_empty_domains(entry[1])
+        ):
+            problems.append(
+                f"unsafe qBittorrent setting must name explicit hosts without "
+                f"wildcards: [{section}] {key}"
+            )
     return problems
+
+
+def _has_wildcard_or_empty_domains(raw: str) -> bool:
+    """True when ServerDomains / web_ui_domain_list is empty or wildcarded."""
+    cleaned = raw.strip().strip('"').strip("'").strip()
+    if not cleaned:
+        return True
+    return any(ch in cleaned for ch in ("*", "?", "[", "]"))
 
 
 def _recover_interrupted_seed_link(directory: int, leaf: str, descriptor: int) -> None:
@@ -552,10 +572,26 @@ def qbt_backfill_missing_defaults(
         else ("Preferences", "WebUI\\ServerDomains")
     )
     current = normalized.get((names[0].lower(), names[1].lower()))
-    if current is not None and "*" in current[1]:
-        config_text = re.sub(
-            r"(?m)^(?:WebUI\\)?ServerDomains[ \t]*=.*\*.*\n?", "", config_text
-        )
+    if current is not None and _has_wildcard_or_empty_domains(current[1]):
+        # Strip only the active section's ServerDomains key.
+        filtered: list[str] = []
+        active_sec = ""
+        target_sec = f"[{names[0]}]"
+        target_key_lower = names[1].lower()
+        for raw_line in config_text.splitlines():
+            stripped = raw_line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                active_sec = stripped
+                filtered.append(raw_line)
+                continue
+            if (
+                active_sec.lower() == target_sec.lower()
+                and "=" in raw_line
+                and raw_line.split("=", 1)[0].strip().lower() == target_key_lower
+            ):
+                continue
+            filtered.append(raw_line)
+        config_text = "\n".join(filtered) + ("\n" if config_text.endswith("\n") else "")
         del normalized[(names[0].lower(), names[1].lower())]
 
     missing_by_section: dict[str, list[tuple[str, str]]] = {}
@@ -1041,23 +1077,51 @@ def _qbt_prepare_config_impl(
                 problems.append(cache_problem)
 
         migrated = False
-        if backfill_missing and not problems and not installed:
+        if backfill_missing and not installed:
             updated_text, added = qbt_backfill_missing_defaults(
                 config_text, tracker_mode=tracker_mode
             )
-            if added:
-                atomic_write_in_dir(
-                    current,
-                    leaf,
-                    updated_text.encode("utf-8"),
-                    check_existing_owner=False,
-                )
-                migrated = True
+            post_main_problems = (
+                qbt_config_problems(updated_text, tracker_mode=tracker_mode)
+                if added
+                else problems
+            )
+            post_new_problems: list[str] = []
+            updated_new = new_text
+            new_added: list[str] = []
             if new_text is not None:
                 updated_new, new_added = qbt_backfill_missing_defaults(
                     new_text, tracker_mode=tracker_mode
                 )
                 if new_added:
+                    post_new_problems = [
+                        f"{new_leaf}: {p}"
+                        for p in qbt_config_problems(
+                            updated_new, tracker_mode=tracker_mode
+                        )
+                    ]
+                else:
+                    post_new_problems = [
+                        f"{new_leaf}: {p}"
+                        for p in qbt_config_problems(
+                            new_text, tracker_mode=tracker_mode
+                        )
+                    ]
+            post_all = list(post_main_problems) + post_new_problems
+            if tracker_mode == "private":
+                cache_problem = qbt_url_trackers_cache_problem(root)
+                if cache_problem is not None:
+                    post_all.append(cache_problem)
+            if not post_all:
+                if added:
+                    atomic_write_in_dir(
+                        current,
+                        leaf,
+                        updated_text.encode("utf-8"),
+                        check_existing_owner=False,
+                    )
+                    migrated = True
+                if new_text is not None and new_added and updated_new is not None:
                     atomic_write_in_dir(
                         current,
                         new_leaf,
@@ -1065,6 +1129,7 @@ def _qbt_prepare_config_impl(
                         check_existing_owner=False,
                     )
                     migrated = True
+                problems = []
 
         action = "installed" if installed else ("migrated" if migrated else "")
         return action, problems
@@ -1249,10 +1314,12 @@ def evaluate_preferences(
                 f"qBittorrent preference {key} has an unsafe value, "
                 f"expected {json.dumps(expected)}"
             )
-    if "*" in str(preferences.get("web_ui_domain_list", "")):
+    if "web_ui_domain_list" not in preferences:
+        missing.append("web_ui_domain_list")
+    elif _has_wildcard_or_empty_domains(str(preferences["web_ui_domain_list"])):
         violations.append(
-            "qBittorrent preference web_ui_domain_list accepts any host name, "
-            'expected "127.0.0.1;localhost"'
+            "qBittorrent preference web_ui_domain_list must name explicit hosts "
+            'without wildcards, expected "127.0.0.1;localhost"'
         )
     if is_private:
         for priv_false_key in ("dht", "pex", "add_trackers_enabled"):

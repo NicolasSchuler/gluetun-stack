@@ -180,14 +180,64 @@ class ObserveStackTests(unittest.TestCase):
         self,
     ) -> None:
         expected = self.read(FakeEngine()).signature
+        # An exited one-off container must not perturb the signature.
+        oneoff_only = FakeEngine(
+            *(container(name) for name in SERVICES),
+            container("gluetun", id="old-run", running=False, oneoff="True"),
+        )
+        self.assertEqual(self.read(oneoff_only).signature, expected)
+        # A stray non-oneoff project container must not raise ObservationError,
+        # stays out of ids, and changes extra-containers so a check triggers.
         engine = FakeEngine(
             *(container(name) for name in SERVICES),
             container("vpn-proxy"),
             container("gluetun", id="old-run", running=False, oneoff="True"),
         )
         seen = self.read(engine)
-        self.assertEqual(seen.signature, expected)
+        self.assertEqual(
+            observe.changed_parts(expected, seen.signature), ["extra-containers"]
+        )
         self.assertNotIn("vpn-proxy", seen.ids)
+
+    def test_podman_labels_and_network_attachment_drift_are_observed(self) -> None:
+        podman_containers = []
+        for svc in SERVICES:
+            row = container(svc)
+            row["Config"] = {
+                "Labels": {
+                    observe.PODMAN_SERVICE_LABEL: svc,
+                    observe.PODMAN_ONEOFF_LABEL: "False",
+                }
+            }
+            podman_containers.append(row)
+
+        def podman_engine(
+            arguments: list[str], _seconds: float, _byte_limit: int
+        ) -> tuple[int, bytes]:
+            if arguments[0] == "ps":
+                if f"label={observe.PODMAN_PROJECT_LABEL}=" in " ".join(arguments):
+                    listed = "\n".join(str(c["Id"]) for c in podman_containers)
+                    return 0, listed.encode()
+                return 0, b""
+            if arguments[0] == "inspect":
+                return 0, json.dumps(podman_containers).encode()
+            return 0, NAMESPACE.encode()
+
+        seen = self.read(podman_engine)  # type: ignore[arg-type]
+        self.assertTrue(seen.all_running)
+        self.assertEqual(seen.ids["gluetun"], "gluetun-id")
+
+        # Mutating NetworkSettings.Networks changes that service's signature.
+        base_sig = self.read(FakeEngine()).signature
+        attached = container("gluetun")
+        attached["NetworkSettings"] = {
+            "Ports": {},
+            "Networks": {"gluetun-vpn-clients": {"NetworkID": "net-123"}},
+        }
+        changed_sig = self.read(
+            FakeEngine(attached, *(container(s) for s in SERVICES[1:]))
+        ).signature
+        self.assertEqual(observe.changed_parts(base_sig, changed_sig), ["gluetun"])
 
     def test_ambiguous_containers_are_not_guessed_at(self) -> None:
         for name, extra in {
@@ -253,6 +303,33 @@ class StartupCheckTests(unittest.TestCase):
         saved.symlink_to(elsewhere)
         with self.assertRaises((OSError, ValueError)):
             observe.take_startup_check(self.state_dir, "a:1")
+
+    def test_policy_change_or_bad_payload_invalidates_startup_check(self) -> None:
+        # Editing .env policy invalidates a saved startup check.
+        (self.state_dir / ".env").write_text("VPN_MODE=port-forwarding\n")
+        observe.save_startup_check(self.state_dir, "a:1", str(self.report))
+        (self.state_dir / ".env").write_text("VPN_MODE=secure-core\n")
+        self.assertIsNone(observe.take_startup_check(self.state_dir, "a:1"))
+
+        # Failing or malformed report_path is not saved.
+        bad_report = self.state_dir / "bad.json"
+        bad_report.write_text('{"exit_code": 1}')
+        observe.save_startup_check(self.state_dir, "a:1", str(bad_report))
+        self.assertFalse(
+            (self.state_dir / ".monitor" / observe.STARTUP_CHECK_FILE).exists()
+        )
+
+        # Malformed JSON or boolean checked_at returns None cleanly.
+        saved_path = self.state_dir / ".monitor" / observe.STARTUP_CHECK_FILE
+        for raw in (
+            "{not json",
+            json.dumps(
+                {"checked_at": True, "signature": "a:1", "report": {"exit_code": 0}}
+            ),
+        ):
+            saved_path.write_text(raw)
+            saved_path.chmod(0o600)
+            self.assertIsNone(observe.take_startup_check(self.state_dir, "a:1"))
 
 
 if __name__ == "__main__":

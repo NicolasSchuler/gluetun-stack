@@ -55,6 +55,93 @@ struct KillSwitchTestTests {
         let tests = cli.calls.filter { $0.arguments.first == "self-test" }
         #expect(tests.count == 1)
         #expect(tests.first?.arguments == ["self-test", "--json"])
-        #expect((tests.first?.timeoutSeconds ?? 0) > 90)
+        #expect((tests.first?.timeoutSeconds ?? 0) >= 300)
+    }
+
+    @Test("An uncontained kill switch failure keeps Stop enabled under lock and clears after stop")
+    func uncontainedFailureKeepsStopEnabledAndBlocksTorrents() async throws {
+        let openJson = """
+        {"schema_version":1,"result":"fail","checks":[
+          {"id":"kill_switch","status":"fail","message":"escaped"},
+          {"id":"emergency_stop","status":"fail","message":"Stopping failed."}]}
+        """
+        let lockedRunning = StackStatus(
+            state: .running,
+            lifecycleLock: LifecycleLockInfo(active: true),
+            runtime: RuntimeInfo(runningContainerCount: 1)
+        )
+        let stopped = StackStatus(state: .stopped, runtime: RuntimeInfo(runningContainerCount: 0))
+        let encoder = JSONEncoder()
+        let lockedJSON = String(decoding: try encoder.encode(lockedRunning), as: UTF8.self)
+        let stoppedJSON = String(decoding: try encoder.encode(stopped), as: UTF8.self)
+        final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func get() -> Bool { lock.withLock { value } }
+            func set(_ newValue: Bool) { lock.withLock { value = newValue } }
+        }
+        let isStopped = Flag()
+        let cli = RecordingCLI { arguments in
+            switch arguments.first {
+            case "self-test":
+                return ProcessResult(exitCode: 1, stdout: openJson, stderr: "")
+            case "stop":
+                isStopped.set(true)
+                return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+            case "status":
+                return ProcessResult(exitCode: 0, stdout: isStopped.get() ? stoppedJSON : lockedJSON, stderr: "")
+            default:
+                return ProcessResult(exitCode: 0, stdout: "", stderr: "")
+            }
+        }
+        let suiteName = "ks-uncontained-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let liveServices = PlatformServices(
+            clipboard: NoOpClipboardService(),
+            workspace: NoOpWorkspaceLauncher(),
+            notifications: NoOpNotificationService(),
+            loginItem: NoOpLoginItemService(),
+            isLiveEnvironment: true
+        )
+        let controller = AppController(
+            environment: StackEnvironment(
+                codeDir: URL(fileURLWithPath: "/Applications/Gluetun Stack.app/Contents/Resources/stack"),
+                stateDir: FileManager.default.temporaryDirectory.appendingPathComponent(suiteName),
+                pythonExecutable: "/usr/bin/python3",
+                bundlePath: "/Applications/Gluetun Stack.app",
+                runtimePath: "/usr/bin:/bin"
+            ),
+            cliRunner: cli,
+            services: liveServices,
+            defaults: defaults,
+            initialStatus: StackStatus(state: .running, runtime: RuntimeInfo(runningContainerCount: 1)),
+            meteredNetwork: MeteredNetworkGuard(defaults: defaults, provider: NoOpNetworkPathProvider())
+        )
+        defer { controller.shutdown() }
+        await controller.testKillSwitch()
+        #expect(controller.hasUncontainedKillSwitchFailure)
+        #expect(controller.requiresEmergencyStop)
+        #expect(controller.canStopStack)
+        #expect(!controller.canStartStack)
+        #expect(controller.torrents.isLeakStopUnconfirmed)
+
+        // Adding a torrent during an uncontained leak must be refused even with skipAddConfirmation.
+        controller.torrents.skipAddConfirmation = true
+        let magnet = try #require(TorrentInputParser.parseMagnetURI(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Refused"
+        ))
+        await controller.torrents.submitOrQueue(
+            source: magnet,
+            options: AddTorrentOptions(),
+            startVpnIfNeeded: false
+        )
+        #expect(controller.torrents.queuedTorrents.isEmpty)
+        #expect(controller.torrents.errorMessage?.contains("disabled") == true)
+
+        await controller.stopStack()
+        #expect(!controller.hasUncontainedKillSwitchFailure)
+        #expect(controller.killSwitchTest == nil)
+        #expect(!controller.torrents.isLeakStopUnconfirmed)
     }
 }

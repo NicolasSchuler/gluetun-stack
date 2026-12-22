@@ -103,8 +103,11 @@ def upgrade_images(
         interrupted_sig[0] = signum
         proc = active_proc[0]
         if proc is not None and proc.poll() is None:
-            with suppress(OSError):
-                proc.terminate()
+            with suppress(OSError, ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            if proc.poll() is None:
+                with suppress(OSError):
+                    proc.terminate()
 
     prev_sigint = signal.getsignal(signal.SIGINT)
     prev_sigterm = signal.getsignal(signal.SIGTERM)
@@ -268,6 +271,7 @@ def upgrade_images(
             state_dir=state_dir,
             timeout=UPGRADE_PULL_TIMEOUT_SECONDS,
             emit_to=emit_to,
+            isolated_process_group=True,
             active_proc_holder=active_proc,
         )
         if interrupted_sig[0] is not None:
@@ -376,6 +380,7 @@ def upgrade_images(
             state_dir=state_dir,
             timeout=UPGRADE_STOP_TIMEOUT_SECONDS,
             emit_to=emit_to,
+            isolated_process_group=True,
             active_proc_holder=active_proc,
         )
         if stop_rc not in (0, 2):
@@ -449,6 +454,7 @@ def upgrade_images(
             extra_env={"MONITOR_DISABLE": "1"},
             timeout=UPGRADE_START_TIMEOUT_SECONDS,
             emit_to=emit_to,
+            isolated_process_group=True,
             active_proc_holder=active_proc,
         )
 
@@ -538,9 +544,32 @@ def upgrade_images(
                 state_dir=state_dir,
             )
             if not fd9_held:
-                with suppress(OSError, ValueError):
+                try:
                     acquire_lifecycle_fd9(state_dir)
                     fd9_held = True
+                except (OSError, ValueError) as exc:
+                    return 1, {
+                        "schema_version": SCHEMA_VERSION,
+                        "status": "failed",
+                        "was_running": True,
+                        "pull_only": False,
+                        "profile": profile,
+                        "images": entries,
+                        "rollback": _no_rollback(),
+                        "failure": {
+                            "stage": "rollback",
+                            "category": "lock_contention",
+                            "summary": (
+                                "could not re-acquire lifecycle.guard for rollback: "
+                                f"{exc}"
+                            ),
+                            "hint": (
+                                "Wait for the active stack operation to finish and "
+                                "check `gluetun-stack status`."
+                            ),
+                            "matched_lines": [],
+                        },
+                    }
         else:
             failure_info = classify_upgrade_failure(
                 start_out,
@@ -548,6 +577,14 @@ def upgrade_images(
                 code_dir=code_dir,
                 state_dir=state_dir,
             )
+
+        # Confirm the failed/interrupted upgraded stack is stopped before
+        # touching qBittorrent.conf or exiting on a failed tag rollback.
+        stopped_before_rollback = confirm_stack_stopped(
+            code_dir, state_dir, stream_fn=stream_lifecycle_script
+        )
+        if not stopped_before_rollback:
+            failure_info["hint"] = STOP_NOT_CONFIRMED
 
         # Roll back changed image tags and qBittorrent config snapshot.
         if emit_to is not None:
@@ -571,8 +608,6 @@ def upgrade_images(
             config_restored = restore_qbt_config_files(state_dir, qbt_snapshot)
 
         if interrupted_sig[0] is not None:
-            if not confirm_stack_stopped(code_dir, state_dir):
-                failure_info["hint"] = STOP_NOT_CONFIRMED
             return 128 + interrupted_sig[0], {
                 "schema_version": SCHEMA_VERSION,
                 "status": "failed",
@@ -589,7 +624,7 @@ def upgrade_images(
                 "failure": failure_info,
             }
 
-        if not tags_restored:
+        if not tags_restored or not stopped_before_rollback:
             return 1, {
                 "schema_version": SCHEMA_VERSION,
                 "status": "failed",
@@ -599,7 +634,7 @@ def upgrade_images(
                 "images": entries,
                 "rollback": {
                     "attempted": True,
-                    "tags_restored": False,
+                    "tags_restored": tags_restored,
                     "config_restored": config_restored,
                     "verified_running": False,
                 },
@@ -614,6 +649,7 @@ def upgrade_images(
             extra_env={"MONITOR_DISABLE": "1"},
             timeout=UPGRADE_START_TIMEOUT_SECONDS,
             emit_to=emit_to,
+            isolated_process_group=True,
             active_proc_holder=active_proc,
         )
         if rb_rc == 0:

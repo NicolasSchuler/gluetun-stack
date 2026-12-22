@@ -188,6 +188,8 @@ def _apply_config_mutation(
                 continue
             if item == "--complete-command-stdin":
                 item = "--complete-command=" + sys.stdin.readline().rstrip("\r\n")
+            if item == "--monitor-alert-command-stdin":
+                item = "--monitor-alert-command=" + sys.stdin.readline().rstrip("\r\n")
             flag, sep, val = item.partition("=")
             if flag not in CONFIG_FLAG_MAP:
                 raise UsageError(f"unknown config option: {flag}")

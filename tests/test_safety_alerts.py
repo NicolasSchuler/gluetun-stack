@@ -110,6 +110,29 @@ class SafetyAlertTests(unittest.TestCase):
         report = json.loads(shown.getvalue())
         self.assertEqual((report["enabled"], report["status"]), (False, "ok"))
 
+    def test_local_secrets_and_full_ipv6_with_port_are_redacted_in_alerts(
+        self,
+    ) -> None:
+        self.configure(
+            "SAFETY_ALERT_WEBHOOK_ENABLED=1",
+            url="https://ntfy.example/my-digit-free-private-topic-name",
+        )
+        proxy_secret = self.state_dir / "secrets" / "proxy_upstream_password"
+        proxy_secret.write_text("UltraSecretProxyPasswordNoEqualsAtAll43Chars\n")
+        proxy_secret.chmod(0o600)
+        msg = (
+            "leak to 2001:0db8:85a3:0000:0000:8a2e:0370:7334:51820 "
+            "and ip:2001:0db8:85a3:0000:0000:8a2e:0370:7334 "
+            "with UltraSecretProxyPasswordNoEqualsAtAll43Chars "
+            "and https://ntfy.example/my-digit-free-private-topic-name"
+        )
+        self.assertEqual(self.send(msg), {"status": "ok"})
+        _url, body, _headers = self.post.call_args.args
+        sent = body.decode("utf-8")
+        self.assertNotIn("2001:0db8:85a3", sent)
+        self.assertNotIn("UltraSecretProxyPasswordNoEqualsAtAll43Chars", sent)
+        self.assertNotIn("my-digit-free-private-topic-name", sent)
+
 
 if __name__ == "__main__":
     unittest.main()

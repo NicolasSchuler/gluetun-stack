@@ -139,6 +139,7 @@ cleanup_checker_tmp() {
   for egress_pid in $egress_pids; do
     wait "$egress_pid" 2>/dev/null || :
   done
+  egress_pids=''
   if [ -n "${checker_vm_cid_file:-}" ] && [ -s "$checker_vm_cid_file" ] &&
     [ -n "${stack_runtime_engine:-}" ]; then
     cleanup_vm_cid=$(cat "$checker_vm_cid_file" 2>/dev/null || :)
@@ -156,6 +157,7 @@ cleanup_checker_tmp() {
 
 # shellcheck disable=SC2329  # invoked from the traps below
 cleanup_checker_signal() {
+  trap - EXIT
   trap '' HUP INT TERM
   if [ -n "$active_check_pid" ]; then
     kill -TERM -- -"$active_check_pid" 2>/dev/null || :
@@ -1224,6 +1226,11 @@ check_ipv6_egress() {
 egress_result() {
   egress_status=0
   wait "$2" || egress_status=$?
+  remaining_egress=''
+  for tracked_pid in $egress_pids; do
+    [ "$tracked_pid" = "$2" ] || remaining_egress="$remaining_egress $tracked_pid"
+  done
+  egress_pids=${remaining_egress# }
   egress_body=$(cat "$egress_dir/$1" 2>/dev/null) || egress_body=''
   return "$egress_status"
 }
@@ -1388,7 +1395,7 @@ check_ipv4_egress() {
   fi
 
   if [ -n "$engine_problem" ]; then
-    printf "UNKNOWN: %s; the container VM's own public address was not compared\n" "$engine_problem" >&2
+    report 'UNKNOWN' "%s; the container VM's own public address was not compared" "$engine_problem"
     engine_unknown=1
   else
     if ! egress_result engine "$engine_pid"; then
@@ -1403,11 +1410,11 @@ check_ipv4_egress() {
             ;;
         esac
       fi
-      printf "UNKNOWN: could not complete the IPv4 request from the container VM outside the tunnel; its own public address was not compared\n" >&2
+      report 'UNKNOWN' "could not complete the IPv4 request from the container VM outside the tunnel; its own public address was not compared"
       engine_unknown=1
     elif ! engine_ip=$(helper canonical-ipv4 -- "$egress_body"); then
-      printf "UNKNOWN: %s did not answer the container VM with an unambiguous IPv4 address; its own public address was not compared\n" \
-        "$host_ip_check_url" >&2
+      report 'UNKNOWN' "%s did not answer the container VM with an unambiguous IPv4 address; its own public address was not compared" \
+        "$host_ip_check_url"
       engine_unknown=1
     fi
     rm -f "$vm_cidfile" || :

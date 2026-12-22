@@ -150,7 +150,11 @@ struct DashboardTransfersSection: View {
 
             Button("") {
                 TextInputFocus.perform(
-                    { torrents.pasteMagnetFromClipboard() },
+                    {
+                        if !torrents.isLeakStopUnconfirmed {
+                            torrents.pasteMagnetFromClipboard()
+                        }
+                    },
                     orForward: #selector(NSText.paste(_:))
                 )
             }
@@ -320,9 +324,14 @@ private struct AddTorrentControls: View {
         .menuStyle(.borderedButton)
         .controlSize(.small)
         .fixedSize()
-        .help("Add a torrent file (⌘O) or a magnet link (⌘V)")
+        .disabled(torrents.isLeakStopUnconfirmed)
+        .help(
+            torrents.isLeakStopUnconfirmed
+                ? "Adding torrents is off until everything is stopped."
+                : "Add a torrent file (⌘O) or a magnet link (⌘V)"
+        )
 
-        if let clip = torrents.clipboardMagnet {
+        if !torrents.isLeakStopUnconfirmed, let clip = torrents.clipboardMagnet {
             Button {
                 torrents.addClipboardMagnet()
             } label: {

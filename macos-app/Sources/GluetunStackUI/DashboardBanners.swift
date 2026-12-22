@@ -22,6 +22,7 @@ struct DashboardBannerInputs: Equatable {
     let updateVersion: String?
     let showsKeyReminder: Bool
     let meteredChange: MeteredNetworkChange?
+    let hasUncontainedKillSwitchFailure: Bool
 
     @MainActor
     init(controller: AppController, viewModel: DashboardViewModel) {
@@ -45,6 +46,7 @@ struct DashboardBannerInputs: Equatable {
         updateVersion = controller.availableUpdate?.version
         showsKeyReminder = controller.status.wireguardKeyNeedsRenewal && !viewModel.isKeyReminderHidden
         meteredChange = controller.meteredNetwork.change
+        hasUncontainedKillSwitchFailure = controller.hasUncontainedKillSwitchFailure
     }
 }
 
@@ -87,6 +89,22 @@ struct DashboardBannersView: View {
                         DiagnosticsExportHelper.presentSavePanel(controller: controller) { url in
                             viewModel.lastExportedDiagnosticsURL = url
                         }
+                    },
+                ]
+            )
+            .transition(bannerTransition)
+        }
+
+        if controller.hasUncontainedKillSwitchFailure && controller.status.state != .leak {
+            let stop = StackCommand.stopEverythingNow(controller)
+            NoticeBanner(
+                symbol: "exclamationmark.octagon.fill",
+                tint: .red,
+                title: "Kill Switch Failed — Stop Not Confirmed",
+                message: StackStatus.leakStopUnconfirmedExplanation,
+                actions: [
+                    NoticeAction(stop.title, isProminent: true, isDisabled: !stop.isEnabled) {
+                        stop.perform()
                     },
                 ]
             )

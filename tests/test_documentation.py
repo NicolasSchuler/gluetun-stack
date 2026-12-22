@@ -132,12 +132,25 @@ class AppGuideTests(ScriptTestCase):
 
     def test_status_table_names_every_status_of_the_app(self) -> None:
         source = (SWIFT / "GluetunStackUI/StatusVisuals.swift").read_text()
-        body = source.split("func forStatus", 1)[1]
-        body = body.split("switch status.state {", 1)[1].partition("\npublic ")[0]
+        body = source.split("func forStatus", 1)[1].partition("\npublic ")[0]
         titles = set(re.findall(r'\btitle: "([^"]+)"', body))
-        self.assertGreater(len(titles), 6)
+        self.assertGreater(len(titles), 8)
         documented = set(re.findall(r"^\| \*\*(.+?)\*\* \|", self.guide, re.MULTILINE))
         self.assertEqual(titles - documented - {"Stopping…"}, set())
+
+    def test_safety_docs_match_cli_and_proxy_behavior(self) -> None:
+        commands = (REPO / "docs/commands.md").read_text()
+        alerts_section = commands.split("## `gluetun-stack alerts`", 1)[1].partition(
+            "\n## "
+        )[0]
+        self.assertNotIn("Ctrl-D", alerts_section)
+
+        self.assertIn("TORRENT_COMPLETE_WEBHOOK_VIA_PROXY=1", self.guide)
+        self.assertIn("Send Through the VPN", self.guide)
+
+        verification = (REPO / "docs/verification.md").read_text()
+        self.assertIn("python:3-alpine", verification)
+        self.assertIn("TCP", verification)
 
     def test_shortcut_table_matches_the_menus(self) -> None:
         symbols = {".command": "⌘", ".shift": "⇧"}

@@ -160,6 +160,7 @@ fi
 # to outlive the monitor by up to one tick.
 monitor_cleanup() {
   monitor_exit=$?
+  trap '' HUP INT TERM
   # A signal can interrupt a step whose output goes to /dev/null, and the shell
   # runs this trap with that redirection still in place. Go back to the log.
   exec 1>&7
@@ -173,11 +174,12 @@ monitor_cleanup() {
   # The checker is a child that can still be in a network probe when teardown
   # signals us. Stop and reap it before releasing the lock or touching the
   # containers, so it cannot outlive this monitor and race the teardown.
+  active_checker=''
   if active_checker=$(monitor_checker_holder); then
     kill "$active_checker" 2>/dev/null || :
     wait "$active_checker" 2>/dev/null || :
   fi
-  if [ -n "${checker_pid:-}" ]; then
+  if [ -n "${checker_pid:-}" ] && [ "$checker_pid" != "$active_checker" ]; then
     kill "$checker_pid" 2>/dev/null || :
     wait "$checker_pid" 2>/dev/null || :
   fi
@@ -543,7 +545,7 @@ run_check() {
       fi
       not_ready_seconds=$((not_ready_observed_epoch - not_ready_since_epoch))
       if [ "$not_ready_seconds" -ge "$unhealthy_grace_seconds" ]; then
-        teardown_stack "the stack stayed not ready for over ${unhealthy_grace_seconds}s" ||
+        teardown_stack "the stack stayed not ready for over ${unhealthy_grace_seconds}s and the monitor stopped the stack" ||
           record_unknown "the not-ready stack could not be torn down"
       else
         log "NOT READY: the stack is fail-closed or mid-transition; re-checking (${not_ready_seconds}s of ${unhealthy_grace_seconds}s grace)"
@@ -736,7 +738,7 @@ while :; do
       log "degraded state (all running: $all_running, gluetun health: ${gluetun_health:-unknown}, proxy health: ${proxy_health:-unknown}); allowing ${unhealthy_grace_seconds}s to recover"
     fi
     if [ $((now - down_since_epoch)) -ge "$unhealthy_grace_seconds" ]; then
-      teardown_stack "the stack stayed degraded for over ${unhealthy_grace_seconds}s" ||
+      teardown_stack "the stack stayed degraded for over ${unhealthy_grace_seconds}s and the monitor stopped the stack" ||
         record_unknown "the degraded stack could not be torn down"
     fi
   else

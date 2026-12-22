@@ -200,6 +200,8 @@ public final class MeteredNetworkGuard {
             }
             if outcome != .notReady && action == self.action {
                 self.isPending = false
+            } else if self.isPending && action != self.action {
+                self.runPendingAction()
             }
         }
     }
@@ -212,6 +214,7 @@ public final class MeteredNetworkGuard {
 public extension AppController {
     /// Carries out the metered-connection action at most once per connection.
     internal func performMeteredNetworkAction(_ action: MeteredNetworkAction) async -> MeteredNetworkOutcome {
+        guard hasLoadedStatus else { return .notReady }
         if action == .stopVPN {
             // Starting the VPN on a hotspot later on is a decision, not something to undo.
             guard status.state.isActiveOrTransitioning else { return .nothingToDo }

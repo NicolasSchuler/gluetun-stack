@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import getpass
 import json
 import os
@@ -13,6 +14,7 @@ from typing import TYPE_CHECKING
 
 from gluetun_stack import country_ranking as ranking
 from gluetun_stack.catalog import is_safe_country_name
+from gluetun_stack.cli.engine import ensure_qbt_not_running
 from gluetun_stack.cli.qbt_password import set_qbt_password
 from gluetun_stack.cli.settings import (
     detect_local_timezone,
@@ -30,6 +32,7 @@ from gluetun_stack.dotenv import write_managed_env
 from gluetun_stack.errors import UsageError
 from gluetun_stack.fs_security import atomic_write_private, read_safe_code_text
 from gluetun_stack.host_paths import stage_assets, validate_host_paths
+from gluetun_stack.lifecycle import acquire_lifecycle_flock, lifecycle_guard
 from gluetun_stack.runtime import resolve_live_endpoint
 from gluetun_stack.wireguard import (
     extract_wireguard_conf_info,
@@ -292,31 +295,10 @@ def run_init(code_dir: Path, state_dir: Path, python_exe: str, argv: list[str]) 
     ):
         raise ValueError("invalid SERVER_COUNTRIES list")
 
-    state_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
-    assets_dir = stage_assets(code_dir, state_dir)
-    validate_host_paths(
-        downloads_resolved,
-        code_dir=code_dir,
-        state_dir=state_dir,
-        auth_file=assets_dir / "gluetun/control-server-auth.toml",
-    )
-    _write_initial_env(
-        code_dir,
-        state_dir,
-        downloads_resolved,
-        tz,
-        vpn_mode,
-        ",".join(country_list),
-        force=opts["force"],
-        tracker_mode=tracker_mode,
-    )
-    install_wireguard_key(state_dir, wg_key, force=opts["force"])
-
-    qbt_password_set = False
+    # Collect any password input before holding lifecycle.guard.
+    pending_password: str | None = None
     if opts["qbt_password_stdin"]:
-        pw = sys.stdin.readline().rstrip("\r\n")
-        set_qbt_password(code_dir, state_dir, pw, check_running=False)
-        qbt_password_set = True
+        pending_password = sys.stdin.readline().rstrip("\r\n")
     elif not opts["skip_qbt_password"] and interactive:
         pw = getpass.getpass(
             "Set qBittorrent Web UI password for user 'admin' (leave blank to skip): "
@@ -325,8 +307,46 @@ def run_init(code_dir: Path, state_dir: Path, python_exe: str, argv: list[str]) 
             pw2 = getpass.getpass("Confirm qBittorrent Web UI password: ")
             if pw != pw2:
                 raise ValueError("passwords do not match")
-            set_qbt_password(code_dir, state_dir, pw, check_running=False)
-            qbt_password_set = True
+            pending_password = pw
+
+    state_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    guard = lifecycle_guard(state_dir, create=True)
+    qbt_password_set = False
+    try:
+        acquire_lifecycle_flock(guard)
+        try:
+            ensure_qbt_not_running(state_dir, code_dir=code_dir)
+            assets_dir = stage_assets(code_dir, state_dir)
+            validate_host_paths(
+                downloads_resolved,
+                code_dir=code_dir,
+                state_dir=state_dir,
+                auth_file=assets_dir / "gluetun/control-server-auth.toml",
+            )
+            _write_initial_env(
+                code_dir,
+                state_dir,
+                downloads_resolved,
+                tz,
+                vpn_mode,
+                ",".join(country_list),
+                force=opts["force"],
+                tracker_mode=tracker_mode,
+            )
+            install_wireguard_key(state_dir, wg_key, force=opts["force"])
+            if pending_password is not None:
+                set_qbt_password(
+                    code_dir,
+                    state_dir,
+                    pending_password,
+                    check_running=False,
+                    already_locked=True,
+                )
+                qbt_password_set = True
+        finally:
+            fcntl.flock(guard, fcntl.LOCK_UN)
+    finally:
+        os.close(guard)
 
     runtime_flags = (
         ["--runtime", "docker", "--context", context]

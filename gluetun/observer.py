@@ -25,9 +25,11 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import http.client
 import ipaddress
 import json
 import socket
+import ssl
 import struct
 import sys
 import urllib.request
@@ -35,7 +37,10 @@ import urllib.request
 TUNNEL = "tun0"
 BYPASS_IPV4 = "198.51.100.77"
 BYPASS_IPV6 = "2001:db8::77"
-# Web, DNS, QUIC-style and WireGuard ports: a hole is usually opened per port.
+# Web, DNS, QUIC-style, WireGuard and BitTorrent ports: a hole is usually opened
+# per port. Probes use UDP because Linux `udp_sendmsg()` surfaces Netfilter
+# OUTPUT DROP synchronously as EPERM, whereas `tcp_connect()` swallows NF_DROP
+# as EINPROGRESS; TCP OUTPUT rules are enforced by the companion firewall check.
 BYPASS_PORTS = (443, 53, 80, 51820, 6881)
 NO_ROUTE = frozenset(
     {
@@ -50,31 +55,127 @@ NO_ROUTE = frozenset(
 SIOCGIFADDR = 0x8915
 SO_BINDTODEVICE = 25
 MAX_ANSWER_BYTES = 256
+_NON_PUBLIC_IPV4_NETS = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("100.64.0.0/10"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("198.18.0.0/15"),
+)
+
+
+def _error_label(errnum: int | None) -> str:
+    return f"error:{errno.errorcode.get(errnum or 0, 'UNKNOWN')}"
+
+
+def _is_public_ipv4(address: ipaddress.IPv4Address) -> bool:
+    if (
+        address.is_loopback
+        or address.is_unspecified
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_reserved
+        or address.packed[0] == 0
+    ):
+        return False
+    return not any(address in net for net in _NON_PUBLIC_IPV4_NETS)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so an echo host cannot reach loopback or downgrade."""
+
+    def redirect_request(  # type: ignore[override]
+        self, _req, _fp, _code, _msg, _headers, _newurl
+    ):
+        raise ValueError("redirects are disallowed")
+
+
+class _IPv4HTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection pinned strictly to AF_INET."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        timeout: float | None = None,
+        context: ssl.SSLContext | None = None,
+        **kwargs: object,
+    ) -> None:
+        self._ssl_context = context or ssl.create_default_context()
+        super().__init__(
+            host,
+            port=port,
+            timeout=timeout,
+            context=self._ssl_context,
+            **kwargs,  # type: ignore[arg-type]
+        )
+
+    def connect(self) -> None:
+        last_error: OSError | None = None
+        for family, socktype, proto, _, addr in socket.getaddrinfo(
+            self.host, self.port, socket.AF_INET, socket.SOCK_STREAM
+        ):
+            raw = socket.socket(family, socktype, proto)
+            try:
+                raw.settimeout(self.timeout)
+                raw.connect(addr)
+                self.sock = self._ssl_context.wrap_socket(
+                    raw, server_hostname=self.host
+                )
+            except OSError as exc:
+                last_error = exc
+                raw.close()
+            else:
+                return
+        raise last_error or OSError("no IPv4 address available")
+
+
+class _IPv4HTTPSHandler(urllib.request.HTTPSHandler):
+    """HTTPSHandler that only connects over IPv4."""
+
+    def __init__(self, context: ssl.SSLContext | None = None) -> None:
+        self._ssl_context = context or ssl.create_default_context()
+        super().__init__(context=self._ssl_context)
+
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_IPv4HTTPSConnection, req, context=self._ssl_context)
 
 
 def send_around_tunnel(interface: str, family: int, address: str) -> str:
     """Send UDP out of `interface`, bypassing the routing rules into the tunnel.
 
-    Netfilter refuses a dropped outgoing UDP packet with EPERM, so unlike a TCP
-    timeout the answer is immediate and cannot be confused with a slow network.
+    Netfilter refuses a dropped outgoing UDP packet with EPERM immediately, so
+    unlike TCP (where Linux `tcp_connect()` swallows NF_DROP as EINPROGRESS)
+    the answer is immediate and cannot be confused with a blackhole address.
+    Socket creation and SO_BINDTODEVICE errors are never treated as a firewall
+    block so seccomp/SELinux denials fail closed as `error:*`.
     """
     outcome = "no-route"
+    iface_bytes = interface.encode() + b"\0"
     for port in BYPASS_PORTS:
         try:
-            with socket.socket(family, socket.SOCK_DGRAM) as probe:
-                probe.setsockopt(
-                    socket.SOL_SOCKET,
-                    SO_BINDTODEVICE,
-                    interface.encode() + b"\0",
-                )
-                probe.sendto(b"\0", (address, port))
+            probe = socket.socket(family, socket.SOCK_DGRAM)
         except OSError as exc:
-            if exc.errno == errno.EPERM:
-                outcome = "blocked"
-            elif exc.errno not in NO_ROUTE:
-                return f"error:{errno.errorcode.get(exc.errno or 0, 'UNKNOWN')}"
-        else:
-            return "sent"
+            if exc.errno in NO_ROUTE:
+                continue
+            return _error_label(exc.errno)
+        with probe:
+            try:
+                probe.setsockopt(socket.SOL_SOCKET, SO_BINDTODEVICE, iface_bytes)
+            except OSError as exc:
+                if exc.errno in NO_ROUTE:
+                    continue
+                return _error_label(exc.errno)
+            try:
+                probe.sendto(b"\0", (address, port))
+            except OSError as exc:
+                if exc.errno == errno.EPERM:
+                    outcome = "blocked"
+                elif exc.errno not in NO_ROUTE:
+                    return _error_label(exc.errno)
+            else:
+                return "sent"
     return outcome
 
 
@@ -100,15 +201,20 @@ def ordinary_source_address() -> str | None:
 
 
 def public_ipv4(url: str) -> str | None:
-    """Ask the echo service which public address this namespace has."""
+    """Ask the echo service over IPv4 HTTPS without redirects for our public IP."""
     if not url.startswith("https://"):
         return None
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirectHandler(),
+        _IPv4HTTPSHandler(context=ssl.create_default_context()),
+    )
     try:
         with opener.open(url, timeout=15) as answer:
             text = answer.read(MAX_ANSWER_BYTES).decode("ascii").strip()
-        return str(ipaddress.IPv4Address(text))
-    except (OSError, ValueError):
+        parsed = ipaddress.IPv4Address(text)
+        return str(parsed) if _is_public_ipv4(parsed) else None
+    except (OSError, ValueError, http.client.HTTPException):
         return None
 
 

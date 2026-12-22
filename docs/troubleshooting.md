@@ -344,7 +344,7 @@ lines of Gluetun’s log before removing the containers.
 | VPN exit equals the container VM’s own public address | The VM may bypass the tunnel or use the same VPN exit. Keep the stack down and check routing and local Compose changes. |
 | The namespace reached the IPv6 internet | This tunnel carries no IPv6. Read the routes in the preceding `NOTE:` and check for local changes enabling IPv6. |
 
-To inspect local Compose changes, use `git diff HEAD -- compose.yaml compose.docker.yaml compose.podman.yaml`.
+To inspect local Compose changes, use `git diff HEAD -- compose*.yaml`.
 [How shutdown is verified](architecture.md#leak-shutdown) · [Report a suspected flaw](../SECURITY.md)
 
 <a id="exit-1-fail"></a>

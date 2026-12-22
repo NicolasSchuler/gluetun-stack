@@ -40,7 +40,9 @@ _SSH_USER_RE = re.compile(r"(ssh://)[^@\s/]+@")
 _URL_USERINFO_RE = re.compile(
     r"([a-zA-Z][a-zA-Z0-9+.-]*://)(?!<REDACTED)([^@/\s\"'<>]+)@"
 )
-_URL_QUERY_RE = re.compile(r"(https?://[^\s?#\"']+)\?[^\s#\"']+")
+_URL_QUERY_RE = re.compile(
+    r"(?i)((?:https?|udp|wss?)://[^\s?#\"']+)\?[^\s#\"']+"
+)
 _MAGNET_QUERY_RE = re.compile(r"(?i)\b(magnet:)\?[^\s\"']+")
 # Webhook tokens and tracker passkeys live in the path, not the query.
 _URL_RE = re.compile(r"(?i)\b(?:https?|udp|wss?)://[^\s\"'<>]+")
@@ -50,7 +52,8 @@ _URL_PATH_TOKEN_RE = re.compile(
 _VOLUME_PATH_RE = re.compile(r"/Volumes/[^/\s\"'`:;,)\]]+")
 _LOCAL_HOSTNAME_RE = re.compile(r"(?i)\b[a-z0-9][a-z0-9-]*\.local\b(?!/)")
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)(Proxy-Authorization|Authorization)\s*:\s*(?:Basic|Bearer|Digest)\s+\S+"
+    r"(?i)(Proxy-Authorization|Authorization)\s*:\s*"
+    r"(?:Basic|Bearer|Digest|Token|ApiKey)\s+\S+"
 )
 _COOKIE_HEADER_RE = re.compile(r"(?i)(Set-Cookie|Cookie)\s*:\s*[^\r\n]+")
 _SID_COOKIE_RE = re.compile(r"(?i)\bSID=[A-Za-z0-9._~+/=-]+")
@@ -74,7 +77,7 @@ _IPV4_CANDIDATE_RE = re.compile(
     r"(?<![0-9.vV])(\d{1,3}(?:\.\d{1,3}){3})(?![0-9.])"
 )
 _IPV6_CANDIDATE_RE = re.compile(
-    r"(?<![0-9A-Fa-f:])([0-9A-Fa-f:]{2,39}(?:%[A-Za-z0-9_.-]+)?)(?![0-9A-Fa-f:])"
+    r"(?<![0-9A-Fa-f:])([0-9A-Fa-f:]{2,46}(?:%[A-Za-z0-9_.-]+)?)(?![0-9A-Fa-f:])"
 )
 
 
@@ -84,12 +87,28 @@ def strip_control_preserve_newlines(text: str) -> str:
     return "\n".join(printable(line) for line in cleaned.splitlines())
 
 
-def safe_file_mode_octal(path: Path) -> str | None:
+def safe_file_mode_octal(
+    path: Path, *, base_dir: Path | None = None
+) -> str | None:
     """Return the octal permission string of a non-symlink regular file, or None."""
-    try:
-        info = os.lstat(path)
-    except OSError:
-        return None
+    if base_dir is not None:
+        from gluetun_stack.fs_security import open_parent_directory
+
+        try:
+            directory, name = open_parent_directory(path, base_dir=base_dir)
+        except (OSError, ValueError):
+            return None
+        try:
+            info = os.lstat(name, dir_fd=directory)
+        except OSError:
+            return None
+        finally:
+            os.close(directory)
+    else:
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return None
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         return None
     return oct(stat.S_IMODE(info.st_mode))
@@ -103,7 +122,7 @@ def collect_local_secret_scrub_values(state_dir: Path) -> set[str]:
         path = secrets_dir / name
         with suppress(OSError, ValueError):
             text = read_safe_text(
-                path, max_bytes=MAX_DIAGNOSTIC_SECRET_BYTES
+                path, max_bytes=MAX_DIAGNOSTIC_SECRET_BYTES, base_dir=state_dir
             ).strip()
             if len(text) >= 6:
                 values.add(text)
@@ -112,7 +131,9 @@ def collect_local_secret_scrub_values(state_dir: Path) -> set[str]:
             state_dir / "qbittorrent/config/qBittorrent/config" / conf_name
         )
         with suppress(OSError, ValueError):
-            raw = read_safe_text(conf_path, max_bytes=MAX_QBT_CONFIG_BYTES)
+            raw = read_safe_text(
+                conf_path, max_bytes=MAX_QBT_CONFIG_BYTES, base_dir=state_dir
+            )
             for line in raw.splitlines():
                 stripped = line.strip()
                 if "Password_PBKDF2" in stripped and "=" in stripped:
@@ -155,7 +176,9 @@ def build_diagnostic_path_replacements(
                 if val:
                     pairs.append((val, placeholder))
                     with suppress(OSError):
-                        pairs.append((str(Path(val).resolve()), placeholder))
+                        pairs.append(
+                            (str(Path(val).expanduser().resolve()), placeholder)
+                        )
     for path, token in (
         (state_dir, "<STATE_DIR>"),
         (code_dir, "<CODE_DIR>"),

@@ -51,6 +51,7 @@ public final class TorrentManager {
     public private(set) var defaultHandlerStatus: DefaultHandlerStatus = DefaultHandlerStatus()
     public private(set) var isSigningIn: Bool = false
     public private(set) var isTurtleModeEnabled: Bool = false
+    public private(set) var isLeakStopUnconfirmed: Bool = false
     public private(set) var qbtPreferences: QbtPreferencesSnapshot?
     public private(set) var isLoadingPreferences: Bool = false
     public var searchQuery: String = "" {
@@ -581,6 +582,7 @@ public final class TorrentManager {
         let previousProfile = stackProfile
         stackState = status.state
         stackProfile = status.profile
+        isLeakStopUnconfirmed = status.isLeakStopUnconfirmed
         isMonitorVerified = status.monitor.running && status.monitor.ready
         hostDownloadsPath = status.config.downloadsPath
 
@@ -594,6 +596,10 @@ public final class TorrentManager {
                     Task { await oldClient.invalidate() }
                 }
             }
+        }
+
+        if status.state == .leak {
+            pendingAddDraft = nil
         }
 
         guard services.isLiveEnvironment else { return }
@@ -1050,9 +1056,27 @@ public final class TorrentManager {
         }
     }
 
+    /// Marks an uncontained kill-switch failure detected outside `status.json`
+    /// so torrent polling and adding stop immediately.
+    public func setUncontainedLeak(_ active: Bool) {
+        isLeakStopUnconfirmed = active
+        if active {
+            pendingAddDraft = nil
+            stopPollingAndClearSession()
+            if !queuedTorrents.isEmpty {
+                queuedTorrents.removeAll()
+                errorMessage = "VPN leak detected — queued torrents were cleared and never added."
+            }
+        }
+    }
+
     private func presentOrAddIncoming(_ source: IncomingTorrentSource) {
         if stackProfile == .vpnOnly {
             errorMessage = "Torrents are disabled in VPN-only profile. Switch to Full profile in Settings → VPN to add torrents."
+            return
+        }
+        if isLeakStopUnconfirmed {
+            errorMessage = "Adding torrents is disabled until the leaked stack is confirmed stopped."
             return
         }
         errorMessage = nil
@@ -1077,6 +1101,10 @@ public final class TorrentManager {
     ) async {
         if stackProfile == .vpnOnly {
             errorMessage = "Torrents are disabled in VPN-only profile."
+            return
+        }
+        if isLeakStopUnconfirmed {
+            errorMessage = "Adding torrents is disabled until the leaked stack is confirmed stopped."
             return
         }
         if case let .failure(err) = TorrentInputParser.validateSubfolder(options.subfolder) {

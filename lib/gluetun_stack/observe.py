@@ -30,10 +30,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from gluetun_stack.compose import summarize_batched_inspect
+from gluetun_stack.compose import lookup_setting, summarize_batched_inspect
 from gluetun_stack.constants import PROJECT_NAME, SCHEMA_VERSION
 from gluetun_stack.errors import CommandTimeout
-from gluetun_stack.fs_security import atomic_write_in_dir
+from gluetun_stack.fs_security import (
+    atomic_write_in_dir,
+    atomic_write_private,
+    read_safe_text,
+)
 from gluetun_stack.monitor_state import ensure_private_monitor_dir, open_monitor_file
 from gluetun_stack.process import clean_routing_env, run_bounded
 from gluetun_stack.runtime import engine_command, verify_live_endpoint
@@ -42,7 +46,23 @@ from gluetun_stack.verb_args import expect_args, strip_separator
 PROJECT_LABEL = "com.docker.compose.project"
 SERVICE_LABEL = "com.docker.compose.service"
 ONEOFF_LABEL = "com.docker.compose.oneoff"
+PODMAN_PROJECT_LABEL = "io.podman.compose.project"
+PODMAN_SERVICE_LABEL = "io.podman.compose.service"
+PODMAN_ONEOFF_LABEL = "io.podman.compose.oneoff"
 CONTAINER_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+_STARTUP_POLICY_KEYS = (
+    "VPN_MODE",
+    "STACK_PROFILE",
+    "TRACKER_MODE",
+    "VPN_PROXY_ENABLED",
+    "VPN_PROXY_PORT",
+    "VPN_SOCKS5_ENABLED",
+    "VPN_SOCKS5_PORT",
+    "WIREGUARD_MTU",
+    "DNS_UPSTREAM_RESOLVERS",
+    "DNS_BLOCK_ADS",
+    "DNS_BLOCK_SURVEILLANCE",
+)
 
 # Separated by lines that none of the commands print. Each command may fail on
 # its own: a missing tun0 or port file is a state to notice, not an error.
@@ -168,47 +188,60 @@ def _split_namespace(text: str) -> dict[str, str]:
 
 def _containers_by_service(
     run_engine: EngineRunner, services: tuple[str, ...]
-) -> dict[str, dict[str, Any]]:
-    status, listed = run_engine(
-        [
-            "ps",
-            "-a",
-            "--no-trunc",
-            "--filter",
-            f"label={PROJECT_LABEL}={PROJECT_NAME}",
-            "--format",
-            "{{.ID}}",
-        ],
-        10,
-        65536,
-    )
-    ids = listed.decode("utf-8", "replace").split()
-    if status != 0 or any(CONTAINER_ID_RE.fullmatch(cid) is None for cid in ids):
-        raise ObservationError("the container list could not be read")
+) -> tuple[dict[str, dict[str, Any]], list[tuple[str, str, bool]]]:
+    def _list_by_label(project_label: str) -> list[str]:
+        status, listed = run_engine(
+            [
+                "ps",
+                "-a",
+                "--no-trunc",
+                "--filter",
+                f"label={project_label}={PROJECT_NAME}",
+                "--format",
+                "{{.ID}}",
+            ],
+            10,
+            65536,
+        )
+        listed_ids = listed.decode("utf-8", "replace").split()
+        if status != 0 or any(
+            CONTAINER_ID_RE.fullmatch(cid) is None for cid in listed_ids
+        ):
+            raise ObservationError("the container list could not be read")
+        return listed_ids
+
+    ids = _list_by_label(PROJECT_LABEL)
     if not ids:
-        return {}
+        ids = _list_by_label(PODMAN_PROJECT_LABEL)
+    if not ids:
+        return {}, []
     status, inspected = run_engine(["inspect", *ids], 10, 1048576)
     if status != 0:
         raise ObservationError("the containers could not be inspected")
     details = summarize_batched_inspect(inspected.decode("utf-8", "replace"))
     found: dict[str, dict[str, Any]] = {}
+    extras: list[tuple[str, str, bool]] = []
     for cid in ids:
         item = details.get(cid)
         if item is None:
             raise ObservationError("a container disappeared during the reading")
         labels = item["labels"]
-        service = labels.get(SERVICE_LABEL, "")
-        if labels.get(ONEOFF_LABEL, "").lower() == "true":
+        service = labels.get(SERVICE_LABEL) or labels.get(PODMAN_SERVICE_LABEL, "")
+        oneoff = labels.get(ONEOFF_LABEL) or labels.get(PODMAN_ONEOFF_LABEL, "")
+        if oneoff.lower() == "true":
             if item["running"]:
                 raise ObservationError("a one-off container is running")
             continue
-        # Left over from settings that are no longer in use; `down` removes it.
+        # Left over from settings no longer in use; keep observing and hash into
+        # extra-containers so topology drift triggers a live check.
         if service not in services:
+            extras.append((service, cid, bool(item["running"])))
             continue
         if service in found:
             raise ObservationError("a service has more than one container")
         found[service] = {**item, "id": cid}
-    return found
+    extras.sort()
+    return found, extras
 
 
 def observe_stack(
@@ -219,9 +252,9 @@ def observe_stack(
     route_path: str | None,
 ) -> Observation:
     """Read the project once. `services` are the ones that should be running."""
-    containers = _containers_by_service(run_engine, services)
+    containers, extras = _containers_by_service(run_engine, services)
     result = Observation(ids={name: row["id"] for name, row in containers.items()})
-    if not containers:
+    if not containers and not any(running for _, _, running in extras):
         return result
     result.all_running = all(
         name in containers and containers[name]["running"] for name in services
@@ -241,7 +274,11 @@ def observe_stack(
             if row is None
             else f"{row['id']}|{row['restart_count']}|{row['started_at']}"
             f"|{row['running']}|{row['health']}|{row['ports']}"
+            f"|{row.get('networks', [])}"
         )
+    parts["extra-containers"] = ";".join(
+        f"{svc}:{cid}:{running}" for svc, cid, running in extras
+    )
     # Never equal to another reading: two failures don't show that nothing changed.
     unreadable = f"unreadable {time.time_ns()}"
     namespace = unreadable
@@ -331,16 +368,34 @@ STARTUP_CHECK_MAX_AGE_SECONDS = 120
 MAX_STARTUP_CHECK_BYTES = 65536
 
 
+def _policy_fingerprint(state_dir: Path) -> str:
+    """Hash effective verification-policy settings so edits invalidate startup-check."""
+    env_path = state_dir / ".env"
+    source = env_path if env_path.is_file() else None
+    values: list[str] = []
+    for key in _STARTUP_POLICY_KEYS:
+        val = ""
+        with suppress(OSError, ValueError):
+            val = lookup_setting(source, key)
+        values.append(f"{key}={val}")
+    return hashlib.sha256("\n".join(values).encode("utf-8")).hexdigest()[:32]
+
+
 def save_startup_check(state_dir: Path, signature: str, report_path: str) -> None:
     """Leave a passed startup check for the monitor that is about to start."""
-    report: object = None
-    with suppress(OSError, ValueError):
-        report = json.loads(Path(report_path).read_text(encoding="utf-8"))
+    try:
+        raw = read_safe_text(Path(report_path), max_bytes=MAX_STARTUP_CHECK_BYTES)
+        report = json.loads(raw)
+    except (OSError, ValueError):
+        return
+    if not isinstance(report, dict) or report.get("exit_code") != 0:
+        return
     payload = {
         "schema_version": SCHEMA_VERSION,
         "checked_at": int(time.time()),
         "signature": signature,
-        "report": report if isinstance(report, dict) else {},
+        "policy": _policy_fingerprint(state_dir),
+        "report": report,
     }
     directory = ensure_private_monitor_dir(state_dir)
     try:
@@ -358,8 +413,8 @@ def take_startup_check(
 ) -> dict[str, Any] | None:
     """Remove the saved startup check and return it if it still holds.
 
-    It holds when it is recent and nothing watched has changed since. That is the
-    same condition under which the monitor trusts a check of its own.
+    It holds when it is recent, its policy matches, its report passed, and
+    nothing watched has changed since.
     """
     directory = ensure_private_monitor_dir(state_dir)
     try:
@@ -374,11 +429,22 @@ def take_startup_check(
         os.close(directory)
     if len(raw) > MAX_STARTUP_CHECK_BYTES:
         return None
-    saved = json.loads(raw.decode("utf-8"))
-    if not isinstance(saved, dict) or not isinstance(saved.get("checked_at"), int):
+    try:
+        saved = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
         return None
-    age = (time.time() if now is None else now) - saved["checked_at"]
+    if not isinstance(saved, dict):
+        return None
+    checked_at = saved.get("checked_at")
+    if not isinstance(checked_at, int) or isinstance(checked_at, bool):
+        return None
+    report = saved.get("report")
+    if not isinstance(report, dict) or report.get("exit_code") != 0:
+        return None
+    age = (time.time() if now is None else now) - checked_at
     if not 0 <= age <= STARTUP_CHECK_MAX_AGE_SECONDS:
+        return None
+    if saved.get("policy") != _policy_fingerprint(state_dir):
         return None
     return saved if signature and saved.get("signature") == signature else None
 
@@ -402,6 +468,10 @@ def verb_startup_check_take(raw: list[str]) -> int:
     if saved is None:
         return 1
     if report_path:
-        Path(report_path).write_text(json.dumps(saved["report"]), encoding="utf-8")
+        atomic_write_private(
+            Path(report_path),
+            json.dumps(saved["report"]).encode("utf-8"),
+            mode=0o600,
+        )
     print(saved["checked_at"])
     return 0

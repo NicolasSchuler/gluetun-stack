@@ -179,6 +179,7 @@ public struct DashboardView: View {
                     FrostedDropOverlayView(
                         stackProfile: controller.status.profile,
                         vpnReadyAndAuthed: torrents.isVPNReadyForTorrents && torrents.authState == .authenticated,
+                        isLeakStopUnconfirmed: controller.requiresEmergencyStop,
                         compact: false
                     )
                     .transition(.opacity)
@@ -189,7 +190,8 @@ public struct DashboardView: View {
                 of: [.fileURL, .url, .plainText],
                 isTargeted: $viewModel.isDropTargeted
             ) { providers in
-                handleTorrentDropProviders(providers, into: torrents)
+                guard !controller.requiresEmergencyStop else { return false }
+                return handleTorrentDropProviders(providers, into: torrents)
             }
 
             if viewModel.showActivityLog {

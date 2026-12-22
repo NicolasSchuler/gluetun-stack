@@ -306,8 +306,8 @@ struct SettingsTransfersTab: View {
 
     private var seedingSection: some View {
         let isPrivate = controller.status.trackerMode == .privateTrackers
-        let ratio = Double(model.maxRatioText.trimmingCharacters(in: .whitespaces)) ?? 2.0
-        let seedMinutes = Int(model.maxSeedingTimeMinutes.trimmingCharacters(in: .whitespaces)) ?? 10_080
+        let ratio = RatioLimitField.parse(model.maxRatioText)
+        let seedMinutes = QbtPreferenceFields.Seeding.parseNonNegativeInt(model.maxSeedingTimeMinutes)
 
         return Section {
             Toggle("Stop at Share Ratio", isOn: $model.maxRatioEnabled)
@@ -362,8 +362,8 @@ struct SettingsTransfersTab: View {
 
             if isPrivate && (
                 model.maxRatioAction.isDestructive
-                    || (model.maxRatioEnabled && ratio < 1.0)
-                    || (model.maxSeedingTimeEnabled && seedMinutes < 1_440)
+                    || (model.maxRatioEnabled && (ratio ?? 2.0) < 1.0)
+                    || (model.maxSeedingTimeEnabled && (seedMinutes ?? 10_080) < 1_440)
             ) {
                 SettingsFeedbackLabel(
                     "Private Trackers mode: stopping below a 1.0 ratio or 1 day of seeding, or deleting files automatically, can break a tracker’s hit-and-run rules.",
@@ -489,7 +489,7 @@ struct SettingsTransfersTab: View {
                         SettingLabel(
                             "Also Send Safety Alerts to This Address",
                             detail: hooks.webhookUrlConfigured
-                                ? "Leaks, forced stops, and a VPN that runs without its safety monitor."
+                                ? "Leaks, forced stops, and repeated check or container-inspection failures while the monitor is running."
                                 : "Save a webhook URL first."
                         )
                     }
@@ -730,7 +730,9 @@ struct TransfersPaneDraft {
     let bandwidthChanged: Bool
     let speedLimitsAreValid: Bool
     let seedingChanged: Bool
+    let seedingLimitsAreValid: Bool
     let queueingChanged: Bool
+    let queueingLimitsAreValid: Bool
 
     let downloadsPath: String
     let watchPath: String
@@ -794,6 +796,8 @@ struct TransfersPaneDraft {
             || model.notifyOnDownloadComplete != torrents.notifyOnDownloadComplete
 
         speedLimitsAreValid = model.qbtFields.bandwidth.limitsAreValid
+        seedingLimitsAreValid = model.qbtFields.seeding.limitsAreValid
+        queueingLimitsAreValid = model.qbtFields.queueing.limitsAreValid
         if let prefs = torrents.qbtPreferences {
             let saved = QbtPreferenceFields(snapshot: prefs, fallbackShareMode: model.globalShareLimitsMode)
             let edited = model.qbtFields
@@ -824,6 +828,8 @@ struct TransfersPaneDraft {
         if cliChanged && !canMutate { return false }
         if qbtChanged && !qbtLiveReady { return false }
         if bandwidthChanged && !speedLimitsAreValid { return false }
+        if seedingChanged && !seedingLimitsAreValid { return false }
+        if queueingChanged && !queueingLimitsAreValid { return false }
         return true
     }
 
@@ -834,6 +840,12 @@ struct TransfersPaneDraft {
         }
         if bandwidthChanged && !speedLimitsAreValid {
             return SettingsFeedback("Enter speed limits as a number of MB/s, such as 2.5.", kind: .warning)
+        }
+        if seedingChanged && !seedingLimitsAreValid {
+            return SettingsFeedback("Enter a non-negative share ratio (such as 1.5) and whole numbers of minutes.", kind: .warning)
+        }
+        if queueingChanged && !queueingLimitsAreValid {
+            return SettingsFeedback("Enter whole numbers for active torrent limits.", kind: .warning)
         }
         return nil
     }
@@ -898,27 +910,43 @@ extension QbtPreferenceFields.Bandwidth {
 }
 
 extension QbtPreferenceFields.Seeding {
+    static func parseNonNegativeInt(_ text: String) -> Int? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let value = Int(trimmed), value >= 0 else { return nil }
+        return value
+    }
+
+    var limitsAreValid: Bool {
+        (!maxRatioEnabled || RatioLimitField.parse(maxRatioText) != nil)
+            && (!maxSeedingTimeEnabled || Self.parseNonNegativeInt(maxSeedingTimeMinutes) != nil)
+            && (!maxInactiveSeedingTimeEnabled || Self.parseNonNegativeInt(maxInactiveSeedingTimeMinutes) != nil)
+    }
+
     func apply(to patch: inout QbtPreferencesPatch) {
-        func number<T: LosslessStringConvertible>(_ text: String, default fallback: T) -> T {
-            T(text.trimmingCharacters(in: .whitespaces)) ?? fallback
-        }
         patch.maxRatioEnabled = maxRatioEnabled
-        patch.maxRatio = max(number(maxRatioText, default: 2.0), 0)
+        patch.maxRatio = max(RatioLimitField.parse(maxRatioText) ?? 2.0, 0)
         patch.maxSeedingTimeEnabled = maxSeedingTimeEnabled
-        patch.maxSeedingTimeMinutes = max(number(maxSeedingTimeMinutes, default: 10_080), 0)
+        patch.maxSeedingTimeMinutes = max(Self.parseNonNegativeInt(maxSeedingTimeMinutes) ?? 10_080, 0)
         patch.maxInactiveSeedingTimeEnabled = maxInactiveSeedingTimeEnabled
-        patch.maxInactiveSeedingTimeMinutes = max(number(maxInactiveSeedingTimeMinutes, default: 1_440), 0)
+        patch.maxInactiveSeedingTimeMinutes = max(Self.parseNonNegativeInt(maxInactiveSeedingTimeMinutes) ?? 1_440, 0)
         patch.maxRatioAction = maxRatioAction
         patch.shareLimitsMode = globalShareLimitsMode
     }
 }
 
 extension QbtPreferenceFields.Queueing {
+    var limitsAreValid: Bool {
+        !queueingEnabled
+            || [maxActiveDownloads, maxActiveUploads, maxActiveTorrents].allSatisfy {
+                QbtPreferenceFields.Seeding.parseNonNegativeInt($0) != nil
+            }
+    }
+
     func apply(to patch: inout QbtPreferencesPatch) {
         patch.queueingEnabled = queueingEnabled
-        patch.maxActiveDownloads = Int(maxActiveDownloads.trimmingCharacters(in: .whitespaces)) ?? 3
-        patch.maxActiveUploads = Int(maxActiveUploads.trimmingCharacters(in: .whitespaces)) ?? 3
-        patch.maxActiveTorrents = Int(maxActiveTorrents.trimmingCharacters(in: .whitespaces)) ?? 5
+        patch.maxActiveDownloads = QbtPreferenceFields.Seeding.parseNonNegativeInt(maxActiveDownloads) ?? 3
+        patch.maxActiveUploads = QbtPreferenceFields.Seeding.parseNonNegativeInt(maxActiveUploads) ?? 3
+        patch.maxActiveTorrents = QbtPreferenceFields.Seeding.parseNonNegativeInt(maxActiveTorrents) ?? 5
         patch.preallocateAll = preallocateAll
     }
 }

@@ -318,7 +318,11 @@ class QbittorrentSettingsTests(ScriptTestCase):
         preferences = {
             key: expected for _, key, expected in QBT_POLICY.QBT_SETTINGS if key
         }
-        preferences.update(current_network_interface="tun0", listen_port=6881)
+        preferences.update(
+            current_network_interface="tun0",
+            listen_port=6881,
+            web_ui_domain_list="127.0.0.1;localhost",
+        )
         return preferences
 
     def test_runtime_violations_are_named(self):
@@ -538,9 +542,21 @@ class RuntimeNoteTests(unittest.TestCase):
     ENDPOINT = "unix:///Users/me/.docker/run/docker.sock"
 
     def note(self, answer, engine="docker", name="desktop-linux", endpoint=ENDPOINT):
-        with patch.object(
-            RUNTIME_NOTES, "run_bounded", return_value=(0, answer)
-        ) as run:
+        with (
+            patch.object(
+                RUNTIME_NOTES,
+                "verified_engine_command",
+                side_effect=lambda eng, nm, _ep, args: (
+                    0,
+                    ["docker", "--context", nm, *args]
+                    if eng == "docker"
+                    else ["podman", "--connection", nm, *args],
+                ),
+            ),
+            patch.object(
+                RUNTIME_NOTES, "run_bounded", return_value=(0, answer)
+            ) as run,
+        ):
             return RUNTIME_NOTES.runtime_note(engine, name, endpoint), run.call_count
 
     def test_an_old_docker_desktop_is_named(self) -> None:
@@ -583,10 +599,29 @@ class RuntimeNoteTests(unittest.TestCase):
         )
 
     def test_a_question_without_an_answer_gives_no_note(self) -> None:
-        with patch.object(RUNTIME_NOTES, "run_bounded", side_effect=OSError):
+        with (
+            patch.object(
+                RUNTIME_NOTES,
+                "verified_engine_command",
+                return_value=(0, ["docker", "version"]),
+            ),
+            patch.object(RUNTIME_NOTES, "run_bounded", side_effect=OSError),
+        ):
             self.assertIsNone(
                 RUNTIME_NOTES.runtime_note("docker", "desktop-linux", self.ENDPOINT)
             )
+
+    def test_unverified_endpoint_never_runs_docker_version(self) -> None:
+        with (
+            patch.object(
+                RUNTIME_NOTES, "verified_engine_command", return_value=(3, [])
+            ),
+            patch.object(RUNTIME_NOTES, "run_bounded") as run,
+        ):
+            self.assertIsNone(
+                RUNTIME_NOTES.runtime_note("docker", "desktop-linux", self.ENDPOINT)
+            )
+            run.assert_not_called()
 
 
 class BoundedCommandSignalTests(unittest.TestCase):
@@ -756,6 +791,7 @@ class SmallHelperTests(ScriptTestCase):
         prefs.update(
             current_network_interface="tun0",
             listen_port=6881,
+            web_ui_domain_list="127.0.0.1;localhost",
             add_trackers_enabled="true\nFAKE\x1b[2J",
         )
         fields, _ = QBT_POLICY.evaluate_preferences(prefs)
@@ -1155,7 +1191,11 @@ class SmallHelperTests(ScriptTestCase):
         base_prefs = {
             key: expected for _, key, expected in QBT_POLICY.QBT_SETTINGS if key
         }
-        base_prefs.update(current_network_interface="tun0", listen_port=6881)
+        base_prefs.update(
+            current_network_interface="tun0",
+            listen_port=6881,
+            web_ui_domain_list="127.0.0.1;localhost",
+        )
         self.assertEqual(
             QBT_POLICY.evaluate_preferences({**base_prefs, "proxy_type": 0})[1], []
         )
@@ -1437,6 +1477,7 @@ class SmallHelperTests(ScriptTestCase):
         base_prefs = {
             "current_network_interface": "tun0",
             "listen_port": 51820,
+            "web_ui_domain_list": "127.0.0.1;localhost",
             **{key: expected for _, key, expected in QBT_POLICY.QBT_SETTINGS if key},
         }
         for bad_key in ("ssrf_mitigation", "validate_https_tracker_certificate"):
@@ -1605,6 +1646,7 @@ class SmallHelperTests(ScriptTestCase):
         base_prefs = {
             "current_network_interface": "tun0",
             "listen_port": 51820,
+            "web_ui_domain_list": "127.0.0.1;localhost",
             **{key: expected for _, key, expected in QBT_POLICY.QBT_SETTINGS if key},
         }
         for bad_key, bad_val in (
@@ -1946,9 +1988,10 @@ class SmallHelperTests(ScriptTestCase):
         # Before 5.3 the key lives in [Preferences]. Private mode has its own rules.
         seed_text = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
         self.assertIn('WebUI\\ServerDomains="127.0.0.1;localhost"\n', seed_text)
-        private, _ = QBT_POLICY.qbt_apply_tracker_mode_text(
-            seed_text.replace('"127.0.0.1;localhost"', "*"), "private"
+        private_base, _ = QBT_POLICY.qbt_apply_tracker_mode_text(
+            seed_text, "private"
         )
+        private = private_base.replace('"127.0.0.1;localhost"', "*")
         restored, added = QBT_POLICY.qbt_backfill_missing_defaults(
             private, tracker_mode="private"
         )
@@ -2573,6 +2616,7 @@ class SharedProxyHelperTests(ScriptTestCase):
             "web_ui_csrf_protection_enabled": True,
             "web_ui_clickjacking_protection_enabled": True,
             "web_ui_host_header_validation_enabled": True,
+            "web_ui_domain_list": "127.0.0.1;localhost",
             "bypass_auth_subnet_whitelist_enabled": False,
             "web_ui_upnp": False,
             "web_ui_reverse_proxy_enabled": False,
@@ -2649,6 +2693,188 @@ class SharedProxyHelperTests(ScriptTestCase):
         auth_file.chmod(0o644)
         HOST_PATHS.stage_assets(REPO, state_dir)
         self.assertEqual(auth_file.stat().st_mode & 0o777, 0o444)
+
+    def test_cloud_sync_check_is_case_insensitive(self) -> None:
+        for bad in (
+            Path("/Users/alice/library/cloudstorage/Dropbox/Torrents"),
+            Path("/Users/alice/LIBRARY/mobile documents/com~apple~CloudDocs/DL"),
+        ):
+            self.assertTrue(HOST_PATHS._is_cloud_synced(bad), str(bad))
+
+    def test_read_safe_text_with_base_dir_blocks_intermediate_symlinks(self) -> None:
+        from gluetun_stack import fs_security, status_report
+        from gluetun_stack.cli import diagnose
+
+        root = self.temporary_directory()
+        state_dir = root / "state"
+        outside = root / "outside"
+        outside.mkdir(mode=0o700)
+        outside_cfg = outside / "config"
+        outside_cfg.mkdir(mode=0o700)
+        secret_conf = outside_cfg / "qBittorrent.conf"
+        secret_conf.write_text(
+            '[Preferences]\nWebUI\\Password_PBKDF2="@ByteArray(a:b)"\n'
+        )
+        secret_conf.chmod(0o600)
+        qbt_parent = state_dir / "qbittorrent" / "config"
+        qbt_parent.mkdir(mode=0o700, parents=True)
+        (qbt_parent / "qBittorrent").symlink_to(outside)
+
+        target = qbt_parent / "qBittorrent" / "config" / "qBittorrent.conf"
+        with self.assertRaises((OSError, ValueError)):
+            fs_security.read_safe_text(target, max_bytes=65536, base_dir=state_dir)
+        self.assertFalse(status_report.qbt_password_configured_at(state_dir))
+        diag = diagnose._collect_qbt_config_diagnostics(state_dir)
+        self.assertFalse(diag["present"])
+
+    def test_dotenv_format_round_trip_rejects_unparseable_quote_combos(self) -> None:
+        from gluetun_stack import dotenv
+
+        for val in (
+            "/Users/O'Brien/Downloads",
+            '/Users/alice/My "Downloads"',
+            "/Users/alice/$torrents",
+            "/Users/alice/plain",
+        ):
+            line = dotenv.format_dotenv_assignment("DOWNLOADS_PATH", val)
+            rhs = line.split("=", 1)[1]
+            self.assertEqual(dotenv.parse_dotenv_value("DOWNLOADS_PATH", rhs), val)
+
+        for bad in (
+            '/Users/O\'Brien/My "Downloads"',
+            "/Users/O'Brien/$torrents",
+            "/Users/O'Brien\\dir",
+        ):
+            with self.assertRaises(ValueError):
+                dotenv.format_dotenv_assignment("DOWNLOADS_PATH", bad)
+
+    def test_wireguard_key_default_code_dir_points_to_repo_root(self) -> None:
+        from unittest import mock
+
+        from gluetun_stack.cli import wireguard_key
+
+        state_dir = self.temporary_directory() / "state"
+        wg_conf = self.temporary_directory() / "wg.conf"
+        wg_conf.write_text(
+            "[Interface]\n"
+            "PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+        )
+        seen_code_dirs: list[Path | None] = []
+
+        def record_check(_state: Path, *, code_dir: Path | None = None) -> None:
+            seen_code_dirs.append(code_dir)
+
+        with mock.patch.object(
+            wireguard_key, "ensure_qbt_not_running", side_effect=record_check
+        ):
+            rc = wireguard_key.manage_wireguard_key(
+                state_dir, ["--wg-conf", str(wg_conf), "--force"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(seen_code_dirs), 1)
+        assert seen_code_dirs[0] is not None
+        self.assertTrue((seen_code_dirs[0] / "compose.yaml").is_file())
+
+    def test_init_force_refuses_when_lifecycle_guard_is_held(self) -> None:
+        from gluetun_stack.cli import init as cli_init
+        from support import fcntl_lock_holder
+
+        root = self.temporary_directory()
+        state_dir = root / "state"
+        downloads = root / "downloads"
+        downloads.mkdir()
+        wg_conf = root / "wg.conf"
+        wg_conf.write_text(
+            "[Interface]\n"
+            "PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+        )
+        (state_dir / ".monitor").mkdir(mode=0o700, parents=True)
+        guard_file = state_dir / ".monitor" / "lifecycle.guard"
+        guard_file.touch(mode=0o600)
+        with (
+            fcntl_lock_holder(guard_file),
+            self.assertRaises(ValueError) as ctx,
+        ):
+            cli_init.run_init(
+                REPO,
+                state_dir,
+                sys.executable,
+                [
+                    "--non-interactive",
+                    "--runtime",
+                    "podman",
+                    "--connection",
+                    "podman-machine-default",
+                    "--downloads",
+                    str(downloads),
+                    "--tz",
+                    "UTC",
+                    "--wg-conf",
+                    str(wg_conf),
+                    "--skip-qbt-password",
+                    "--skip-dry-run",
+                    "--force",
+                ],
+            )
+        self.assertIn(
+            "another stack lifecycle operation is running", str(ctx.exception)
+        )
+
+    def test_server_domains_rejects_empty_missing_and_wildcards(self) -> None:
+        seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
+        for bad in ("*", '"*;localhost"', "?", "[a-z].local", "", '""'):
+            with self.subTest(config=bad):
+                mutated = seed.replace(
+                    'WebUI\\ServerDomains="127.0.0.1;localhost"',
+                    f"WebUI\\ServerDomains={bad}",
+                )
+                problems = QBT_POLICY.qbt_config_problems(mutated)
+                self.assertTrue(
+                    any("ServerDomains" in p for p in problems), (bad, problems)
+                )
+
+        base_prefs = {
+            "current_network_interface": "tun0",
+            "listen_port": 51820,
+            "web_ui_domain_list": "127.0.0.1;localhost",
+            **{key: expected for _, key, expected in QBT_POLICY.QBT_SETTINGS if key},
+        }
+        for bad in ("*", "?", "[a-z]", "", "   "):
+            with self.subTest(pref=bad):
+                _, violations = QBT_POLICY.evaluate_preferences(
+                    {**base_prefs, "web_ui_domain_list": bad}
+                )
+                self.assertTrue(
+                    any("web_ui_domain_list" in v for v in violations),
+                    (bad, violations),
+                )
+        missing_prefs = dict(base_prefs)
+        missing_prefs.pop("web_ui_domain_list")
+        with self.assertRaises(QBT_POLICY.PreferencesError):
+            QBT_POLICY.evaluate_preferences(missing_prefs)
+
+    def test_run_bounded_sighup_terminates_child_group(self) -> None:
+        import signal
+
+        script = (
+            "import os, subprocess, sys\n"
+            "from gluetun_stack import process\n"
+            "rc, _ = process.run_bounded([sys.executable, '-c', "
+            "'import os, time; print(os.getpid(), flush=True); time.sleep(60)'], "
+            "30.0, 1024)\n"
+            "raise SystemExit(rc)\n"
+        )
+        env = {**os.environ, "PYTHONPATH": str(LIB)}
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        time.sleep(0.3)
+        proc.send_signal(signal.SIGHUP)
+        rc = proc.wait(timeout=10)
+        self.assertEqual(rc, 128 + signal.SIGHUP)
 
 
 if __name__ == "__main__":

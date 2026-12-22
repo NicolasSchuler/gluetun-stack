@@ -26,10 +26,13 @@ a change affects them. [`AGENTS.md`](../AGENTS.md) is the authoritative
 contributor guide.
 
 - **One network** · Only `qbittorrent` and `trackers-sync` join Gluetun
-  with `network_mode: service:gluetun`. When the opt-in shared proxy is
-  enabled, `vpn-proxy` runs in its own isolated network namespace outside
-  Gluetun and forwards only to Gluetun’s internal `:8889` listener over an
-  `internal: true` bridge.
+  with `network_mode: service:gluetun` during normal operation. The sole
+  on-demand exception is `gluetun-stack self-test`, which temporarily joins a
+  short-lived, unprivileged, read-only `python:3-alpine` observer container to
+  Gluetun’s network to test kill-switch egress directly. When the opt-in
+  shared proxy is enabled, `vpn-proxy` runs in its own isolated network
+  namespace outside Gluetun and forwards only to Gluetun’s internal `:8889`
+  listener over an `internal: true` bridge.
 - **Local access** · Gluetun publishes `127.0.0.1:8080/tcp` in the `full`
   profile and no host ports in `vpn-only`. When `VPN_PROXY_ENABLED=1`,
   `vpn-proxy` publishes exclusively `127.0.0.1:${VPN_PROXY_PORT:-8888}/tcp`
@@ -68,7 +71,9 @@ another one’s arguments.
 
 ## Services and privileges
 
-[`compose.yaml`](../compose.yaml) defines three services and their startup
+[`compose.yaml`](../compose.yaml) defines the base `gluetun` service, and
+service overlays (`compose.qbittorrent.yaml`, `compose.trackers.yaml`, and
+`compose.proxy.yaml`) add the remaining active services and their startup
 order. Tracker sync reuses the Gluetun image with its own entrypoint.
 
 | Service | Starts when | User and writable storage |

@@ -134,13 +134,14 @@ struct TorrentLabelsReducer: Equatable, Sendable {
 }
 
 public extension TorrentInputParser {
-    static let maxLabelBytes = 120
+    static let maxLabelLength = 64
 
     /// Accepts what qBittorrent accepts, so a refusal is explained before it is sent.
     static func validateCategoryName(_ raw: String) -> Result<String, TorrentInputError> {
         validateLabel(raw, kind: "category name") { name in
             if name.contains("\\") { return "must not contain a backslash" }
-            if name.hasPrefix("/") || name.hasSuffix("/") || name.contains("//") {
+            let segments = name.split(separator: "/", omittingEmptySubsequences: false)
+            if segments.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
                 return "can use / only between two names, as in Video/Talks"
             }
             return nil
@@ -158,8 +159,8 @@ public extension TorrentInputParser {
         let reason: String?
         if name.isEmpty {
             reason = "must not be empty"
-        } else if name.utf8.count > maxLabelBytes {
-            reason = "must be \(maxLabelBytes) bytes or shorter"
+        } else if name.count > maxLabelLength {
+            reason = "must be \(maxLabelLength) characters or shorter"
         } else if name != sanitizeDisplayName(name) {
             reason = "must not contain control or invisible characters"
         } else {

@@ -12,25 +12,28 @@ the stack at once.
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import os
 import subprocess
 import sys
+import tempfile
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from gluetun_stack import monitor_state, safety_alerts, status_report
 from gluetun_stack.cli.engine import (
     find_service_container_id,
     pinned_engine_cmd,
 )
 from gluetun_stack.cli.torrent_session import read_qbt_password_secret
-from gluetun_stack.compose import lookup_setting, resolve_stack_topology
+from gluetun_stack.compose import resolve_stack_topology
 from gluetun_stack.constants import SCHEMA_VERSION
+from gluetun_stack.dotenv import dotenv_value
 from gluetun_stack.errors import CommandTimeout, UsageError
 from gluetun_stack.fs_security import read_safe_code_text
 from gluetun_stack.journal import append_event
+from gluetun_stack.netns import canonical_ipv4, is_safe_https_echo_url
 from gluetun_stack.process import run_bounded
 from gluetun_stack.qbt_client import QbtLoopbackClient
 
@@ -38,6 +41,7 @@ OBSERVER_IMAGE = "docker.io/library/python:3-alpine"
 DEFAULT_IP_CHECK_URL = "https://api.ipify.org"
 # Long enough to download the image once; the observer itself ends within 30 s.
 OBSERVER_TIMEOUT_SECONDS = 90.0
+_EMERGENCY_STOP_ORDER = ("vpn-proxy", "trackers-sync", "qbittorrent", "gluetun")
 CHECK_VERDICTS = {
     0: ("pass", "The live check passed."),
     1: ("fail", "The live check found a problem and the VPN isn't safe to use."),
@@ -137,10 +141,26 @@ def overall(checks: list[Check]) -> str:
 
 
 def _ipv4_or_none(text: str) -> str | None:
-    try:
-        return str(ipaddress.IPv4Address(text.strip()))
-    except ValueError:
-        return None
+    return canonical_ipv4(text)
+
+
+def _resolve_echo_url(state_dir: Path, keys: tuple[str, ...]) -> str | None:
+    """Resolve and validate an HTTPS echo URL; explicitly empty fails closed."""
+    env_path = state_dir / ".env"
+    has_env = env_path.is_file()
+    for key in keys:
+        if key in os.environ:
+            candidate = os.environ[key].strip()
+            return candidate if is_safe_https_echo_url(candidate) else None
+        if has_env:
+            try:
+                value = dotenv_value(env_path, key)
+            except (OSError, ValueError):
+                return None
+            if value is not None:
+                candidate = value.strip()
+                return candidate if is_safe_https_echo_url(candidate) else None
+    return DEFAULT_IP_CHECK_URL
 
 
 def mac_public_address(state_dir: Path) -> str | None:
@@ -149,14 +169,8 @@ def mac_public_address(state_dir: Path) -> str | None:
     curl, not urllib, because it can insist on IPv4: a Mac with IPv6 would report
     that address instead, which can never equal the VPN's IPv4 address.
     """
-    env_path = state_dir / ".env"
-    source = env_path if env_path.is_file() else None
-    url = (
-        lookup_setting(source, "HOST_IP_CHECK_URL")
-        or lookup_setting(source, "IP_CHECK_URL")
-        or DEFAULT_IP_CHECK_URL
-    )
-    if not url.startswith("https://"):
+    url = _resolve_echo_url(state_dir, ("HOST_IP_CHECK_URL", "IP_CHECK_URL"))
+    if not url:
         return None
     command = ["curl", "--disable", "--noproxy", "*", "-4", "-fsS"]
     command += ["--proto", "=https", "--proto-redir", "=https"]
@@ -211,45 +225,119 @@ def run_observer(code_dir: Path, state_dir: Path) -> dict[str, Any] | None:
     source = read_safe_code_text(
         code_dir / "gluetun/observer.py", max_bytes=65536, base_dir=code_dir
     )
-    env_path = state_dir / ".env"
-    url = lookup_setting(env_path, "IP_CHECK_URL")
-    command = [
-        *engine_cmd,
-        "run",
-        "--rm",
-        "--network",
-        f"container:{gluetun_id}",
-        "--cap-drop",
-        "ALL",
-        "--security-opt",
-        "no-new-privileges",
-        "--read-only",
-        "--user",
-        "65534:65534",
-        "--pids-limit",
-        "32",
-        "--memory",
-        "64m",
-        OBSERVER_IMAGE,
-        "python3",
-        "-I",
-        "-c",
-        source,
-        url or DEFAULT_IP_CHECK_URL,
-    ]
+    url = _resolve_echo_url(state_dir, ("IP_CHECK_URL",))
+    status = -1
+    output = b""
+    with tempfile.TemporaryDirectory(prefix="gluetun-observer-") as tmp:
+        cidfile = Path(tmp) / "cid"
+        command = [
+            *engine_cmd,
+            "run",
+            "--rm",
+            "--init",
+            "--cidfile",
+            str(cidfile),
+            "--network",
+            f"container:{gluetun_id}",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--read-only",
+            "--user",
+            "65534:65534",
+            "--pids-limit",
+            "32",
+            "--memory",
+            "64m",
+            OBSERVER_IMAGE,
+            "python3",
+            "-I",
+            "-c",
+            source,
+            url or "",
+        ]
+        try:
+            status, output = run_bounded(
+                command,
+                OBSERVER_TIMEOUT_SECONDS,
+                65536,
+                env=env,
+                stderr=subprocess.DEVNULL,
+            )
+        except (CommandTimeout, OSError, ValueError):
+            status = -1
+            output = b""
+        finally:
+            if status != 0 and cidfile.is_file():
+                with suppress(CommandTimeout, OSError, ValueError):
+                    cid = cidfile.read_text(encoding="utf-8", errors="ignore").strip()
+                    if cid:
+                        run_bounded(
+                            [*engine_cmd, "rm", "-f", cid],
+                            15.0,
+                            4096,
+                            env=env,
+                            stderr=subprocess.DEVNULL,
+                        )
     try:
-        status, output = run_bounded(
-            command, OBSERVER_TIMEOUT_SECONDS, 65536, env=env, stderr=subprocess.DEVNULL
-        )
         seen = json.loads(output) if status == 0 else None
-    except (CommandTimeout, OSError, ValueError):
+    except ValueError:
         return None
     expected = {"interfaces", "tunnel_address", "route_address", "exit_ip"}
     return seen if isinstance(seen, dict) and expected <= seen.keys() else None
 
 
+def _stop_containers_immediately(state_dir: Path) -> None:
+    """Stop running project containers via the pinned engine, bypassing locks."""
+    pinned = pinned_engine_cmd(state_dir)
+    if pinned is None:
+        return
+    engine_cmd, env = pinned
+    ordered: list[str] = []
+    for service in _EMERGENCY_STOP_ORDER:
+        cid = find_service_container_id(engine_cmd, env, service)
+        if cid and cid not in ordered:
+            ordered.append(cid)
+    for label in ("com.docker.compose.project", "io.podman.compose.project"):
+        with suppress(CommandTimeout, OSError, ValueError):
+            rc, raw = run_bounded(
+                [
+                    *engine_cmd,
+                    "ps",
+                    "-q",
+                    "--filter",
+                    f"label={label}=gluetun-stack",
+                ],
+                5.0,
+                16384,
+                env=env,
+                stderr=subprocess.DEVNULL,
+            )
+            if rc == 0:
+                for line in raw.decode("utf-8", errors="replace").splitlines():
+                    cid = line.strip()
+                    if cid and cid not in ordered:
+                        ordered.append(cid)
+    for cid in ordered:
+        for _ in range(2):
+            try:
+                rc, _ = run_bounded(
+                    [*engine_cmd, "stop", "-t", "0", cid],
+                    5.0,
+                    4096,
+                    env=env,
+                    stderr=subprocess.DEVNULL,
+                )
+            except (CommandTimeout, OSError, ValueError):
+                continue
+            if rc == 0:
+                break
+
+
 def stop_stack_now(code_dir: Path, state_dir: Path) -> bool:
-    """Stop everything without waiting. Exit 2 means stopped but not cleanly."""
+    """Stop containers immediately bypassing locks, then verify teardown."""
+    _stop_containers_immediately(state_dir)
     env = os.environ.copy()
     if code_dir.resolve() != state_dir.resolve():
         env["GLUETUN_STACK_HOME"] = str(state_dir)
@@ -266,6 +354,56 @@ def stop_stack_now(code_dir: Path, state_dir: Path) -> bool:
     except (OSError, subprocess.TimeoutExpired):
         return False
     return result.returncode in (0, 2)
+
+
+def _record_self_test_leak(
+    code_dir: Path,
+    state_dir: Path,
+    *,
+    stopped: bool,
+    failed_ids: list[str],
+) -> None:
+    """Persist a self-test leak verdict in status.json and send a safety alert."""
+    if not state_dir.is_dir():
+        return
+    exit_code = 3 if stopped else 4
+    detail = ", ".join(failed_ids) if failed_ids else "kill_switch"
+    outcome = (
+        "and stopped the stack"
+        if stopped
+        else (
+            "but could not stop every container; "
+            "run gluetun-stack stop --timeout 0 now"
+        )
+    )
+    message = f"LEAK: self-test detected a failure ({detail}) {outcome}"
+    with suppress(OSError, ValueError):
+        env_path = state_dir / ".env"
+        vpn_mode = (
+            dotenv_value(env_path, "VPN_MODE") or "" if env_path.is_file() else ""
+        )
+        status = status_report.build_monitor_status(
+            code_dir,
+            state_dir,
+            state="leak",
+            pid=None,
+            ready=False,
+            last_exit_code=exit_code,
+            runtime_engine="",
+            runtime_name="",
+            vpn_mode=vpn_mode,
+            checker_report_path="",
+            alert_severity="leak",
+            alert_message=message,
+        )
+        payload = (json.dumps(status, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        directory = monitor_state.ensure_private_monitor_dir(state_dir)
+        try:
+            monitor_state.write_status_json_bytes(directory, payload)
+        finally:
+            os.close(directory)
+    with suppress(OSError, ValueError):
+        safety_alerts.send_safety_alert(state_dir, "leak", message)
 
 
 def self_test(code_dir: Path, state_dir: Path) -> dict[str, Any]:
@@ -297,6 +435,7 @@ def self_test(code_dir: Path, state_dir: Path) -> dict[str, Any]:
         )
     if overall(checks) == "fail":
         # Before anything else: the packets above prove that data can escape.
+        failed_ids = [c["id"] for c in checks if c["status"] == "fail"]
         stopped = stop_stack_now(code_dir, state_dir)
         checks.append(
             _check(
@@ -307,12 +446,32 @@ def self_test(code_dir: Path, state_dir: Path) -> dict[str, Any]:
                 else "Stopping failed. Run gluetun-stack stop --timeout 0 now.",
             )
         )
-    else:
-        checks.append(
-            _check("live_check", *CHECK_VERDICTS.get(
-                run_live_check(code_dir, state_dir), CHECK_VERDICTS[2]
-            ))
+        _record_self_test_leak(
+            code_dir, state_dir, stopped=stopped, failed_ids=failed_ids
         )
+    else:
+        live_rc = run_live_check(code_dir, state_dir)
+        checks.append(
+            _check("live_check", *CHECK_VERDICTS.get(live_rc, CHECK_VERDICTS[2]))
+        )
+        if live_rc in (1, 4):
+            stopped = stop_stack_now(code_dir, state_dir)
+            checks.append(
+                _check(
+                    "emergency_stop",
+                    "pass" if stopped else "fail",
+                    "The VPN and qBittorrent were stopped."
+                    if stopped
+                    else "Stopping failed. Run gluetun-stack stop --timeout 0 now.",
+                )
+            )
+            if live_rc == 4 and stopped:
+                with suppress(OSError, ValueError):
+                    status_report.confirm_leak_stopped(state_dir)
+            elif live_rc == 1:
+                _record_self_test_leak(
+                    code_dir, state_dir, stopped=stopped, failed_ids=["live_check"]
+                )
     return {
         "schema_version": SCHEMA_VERSION,
         "result": overall(checks),

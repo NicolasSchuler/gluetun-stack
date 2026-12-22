@@ -183,11 +183,47 @@ class JournalTests(ScriptTestCase):
                 journal.manage_history(self.state, bad)
 
     def test_the_gluetun_log_tail_is_kept_redacted(self) -> None:
-        with mock.patch("sys.stdin", io.StringIO("connecting to 203.0.113.9\n")):
+        secrets = self.state / "secrets"
+        secrets.mkdir(mode=0o700, exist_ok=True)
+        pw = secrets / "proxy_upstream_password"
+        pw.write_text("ProxySecretWithoutEqualsPadding1234567890\n")
+        pw.chmod(0o600)
+        sample = (
+            "connecting to 203.0.113.9 and "
+            "2001:0db8:85a3:0000:0000:8a2e:0370:7334:51820 "
+            "pw=ProxySecretWithoutEqualsPadding1234567890\n"
+        )
+        with mock.patch("sys.stdin", io.StringIO(sample)):
             self.assertEqual(
                 HELPER_VERBS.main(["save-container-log", "--", str(self.state)]), 0
             )
         saved = self.state / ".monitor/gluetun-last.log"
         self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
-        self.assertIn("connecting to", saved.read_text())
-        self.assertNotIn("203.0.113.9", saved.read_text())
+        text = saved.read_text()
+        self.assertIn("connecting to", text)
+        self.assertNotIn("203.0.113.9", text)
+        self.assertNotIn("2001:0db8:85a3", text)
+        self.assertNotIn("ProxySecretWithoutEqualsPadding1234567890", text)
+
+    def test_empty_newest_month_file_keeps_hash_chain_intact(self) -> None:
+        monitor = self.state / ".monitor"
+        monitor.mkdir(mode=0o700)
+        prior = {"time": "2026-01-01T00:00:00Z", "event": "start", "prev": None}
+        prior_path = monitor / "history-2026-01.jsonl"
+        prior_path.write_bytes(json.dumps(prior).encode() + b"\n")
+        prior_path.chmod(0o600)
+        empty_current = monitor / f"history-{datetime.now(UTC):%Y-%m}.jsonl"
+        empty_current.write_bytes(b"")
+        empty_current.chmod(0o600)
+
+        self.assertTrue(journal.append_event(self.state, "stop", {"exit": 0}))
+        self.assertEqual(journal.verify_chain(self.state)[2], [])
+
+    def test_non_ascii_digits_rejected_in_days_and_verb(self) -> None:
+        with self.assertRaises(ValueError):
+            journal.manage_history(self.state, ["--days", "\u00b2"])
+        self.assertEqual(
+            journal.verb_journal_append([str(self.state), "alert", "code=\u00b2"]), 0
+        )
+        events = journal.read_events(self.state)
+        self.assertEqual(events[-1]["code"], "\u00b2")

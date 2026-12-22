@@ -128,4 +128,33 @@ struct MeteredNetworkGuardTests {
         await settle()
         #expect(recorder.actions == [.pauseTransfers])
     }
+
+    @Test("Changing the action while a previous action is in flight runs the new action next")
+    func changingActionMidFlightReruns() async {
+        let suite = "gluetun-metered-inflight-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defaults.set(MeteredNetworkAction.pauseTransfers.rawValue, forKey: "meteredNetworkAction")
+        let provider = FakeNetworkPathProvider()
+        let guardManager = MeteredNetworkGuard(defaults: defaults, provider: provider)
+        var seen: [MeteredNetworkAction] = []
+        var releaseFirst: CheckedContinuation<Void, Never>?
+        guardManager.perform = { action in
+            seen.append(action)
+            if action == .pauseTransfers {
+                await withCheckedContinuation { cont in releaseFirst = cont }
+            }
+            return .changed(.turnedOnTurtleMode)
+        }
+        guardManager.startMonitoring()
+        guardManager.pathChanged(to: hotspot)
+        await settle()
+        #expect(seen == [.pauseTransfers])
+
+        // Switch action while pauseTransfers is still running.
+        guardManager.action = .turtleMode
+        releaseFirst?.resume()
+        await settle()
+        #expect(seen == [.pauseTransfers, .turtleMode])
+    }
 }

@@ -76,9 +76,9 @@ WORDS: dict[str, tuple[str, ...]] = {
     ),
     "run": ("--socks5", "--check"),
     "config": (
-        "get", "set", "reset", *CONFIG_FLAG_MAP, "--complete-webhook-url",
+        "get", "set", "reset", *CONFIG_FLAG_MAP,
         "--complete-webhook-url-stdin", "--clear-complete-webhook-url",
-        "--complete-command-stdin", "--json",
+        "--complete-command-stdin", "--monitor-alert-command-stdin", "--json",
     ),
     "alerts": ("test", "--json"),
     "runtime": ("list", "select", *RUNTIME, "--json"),

@@ -639,10 +639,17 @@ class Socks5GuardAndTelemetryTests(unittest.TestCase):
             b"CONNECT irc.libera.chat:6697 HTTP/1.1",
             self.upstream.received_requests[0],
         )
+        import time
+
+        deadline = time.monotonic() + 2.0
+        snap = self.telemetry.snapshot()
+        while snap["bytes_sent"] == 0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+            self.telemetry.flush(force=True)
+            snap = self.telemetry.snapshot()
         self.telemetry.flush(force=True)
         raw_stats = self.stats_path.read_text(encoding="utf-8")
         self.assertNotIn("irc.libera.chat", raw_stats)
-        snap = self.telemetry.snapshot()
         self.assertGreater(snap["bytes_sent"], 0)
         self.assertGreater(snap["bytes_received"], 0)
         self.assertGreaterEqual(snap["total_socks5_connections"], 1)
@@ -775,6 +782,21 @@ class Socks5GuardAndTelemetryTests(unittest.TestCase):
         self.assertEqual(bytes(got_down), b"init-down" + payload_down)
         self.assertEqual(recorded[0], len(b"init-up") + len(payload_up))
         self.assertEqual(recorded[1], len(b"init-down") + len(payload_down))
+
+    def test_podman_suffix_blocked_and_down_routes_ignored(self) -> None:
+        with self.assertRaises(GUARD.ProxyTargetError) as ctx:
+            GUARD.validate_proxy_target("gluetun.dns.podman", 443)
+        self.assertEqual(ctx.exception.status, 403)
+
+        # Flags=0000 (down) must be skipped; Flags=0001 (RTF_UP) with on-link
+        # 172.20.0.0/16 must be parsed.
+        route_table = (
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n"
+            "eth0\t000010AC\t00000000\t0000\t0\t0\t0\t0000FFFF\n"
+            "eth1\t000014AC\t00000000\t0001\t0\t0\t0\t0000FFFF\n"
+        )
+        nets = GUARD._on_link_networks(route_table)
+        self.assertEqual([str(n) for n in nets], ["172.20.0.0/16"])
 
 
 if __name__ == "__main__":

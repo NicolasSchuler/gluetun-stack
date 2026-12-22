@@ -30,6 +30,7 @@ The same status appears in the window and as a crab in the menu bar.
 | **Degraded** | A service failed its health check. | Wait for it to recover, or stop the VPN. |
 | **Verification Inconclusive** | A check couldn’t finish, for example because an address service didn’t answer. | Choose **Verify Connection** in a minute. |
 | **Checking Stack Status…** | The app is reading the state for the first time. | Wait a moment. |
+| **Stack Status Unknown** | The app couldn’t read the stack’s state at launch. | Check that your container VM is running, then retry. |
 | **Status May Be Out of Date** | The app hasn’t been able to read the state recently. | Check that your container VM is running. |
 | **Leak Detected — Stack Stopped** | A check found a path around the VPN. Everything was stopped. | [Find the cause](troubleshooting.md#exit-3-4-leak) before you start again. |
 | **Leak Detected — Stop Not Confirmed** | A check found a path around the VPN, and containers may still be running. | Click **Stop Everything Now**. If the status stays, [stop from Terminal](troubleshooting.md#emergency-stop). |
@@ -58,7 +59,8 @@ addresses or torrent names. It’s the same record as
 container that tries to send data past the VPN tunnel. Every attempt has to
 be refused. The VPN has to be running, and the first test downloads a small
 image, which can take up to 90 seconds. If the kill switch turns out to be
-open, click **Stop Everything Now**.
+open, the test stops the VPN and qBittorrent automatically; if anything
+remains running, click **Stop Everything Now**.
 
 ## The window
 
@@ -157,9 +159,12 @@ your previous choice and leaves the VPN stopped.
   stop the VPN.
 - **Alerts on your phone** · Finished downloads, and on request leaks and
   forced stops, go to a webhook such as ntfy or Pushover. **Settings →
-  Transfers → When a Download Finishes**. Safety alerts use your Mac’s normal
-  connection, because the VPN is usually stopped by then. The service that
-  receives them therefore sees your home IP address.
+  Transfers → When a Download Finishes**. By default, safety alerts use your
+  Mac’s normal connection, because the VPN is usually stopped by then; the
+  service that receives them therefore sees your home IP address. If you turn
+  on **Send Through the VPN** (`TORRENT_COMPLETE_WEBHOOK_VIA_PROXY=1`),
+  webhooks never fall back to your normal connection, so safety alerts cannot
+  be delivered after the VPN has stopped.
 - **Key reminder** · Proton’s WireGuard configurations last a year. The app
   tells you from day 335 on, with the steps to renew yours.
 - **At login** · Open the app, or only restart the monitor.

@@ -174,7 +174,7 @@ def _collect_env_diagnostics(state_dir: Path) -> dict[str, Any]:
 
 def _collect_qbt_config_diagnostics(state_dir: Path) -> dict[str, Any]:
     conf_path = state_dir / QBT_CONFIG_FULL
-    mode = safe_file_mode_octal(conf_path)
+    mode = safe_file_mode_octal(conf_path, base_dir=state_dir)
     if mode is None:
         return {
             "present": False,
@@ -186,7 +186,7 @@ def _collect_qbt_config_diagnostics(state_dir: Path) -> dict[str, Any]:
         }
     try:
         text = read_safe_text(
-            conf_path, max_bytes=MAX_QBT_CONFIG_BYTES
+            conf_path, max_bytes=MAX_QBT_CONFIG_BYTES, base_dir=state_dir
         )
     except (OSError, ValueError):
         return {

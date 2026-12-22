@@ -75,76 +75,85 @@ def run_bounded(
         # second signal must not interrupt the cleanup that the first one began.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
         raise _BoundedSignal(signum)
 
     on_main_thread = threading.current_thread() is threading.main_thread()
     previous_term = None
     previous_int = None
+    previous_hup = None
     if on_main_thread:
         previous_term = signal.signal(signal.SIGTERM, handle_signal)
         previous_int = signal.signal(signal.SIGINT, handle_signal)
+        previous_hup = signal.signal(signal.SIGHUP, handle_signal)
+    process: subprocess.Popen[bytes] | None = None
+    completed = False
     try:
-        with subprocess.Popen(  # noqa: S603
-            command,
-            stdout=subprocess.PIPE,
-            stderr=stderr,
-            env=env,
-            start_new_session=True,
-        ) as process:
+        try:
+            process = subprocess.Popen(  # noqa: S603
+                command,
+                stdout=subprocess.PIPE,
+                stderr=stderr,
+                env=env,
+                start_new_session=True,
+            )
             if process.stdout is None:
                 raise OSError("could not capture command output")
             descriptor = process.stdout.fileno()
             output = bytearray()
-            completed = False
-            try:
-                while True:
-                    if parent_pid > 1 and os.getppid() != parent_pid:
-                        raise _BoundedSignal(signal.SIGTERM)
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
+            while True:
+                if parent_pid > 1 and os.getppid() != parent_pid:
+                    raise _BoundedSignal(signal.SIGTERM)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise CommandTimeout(seconds)
+                wait_slice = min(remaining, 0.25) if parent_pid > 1 else remaining
+                readable, _, _ = select.select([descriptor], [], [], wait_slice)
+                if not readable:
+                    if time.monotonic() >= deadline:
                         raise CommandTimeout(seconds)
-                    wait_slice = min(remaining, 0.25) if parent_pid > 1 else remaining
-                    readable, _, _ = select.select([descriptor], [], [], wait_slice)
-                    if not readable:
-                        if time.monotonic() >= deadline:
-                            raise CommandTimeout(seconds)
-                        continue
-                    chunk = os.read(
-                        descriptor, min(65536, byte_limit + 1 - len(output))
-                    )
-                    if not chunk:
-                        break
-                    output.extend(chunk)
-                    if len(output) > byte_limit:
-                        raise ValueError(f"command output exceeds {byte_limit} bytes")
-                while True:
-                    if parent_pid > 1 and os.getppid() != parent_pid:
-                        raise _BoundedSignal(signal.SIGTERM)
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise CommandTimeout(seconds)
-                    wait_slice = min(remaining, 0.25) if parent_pid > 1 else remaining
-                    try:
-                        status = process.wait(timeout=wait_slice)
-                        break
-                    except subprocess.TimeoutExpired:
-                        continue
-                completed = True
-            finally:
+                    continue
+                chunk = os.read(
+                    descriptor, min(65536, byte_limit + 1 - len(output))
+                )
+                if not chunk:
+                    break
+                output.extend(chunk)
+                if len(output) > byte_limit:
+                    raise ValueError(f"command output exceeds {byte_limit} bytes")
+            while True:
+                if parent_pid > 1 and os.getppid() != parent_pid:
+                    raise _BoundedSignal(signal.SIGTERM)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise CommandTimeout(seconds)
+                wait_slice = min(remaining, 0.25) if parent_pid > 1 else remaining
+                try:
+                    status = process.wait(timeout=wait_slice)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            completed = True
+        finally:
+            if process is not None:
                 if not completed:
                     with suppress(ProcessLookupError, PermissionError):
                         os.killpg(process.pid, signal.SIGKILL)
                     with suppress(OSError):
                         process.wait(timeout=5)
-            if status == 0 and b"\0" in output:
-                raise ValueError("command output contains a NUL byte")
-            return (128 + abs(status) if status < 0 else status), bytes(output)
+                if process.stdout is not None:
+                    with suppress(OSError):
+                        process.stdout.close()
+        if status == 0 and b"\0" in output:
+            raise ValueError("command output contains a NUL byte")
+        return (128 + abs(status) if status < 0 else status), bytes(output)
     except _BoundedSignal as exc:
         return 128 + exc.signum, b""
     finally:
         if on_main_thread:
             signal.signal(signal.SIGTERM, previous_term)
             signal.signal(signal.SIGINT, previous_int)
+            signal.signal(signal.SIGHUP, previous_hup)
 
 
 def bounded_output(

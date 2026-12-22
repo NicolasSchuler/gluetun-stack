@@ -43,4 +43,20 @@ struct SpeedLimitFieldTests {
             #expect(SpeedLimitField.parse(text, locale: english) == nil, "\(text)")
         }
     }
+
+    @Test("Share ratios accept decimal points and commas in any locale and reject garbage")
+    func ratioParsing() {
+        for locale in [english, german] {
+            #expect(RatioLimitField.parse("1,5", locale: locale) == 1.5)
+            #expect(RatioLimitField.parse("1.5", locale: locale) == 1.5)
+            #expect(RatioLimitField.parse("0,5", locale: locale) == 0.5)
+            #expect(RatioLimitField.parse("0", locale: locale) == 0.0)
+            #expect(RatioLimitField.parse("2,25", locale: locale) == 2.25)
+        }
+        #expect(RatioLimitField.format(1.5, locale: english) == "1.5")
+        #expect(RatioLimitField.format(1.5, locale: german) == "1,5")
+        for bad in ["", " ", "abc", "-1", "1.2.3", ".", ","] {
+            #expect(RatioLimitField.parse(bad, locale: english) == nil, "\(bad)")
+        }
+    }
 }

@@ -279,10 +279,12 @@ gluetun-stack init --wg-conf ~/Downloads/proton-wg.conf
 - `--countries CSV` · Exit countries, for example `Switzerland,Iceland`.
 - `--tracker-mode public|private` · Use `private` with private trackers.
 - `--tz ZONE` · Time zone of the containers, for example `Europe/Zurich`.
+- `--skip-qbt-password` · Leave the qBittorrent password unset for now.
 - `--non-interactive` · Never ask. Needs `--wg-conf`. Without
   `--qbt-password-stdin` the qBittorrent password isn’t set yet.
 - `--skip-dry-run` · Leave out the check at the end.
 - `--force` · Replace the settings and Proton key of an existing installation.
+- `--json` · Print the summary as JSON.
 
 ## `gluetun-stack status`
 
@@ -304,7 +306,7 @@ Gluetun’s own server list and falls back to built-in defaults before the first
 start.
 
 - `--mode MODE` · Look at another mode than the saved one.
-- `--json` · Print every country with its cities and servers.
+- `--json` · Print every country with its cities and server count.
 
 ## `gluetun-stack runtime`
 
@@ -328,7 +330,7 @@ printed.
 - `gluetun-stack wireguard-key inspect --wg-conf PATH` · Read a file without
   installing it. Warns if its options, such as NAT-PMP, don’t suit your VPN mode.
 - `gluetun-stack wireguard-key --wg-conf PATH --force` · Replace the installed
-  key. Restart the stack to use it.
+  key. Stop the stack first, then start it again to use the new key.
 
 [Replace the WireGuard key](maintenance.md#replace-the-wireguard-key)
 
@@ -376,16 +378,20 @@ proxy management and fail-closed command execution:
   for pasting into an app or tool. Keep this output private.
 - `gluetun-stack proxy env` · Print `export HTTP_PROXY=… HTTPS_PROXY=…
   ALL_PROXY=… NO_PROXY=''` shell commands (lower- and uppercase).
-- `gluetun-stack proxy rotate-credentials` · Regenerate all four mode-600
+- `gluetun-stack proxy rotate-credentials [--json]` · Regenerate all four mode-600
   proxy secret files (`secrets/proxy_{client,upstream}_{user,password}`).
   Restart the stack afterwards to apply the new secrets.
+- `gluetun-stack proxy clients [--json]` · Inspect containers attached to
+  `gluetun-vpn-clients` and flag any non-internal network leak path or
+  Gluetun namespace sharing (exits `1` on findings).
 - `gluetun-stack proxy container-example` · Print a redacted Docker/Podman
   Compose snippet attaching an external container to the `internal: true`
   `gluetun-vpn-clients` network using `http://<client_user>:<client_pass>@vpn-proxy:8888`.
-- `gluetun-stack run [--check] [--] CMD [ARGS...]` · Verify fail-closed that
+- `gluetun-stack run [--check] [--socks5] [--] CMD [ARGS...]` · Verify fail-closed that
   the stack is running, monitored, and ready with `vpn-proxy` listening on
   `127.0.0.1:<port>` (pass `--check` to run a live `./check-connection.sh`
-  first), then `exec` `CMD` with `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`
+  first, and `--socks5` to export `socks5h://` URLs when `VPN_SOCKS5_ENABLED=1`),
+  then `exec` `CMD` with `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`
   (and lowercase variants) set and `NO_PROXY=""`.
 
 ## `gluetun-stack self-test`
@@ -405,16 +411,21 @@ PASS: The live check passed.
 ```
 
 The [live check](#check-connectionsh) reads Gluetun's firewall rules. This
-command tests them: a small container without any privileges joins Gluetun's
-network and tries to send packets past the tunnel. The first run downloads the
-Python image it needs, about 20 MB.
+command tests them: a small unprivileged container (`python:3-alpine`) joins
+Gluetun's network on demand and tries to send UDP packets (ports 443, 53, 80,
+51820, and 6881) directly past the tunnel (Linux TCP `connect()` swallows
+`OUTPUT DROP` as `EINPROGRESS`, so TCP rules are verified by the companion live
+firewall check). It does not probe arbitrary ports, ICMP, `vpn-proxy`, or
+tunnel reconnect windows. The first run downloads the Python image it needs,
+about 20 MB.
 
-If anything gets out, the VPN and qBittorrent are stopped at once.
+If any packet escapes or the follow-up live check fails a safety rule, the VPN
+and qBittorrent are stopped at once.
 
 | Exit code | Meaning |
 | ---: | --- |
-| `0` | Everything was blocked. |
-| `1` | Something got out. The stack was stopped, unless the last line says that stopping failed. |
+| `0` | Everything was blocked and the live check passed. |
+| `1` | Something got out or the live check failed. The stack was stopped, unless the last line says that stopping failed. |
 | `2` | The test could not be completed, for example because the VPN isn't running. |
 
 `UNKNOWN: No torrent peer has reported an address yet` is normal without active
@@ -477,7 +488,7 @@ gluetun-stack alerts test
 gluetun-stack config set --safety-alert-webhook on
 ```
 
-The first command waits for the address: paste it, press Return, then Ctrl-D.
+The first command waits for the address: paste it and press Return.
 Alerts are off until the last command. They say what happened, without IP
 addresses. A failed delivery never delays stopping the stack.
 [Who sees what](verification.md#what-else-leaves-the-mac)
@@ -527,11 +538,12 @@ stop and verified start under `lifecycle.guard`.
   update, `start-stack.sh` (`MONITOR_DISABLE=1`), and host monitor handoff.
 - Reports `previous_exit_ip` and `exit_ip` (noting when Proton selects the
   same IP).
-- On a failed or cancelled start after modifying `.env`, reverts the five
-  managed VPN keys (`VPN_MODE`, `VPN_PORT_FORWARDING`, `PORT_FORWARD_ONLY`,
-  `SECURE_CORE_ONLY`, `SERVER_COUNTRIES`), plus `TRACKER_MODE` and
-  `qBittorrent.conf` when switching tracker mode, to their prior values and
-  leaves the stack safely stopped.
+- On a failed or cancelled start after modifying `.env`, reverts the managed
+  VPN keys (`VPN_MODE`, `VPN_PORT_FORWARDING`, `PORT_FORWARD_ONLY`,
+  `SECURE_CORE_ONLY`, `SERVER_COUNTRIES`, `SERVER_CITIES`, `SERVER_HOSTNAMES`,
+  `WIREGUARD_MTU`), plus `TRACKER_MODE`, `qBittorrent.conf`, and
+  `additional_trackers_from_url.txt` when switching tracker mode, to their
+  prior values and leaves the stack safely stopped.
 
 ## `gluetun-stack diagnose`
 

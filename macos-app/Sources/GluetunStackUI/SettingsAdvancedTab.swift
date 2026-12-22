@@ -311,24 +311,32 @@ struct SettingsAdvancedTab: View {
     private func save(_ draft: AdvancedPaneDraft) {
         let update = draft.configUpdate()
         let capturedShowHostIPs = model.showHostIPsInManualChecks
+        let capturedAlertCommand = draft.newMonitorAlertCommand
         model.advancedFeedback = nil
         Task {
-            if update.isEmpty {
+            if update.isEmpty && capturedAlertCommand == nil {
                 if draft.showHostIPsChanged {
                     controller.showHostIPsInManualChecks = capturedShowHostIPs
                 }
                 model.advancedFeedback = SettingsFeedback("Advanced settings saved.")
                 return
             }
-            if let res = await controller.updateConfig(update) {
-                if draft.showHostIPsChanged {
-                    controller.showHostIPsInManualChecks = capturedShowHostIPs
-                }
-                model.syncAdvancedFromController(controller)
-                model.advancedFeedback = (res.requiresRestart && stackIsRunning)
-                    ? SettingsFeedback("Saved. Restart the VPN to apply.", kind: .info)
-                    : SettingsFeedback("Advanced settings saved.")
+            var requiresRestart = false
+            if !update.isEmpty {
+                guard let res = await controller.updateConfig(update) else { return }
+                requiresRestart = res.requiresRestart
             }
+            if let alertCmd = capturedAlertCommand {
+                guard await controller.saveMonitorAlertCommand(alertCmd) else { return }
+                requiresRestart = true
+            }
+            if draft.showHostIPsChanged {
+                controller.showHostIPsInManualChecks = capturedShowHostIPs
+            }
+            model.syncAdvancedFromController(controller)
+            model.advancedFeedback = (requiresRestart && stackIsRunning)
+                ? SettingsFeedback("Saved. Restart the VPN to apply.", kind: .info)
+                : SettingsFeedback("Advanced settings saved.")
         }
     }
 
@@ -357,13 +365,19 @@ struct AdvancedPaneDraft {
         (.monitorBackstopSeconds, \.monitorBackstopSeconds, "86400"),
         (.monitorBackstopJitterSeconds, \.monitorBackstopJitterSeconds, "1800"),
         (.monitorMaxConsecutiveUnknown, \.monitorMaxConsecutiveUnknown, "4"),
-        (.monitorAlertCommand, \.monitorAlertCommand, ""),
     ]
 
     let changedValues: [(StackConfigKey, String)]
+    let monitorAlertCommand: String
+    let monitorAlertCommandChanged: Bool
     let timezone: String
     let timezoneChanged: Bool
     let showHostIPsChanged: Bool
+
+    /// Non-empty `MONITOR_ALERT_COMMAND` travels on stdin so embedded tokens never enter `argv`.
+    var newMonitorAlertCommand: String? {
+        monitorAlertCommandChanged && !monitorAlertCommand.isEmpty ? monitorAlertCommand : nil
+    }
 
     @MainActor
     init(controller: AppController, model: SettingsViewModel) {
@@ -378,6 +392,11 @@ struct AdvancedPaneDraft {
         }
         changedValues = changed
 
+        let editedAlert = model.monitorAlertCommand.trimmingCharacters(in: .whitespaces)
+        let savedAlert = snap?.value(for: .monitorAlertCommand, fallback: "") ?? ""
+        monitorAlertCommand = editedAlert
+        monitorAlertCommandChanged = editedAlert != savedAlert
+
         // Same fallbacks as SettingsViewModel's sync: an unset TZ shows this
         // Mac's zone, which must not count as an edit.
         let savedTz = snap.map { $0.value(for: .timezone, fallback: $0.localTz) }
@@ -389,16 +408,20 @@ struct AdvancedPaneDraft {
     }
 
     var isDirty: Bool {
-        !changedValues.isEmpty || timezoneChanged || showHostIPsChanged
+        !changedValues.isEmpty || monitorAlertCommandChanged || timezoneChanged || showHostIPsChanged
     }
 
     func pendingFeedback(stackIsRunning: Bool) -> SettingsFeedback? {
-        guard isDirty, stackIsRunning, !changedValues.isEmpty || timezoneChanged else { return nil }
+        guard isDirty, stackIsRunning,
+              !changedValues.isEmpty || monitorAlertCommandChanged || timezoneChanged else { return nil }
         return SettingsFeedback("Saved changes apply after a VPN restart.", kind: .info)
     }
 
     func configUpdate() -> StackConfigUpdate {
         var update = StackConfigUpdate(changedValues)
+        if monitorAlertCommandChanged && monitorAlertCommand.isEmpty {
+            update.set(.monitorAlertCommand, "")
+        }
         if timezoneChanged {
             update.set(.timezone, timezone)
         }

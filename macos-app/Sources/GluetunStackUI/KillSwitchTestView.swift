@@ -76,7 +76,10 @@ public struct KillSwitchTestView: View {
     }
 
     private func resultView(_ report: KillSwitchTestReport) -> some View {
-        let info = KillSwitchTestPresentation(report: report)
+        let info = KillSwitchTestPresentation(
+            report: report,
+            stillRunning: controller.status.mayHaveRunningContainers
+        )
         return VStack(alignment: .leading, spacing: 10) {
             NoticeBanner(
                 symbol: info.severity.symbolName,
@@ -100,7 +103,7 @@ struct KillSwitchTestPresentation: Equatable {
     let title: String
     let message: String
 
-    init(report: KillSwitchTestReport) {
+    init(report: KillSwitchTestReport, stillRunning: Bool = true) {
         switch report.verdict {
         case .holds:
             severity = .success
@@ -109,7 +112,11 @@ struct KillSwitchTestPresentation: Equatable {
         case .open:
             severity = .leak
             title = "The Kill Switch Is Open"
-            message = "Data could leave outside the VPN tunnel. Stop everything now, then update Gluetun Stack and the images before you start again."
+            let autoStopped = !stillRunning
+                && report.checks.contains { $0.id == "emergency_stop" && $0.status == "pass" }
+            message = autoStopped
+                ? "Data could leave outside the VPN tunnel. The VPN and qBittorrent were stopped automatically. Update Gluetun Stack and the images before you start again."
+                : "Data could leave outside the VPN tunnel. Stop everything now, then update Gluetun Stack and the images before you start again."
         case .unknown:
             severity = .warning
             title = "Couldn’t Test the Kill Switch"

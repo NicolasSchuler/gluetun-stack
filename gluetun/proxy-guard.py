@@ -61,6 +61,7 @@ BLOCKED_SUFFIXES = (
     "intranet",
     "corp",
     "home",
+    "podman",
 )
 
 HOP_BY_HOP_HEADERS = frozenset(
@@ -560,17 +561,21 @@ def _on_link_networks(route_table: str) -> list[ipaddress.IPv4Network]:
         fields = line.split()
         if len(fields) < 8:
             continue
-        # The kernel prints each address as one little-endian hex word.
-        destination, gateway, mask = (
-            int.from_bytes(bytes.fromhex(fields[at])[::-1], "big")
-            for at in (1, 2, 7)
-        )
-        if gateway == 0 and mask != 0:
-            networks.append(
-                ipaddress.IPv4Network(
-                    (destination, mask.bit_count()), strict=False
-                )
+        try:
+            flags = int(fields[3], 16)
+            if not (flags & 1):  # RTF_UP
+                continue
+            destination, gateway, mask = (
+                socket.ntohl(int(fields[at], 16)) for at in (1, 2, 7)
             )
+            if gateway == 0 and mask != 0:
+                net = ipaddress.IPv4Network(
+                    f"{ipaddress.IPv4Address(destination)}/{ipaddress.IPv4Address(mask)}",
+                    strict=False,
+                )
+                networks.append(net)
+        except ValueError:
+            continue
     return networks
 
 
@@ -613,7 +618,12 @@ class _UpstreamConnector:
         networks = _on_link_networks(self._route_table.read_text(encoding="ascii"))
         for info in infos:
             address = ipaddress.IPv4Address(info[4][0])
-            if address.is_private and any(address in net for net in networks):
+            if (
+                address.is_private
+                and not address.is_loopback
+                and not address.is_link_local
+                and any(address in net for net in networks)
+            ):
                 return str(address)
         raise OSError("upstream does not resolve to a directly attached network")
 

@@ -748,6 +748,52 @@ class MonitorTests(MonitorFixture):
         ).stdout.strip()
         self.assertEqual(state, "", "the active checker outlived its monitor")
 
+    def test_a_second_sigterm_does_not_abort_monitor_cleanup(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        checker_pid_file = root / "checker.pid"
+        env = os.environ.copy()
+        env.update(
+            {
+                "PATH": f"{fake_bin}{os.pathsep}{env['PATH']}",
+                "PODMAN_LOG": str(root / "podman.jsonl"),
+                "FAKE_PORTS": "8080/tcp -> 127.0.0.1:8080",
+                "CHECK_LOG": str(root / "check.log"),
+                "STOP_LOG": str(root / "stop.log"),
+                "CHECK_PID_FILE": str(checker_pid_file),
+                "FAKE_CHECK_SLEEP": "120",
+            }
+        )
+        monitor = subprocess.Popen(
+            [str(project / "monitor-stack.sh")], cwd=project, env=env
+        )
+        self.addCleanup(monitor.wait)
+        self.addCleanup(monitor.kill)
+        for _ in range(50):
+            if checker_pid_file.exists():
+                break
+            time.sleep(0.1)
+        self.assertTrue(checker_pid_file.exists(), "the checker did not start")
+        checker_pid = checker_pid_file.read_text().strip()
+
+        monitor.terminate()
+        time.sleep(0.15)
+        monitor.terminate()
+        self.assertEqual(monitor.wait(timeout=15), 143)
+        state = subprocess.run(
+            ["ps", "-p", checker_pid, "-o", "state="],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        self.assertEqual(state, "", "the active checker outlived its monitor")
+        self.assertFalse((project / ".monitor/lock").exists())
+        self.assertIn(
+            "exiting (signal TERM", (project / ".monitor/monitor.log").read_text()
+        )
+
     def test_the_monitor_stops_on_a_signal_without_waiting_out_its_tick(self) -> None:
         root = self.temporary_directory()
         project = self.build_monitor_project(root)
@@ -1668,6 +1714,9 @@ print(schedule[min(tick, len(schedule) - 1)])
         log = (project / ".monitor/monitor.log").read_text()
         self.assertIn("extended recovery grace window after wake (1/3)", log)
         self.assertIn("the stack stayed degraded for over 90s", log)
+        self.assertIn("and the monitor stopped the stack", log)
+        status = json.loads((project / ".monitor/status.json").read_text())
+        self.assertEqual(status["last_alert"]["severity"], "error")
 
     def test_wake_grace_resets_are_bounded_for_repeated_sleep_cycles(self) -> None:
         root = self.temporary_directory()

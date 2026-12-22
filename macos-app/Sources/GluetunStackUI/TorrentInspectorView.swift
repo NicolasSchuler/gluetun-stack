@@ -230,13 +230,13 @@ private final class SingleInspectorModel {
 
         if item.ratioLimit == -2 {
             self.ratioMode = .global
-            self.customRatioText = "2.0"
+            self.customRatioText = RatioLimitField.format(2.0)
         } else if item.ratioLimit < 0 {
             self.ratioMode = .unlimited
-            self.customRatioText = "2.0"
+            self.customRatioText = RatioLimitField.format(2.0)
         } else {
             self.ratioMode = .custom
-            self.customRatioText = String(format: "%.2f", item.ratioLimit)
+            self.customRatioText = RatioLimitField.format(item.ratioLimit)
         }
 
         let seedP = SeedingTimePreset.fromMinutes(item.seedingTimeLimit)
@@ -258,25 +258,31 @@ private final class SingleInspectorModel {
         self.loadingPeers = initialPeers == nil
     }
 
+    var shareLimitsAreValid: Bool {
+        (ratioMode != .custom || RatioLimitField.parse(customRatioText) != nil)
+            && (seedTimePreset != .custom || QbtPreferenceFields.Seeding.parseNonNegativeInt(customSeedMinutes) != nil)
+            && (inactivePreset != .custom || QbtPreferenceFields.Seeding.parseNonNegativeInt(customInactiveMinutes) != nil)
+    }
+
     func resolvedRatioLimit() -> Double {
         switch ratioMode {
         case .global: return -2
         case .unlimited: return -1
         case .custom:
-            return max(Double(customRatioText.trimmingCharacters(in: .whitespaces)) ?? 2.0, 0)
+            return max(RatioLimitField.parse(customRatioText) ?? 2.0, 0)
         }
     }
 
     func resolvedSeedMinutes() -> Int {
         if seedTimePreset == .custom {
-            return max(Int(customSeedMinutes.trimmingCharacters(in: .whitespaces)) ?? 1_440, 0)
+            return max(QbtPreferenceFields.Seeding.parseNonNegativeInt(customSeedMinutes) ?? 1_440, 0)
         }
         return seedTimePreset.rawValue
     }
 
     func resolvedInactiveMinutes() -> Int {
         if inactivePreset == .custom {
-            return max(Int(customInactiveMinutes.trimmingCharacters(in: .whitespaces)) ?? 1_440, 0)
+            return max(QbtPreferenceFields.Seeding.parseNonNegativeInt(customInactiveMinutes) ?? 1_440, 0)
         }
         return inactivePreset.rawValue
     }
@@ -486,28 +492,34 @@ private struct SingleTorrentInspectorView: View {
     private var generalTabContent: some View {
         VStack(alignment: .leading, spacing: 14) {
             // Quick Stats Grid
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 6) {
                 inspectorSectionHeader("Swarm & Progress")
-                HStack {
-                    statPair("Seeds", "\(item.numSeeds) (\(item.numComplete))")
-                        .help("Connected seeds (total seeds reported in swarm)")
-                    Spacer()
-                    statPair("Peers", "\(item.numLeechs) (\(item.numIncomplete))")
-                        .help("Connected peers/leechers (total reported in swarm)")
-                    Spacer()
-                    statPair("Ratio", TorrentFormatters.formatRatio(item.ratio))
-                        .help("Uploaded divided by downloaded for this torrent")
-                }
-                HStack {
-                    statPair("Seeded", TorrentFormatters.formatDurationSeconds(item.seedingTime))
-                        .help("Total active seeding time")
-                    Spacer()
-                    let avail = item.availability >= 0 ? String(format: "%.2f", item.availability) : "—"
-                    statPair("Availability", avail)
-                        .help("Distributed copies available in the swarm. Below 1.00 means no complete copy is currently reachable.")
-                    Spacer()
-                    statPair("Queue", item.priority > 0 ? "#\(item.priority)" : "—")
-                        .help("Position in qBittorrent’s transfer queue")
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                    GridRow {
+                        statPair("Seeds", "\(item.numSeeds) (\(item.numComplete))")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .help("Connected seeds (total seeds reported in swarm)")
+                        statPair("Peers", "\(item.numLeechs) (\(item.numIncomplete))")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .help("Connected peers/leechers (total reported in swarm)")
+                        statPair("Ratio", TorrentFormatters.formatRatio(item.ratio))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .help("Uploaded divided by downloaded for this torrent")
+                    }
+                    GridRow {
+                        statPair("Seeded", TorrentFormatters.formatDurationSeconds(item.seedingTime))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .help("Total active seeding time")
+                        let avail = item.availability >= 0
+                            ? TorrentFormatters.formatRatio(item.availability)
+                            : "—"
+                        statPair("Availability", avail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .help("Distributed copies available in the swarm. Below 1.00 means no complete copy is currently reachable.")
+                        statPair("Queue", item.priority > 0 ? "#\(item.priority)" : "—")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .help("Position in qBittorrent’s transfer queue")
+                    }
                 }
             }
 
@@ -643,6 +655,11 @@ private struct SingleTorrentInspectorView: View {
                 }
 
                 HStack {
+                    if !model.shareLimitsAreValid {
+                        Text("Enter a valid number.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                     Spacer()
                     inspectorApplyButton("Apply", accessibilityLabel: "Apply Share Limits") {
                         if model.shareAction.isDestructive {
@@ -651,6 +668,7 @@ private struct SingleTorrentInspectorView: View {
                             applyShareLimitsNow()
                         }
                     }
+                    .disabled(!model.shareLimitsAreValid)
                 }
             }
 
@@ -1317,7 +1335,7 @@ private final class MultiInspectorModel {
     var downloadLimit = SpeedLimitField()
     var uploadLimit = SpeedLimitField()
     var ratioMode: RatioLimitMode = .global
-    var customRatioText: String = "2.0"
+    var customRatioText: String = RatioLimitField.format(2.0)
     var seedTimePreset: SeedingTimePreset = .global
     var customSeedMinutes: String = "1440"
     var inactivePreset: SeedingTimePreset = .global
@@ -1327,25 +1345,31 @@ private final class MultiInspectorModel {
     var showDestructiveShareConfirm: Bool = false
     var statusBanner: String?
 
+    var shareLimitsAreValid: Bool {
+        (ratioMode != .custom || RatioLimitField.parse(customRatioText) != nil)
+            && (seedTimePreset != .custom || QbtPreferenceFields.Seeding.parseNonNegativeInt(customSeedMinutes) != nil)
+            && (inactivePreset != .custom || QbtPreferenceFields.Seeding.parseNonNegativeInt(customInactiveMinutes) != nil)
+    }
+
     func resolvedRatioLimit() -> Double {
         switch ratioMode {
         case .global: return -2
         case .unlimited: return -1
         case .custom:
-            return max(Double(customRatioText.trimmingCharacters(in: .whitespaces)) ?? 2.0, 0)
+            return max(RatioLimitField.parse(customRatioText) ?? 2.0, 0)
         }
     }
 
     func resolvedSeedMinutes() -> Int {
         if seedTimePreset == .custom {
-            return max(Int(customSeedMinutes.trimmingCharacters(in: .whitespaces)) ?? 1_440, 0)
+            return max(QbtPreferenceFields.Seeding.parseNonNegativeInt(customSeedMinutes) ?? 1_440, 0)
         }
         return seedTimePreset.rawValue
     }
 
     func resolvedInactiveMinutes() -> Int {
         if inactivePreset == .custom {
-            return max(Int(customInactiveMinutes.trimmingCharacters(in: .whitespaces)) ?? 1_440, 0)
+            return max(QbtPreferenceFields.Seeding.parseNonNegativeInt(customInactiveMinutes) ?? 1_440, 0)
         }
         return inactivePreset.rawValue
     }
@@ -1544,6 +1568,11 @@ private struct MultiTorrentInspectorView: View {
                             .controlSize(.small)
                         }
                         HStack {
+                            if !model.shareLimitsAreValid {
+                                Text("Enter a valid number.")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
                             Spacer()
                             inspectorApplyButton(
                                 "Apply to \(items.count)",
@@ -1555,6 +1584,7 @@ private struct MultiTorrentInspectorView: View {
                                     applyBulkShareLimits()
                                 }
                             }
+                            .disabled(!model.shareLimitsAreValid)
                         }
                     }
 

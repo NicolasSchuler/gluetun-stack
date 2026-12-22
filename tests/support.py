@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 from typing import Any, ClassVar, NamedTuple
@@ -1449,6 +1450,7 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                 "web_ui_csrf_protection_enabled": True,
                 "web_ui_clickjacking_protection_enabled": True,
                 "web_ui_host_header_validation_enabled": True,
+                "web_ui_domain_list": "127.0.0.1;localhost",
                 "web_ui_reverse_proxy_enabled": False,
                 "bypass_auth_subnet_whitelist_enabled": False,
                 "bypass_local_auth": True,
@@ -2477,6 +2479,21 @@ class MonitorFixture(ScriptTestCase):
         process = subprocess.Popen([str(script)])
         self.addCleanup(process.wait)
         self.addCleanup(process.kill)
+        # Wait until any `#!/usr/bin/env ...` trampoline finishes exec'ing the
+        # target interpreter so `ps -o command=` is settled before lock helpers
+        # snapshot the process under parallel CPU load.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and process.poll() is None:
+            probe = subprocess.run(
+                ["ps", "-p", str(process.pid), "-o", "command="],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            cmd = probe.stdout.strip()
+            if script.name in cmd and not cmd.startswith(("/usr/bin/env ", "env ")):
+                break
+            time.sleep(0.01)
         return process
 
     def claim_monitor_lock(self, project: Path, pid: int) -> Path:

@@ -344,29 +344,35 @@ public struct OperationStepperCardView: View {
 public struct FrostedDropOverlayView: View {
     public let stackProfile: StackProfile
     public let vpnReadyAndAuthed: Bool
+    public let isLeakStopUnconfirmed: Bool
     public let compact: Bool
 
     public init(
         stackProfile: StackProfile,
         vpnReadyAndAuthed: Bool,
+        isLeakStopUnconfirmed: Bool = false,
         compact: Bool = false
     ) {
         self.stackProfile = stackProfile
         self.vpnReadyAndAuthed = vpnReadyAndAuthed
+        self.isLeakStopUnconfirmed = isLeakStopUnconfirmed
         self.compact = compact
     }
 
     private var tint: Color {
-        if stackProfile == .vpnOnly { return .red }
+        if stackProfile == .vpnOnly || isLeakStopUnconfirmed { return .red }
         return vpnReadyAndAuthed ? .accentColor : .orange
     }
 
     private var symbol: String {
-        if stackProfile == .vpnOnly { return "nosign" }
+        if stackProfile == .vpnOnly || isLeakStopUnconfirmed { return "nosign" }
         return vpnReadyAndAuthed ? "arrow.down.doc.fill" : "lock.shield.fill"
     }
 
     private var title: String {
+        if isLeakStopUnconfirmed {
+            return "Adding Torrents Disabled"
+        }
         if stackProfile == .vpnOnly {
             return "Torrents Disabled in VPN-Only Profile"
         }
@@ -376,6 +382,9 @@ public struct FrostedDropOverlayView: View {
     }
 
     private var subtitle: String {
+        if isLeakStopUnconfirmed {
+            return "Stop the leaked stack and confirm removal before adding torrents."
+        }
         if stackProfile == .vpnOnly {
             return "Switch to the Full profile in Settings → VPN to accept torrents."
         }

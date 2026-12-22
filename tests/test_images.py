@@ -168,6 +168,90 @@ class ImageTests(unittest.TestCase):
         self.assertEqual((status, engine.removed), (1, []))
         self.assertIn("still in use", shown)
 
+    def test_upgrade_confirms_stop_when_tag_rollback_fails(self) -> None:
+        import tempfile
+
+        from gluetun_stack.cli import restart as cli_restart
+        from gluetun_stack.cli import upgrade as cli_upgrade
+        from support import REPO
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            (state_dir / ".env").write_text("VPN_MODE=port-forwarding\n")
+            (state_dir / ".runtime.json").write_text(
+                json.dumps(
+                    {
+                        "engine": "docker",
+                        "name": "colima",
+                        "endpoint": "unix:///tmp/fake.sock",
+                    }
+                )
+            )
+            fake_cfg = {
+                "services": {
+                    "gluetun": {"image": f"{GLUETUN}:latest"},
+                }
+            }
+            img_states = iter(
+                [
+                    {"id": "sha256:old", "digest": "sha256:old"},
+                    {"id": "sha256:new", "digest": "sha256:new"},
+                ]
+            )
+
+            def fake_stream(
+                script_path: Path, *_args: object, **_kwargs: object
+            ) -> tuple[int, str]:
+                if script_path.name == "start-stack.sh":
+                    return 124, "timed out"
+                return 0, ""
+
+            with (
+                mock.patch.object(
+                    cli_upgrade,
+                    "probe_engine_running_containers",
+                    return_value=(True, ["glu-1"]),
+                ),
+                mock.patch.object(
+                    cli_upgrade, "verify_pinned_docker_version", return_value=None
+                ),
+                mock.patch.object(
+                    cli_upgrade, "compose_config_json", return_value=fake_cfg
+                ),
+                mock.patch.object(
+                    cli_upgrade,
+                    "collect_container_inventory",
+                    return_value=[
+                        {
+                            "service": "gluetun",
+                            "running": True,
+                            "image_id": "sha256:old",
+                        }
+                    ],
+                ),
+                mock.patch.object(
+                    cli_upgrade,
+                    "inspect_image_state",
+                    side_effect=lambda *_a: next(img_states),
+                ),
+                mock.patch.object(
+                    cli_upgrade, "stream_lifecycle_script", side_effect=fake_stream
+                ),
+                mock.patch.object(
+                    cli_upgrade, "tag_image_rollback", return_value=False
+                ),
+                mock.patch.object(
+                    cli_upgrade, "confirm_stack_stopped", return_value=False
+                ) as mock_confirm,
+            ):
+                rc, result = cli_upgrade.upgrade_images(
+                    REPO, state_dir, pull_only=False
+                )
+
+        self.assertEqual(rc, 1)
+        mock_confirm.assert_called_once()
+        self.assertEqual(result["failure"]["hint"], cli_restart.STOP_NOT_CONFIRMED)
+
 
 if __name__ == "__main__":
     unittest.main()
