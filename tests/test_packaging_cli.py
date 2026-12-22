@@ -3246,6 +3246,91 @@ class ReconnectCliTests(ScriptTestCase):
         self.assertEqual(result["status"], "reconnected")
         self.assertIn("monitor exited early", str(result["warnings"]))
 
+    def test_inventory_and_reconnect_handle_containers_without_healthcheck(
+        self,
+    ) -> None:
+        root, project, env, _ = self._setup_project(
+            running=True,
+            extra_env={
+                "FAKE_CONTAINER_IMAGES": json.dumps(
+                    {
+                        "gluetun-id": "sha256:gluetun-old",
+                        "qbt-id": "sha256:qbt-old",
+                        "sync-id": "sha256:gluetun-old",
+                    }
+                ),
+            },
+        )
+        record = RUNTIME.runtime_load(project / ".runtime.json")
+        self.assertIsNotNone(record)
+        assert record is not None
+
+        with patch.dict(os.environ, env, clear=True):
+            containers = CLI_ENGINE.collect_container_inventory(
+                project,
+                project,
+                record,
+                ("gluetun", "qbittorrent", "trackers-sync"),
+            )
+
+        by_service = {entry["service"]: entry for entry in containers}
+        self.assertEqual(
+            set(by_service), {"gluetun", "qbittorrent", "trackers-sync"}
+        )
+        self.assertEqual(by_service["gluetun"]["health"], "healthy")
+        self.assertIsNone(by_service["qbittorrent"]["health"])
+        self.assertIsNone(by_service["trackers-sync"]["health"])
+        for svc, expected_img in (
+            ("gluetun", "sha256:gluetun-old"),
+            ("qbittorrent", "sha256:qbt-old"),
+            ("trackers-sync", "sha256:gluetun-old"),
+        ):
+            self.assertTrue(by_service[svc]["running"])
+            self.assertEqual(by_service[svc]["status"], "running")
+            self.assertEqual(by_service[svc]["exit_code"], 0)
+            self.assertEqual(by_service[svc]["restart_count"], 0)
+            self.assertEqual(by_service[svc]["image_id"], expected_img)
+
+        calls = read_json_lines(root / "engine.jsonl")
+        inspect_calls = [c for c in calls if c["argv"] and c["argv"][0] == "inspect"]
+        self.assertTrue(inspect_calls)
+        self.assertFalse(
+            any("--format" in c["argv"] for c in inspect_calls),
+            inspect_calls,
+        )
+
+        # Real subprocess invocation captures OS stderr from the container
+        # engine: ensure no Docker Go-template error leaks on diagnose.
+        diag_res = self._run_cli(project, env, "diagnose", "--json")
+        self.assertEqual(diag_res.returncode, 0, diag_res.stderr)
+        self.assertNotIn("template parsing error", diag_res.stderr)
+        self.assertNotIn('map has no entry for key "Health"', diag_res.stderr)
+        diag_containers = {
+            entry["service"]: entry
+            for entry in json.loads(diag_res.stdout)["containers"]
+        }
+        self.assertEqual(diag_containers["gluetun"]["health"], "healthy")
+        self.assertIsNone(diag_containers["qbittorrent"]["health"])
+        self.assertIsNone(diag_containers["trackers-sync"]["health"])
+
+        # Reconnect with MONITOR_DISABLE=1 depends on collect_container_inventory
+        # seeing running=True on the full stack (not failing inspect on missing
+        # State.Health).
+        def fake_stream(
+            script_path: Path, _args: list[str], **_kwargs: object
+        ) -> tuple[int, str]:
+            return 0, f"PASS: {script_path.name}\n"
+
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(
+                CLI_RECONNECT, "stream_lifecycle_script", side_effect=fake_stream
+            ),
+        ):
+            rc, payload = CLI_RECONNECT.reconnect_stack(project, project)
+        self.assertEqual(rc, 0, payload)
+        self.assertEqual(payload["status"], "reconnected")
+
     def test_tracker_mode_init_config_set_reconnect_and_upgrade_note(self) -> None:
 
         # 1. `init --tracker-mode private` writes TRACKER_MODE=private.

@@ -458,7 +458,7 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
     def inspect_state(container):
         state = {
             "running": True,
-            "health": "healthy",
+            "health": None if container in ("qbt-id", "sync-id") else "healthy",
             "restart_count": 0,
             "started_at": "2026-01-01T00:00:00Z",
         }
@@ -1030,9 +1030,16 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
             if not targets:
                 out_print("[]")
                 return 0
+            img_override = env.get("FAKE_CONTAINER_IMAGE_ID")
+            cid_img_map = json.loads(env.get("FAKE_CONTAINER_IMAGES", "{}"))
             items = []
             for cid in targets:
                 state = inspect_state(cid)
+                img_id = cid_img_map.get(
+                    cid,
+                    img_override
+                    or env.get("FAKE_GLUETUN_IMAGE", "sha256:fake-gluetun"),
+                )
                 ports_obj = {}
                 if cid == "gluetun-id":
                     pub = env.get("FAKE_PUBLISHED_PORT", "8080/tcp -> 127.0.0.1:8080")
@@ -1055,16 +1062,22 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                             ports_obj.setdefault(cport, []).append(
                                 {"HostIp": h_ip, "HostPort": h_port}
                             )
+                state_obj = {
+                    "Running": state["running"],
+                    "Status": "running" if state["running"] else "exited",
+                    "ExitCode": int(
+                        state.get("exit_code", 0 if state["running"] else 1)
+                    ),
+                    "StartedAt": state["started_at"],
+                }
+                if state.get("health") is not None:
+                    state_obj["Health"] = {"Status": state["health"]}
                 items.append(
                     {
                         "Id": cid,
+                        "Image": img_id,
                         "RestartCount": state["restart_count"],
-                        "State": {
-                            "Running": state["running"],
-                            "Status": "running" if state["running"] else "exited",
-                            "StartedAt": state["started_at"],
-                            "Health": {"Status": state["health"]},
-                        },
+                        "State": state_obj,
                         "NetworkSettings": {"Ports": ports_obj},
                         "Config": {
                             "Labels": {
@@ -1100,6 +1113,17 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
             cid_img_map = json.loads(env.get("FAKE_CONTAINER_IMAGES", "{}"))
             for cid in targets:
                 state = inspect_state(cid)
+                if (
+                    engine == "docker"
+                    and ".State.Health" in template
+                    and state.get("health") is None
+                ):
+                    out_print(
+                        'template parsing error: template: :1:1: executing "" '
+                        'at <.State.Health>: map has no entry for key "Health"',
+                        file=stderr,
+                    )
+                    return 64
                 img_id = cid_img_map.get(
                     cid,
                     img_override
@@ -1108,9 +1132,10 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                 status_str = "running" if state["running"] else "exited"
                 exit_str = "0" if state["running"] else "1"
                 prefix = f"{cid}\t" if include_id else ""
+                health_str = "" if state.get("health") is None else str(state["health"])
                 out_print(
                     f"{prefix}{status_str}\t{str(state['running']).lower()}\t{exit_str}"
-                    f"\t0\t{img_id}\t{state['health']}"
+                    f"\t0\t{img_id}\t{health_str}"
                 )
         elif "range .HostConfig.Dns" in template:
             if env.get("FAKE_DNS_INSPECT_EXIT"):
@@ -1149,16 +1174,37 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                 )
                 return 125
             state = inspect_state(args[-1])
+            if (
+                engine == "docker"
+                and ".State.Health" in template
+                and state.get("health") is None
+            ):
+                out_print(
+                    'template parsing error: template: :1:1: executing "" '
+                    'at <.State.Health>: map has no entry for key "Health"',
+                    file=stderr,
+                )
+                return 64
             fields = [
                 str(state["restart_count"]),
                 state["started_at"],
                 str(state["running"]).lower(),
             ]
             if ".State.Health.Status" in template:
-                fields.append(state["health"])
+                fields.append(
+                    "" if state.get("health") is None else str(state["health"])
+                )
             out_print("|".join(fields))
         elif ".State.Health.Status" in template:
-            out_print(inspect_state(args[-1])["health"])
+            state = inspect_state(args[-1])
+            if engine == "docker" and state.get("health") is None:
+                out_print(
+                    'template parsing error: template: :1:1: executing "" '
+                    'at <.State.Health>: map has no entry for key "Health"',
+                    file=stderr,
+                )
+                return 64
+            out_print("" if state.get("health") is None else str(state["health"]))
         elif ".State.Status" in template and ".Config.StopTimeout" in template:
             st = env.get("FAKE_CONTAINER_STATUS", "running")
             ec = env.get("FAKE_CONTAINER_EXIT_CODE", "0")

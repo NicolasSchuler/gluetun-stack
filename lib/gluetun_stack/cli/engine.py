@@ -742,48 +742,64 @@ def collect_container_inventory(
             entries_by_cid[cid[:12]] = entry
 
     if cid_order:
+        # Read full JSON instead of a Go `--format` template: Docker executes
+        # templates over a map with `missingkey=error` (so `.State.Health`
+        # aborts on containers without a healthcheck like qbittorrent and
+        # trackers-sync), whereas Podman executes over a Go struct that rejects
+        # map `index` lookups.
         try:
             rc, insp_raw = run_verified_engine_capture(
                 engine,
                 name,
                 endpoint,
-                [
-                    "inspect",
-                    "--format",
-                    "{{.Id}}\t{{.State.Status}}\t{{.State.Running}}\t"
-                    "{{.State.ExitCode}}\t{{.RestartCount}}\t{{.Image}}\t"
-                    "{{if .State.Health}}{{.State.Health.Status}}{{end}}",
-                    *cid_order,
-                ],
+                ["inspect", *cid_order],
                 timeout=8.0,
-                byte_limit=65536,
+                byte_limit=1048576,
             )
             if rc == 0:
-                lines = [
-                    line
-                    for line in insp_raw.decode("utf-8", errors="replace").splitlines()
-                    if line.strip()
-                ]
-                for idx_line, line in enumerate(lines):
-                    parts = line.split("\t")
-                    if len(parts) >= 6:
-                        row_cid = parts[0].strip()
-                        target_entry = (
-                            entries_by_cid.get(row_cid)
-                            or entries_by_cid.get(row_cid[:12])
-                            or (out[idx_line] if idx_line < len(out) else None)
-                        )
-                        if target_entry is None:
-                            continue
-                        target_entry["status"] = parts[1] or target_entry["status"]
-                        target_entry["running"] = parts[2].lower() == "true"
-                        if parts[3].isdigit():
-                            target_entry["exit_code"] = int(parts[3])
-                        if parts[4].isdigit():
-                            target_entry["restart_count"] = int(parts[4])
-                        target_entry["image_id"] = parts[5] or None
-                        if len(parts) >= 7 and parts[6]:
-                            target_entry["health"] = parts[6]
+                parsed = json.loads(insp_raw.decode("utf-8", errors="replace"))
+                items: list[dict[str, Any]] = (
+                    [parsed]
+                    if isinstance(parsed, dict)
+                    else (
+                        [item for item in parsed if isinstance(item, dict)]
+                        if isinstance(parsed, list)
+                        else []
+                    )
+                )
+                for idx_item, item in enumerate(items):
+                    row_cid = str(item.get("Id") or "").strip()
+                    target_entry = (
+                        entries_by_cid.get(row_cid)
+                        or (entries_by_cid.get(row_cid[:12]) if row_cid else None)
+                        or (out[idx_item] if idx_item < len(out) else None)
+                    )
+                    if target_entry is None:
+                        continue
+                    raw_state = item.get("State")
+                    state: dict[str, Any] = (
+                        raw_state if isinstance(raw_state, dict) else {}
+                    )
+                    status_val = state.get("Status")
+                    if isinstance(status_val, str) and status_val:
+                        target_entry["status"] = status_val
+                    target_entry["running"] = bool(state.get("Running", False))
+                    exit_code = state.get("ExitCode")
+                    if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+                        target_entry["exit_code"] = exit_code
+                    restart_count = item.get("RestartCount")
+                    if isinstance(restart_count, int) and not isinstance(
+                        restart_count, bool
+                    ):
+                        target_entry["restart_count"] = restart_count
+                    image_id = item.get("Image")
+                    if isinstance(image_id, str) and image_id:
+                        target_entry["image_id"] = image_id
+                    raw_health = state.get("Health")
+                    if isinstance(raw_health, dict):
+                        health_status = raw_health.get("Status")
+                        if isinstance(health_status, str) and health_status.strip():
+                            target_entry["health"] = health_status.strip()
         except (OSError, ValueError, CommandTimeout):
             pass
     return out
