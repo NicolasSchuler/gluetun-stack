@@ -1452,7 +1452,15 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                 for row in socket_rows(6, tun0_address, listen_address):
                     out_print(row)
         elif "busybox nc -z -w 2 127.0.0.1 53" in joined:
-            return int(env.get("FAKE_DNS_PROBE_EXIT", "0"))
+            raw_probe_exit = env.get("FAKE_DNS_PROBE_EXIT", "0")
+            if "," in raw_probe_exit:
+                codes = [int(item) for item in raw_probe_exit.split(",")]
+                counter = Path(env["FAKE_DNS_PROBE_COUNTER"])
+                seen = len(counter.read_text().splitlines()) if counter.exists() else 0
+                with counter.open("a") as handle:
+                    handle.write("x\n")
+                return codes[min(seen, len(codes) - 1)]
+            return int(raw_probe_exit)
         elif "http://127.0.0.1:8000/v1/vpn/status" in joined:
             if env.get("FAKE_CONTROL_EXIT"):
                 return int(env["FAKE_CONTROL_EXIT"])

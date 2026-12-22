@@ -584,6 +584,37 @@ public struct TransfersUnavailableMessage: Equatable {
     )
 }
 
+/// Banner presentation for `AppController.lastErrorMessage`, distinguishing
+/// inconclusive or mid-transition verdicts from hard failures and leaks.
+public struct ActionErrorPresentation: Equatable {
+    public let title: String
+    public let message: String
+    public let symbolName: String
+    public let tint: Color
+
+    public init(rawMessage: String) {
+        let trimmed = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        message = CLIMessageText.sentence(from: rawMessage)
+        if trimmed.hasPrefix("LEAK:") {
+            title = "Leak Detected"
+            symbolName = "xmark.shield.fill"
+            tint = .red
+        } else if trimmed.hasPrefix("UNKNOWN:") {
+            title = "Verification Inconclusive"
+            symbolName = "exclamationmark.triangle.fill"
+            tint = .orange
+        } else if trimmed.hasPrefix("NOT READY:") {
+            title = "Stack Not Ready Yet"
+            symbolName = "arrow.triangle.2.circlepath"
+            tint = .orange
+        } else {
+            title = "Last Action Failed"
+            symbolName = "exclamationmark.circle.fill"
+            tint = .red
+        }
+    }
+}
+
 /// One presentation of a monitor alert for the Dashboard and the menu bar,
 /// so the same event carries the same name, icon, and wording everywhere.
 public struct SafetyAlertPresentation: Equatable {

@@ -357,6 +357,16 @@ struct StatusFreshnessTests {
         // Names keep their spelling.
         #expect(CLIMessageText.sentence(from: "FAIL: qBittorrent didn't start") == "qBittorrent didn’t start.")
         #expect(CLIMessageText.sentence(from: "FAIL: tun0 is missing") == "tun0 is missing.")
+        #expect(
+            CLIMessageText.sentence(
+                from: "UNKNOWN: could not confirm TCP and UDP service on 127.0.0.1:53 for wildcard DNS sockets"
+            ) == "Could not confirm TCP and UDP service on 127.0.0.1:53 for wildcard DNS sockets."
+        )
+        #expect(
+            CLIMessageText.sentence(from: "NOT READY: qBittorrent is parked on lo")
+                == "qBittorrent is parked on lo."
+        )
+        #expect(CLIMessageText.sentence(from: "WARN: automatic tracker list is empty") == "Automatic tracker list is empty.")
         #expect(CLIMessageText.sentence(from: "   ") == "   ")
     }
 }

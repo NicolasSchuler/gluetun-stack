@@ -237,11 +237,12 @@ struct DashboardBannersView: View {
         }
 
         if let err = controller.lastErrorMessage {
+            let info = ActionErrorPresentation(rawMessage: err)
             NoticeBanner(
-                symbol: "exclamationmark.circle.fill",
-                tint: .red,
-                title: "Last Action Failed",
-                message: CLIMessageText.sentence(from: err),
+                symbol: info.symbolName,
+                tint: info.tint,
+                title: info.title,
+                message: info.message,
                 actions: [
                     NoticeAction("Show Log") { onRevealLog() },
                     NoticeAction("Dismiss") { controller.lastErrorMessage = nil },

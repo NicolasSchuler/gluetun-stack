@@ -1243,6 +1243,61 @@ struct CoreTests {
         #expect(controller.firstActionableError(from: result) == "FAIL: WireGuard handshake timed out")
     }
 
+    @Test("firstActionableError surfaces UNKNOWN and NOT READY instead of trailing SHOW_IPS lines")
+    @MainActor
+    func firstActionableErrorPrioritizesVerdictsOverTrailingIPSummary() {
+        let controller = AppController.makePreview()
+
+        let inconclusiveWithIPs = ProcessResult(
+            exitCode: 2,
+            stdout: """
+            PASS: DNS and HTTPS work through Gluetun and the VPN exit differs from the host
+            PASS: the VPN exit also differs from the container VM's own public address
+            NOTE: state/servers.json does not list the exit address
+
+            VPN exit IP:       198.51.100.20
+            Approx. location:  Buenos Aires, Argentina (DB-IP Lite)
+            Host public IP:    203.0.113.10
+            VM public IP:      203.0.113.10
+            """,
+            stderr: "UNKNOWN: could not confirm TCP and UDP service on 127.0.0.1:53 for wildcard DNS sockets\n"
+        )
+        #expect(
+            controller.firstActionableError(from: inconclusiveWithIPs)
+                == "UNKNOWN: could not confirm TCP and UDP service on 127.0.0.1:53 for wildcard DNS sockets"
+        )
+
+        let notReadyWithIPs = ProcessResult(
+            exitCode: 5,
+            stdout: "VPN exit IP:       198.51.100.20\nVM public IP:      203.0.113.10\n",
+            stderr: "NOT READY: qBittorrent is parked on lo while the tunnel reconnects\n"
+        )
+        #expect(
+            controller.firstActionableError(from: notReadyWithIPs)
+                == "NOT READY: qBittorrent is parked on lo while the tunnel reconnects"
+        )
+
+        // Severity precedence: LEAK outranks FAIL, which outranks UNKNOWN.
+        let leakAfterUnknown = ProcessResult(
+            exitCode: 3,
+            stdout: "",
+            stderr: "UNKNOWN: transient probe hiccup\nFAIL: policy mismatch\nLEAK: VPN exit equals host\n"
+        )
+        #expect(controller.firstActionableError(from: leakAfterUnknown) == "LEAK: VPN exit equals host")
+
+        // Without any verdict line, never expose informational or SHOW_IPS lines as errors.
+        let ipsOnly = ProcessResult(
+            exitCode: 2,
+            stdout: "PASS: ok\nHost public IP: 203.0.113.10\nVM public IP: 203.0.113.10\n",
+            stderr: ""
+        )
+        #expect(controller.firstActionableError(from: ipsOnly) == "Operation failed (exit 2)")
+
+        // Plain unprefixed stderr errors still surface cleanly.
+        let plainError = ProcessResult(exitCode: 1, stdout: "", stderr: "docker: permission denied\n")
+        #expect(controller.firstActionableError(from: plainError) == "docker: permission denied")
+    }
+
     @Test("AppController keeps monotonic liveLogEntries IDs when trimming liveLogLines past 250")
     @MainActor
     func appControllerLogStartIDAdvancesOnTrim() {

@@ -838,6 +838,49 @@ class MonitorTests(MonitorFixture):
         )
         self.assertEqual(JOURNAL.read_events(project)[-1]["event"], "monitor-stop")
 
+    def test_monitor_stop_waits_for_journal_before_clearing_lock(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        env = os.environ.copy()
+        env.update(
+            {
+                "PATH": f"{fake_bin}{os.pathsep}{env['PATH']}",
+                "PODMAN_LOG": str(root / "podman.jsonl"),
+                "FAKE_PORTS": "8080/tcp -> 127.0.0.1:8080",
+                "CHECK_LOG": str(root / "check.log"),
+                "STOP_LOG": str(root / "stop.log"),
+                "MONITOR_TICK_SECONDS": "120",
+            }
+        )
+        monitor = subprocess.Popen(
+            [str(project / "monitor-stack.sh")], cwd=project, env=env
+        )
+        self.addCleanup(monitor.wait)
+        self.addCleanup(monitor.kill)
+        ready = project / ".monitor/lock/ready"
+        for _ in range(100):
+            if ready.exists():
+                break
+            time.sleep(0.1)
+        self.assertTrue(ready.exists(), "monitor did not become ready")
+
+        stop = subprocess.run(
+            ["/bin/sh", "-c", ". ./lib/monitor-lock.sh; monitor_stop"],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(stop.returncode, 0, stop.stdout + stop.stderr)
+        self.assertEqual(monitor.wait(timeout=15), 143)
+        self.assertFalse((project / ".monitor/lock").exists())
+        events = [record["event"] for record in JOURNAL.read_events(project)]
+        self.assertEqual(events, ["monitor-start", "monitor-stop"])
+
     def test_failed_verification_remains_pending_after_route_returns(self):
         for failed_check in (1, 2, 125):
             with self.subTest(check_status=failed_check):

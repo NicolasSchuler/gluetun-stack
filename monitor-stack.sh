@@ -185,14 +185,16 @@ monitor_cleanup() {
   fi
   [ -z "${checker_report_file:-}" ] || rm -f "$checker_report_file" || :
   # Never remove records owned by another process (including a legacy monitor).
+  # Log and journal before removing the lock directory so stop-stack.sh does not
+  # race ahead into `clear-lock` while FD 8 (`monitor.guard`) is still held.
   if [ "${monitor_lock_owned:-0}" -eq 1 ] &&
     { [ ! -e "$monitor_pid_file" ] || [ "$(cat "$monitor_pid_file" 2>/dev/null)" = "$$" ]; }; then
     monitor_checker_clear
     [ -z "${tick_pid:-}" ] || kill "$tick_pid" 2>/dev/null || :
     [ -z "${tick_pid:-}" ] || wait "$tick_pid" 2>/dev/null || :
-    rm -rf "$monitor_lock_dir"
     log "exiting ($monitor_end)"
     stack_journal monitor-stop "cause=$monitor_end"
+    rm -rf "$monitor_lock_dir"
   fi
 }
 

@@ -1453,6 +1453,30 @@ class CheckerTests(CheckerFixture):
                     any("busybox nslookup" in str(c) for c in run.podman_calls)
                 )
 
+    def test_wildcard_dns_probe_retries_once_on_transient_failure(self):
+        for sequence, expected in (("1,0", 0), ("1,1", 2)):
+            with self.subTest(sequence=sequence):
+                counter = self.temporary_directory() / "dns-probe.count"
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080",
+                    LISTEN_RECHECK_SECONDS="0",
+                    FAKE_DNS_TCP_ADDRESS="::",
+                    FAKE_DNS_UDP_ADDRESS="::",
+                    FAKE_DNS_PROBE_EXIT=sequence,
+                    FAKE_DNS_PROBE_COUNTER=str(counter),
+                )
+                self.assertEqual(run.result.returncode, expected, run.result.stderr)
+                probe_calls = [
+                    c for c in run.podman_calls if "busybox nslookup" in str(c)
+                ]
+                self.assertEqual(len(probe_calls), 2)
+                if expected == 2:
+                    self.assertIn(
+                        "UNKNOWN: could not confirm TCP and UDP service "
+                        "on 127.0.0.1:53 for wildcard DNS sockets",
+                        run.result.stderr,
+                    )
+
     def test_control_server_denies_read_only_probe(self):
         for controls, status in (
             ({"FAKE_CONTROL_STATUS": "401"}, 0),
@@ -1875,6 +1899,40 @@ class SharedProxyCheckerTests(CheckerFixture):
             output,
         )
         self.assertNotIn("qBittorrent", run.result.stderr)
+
+    def test_vpn_only_wildcard_dns_probe_retries_once_on_transient_failure(
+        self,
+    ) -> None:
+        for sequence, expected in (("1,0", 0), ("1,1", 2)):
+            with self.subTest(sequence=sequence):
+                project, _ = self._make_proxy_project(
+                    "TZ=Europe/Berlin\nSTACK_PROFILE=vpn-only\n"
+                )
+                counter = self.temporary_directory() / "dns-probe.count"
+                run = self.run_connection_checker(
+                    "",
+                    project=project,
+                    LISTEN_RECHECK_SECONDS="0",
+                    FAKE_GLUETUN_ENV=json.dumps(self.PROXY_GLUETUN_ENV),
+                    FAKE_PROXY_PORTS="8888/tcp -> 127.0.0.1:8888",
+                    FAKE_MISSING_SERVICES="qbittorrent trackers-sync",
+                    FAKE_PREFERENCES_EXIT="8",
+                    FAKE_DNS_TCP_ADDRESS="::",
+                    FAKE_DNS_UDP_ADDRESS="::",
+                    FAKE_DNS_PROBE_EXIT=sequence,
+                    FAKE_DNS_PROBE_COUNTER=str(counter),
+                )
+                self.assertEqual(run.result.returncode, expected, run.result.stderr)
+                probe_calls = [
+                    c for c in run.podman_calls if "busybox nslookup" in str(c)
+                ]
+                self.assertEqual(len(probe_calls), 2)
+                if expected == 2:
+                    self.assertIn(
+                        "UNKNOWN: could not confirm TCP and UDP service "
+                        "on 127.0.0.1:53 for wildcard DNS sockets",
+                        run.result.stderr,
+                    )
 
     def test_proxy_security_violations_fail_with_exit_1(self) -> None:
         cases: list[tuple[str, str, str, dict[str, str], str]] = [

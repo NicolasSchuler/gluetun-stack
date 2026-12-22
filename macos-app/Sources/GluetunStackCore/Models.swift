@@ -624,7 +624,14 @@ public struct AlertRecord: Codable, Equatable, Sendable {
 /// Turns verdict lines of the stack scripts into sentences for banners and
 /// notifications. The Activity Log and the monitor log keep the raw lines.
 public enum CLIMessageText {
-    private static let verdictPrefixes = ["LEAK:", "FAIL:", "Runtime:"]
+    private static let verdictPrefixes = [
+        "LEAK:",
+        "FAIL:",
+        "Runtime:",
+        "NOT READY:",
+        "UNKNOWN:",
+        "WARN:",
+    ]
 
     /// `LEAK: the live check detected a leak and stopped the stack (exit 3)` becomes
     /// "The live check detected a leak and stopped the stack." The surface that shows

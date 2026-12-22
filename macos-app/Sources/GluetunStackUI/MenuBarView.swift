@@ -311,11 +311,12 @@ public struct MenuBarView: View {
         }
 
         if let err = controller.lastErrorMessage {
+            let info = ActionErrorPresentation(rawMessage: err)
             NoticeBanner(
-                symbol: "exclamationmark.circle.fill",
-                tint: .red,
-                title: "Last Action Failed",
-                message: CLIMessageText.sentence(from: err),
+                symbol: info.symbolName,
+                tint: info.tint,
+                title: info.title,
+                message: info.message,
                 footnote: controller.lastErrorHint,
                 actionTitle: "Dismiss",
                 onAction: { controller.lastErrorMessage = nil }

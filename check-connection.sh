@@ -944,6 +944,7 @@ check_qbittorrent() {
   # unconnected UDP (07) sockets are read back: a busy torrent has thousands of
   # peer connections, and their rows would overflow the output limit.
   observe_namespace_snapshot() {
+    # shellcheck disable=SC2016  # Awk field $4 expands inside the container shell
     namespace_snapshot=$(stack_engine_bounded 10 1048576 exec "$gluetun_id" sh -c '
 set -e
 ip -o addr show
@@ -1043,19 +1044,35 @@ EOF
     pass "tun0 MTU matches configured WIREGUARD_MTU ($observed_mtu)"
   }
 
+  # The pinned Go resolver may use dual-stack wildcard sockets (`[::]:53`).
+  # Probe IPv4 loopback TCP and UDP once the tunnel is ready, retrying once so
+  # a stale DoT connection right after a Wi-Fi reconnect or wake does not turn
+  # into a false inconclusive verdict while persistent failures stay UNKNOWN.
+  probe_wildcard_dns_ipv4() {
+    [ "$containment_state" = probe-ipv4 ] || return 0
+    dns_probe_attempt=1
+    while :; do
+      if stack_engine_bounded 10 4096 exec "$gluetun_id" timeout -k 2 7 sh -c '
+        busybox nc -z -w 2 127.0.0.1 53 &&
+        busybox nslookup -type=A example.org. 127.0.0.1 >/dev/null
+      ' >/dev/null 2>&1; then
+        return 0
+      fi
+      if [ "$dns_probe_attempt" -ge 2 ]; then
+        unknown "could not confirm TCP and UDP service on 127.0.0.1:53 for wildcard DNS sockets"
+      fi
+      dns_probe_attempt=$((dns_probe_attempt + 1))
+      sleep "$listen_recheck_seconds"
+    done
+  }
+
   if [ "${STACK_CHECKER_PROFILE:-full}" = "vpn-only" ]; then
     case "$containment_state" in
       ok|probe-ipv4) ;;
       'not-ready '*) not_ready "${containment_state#not-ready }" ;;
       *) unknown "the namespace's DNS or firewall containment could not be interpreted" ;;
     esac
-    if [ "$containment_state" = probe-ipv4 ]; then
-      stack_engine_bounded 10 4096 exec "$gluetun_id" timeout -k 2 7 sh -c '
-        busybox nc -z -w 2 127.0.0.1 53 &&
-        busybox nslookup -type=A example.org. 127.0.0.1 >/dev/null
-      ' >/dev/null 2>&1 ||
-        unknown "could not confirm TCP and UDP service on 127.0.0.1:53 for wildcard DNS sockets"
-    fi
+    probe_wildcard_dns_ipv4
     pass "Gluetun's firewall enforces default DROP with non-tunnel DNS blocked and local DNS-over-TLS active on 127.0.0.1:53"
     check_wireguard_mtu
     return 0
@@ -1108,16 +1125,10 @@ EOF
       ;;
   esac
 
-  # The pinned Go resolver may use dual-stack wildcard sockets. Probe IPv4
-  # loopback only once the tunnel and peer socket are ready, so a parked or
-  # reconnecting stack stays NOT READY instead of failing an upstream lookup.
-  if [ "$containment_state" = probe-ipv4 ]; then
-    stack_engine_bounded 10 4096 exec "$gluetun_id" timeout -k 2 7 sh -c '
-      busybox nc -z -w 2 127.0.0.1 53 &&
-      busybox nslookup -type=A example.org. 127.0.0.1 >/dev/null
-    ' >/dev/null 2>&1 ||
-      unknown "could not confirm TCP and UDP service on 127.0.0.1:53 for wildcard DNS sockets"
-  fi
+  # Probe IPv4 loopback only once the tunnel and peer socket are ready, so a
+  # parked or reconnecting stack stays NOT READY instead of failing an upstream
+  # lookup.
+  probe_wildcard_dns_ipv4
   pass "Gluetun's firewall enforces default DROP with non-tunnel DNS blocked and local DNS-over-TLS active on 127.0.0.1:53"
   pass "qBittorrent's listen port $listen_port is bound on tun0 (${listen_binding#bound }) in the namespace"
   check_wireguard_mtu

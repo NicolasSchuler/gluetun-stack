@@ -834,17 +834,45 @@ public final class AppController {
         }
     }
 
+    private static let verdictLinePrefixes = [
+        "LEAK:",
+        "FAIL:",
+        "Runtime:",
+        "NOT READY:",
+        "UNKNOWN:",
+        "WARN:",
+    ]
+
+    private static let informationalLinePrefixes = [
+        "PASS:",
+        "NOTE:",
+        "SKIP:",
+        "VPN exit IP:",
+        "Proton server:",
+        "Approx. location:",
+        "Host public IP:",
+        "VM public IP:",
+    ]
+
+    /// Selects the highest-severity verdict line from CLI output so an
+    /// inconclusive or mid-transition check never falls back to trailing
+    /// informational or `SHOW_IPS=1` address lines.
     internal func firstActionableError(from result: ProcessResult) -> String {
         let combined = (result.stderr + "\n" + result.stdout)
             .components(separatedBy: "\n")
             .map { LogLineSanitizer.sanitize($0).trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && !OperationProgressTracker.isStructuredProgressEvent($0) }
-        if let hit = combined.first(where: {
-            $0.hasPrefix("LEAK:") || $0.hasPrefix("FAIL:") || $0.hasPrefix("Runtime:")
-        }) {
-            return hit
+        for prefix in Self.verdictLinePrefixes {
+            if let hit = combined.first(where: { $0.hasPrefix(prefix) }) {
+                return hit
+            }
         }
-        return combined.last ?? "Operation failed (exit \(result.exitCode))"
+        if let fallback = combined.last(where: { line in
+            !Self.informationalLinePrefixes.contains(where: { line.hasPrefix($0) })
+        }) {
+            return fallback
+        }
+        return "Operation failed (exit \(result.exitCode))"
     }
 
     public func setOpenAppAtLogin(_ enabled: Bool) {

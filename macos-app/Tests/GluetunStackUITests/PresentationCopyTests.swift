@@ -23,6 +23,35 @@ struct PresentationCopyTests {
         #expect(warning.recordedAt == "not a date")
     }
 
+    @Test("ActionErrorPresentation distinguishes inconclusive and not-ready verdicts from failures and leaks")
+    func actionErrorPresentation() {
+        let inconclusive = ActionErrorPresentation(
+            rawMessage: "UNKNOWN: could not confirm TCP and UDP service on 127.0.0.1:53 for wildcard DNS sockets"
+        )
+        #expect(inconclusive.title == "Verification Inconclusive")
+        #expect(inconclusive.symbolName == "exclamationmark.triangle.fill")
+        #expect(inconclusive.tint == .orange)
+        #expect(inconclusive.message == "Could not confirm TCP and UDP service on 127.0.0.1:53 for wildcard DNS sockets.")
+
+        let notReady = ActionErrorPresentation(rawMessage: "NOT READY: qBittorrent is parked on lo")
+        #expect(notReady.title == "Stack Not Ready Yet")
+        #expect(notReady.symbolName == "arrow.triangle.2.circlepath")
+        #expect(notReady.tint == .orange)
+        #expect(notReady.message == "qBittorrent is parked on lo.")
+
+        let leak = ActionErrorPresentation(rawMessage: "LEAK: VPN exit equals host")
+        #expect(leak.title == "Leak Detected")
+        #expect(leak.symbolName == "xmark.shield.fill")
+        #expect(leak.tint == .red)
+        #expect(leak.message == "VPN exit equals host.")
+
+        let failure = ActionErrorPresentation(rawMessage: "FAIL: port 8080 is in use")
+        #expect(failure.title == "Last Action Failed")
+        #expect(failure.symbolName == "exclamationmark.circle.fill")
+        #expect(failure.tint == .red)
+        #expect(failure.message == "Port 8080 is in use.")
+    }
+
     @Test("Leaks and warnings force the colorized menu bar icon; other states keep the chosen style")
     func alertsAlwaysUseColorizedMenuBarIcon() {
         for icon in MenuBarIcon.allCases {
