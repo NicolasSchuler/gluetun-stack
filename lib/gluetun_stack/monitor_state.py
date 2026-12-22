@@ -16,6 +16,7 @@ from gluetun_stack.fs_security import (
     fchmod_if_needed,
     read_safe_text,
 )
+from gluetun_stack.verb_args import expect_args
 
 LOCK_FILES: tuple[str, ...] = (
     "pid",
@@ -24,10 +25,12 @@ LOCK_FILES: tuple[str, ...] = (
     "checker-started",
     "ready",
 )
-MAX_LOG_LINES = 2000
-MAX_LOG_READ_BYTES = 1024 * 1024
-RETAINED_LOG_LINES = 1000
-RETAINED_LOG_BYTES = 512 * 1024
+# Every check adds its whole transcript. After a bad night the log is what explains
+# it, so the night must not push its own beginning out.
+MAX_LOG_LINES = 20_000
+MAX_LOG_READ_BYTES = 4 * 1024 * 1024
+RETAINED_LOG_LINES = 10_000
+RETAINED_LOG_BYTES = 2 * 1024 * 1024
 MAX_STATUS_BYTES = 128 * 1024
 
 
@@ -102,7 +105,7 @@ def clear_lock_files(directory: int) -> None:
 def rotate_log_fd(descriptor: int) -> None:
     """Keep monitor.log bounded in place without replacing its open inode."""
     size = os.fstat(descriptor).st_size
-    # Cannot exceed MAX_LOG_LINES (2000) newlines if total bytes <= 2000.
+    # A file of N bytes cannot hold more than N newlines.
     if size <= MAX_LOG_LINES:
         return
     with os.fdopen(os.dup(descriptor), "r+b") as handle:
@@ -331,3 +334,24 @@ def ensure_private_monitor_dir(state_dir: Path) -> int:
     if not monitor_dir.exists():
         monitor_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     return open_monitor_directory(monitor_dir)
+
+
+def verb_save_container_log(raw: list[str]) -> int:
+    """`save-container-log STATE_DIR`: keep stdin's redacted log."""
+    from gluetun_stack.diagnose_redact import redact_diagnostic_text
+
+    (state_arg,) = expect_args("save-container-log", raw, 1)
+    log_text = redact_diagnostic_text(sys.stdin.read(262144)).strip()
+    if log_text:
+        mon_fd = ensure_private_monitor_dir(Path(state_arg))
+        try:
+            atomic_write_in_dir(
+                mon_fd,
+                "gluetun-last.log",
+                (log_text + "\n").encode("utf-8", "replace"),
+                mode=0o600,
+                check_existing_owner=True,
+            )
+        finally:
+            os.close(mon_fd)
+    return 0

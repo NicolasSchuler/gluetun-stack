@@ -15,7 +15,13 @@
 set -eu
 
 usage() {
-  printf 'Usage: %s\n' "${0##*/}"
+  printf 'Usage: %s\n' "${GLUETUN_STACK_PROG:-${0##*/}}"
+  cat <<'EOF'
+
+Watch the stack and check it again after network changes, sleep, or a reconnect.
+Starting the stack already starts this in the background, so you rarely need to
+run it yourself. It writes to .monitor/monitor.log in the state directory.
+EOF
 }
 
 while [ "$#" -gt 0 ]; do
@@ -149,10 +155,21 @@ if [ -d "$monitor_lock_dir" ]; then
 fi
 
 # The lock goes away with the monitor; the log deliberately does not, so the
-# reason for a leak teardown survives until the next start-stack run. The tick
+# reason for a leak teardown survives later starts, until rotation. The tick
 # below is waited on in the background, so it is killed here rather than left
 # to outlive the monitor by up to one tick.
 monitor_cleanup() {
+  monitor_exit=$?
+  # A signal can interrupt a step whose output goes to /dev/null, and the shell
+  # runs this trap with that redirection still in place. Go back to the log.
+  exec 1>&7
+  case "$monitor_exit" in
+    129) monitor_end='signal HUP: logout or closed terminal' ;;
+    130) monitor_end='signal INT: interrupted' ;;
+    143) monitor_end='signal TERM: asked to stop' ;;
+    0) monitor_end='finished: the stack is gone' ;;
+    *) monitor_end='finished: the stack was stopped after a verdict' ;;
+  esac
   # The checker is a child that can still be in a network probe when teardown
   # signals us. Stop and reap it before releasing the lock or touching the
   # containers, so it cannot outlive this monitor and race the teardown.
@@ -172,13 +189,21 @@ monitor_cleanup() {
     [ -z "${tick_pid:-}" ] || kill "$tick_pid" 2>/dev/null || :
     [ -z "${tick_pid:-}" ] || wait "$tick_pid" 2>/dev/null || :
     rm -rf "$monitor_lock_dir"
+    log "exiting ($monitor_end)"
+    stack_journal monitor-stop "cause=$monitor_end"
   fi
+}
+
+log() {
+  log_dirty=1
+  printf '%s monitor: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"
 }
 
 # The directory is the lock, so the traps go up the moment it exists and before
 # it is filled in: a signal landing in that gap would otherwise leave a lock
 # behind with no owner and no process to release it.
 monitor_lock_owned=0
+exec 7>&1
 mkdir "$monitor_lock_dir"
 monitor_lock_owned=1
 trap monitor_cleanup EXIT
@@ -199,11 +224,6 @@ bound_log() {
 }
 bound_log
 log_dirty=0
-
-log() {
-  log_dirty=1
-  printf '%s monitor: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"
-}
 
 write_monitor_status() {
   status_state=$1
@@ -246,6 +266,7 @@ alert() {
     *failed*|*stopped*) alert_sev=error ;;
   esac
   write_monitor_status "${current_monitor_state:-unknown}" "${last_check_exit_code:-}" "" "$alert_sev" "$*"
+  stack_journal alert "severity=$alert_sev" "message=$*"
   if [ -n "$alert_command" ]; then
     # The operator's command runs with the message as $1. Keep `8>&-` inside a
     # subshell so it never closes monitor.guard (FD 8) in this process.
@@ -266,159 +287,60 @@ alert() {
         -e 'end run' "stack monitor: $*"
     ) >/dev/null 2>&1 || :
   fi
+  # Off unless SAFETY_ALERT_WEBHOOK_ENABLED=1. Every caller stops an unsafe stack
+  # before it alerts, so a slow webhook cannot delay that.
+  if ! (
+    exec 8>&-
+    stack_runtime_helper bounded-output 12 4096 \
+      "$stack_python" "$(stack_helper_script)" safety-alert "$state_dir" "$alert_sev" "$*"
+  ) >/dev/null 2>&1; then
+    log "WARN: the alert could not be sent to your webhook; try: gluetun-stack alerts test"
+  fi
 }
 
-route_path=$(command -v route 2>/dev/null || :)
-if [ -z "$route_path" ] && [ -x /sbin/route ]; then
-  route_path=/sbin/route
-fi
-if [ -z "$route_path" ]; then
+if ! command -v route >/dev/null 2>&1 && [ ! -x /sbin/route ]; then
   log "WARN: route command is unavailable; host route changes will not be detected"
 fi
 
-platform_is_bsd=0
-case "$(uname -s)" in
-  Darwin|*BSD) platform_is_bsd=1 ;;
-esac
+gluetun_id=''
+qbt_id=''
+sync_id=''
+proxy_id=''
+all_running=false
+gluetun_health=missing
+proxy_health=healthy
+seen_signature=''
 
-qbt_config_signature() {
-  qbt_main=qbittorrent/config/qBittorrent/config/qBittorrent.conf
-  qbt_new=qbittorrent/config/qBittorrent/config/qBittorrent_new.conf
-  if [ "$platform_is_bsd" -eq 1 ]; then
-    stat -f '%N:%HT:%i:%m:%z' "$qbt_main" "$qbt_new" 2>/dev/null | tr '\n' ';' || :
-  else
-    stat -c '%n:%F:%i:%Y:%s' "$qbt_main" "$qbt_new" 2>/dev/null | tr '\n' ';' || :
-  fi
-}
-
-# The Mac's internet routing as local FIB lookups — no packets leave to learn
-# them. Concrete public destinations in both halves of IPv4 and in global IPv6
-# resolve longest-prefix match, catching macOS VPN clients that install
-# 0.0.0.0/1 + 128.0.0.0/1 and 2000::/3 split routes while leaving `-net 0.0.0.0`
-# (`route -n get default`) untouched on the physical interface.
-host_network_signature() {
-  if [ -z "$route_path" ]; then
-    printf 'no-route-command'
-    return 0
-  fi
-  v4_low=$("$route_path" -n get 1.1.1.1 2>/dev/null | tr -d ' ' |
-    grep -E '^(interface|gateway|ifaddress):' || printf 'no-default-route')
-  v4_high=$("$route_path" -n get 128.0.0.1 2>/dev/null | tr -d ' ' |
-    grep -E '^(interface|gateway|ifaddress):' || printf 'no-default-route-high')
-  v6_route=$("$route_path" -n get -inet6 2001:4860:4860::8888 2>/dev/null | tr -d ' ' |
-    grep -E '^(interface|gateway|ifaddress):' || printf 'no-default-route6')
-  printf 'v4:%s,%s|v6:%s' "$v4_low" "$v4_high" "$v6_route"
-}
-
-batch_gluetun=''
-batch_qbittorrent=''
-batch_trackers=''
-batch_proxy=''
-batch_ports=''
-batch_proxy_ports=''
-
-# One batched `inspect` call covering running state, health, restart counts,
-# start timestamps, and published port mappings for all active stack services.
-inspect_stack_batch() {
-  all_running=true
-  gluetun_health=missing
-  proxy_health=healthy
-  batch_gluetun='inspect-failed'
-  batch_qbittorrent='disabled'
-  batch_trackers='disabled'
-  batch_proxy='disabled'
-  batch_ports=''
-  batch_proxy_ports=''
-
-  set --
-  if [ -n "$gluetun_id" ]; then
-    set -- "$@" "$gluetun_id"
-  else
-    all_running=false
-  fi
-  if [ "$stack_profile" = "full" ]; then
-    batch_qbittorrent='inspect-failed'
-    if [ -n "$qbt_id" ]; then
-      set -- "$@" "$qbt_id"
-    else
-      all_running=false
-    fi
-    if [ "$stack_trackers_sync_enabled" = "1" ]; then
-      batch_trackers='inspect-failed'
-      if [ -n "$sync_id" ]; then
-        set -- "$@" "$sync_id"
-      else
-        all_running=false
-      fi
-    fi
-  fi
-  if [ "$stack_proxy_enabled" = "1" ]; then
-    proxy_health=missing
-    batch_proxy='inspect-failed'
-    if [ -n "${proxy_id:-}" ]; then
-      set -- "$@" "$proxy_id"
-    else
-      all_running=false
-    fi
-  fi
-
-  [ "$#" -gt 0 ] || return 0
-  batch_json=$(stack_engine_bounded 10 262144 inspect "$@" 2>/dev/null) || return 1
-  batch_lines=$(printf '%s' "$batch_json" |
-    stack_runtime_helper monitor-inspect-batch -- "$@" 2>/dev/null) || return 1
-
-  tab_char=$(printf '\t')
-  batch_idx=0
-  for target_cid in "$@"; do
-    batch_idx=$((batch_idx + 1))
-    row_line=$(printf '%s\n' "$batch_lines" | sed -n "${batch_idx}p")
-    IFS=$tab_char read -r row_run row_health row_restarts row_started row_ports <<EOF
-$row_line
+# One reading of the containers, Gluetun's network namespace, qBittorrent's saved
+# settings and the Mac's routes, in one process. lib/gluetun_stack/observe.py says
+# what is read and why. A failed reading leaves the last known IDs in place, so an
+# emergency stop still has its targets.
+observe_stack() {
+  # Word-split the fixed allowlisted service names from stack-topology.
+  # shellcheck disable=SC2086
+  observation=$(stack_runtime_helper monitor-observe "$stack_runtime_engine" \
+    "$stack_runtime_name" "$stack_runtime_endpoint_value" "$state_dir" \
+    $stack_active_services 2>/dev/null) || return 1
+  while IFS='=' read -r seen_key seen_value; do
+    case "$seen_key" in
+      gluetun_id) gluetun_id=$seen_value ;;
+      qbt_id) qbt_id=$seen_value ;;
+      sync_id) sync_id=$seen_value ;;
+      proxy_id) proxy_id=$seen_value ;;
+      all_running) all_running=$seen_value ;;
+      gluetun_health) gluetun_health=$seen_value ;;
+      proxy_health) proxy_health=$seen_value ;;
+      signature) seen_signature=$seen_value ;;
+    esac
+  done <<EOF
+$observation
 EOF
-    if [ "$row_run" = "missing" ] || [ -z "$row_run" ]; then
-      all_running=false
-      continue
-    fi
-    [ "$row_run" = "true" ] || all_running=false
-    if [ "$target_cid" = "$gluetun_id" ]; then
-      gluetun_health=${row_health:-unknown}
-      batch_gluetun="${row_restarts}|${row_started}|${row_run}|${gluetun_health}"
-      batch_ports=$row_ports
-    elif [ "$stack_profile" = "full" ] && [ "$target_cid" = "$qbt_id" ]; then
-      batch_qbittorrent="${row_restarts}|${row_started}|${row_run}"
-    elif [ "$stack_profile" = "full" ] && [ "$stack_trackers_sync_enabled" = "1" ] &&
-      [ "$target_cid" = "$sync_id" ]; then
-      batch_trackers="${row_restarts}|${row_started}|${row_run}"
-    elif [ "$stack_proxy_enabled" = "1" ] && [ "$target_cid" = "${proxy_id:-}" ]; then
-      proxy_health=${row_health:-unknown}
-      batch_proxy="${row_restarts}|${row_started}|${row_run}|${proxy_health}"
-      batch_proxy_ports=$row_ports
-    fi
-  done
-  return 0
 }
 
-stack_signature() {
-  # RestartCount and StartedAt move on every restart; Running and health catch
-  # a wedge; the port set catches a recreation with drifted configuration; the
-  # tunnel snapshot catches in-process Gluetun WireGuard reconnects, MTU drift,
-  # and port rotations that leave container timestamps intact; the host-side
-  # qBittorrent config metadata catches Web UI preference changes flushed to disk.
-  if [ "${1:-}" = "fresh" ]; then
-    inspect_stack_batch || :
-  fi
-  if [ "$stack_profile" = "full" ]; then
-    stack_qbtconf=$(qbt_config_signature)
-  else
-    stack_qbtconf='disabled'
-  fi
-  stack_tunnel=$(stack_engine_bounded 10 65536 exec "$gluetun_id" sh -c \
-    'cat /sys/class/net/tun0/ifindex 2>/dev/null; printf "|"; cat /tmp/gluetun/ip 2>/dev/null; printf "|"; cat /tmp/gluetun/forwarded_port 2>/dev/null; printf "|"; ip -o link show dev tun0 2>/dev/null; printf "|"; ip -o addr show dev tun0 2>/dev/null; printf "|"; cat /etc/resolv.conf 2>/dev/null; printf "|"; ip -6 route show table all 2>/dev/null; printf "|"; iptables -S 2>/dev/null; printf "|"; [ ! -e /proc/net/if_inet6 ] || ip6tables -S 2>/dev/null' \
-    2>/dev/null) || stack_tunnel='tunnel-unreadable'
-  printf 'gluetun=%s\nqbittorrent=%s\ntrackers=%s\nproxy=%s\nports=%s\nproxyports=%s\ntunnel=%s\nqbtconf=%s\nhost=%s\n' \
-    "$batch_gluetun" "$batch_qbittorrent" "$batch_trackers" "$batch_proxy" \
-    "$batch_ports" "$batch_proxy_ports" "$stack_tunnel" "$stack_qbtconf" \
-    "$(host_network_signature)"
+# True when the stack still looks the way it did before the check that just ended.
+unchanged_since() {
+  observe_stack || return 1
+  [ -n "$seen_signature" ] && [ "$1" = "$seen_signature" ]
 }
 
 random_jitter() {
@@ -473,7 +395,8 @@ teardown_stack() {
     pending_teardown_reason=$1
     first_teardown=1
   fi
-  stop_containers_immediately
+  [ "$verdict_stop_done" -eq 1 ] || stop_containers_immediately
+  verdict_stop_done=0
   log "stopping the stack: ./stop-stack.sh --timeout 0"
   teardown_status=0
   STACK_MONITOR_PID=$$ "$code_dir/stop-stack.sh" --timeout 0 8>&- || teardown_status=$?
@@ -482,10 +405,12 @@ teardown_stack() {
       case "$pending_teardown_reason" in
         LEAK:*)
           current_monitor_state=leak
+          # The checker could not confirm its stop (4); this teardown did (3).
+          last_check_exit_code=3
           if [ "$first_teardown" -eq 1 ]; then
-            alert "$pending_teardown_reason"
+            alert "$pending_teardown_reason; the monitor then stopped it"
           else
-            write_monitor_status leak 4 ""
+            write_monitor_status leak 3 ""
           fi
           ;;
         *)
@@ -513,6 +438,14 @@ teardown_stack() {
   esac
 }
 
+# The checker's own words for its verdict, as " (…)", or nothing.
+check_reason_suffix() {
+  [ -n "$checker_report_file" ] || return 0
+  check_reason=$(stack_runtime_helper checker-report-reason -- "$checker_report_file" 2>/dev/null) ||
+    check_reason=''
+  [ -z "$check_reason" ] || printf ': %s' "$check_reason"
+}
+
 run_check() {
   run_check_reason=$1
   last_check_epoch=$(date +%s)
@@ -525,7 +458,9 @@ run_check() {
       checker_report_file=''
   fi
   check_status=0
-  STACK_CHECKER_REPORT_FILE="$checker_report_file" "$code_dir/check-connection.sh" 8>&- &
+  STACK_CHECKER_REPORT_FILE="$checker_report_file" STACK_CHECK_TRIGGER="$run_check_reason" \
+    STACK_CHECK_FAIL_FAST=1 \
+    "$code_dir/check-connection.sh" 7>&- 8>&- &
   checker_pid=$!
   monitor_checker_record "$checker_pid"
   wait "$checker_pid" || check_status=$?
@@ -546,11 +481,15 @@ run_check() {
       return 0
       ;;
     1)
+      # Exit 1 is an observed stack verdict, not an unmade check. The containers
+      # stop before anything is written down.
+      stop_containers_immediately
+      verdict_stop_done=1
       current_monitor_state=degraded
       write_monitor_status degraded 1 "$checker_report_file"
+      verdict_reason=$(check_reason_suffix)
       [ -z "$checker_report_file" ] || rm -f "$checker_report_file" || :
-      # Exit 1 is an observed stack verdict, not an unmade check.
-      teardown_stack "the live check failed; the monitor is stopping the stack" ||
+      teardown_stack "the live check failed and the monitor stopped the stack$verdict_reason" ||
         record_unknown "the failed stack could not be torn down"
       return 1
       ;;
@@ -565,19 +504,24 @@ run_check() {
     3)
       current_monitor_state=leak
       write_monitor_status leak 3 "$checker_report_file"
+      verdict_reason=$(check_reason_suffix)
       [ -z "$checker_report_file" ] || rm -f "$checker_report_file" || :
       # The checker stopped every container itself; only its log and alert remain.
-      alert "LEAK: the live check detected a leak and stopped the stack (exit 3)"
+      alert "LEAK: the live check detected a leak and stopped the stack$verdict_reason"
       log "the checker already stopped the stack; the monitor exits"
       exit 1
       ;;
     4)
+      # Exit 4 is also a positive leak verdict, but its emergency stop was
+      # incomplete. Stop again before anything else, then fall back to the
+      # verified path and keep monitoring on error.
+      stop_containers_immediately
+      verdict_stop_done=1
       current_monitor_state=leak
       write_monitor_status leak 4 "$checker_report_file"
+      verdict_reason=$(check_reason_suffix)
       [ -z "$checker_report_file" ] || rm -f "$checker_report_file" || :
-      # Exit 4 is also a positive leak verdict, but its emergency stop was
-      # incomplete. Fall back to the verified path and keep monitoring on error.
-      teardown_stack "LEAK: the checker detected a leak but could not stop every container" ||
+      teardown_stack "LEAK: the checker detected a leak but could not stop every container$verdict_reason" ||
         record_unknown "the leaked stack could not be torn down"
       return 1
       ;;
@@ -617,6 +561,39 @@ run_check() {
   esac
 }
 
+# start-stack.sh leaves its passed check behind. It stands in for the monitor's own
+# first check when nothing has changed since; see take_startup_check in
+# lib/gluetun_stack/observe.py. It is offered once, whatever the answer.
+startup_check_offered=0
+accept_startup_check() {
+  [ "$startup_check_offered" -eq 0 ] || return 1
+  startup_check_offered=1
+  accepted_report=$(mktemp "$monitor_state_dir/.checker-report.XXXXXX" 2>/dev/null) || return 1
+  accepted_epoch=$(stack_runtime_helper startup-check-take \
+    "$state_dir" "$current_signature" "$accepted_report" 2>/dev/null) || {
+    rm -f "$accepted_report"
+    return 1
+  }
+  last_check_epoch=$accepted_epoch
+  last_check_exit_code=0
+  current_monitor_state=running
+  write_monitor_status running 0 "$accepted_report"
+  rm -f "$accepted_report"
+}
+
+# The checked state becomes the baseline, and start-stack.sh may report success.
+become_ready() {
+  baseline_signature=$current_signature
+  pending_check_reason=''
+  log "$1; the monitor is ready"
+  : >"$monitor_ready_file"
+  write_monitor_status running 0 ""
+  last_tick_epoch=$(date +%s)
+  next_backstop_epoch=$((last_tick_epoch + backstop_seconds + $(random_jitter)))
+}
+
+verdict_stop_done=0
+stack_journal monitor-start
 start_epoch=$(date +%s)
 last_tick_epoch=$start_epoch
 wake_jump_seconds=$((tick_seconds * 3))
@@ -669,14 +646,11 @@ while :; do
     fi
   fi
   if [ "$unreadable" -eq 0 ] && [ -z "$pending_teardown_reason" ]; then
-    if ! stack_compose_ready || ! stack_read_service_ids; then
-      stack_compose_provider=''
-      unreadable=1
-    fi
+    observe_stack || unreadable=1
   fi
 
   if [ "$unreadable" -eq 0 ] && [ -z "$pending_teardown_reason" ]; then
-    if [ -z "$gluetun_id" ] && [ -z "$qbt_id" ] && [ -z "$sync_id" ] && [ -z "${proxy_id:-}" ]; then
+    if [ -z "$gluetun_id$qbt_id$sync_id$proxy_id" ]; then
       if stack_runtime_preflight >/dev/null 2>&1; then
         log "the project's containers are gone; the monitor exits"
         exit 0
@@ -684,10 +658,6 @@ while :; do
       unreadable=1
     fi
   fi
-  if [ "$unreadable" -eq 0 ] && [ -z "$pending_teardown_reason" ]; then
-    inspect_stack_batch || unreadable=1
-  fi
-
   if [ "$unreadable" -eq 0 ]; then
     if [ "$consecutive_unreadable" -gt 0 ] && [ -n "$baseline_signature" ] &&
       [ -z "$pending_check_reason" ]; then
@@ -776,23 +746,18 @@ while :; do
       log "the stack recovered from a degraded state"
     fi
 
-    current_signature=$(stack_signature)
+    current_signature=$seen_signature
     if [ -z "$baseline_signature" ]; then
       # The monitor starts after startup's check, but a restart or route change
-      # can land in the gap. Establish a fresh, stable verification before this
-      # first state becomes a baseline or start-stack.sh reports us ready.
-      if [ $((now - last_check_epoch)) -ge "$min_check_interval_seconds" ]; then
+      # can land in the gap. The first state becomes a baseline, and
+      # start-stack.sh hears that we are ready, only once a check holds for it:
+      # startup's own if nothing has changed since, or else a new one.
+      if accept_startup_check; then
+        become_ready "accepted the check that startup has just made"
+      elif [ $((now - last_check_epoch)) -ge "$min_check_interval_seconds" ]; then
         if run_check "initial verification"; then
-          verified_signature=$(stack_signature fresh)
-          if [ "$current_signature" = "$verified_signature" ]; then
-            baseline_signature=$verified_signature
-            pending_check_reason=''
-            : >"$monitor_ready_file"
-            write_monitor_status running 0 ""
-            check_done_epoch=$(date +%s)
-            next_backstop_epoch=$((check_done_epoch + backstop_seconds + $(random_jitter)))
-            last_tick_epoch=$check_done_epoch
-            log "initial verification completed; the monitor is ready"
+          if unchanged_since "$current_signature"; then
+            become_ready "initial verification completed"
           else
             log "the stack or host changed during initial verification; retrying"
           fi
@@ -803,7 +768,9 @@ while :; do
       if [ -n "$pending_check_reason" ]; then
         trigger_reason=$pending_check_reason
       elif [ "$current_signature" != "$baseline_signature" ]; then
-        trigger_reason='the stack or the host network changed'
+        changed_parts=$(stack_runtime_helper signature-changes \
+          "$baseline_signature" "$current_signature" 2>/dev/null) || changed_parts=''
+        trigger_reason="the stack or the host network changed${changed_parts:+: $changed_parts}"
       elif [ "$backstop_seconds" -gt 0 ] &&
         [ "$now" -ge "$next_backstop_epoch" ]; then
         trigger_reason='the backstop check is due'
@@ -818,12 +785,11 @@ while :; do
         if run_check "$trigger_reason"; then
           # Only a completed check can verify a new baseline. Unknown, crashed,
           # and failed-teardown results keep the old value so the event retries.
-          verified_signature=$(stack_signature fresh)
-          if [ "$current_signature" = "$verified_signature" ]; then
+          if unchanged_since "$current_signature"; then
             check_done_epoch=$(date +%s)
             next_backstop_epoch=$((check_done_epoch + backstop_seconds + $(random_jitter)))
             last_tick_epoch=$check_done_epoch
-            baseline_signature=$verified_signature
+            baseline_signature=$current_signature
             pending_check_reason=''
           else
             # Keep an explicit pending event even if a later signature returns

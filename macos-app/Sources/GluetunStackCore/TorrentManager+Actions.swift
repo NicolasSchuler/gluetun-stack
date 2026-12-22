@@ -43,20 +43,18 @@ public extension TorrentManager {
     }
 
     func pauseAll() async {
-        guard let client = activeClient, authState == .authenticated else { return }
+        guard activeClient != nil, authState == .authenticated else { return }
         do {
-            try await client.pause(hashes: ["all"])
-            await refreshNow()
+            try await pauseHashes(["all"])
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
     func resumeAll() async {
-        guard let client = activeClient, authState == .authenticated else { return }
+        guard activeClient != nil, authState == .authenticated else { return }
         do {
-            try await client.resume(hashes: ["all"])
-            await refreshNow()
+            try await resumeHashes(["all"])
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -101,7 +99,7 @@ public extension TorrentManager {
     }
 
     /// Opens the primary playable media file via the macOS default app, falling back
-    /// to Reveal in Finder for non-media or multi-file bundles. Disk scanning runs off
+    /// to Show in Finder for non-media or multi-file bundles. Disk scanning runs off
     /// `@MainActor` to prevent beachballs on external or network volumes.
     func playTorrent(item: TorrentItem) {
         let contentPath = item.contentPath
@@ -120,7 +118,7 @@ public extension TorrentManager {
                     return
                 }
                 if resolved.isPlayableMedia {
-                    workspace.openURL(resolved.url)
+                    workspace.openMedia(resolved.url)
                 } else {
                     workspace.activateFileViewerSelecting([resolved.url])
                 }
@@ -166,18 +164,12 @@ public extension TorrentManager {
         }
     }
 
-    func setSpeedLimits(hashes: [String], downloadKiBps: Int, uploadKiBps: Int) async -> Bool {
+    /// Limits in bytes per second, qBittorrent's own unit; 0 means unlimited.
+    func setSpeedLimits(hashes: [String], downloadBytesPerSecond: Int, uploadBytesPerSecond: Int) async -> Bool {
         guard !hashes.isEmpty, let client = activeClient, authState == .authenticated else { return false }
         do {
-            let maxKiB = Int.max / 1_024
-            try await client.setDownloadLimit(
-                hashes: hashes,
-                bytesPerSecond: min(max(downloadKiBps, 0), maxKiB) * 1_024
-            )
-            try await client.setUploadLimit(
-                hashes: hashes,
-                bytesPerSecond: min(max(uploadKiBps, 0), maxKiB) * 1_024
-            )
+            try await client.setDownloadLimit(hashes: hashes, bytesPerSecond: downloadBytesPerSecond)
+            try await client.setUploadLimit(hashes: hashes, bytesPerSecond: uploadBytesPerSecond)
             await refreshNow()
             return true
         } catch {
@@ -241,8 +233,8 @@ public extension TorrentManager {
         do {
             try await client.reannounce(hashes: hashes)
             noticeMessage = hashes == ["all"]
-                ? "Requested tracker reannounce for all torrents."
-                : "Requested tracker reannounce (\(hashes.count))."
+                ? "Asked trackers for fresh peers for all torrents."
+                : "Asked trackers for fresh peers for \(hashes.count == 1 ? "1 torrent" : "\(hashes.count) torrents")."
             return true
         } catch {
             errorMessage = error.localizedDescription
@@ -309,7 +301,7 @@ public extension TorrentManager {
         }
         do {
             try await client.addTrackers(hash: hash, urls: validated)
-            noticeMessage = "Added \(validated.count) tracker(s)."
+            noticeMessage = validated.count == 1 ? "Added 1 tracker." : "Added \(validated.count) trackers."
             return true
         } catch {
             errorMessage = error.localizedDescription

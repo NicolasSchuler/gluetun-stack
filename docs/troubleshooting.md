@@ -2,11 +2,27 @@
 
 [Docs](README.md) / **Troubleshooting** · [Find a message](#look-up-a-message) · [Look up an exit code](#look-up-an-exit-code)
 
+<a id="emergency-stop"></a>
+
 > [!CAUTION]
-> **`LEAK:` or incomplete rollback?** If the checker returned `4` or
-> shutdown was incomplete, run `./stop-stack.sh --timeout 0` immediately.
-> If the checker returned `3`, it confirmed the stop.
-> [Find the cause](#exit-3-4-leak) before restarting.
+> **Leak alert, or a stop that didn’t finish?** Stop everything now, using
+> whichever of these you have.
+>
+> - **Mac app** · Click **Stop Everything Now** or **Stop VPN** in the menu bar
+>   or the window.
+> - **Homebrew CLI** · `gluetun-stack stop --timeout 0`
+> - **Project folder** · `./stop-stack.sh --timeout 0`
+>
+> If it reports a failure, quit Docker Desktop, or run `colima stop` or
+> `podman machine stop`. That ends every container in that VM. Afterwards,
+> start the VM again and repeat the stop once, so the removal is verified.
+> Exit code `3` from a check means the stack is already confirmed stopped.
+> [Find the cause](#exit-3-4-leak) before you start again.
+
+This page uses the commands for a project folder. With the Homebrew CLI or
+the Mac app, use `gluetun-stack start`, `check`, `stop`, `monitor` and
+`compose` in place of the `./….sh` scripts, and look for `.monitor/`,
+`state/`, `qbittorrent/` and `.env` in `~/.local/share/gluetun-stack`.
 
 **What happened?**
 
@@ -20,11 +36,19 @@
 
 ## First, collect the facts
 
-**If startup rolled back**, read the terminal output first. Removal takes
-the container logs with it. Look above `Startup did not complete verification`
-for the last `FAIL:`, `UNKNOWN:` or `NOT READY:` line. The final lines from
-an unclean service exit may also appear there. qBittorrent’s own logs
-remain in `qbittorrent/config/qBittorrent/data/logs/`.
+**Start with the history.** It lists recent checks, starts, stops and
+alerts, with the reason for each failure.
+
+```sh
+./gluetun-stack history
+```
+
+**If startup rolled back**, read the terminal output too. Look above
+`Startup did not complete verification` for the last `FAIL:`, `UNKNOWN:` or
+`NOT READY:` line. The final lines from an unclean service exit may also
+appear there. Removing the containers deletes their logs, but the end of
+Gluetun’s log is kept in `.monitor/gluetun-last.log`. qBittorrent’s own
+logs remain in `qbittorrent/config/qBittorrent/data/logs/`.
 
 **If the stack still exists**, inspect it from your project folder.
 
@@ -153,6 +177,10 @@ these messages. Several checks share the 180-second settling budget.
 - **`the stack did not become ready`** · Repeated `Gluetun has not been assigned a forwarded port yet`
   or `qBittorrent is parked on lo` in the default mode often means the
   Proton configuration lacks NAT-PMP. [Check port forwarding](#forwarded-port).
+- **`wrote no /tmp/gluetun/forwarded_port file`** · Port forwarding works, but this
+  Gluetun version no longer writes the file that the check compares. Update
+  gluetun-stack. If that doesn’t help, [switch port forwarding off](vpn-modes.md#switch-modes)
+  until it supports the new version.
 - **`the live connection check could not be completed`** · Follow
   [`UNKNOWN:`](#exit-2-unknown).
 - **`stack did not pass the live connection check`** · Find the last
@@ -210,7 +238,7 @@ Correct the reported problem. For an early failure on your first start,
 
 - `container runtime preflight failed` or `could not validate the selected container runtime`
   · [Start the VM](maintenance.md#after-a-reboot-or-vm-restart).
-- `install Docker Compose 2.20 or newer` or `Podman requires a Docker Compose provider`
+- `install Docker Compose 2.20.2 or newer` or `Podman requires a Docker Compose provider`
   · [Check the Compose provider](getting-started.md#choose-a-runtime).
 - `Docker Engine 28.0.0 or newer is required` · Update Docker in the VM.
   Older engines can expose loopback ports. Verified shutdown remains available.
@@ -289,13 +317,13 @@ be followed by a failure to verify shutdown.
 **During startup**, `./start-stack.sh` reports a leak as a failed start.
 It attempts rollback even if the checker already tried an emergency stop.
 Read the final messages. If shutdown or rollback is incomplete or
-unconfirmed, run `./stop-stack.sh --timeout 0` now and
+unconfirmed, [stop the stack now](#emergency-stop) and
 [verify removal](#stop-exit-1).
 
 **During a manual check**, use the final exit code of `./check-connection.sh`.
 
-- **Exit `4`** · A container may still be running. Run
-  `./stop-stack.sh --timeout 0` now. If that fails, follow
+- **Exit `4`** · A container may still be running.
+  [Stop the stack now](#emergency-stop). If that fails, follow
   [incomplete shutdown](#stop-exit-1).
 - **Exit `3`** · The checker confirmed the stop. Run `./stop-stack.sh`
   to complete any remaining removal and verify the result.
@@ -304,8 +332,8 @@ unconfirmed, run `./stop-stack.sh --timeout 0` now and
 for this incident. `(exit 3)` confirms the checker stopped the stack.
 If the checker couldn’t finish the stop, the monitor attempts its own
 teardown. Look for `verified teardown completed`. If neither confirms
-shutdown, run `./stop-stack.sh --timeout 0` immediately. The monitor’s
-own exit `1` can follow either shutdown path.
+shutdown, [stop the stack now](#emergency-stop). The monitor’s own exit
+`1` can follow either shutdown path.
 
 The checker prints `LEAK:` with the reason. It may also show up to 20
 lines of Gluetun’s log before removing the containers.
@@ -338,7 +366,9 @@ stop the stack while you investigate.
   Restore the intended sharing and loopback-only port.
 - **Gluetun DNS, `/etc/resolv.conf`, `iptables` or `ip6tables`.**
   Check [DNS and firewall settings](architecture.md#dns-and-privacy)
-  and recreate the stack from the current Compose files.
+  and recreate the stack from the current Compose files. After an update,
+  a stack that is still running may lack a firewall rule the new version
+  requires. A restart loads it.
 - **Unsafe preference, wrong interface or stale listener.** Compare
   [qBittorrent’s settings](configuration.md#qbittorrent-settings-the-stack-enforces).
   The running interface should be `tun0`. A stale address can occur
@@ -397,6 +427,8 @@ before retrying. For an existing stack, follow the message below.
   Wait a minute and check again. Inspect `./stack-compose.sh logs --tail 100 gluetun`
   if the condition persists.
 - **No forwarded port** · Check [Proton port forwarding](#forwarded-port).
+- **Gluetun never becomes healthy** · Proton WireGuard configurations expire,
+  after one year unless you extend them. [Check yours](maintenance.md#replace-the-wireguard-key).
 
 ### Lines that are not faults
 
@@ -453,7 +485,7 @@ tail -n 50 .monitor/monitor.log
 | Alert contains | Next action |
 | --- | --- |
 | `LEAK:` | [Check the emergency stop](#exit-3-4-leak). |
-| `verified teardown failed` | Stop incomplete. The monitor retries. When the conflicting operation ends, run `./stop-stack.sh --timeout 0`. |
+| `verified teardown failed` | Stop incomplete. The monitor retries. When the conflicting operation ends, [stop the stack yourself](#emergency-stop). |
 | `the live check failed`, `stayed degraded` or `stayed not ready` | The monitor initiated removal. Look for `verified teardown completed` and fix the preceding problem before restarting. |
 | `the live check has been unmade` | The stack may still be running. [Restore the missing check](#exit-2-unknown). |
 | `state has been unreadable` | Check whether the VM is available. The monitor retries on its next poll. |

@@ -19,7 +19,9 @@ fail() {
 }
 
 usage() {
-  printf 'Usage: %s\n' "${0##*/}"
+  printf 'Usage: %s\n' "${GLUETUN_STACK_PROG:-${0##*/}}"
+  printf '\nDownload the current DB-IP City Lite database. It only names the location of the\n'
+  printf 'exit address in reports; no safety check depends on it.\n'
 }
 
 while [ "$#" -gt 0 ]; do

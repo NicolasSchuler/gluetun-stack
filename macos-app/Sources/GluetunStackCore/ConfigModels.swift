@@ -121,6 +121,11 @@ public struct ConfigSnapshot: Codable, Equatable, Sendable {
         value(for: key.rawValue, fallback: fallback)
     }
 
+    /// False when the installed CLI predates the setting, so it shouldn't be offered.
+    public func knows(_ key: StackConfigKey) -> Bool {
+        settings[key.rawValue] != nil
+    }
+
     public func defaultValue(for key: StackConfigKey, fallback: String = "") -> String {
         settings[key.rawValue]?.defaultValue ?? fallback
     }
@@ -192,6 +197,7 @@ public enum StackConfigKey: String, CaseIterable, Sendable {
     case completeWebhookViaProxy = "TORRENT_COMPLETE_WEBHOOK_VIA_PROXY"
     case completeCommand = "TORRENT_COMPLETE_COMMAND"
     case completeTimeoutSeconds = "TORRENT_COMPLETE_TIMEOUT_SECONDS"
+    case safetyAlertWebhookEnabled = "SAFETY_ALERT_WEBHOOK_ENABLED"
     case podmanComposeProvider = "PODMAN_COMPOSE_PROVIDER"
     case autoStartVm = "AUTO_START_VM"
     case ipCheckUrl = "IP_CHECK_URL"
@@ -233,6 +239,7 @@ public enum StackConfigKey: String, CaseIterable, Sendable {
         case .completeWebhookViaProxy: return "--complete-webhook-via-proxy"
         case .completeCommand: return "--complete-command"
         case .completeTimeoutSeconds: return "--complete-timeout"
+        case .safetyAlertWebhookEnabled: return "--safety-alert-webhook"
         case .podmanComposeProvider: return "--podman-compose-provider"
         case .autoStartVm: return "--auto-start-vm"
         case .ipCheckUrl: return "--ip-check-url"
@@ -377,7 +384,7 @@ public enum VpnModeOption: String, CaseIterable, Identifiable, Sendable {
     public var title: String {
         switch self {
         case .portForwarding: return "Port Forwarding (Recommended)"
-        case .portForwardingOff: return "Standard (No Port Forwarding)"
+        case .portForwardingOff: return "Port Forwarding Off"
         case .secureCore: return "Secure Core (Multi-Hop)"
         }
     }
@@ -385,7 +392,7 @@ public enum VpnModeOption: String, CaseIterable, Identifiable, Sendable {
     public var shortTitle: String {
         switch self {
         case .portForwarding: return "Port Forwarding"
-        case .portForwardingOff: return "Standard"
+        case .portForwardingOff: return "Port Forwarding Off"
         case .secureCore: return "Secure Core"
         }
     }
@@ -395,7 +402,7 @@ public enum VpnModeOption: String, CaseIterable, Identifiable, Sendable {
         case .portForwarding:
             return "Best peer connectivity. Requires NAT-PMP enabled in your Proton WireGuard config."
         case .portForwardingOff:
-            return "Standard WireGuard tunnel without NAT-PMP port forwarding."
+            return "Downloads work, but fewer peers can connect to you. Any Proton WireGuard config will do."
         case .secureCore:
             return "Routes traffic through a hardened entry country first. Port forwarding is off."
         }

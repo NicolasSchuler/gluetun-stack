@@ -132,16 +132,22 @@ public struct SpeedSparklineView: View {
                         Image(systemName: isTurtleMode ? "tortoise.fill" : "arrow.down.to.line")
                             .foregroundStyle(downloadTint)
                         Text("Download cap \(TorrentFormatters.formatSpeed(downloadCapBytesPerSec))")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.supportingText)
                     }
                 }
                 if let peakText {
                     Text(peakText)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.supportingText)
+                }
+                if peakText == nil {
+                    Text("No traffic yet")
+                        .foregroundStyle(Color.supportingText)
                 }
                 Spacer()
+                legendItem("Download", tint: downloadTint)
+                legendItem("Upload", tint: StatusPalette.upload)
             }
-            .font(.caption.monospacedDigit())
+            .font(.subheadline.monospacedDigit())
             .padding(.horizontal, 7)
             .padding(.top, 3)
         }
@@ -158,9 +164,19 @@ public struct SpeedSparklineView: View {
         .accessibilityValue(peakText ?? "No traffic yet")
         .help(
             isTurtleMode
-                ? "Last 5 minutes: orange = download (Turtle Mode), green = upload, dashed = speed cap."
-                : "Last 5 minutes: blue = download, green = upload, dashed = speed cap."
+                ? "Transfer speed over the last 5 minutes. The dashed line is the Turtle Mode speed cap."
+                : "Transfer speed over the last 5 minutes. A dashed line marks a speed cap."
         )
+    }
+
+    private func legendItem(_ title: String, tint: Color) -> some View {
+        HStack(spacing: 4) {
+            Capsule()
+                .fill(tint)
+                .frame(width: 10, height: 3)
+            Text(title)
+                .foregroundStyle(Color.supportingText)
+        }
     }
 }
 
@@ -171,6 +187,7 @@ public struct OperationStepperCardView: View {
     public let isRunning: Bool
     public let onShowLog: () -> Void
     public let onDismiss: (() -> Void)?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(
         tracker: OperationProgressTracker,
@@ -204,7 +221,7 @@ public struct OperationStepperCardView: View {
                         let secs = max(0, Int(ctx.date.timeIntervalSince(started)))
                         Text("\(secs)s")
                             .font(.subheadline.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.supportingText)
                             .accessibilityLabel("\(secs) seconds elapsed")
                     }
                 }
@@ -246,36 +263,29 @@ public struct OperationStepperCardView: View {
             if !tracker.statusDetail.isEmpty && tracker.statusDetail != title {
                 Text(tracker.statusDetail)
                     .font(.subheadline)
-                    .foregroundStyle(hasFailure ? .primary : .secondary)
+                    .foregroundStyle(hasFailure ? Color.primary : Color.supportingText)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             if let hint = tracker.failureHint, !hint.isEmpty {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "lightbulb.fill")
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.orange)
                         .padding(.top, 1)
                         .accessibilityHidden(true)
                     Text(hint)
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.supportingText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(borderTint.opacity(0.08))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(borderTint.opacity(0.32), lineWidth: 1)
-        )
-        .animation(Motion.stateChange, value: tracker.steps)
-        .animation(Motion.stateChange, value: hasFailure)
+        .tintedPanel(borderTint)
+        .animation(reduceMotion ? nil : Motion.stateChange, value: tracker.steps)
+        .animation(reduceMotion ? nil : Motion.stateChange, value: hasFailure)
     }
 
     @ViewBuilder
@@ -286,6 +296,10 @@ public struct OperationStepperCardView: View {
                 .font(.system(size: 14))
                 .foregroundStyle(.green)
                 .transition(.opacity)
+        case .active where reduceMotion:
+            Image(systemName: "circle.dotted.circle.fill")
+                .font(.system(size: 14))
+                .foregroundStyle(StatusPalette.inProgress)
         case .active:
             ProgressView()
                 .controlSize(.mini)
@@ -387,8 +401,8 @@ public struct FrostedDropOverlayView: View {
                     .foregroundStyle(.primary)
                     .multilineTextAlignment(.center)
                 Text(subtitle)
-                    .font(compact ? .caption : .subheadline)
-                    .foregroundStyle(.secondary)
+                    .font(.subheadline)
+                    .foregroundStyle(Color.supportingText)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: compact ? 250 : 340)
             }
@@ -440,7 +454,7 @@ public struct ConnectionReachabilityPill: View {
                 label: "Incoming OK",
                 symbol: "checkmark.circle.fill",
                 tint: .green,
-                help: "qBittorrent has received incoming peer connections via Proton's forwarded port."
+                help: "qBittorrent has received incoming peer connections via Proton’s forwarded port."
             )
         case "firewalled":
             if vpnMode == .portForwarding {
@@ -452,7 +466,7 @@ public struct ConnectionReachabilityPill: View {
                 )
             }
             return Presentation(
-                label: "No Port Forward",
+                label: "Outgoing Only",
                 symbol: "shield",
                 tint: .secondary,
                 help: "Expected in \(vpnMode.shortTitle) mode where Proton port forwarding is off."
@@ -477,7 +491,7 @@ public struct ConnectionReachabilityPill: View {
                     .foregroundStyle(info.tint)
                     .accessibilityHidden(true)
                 Text(info.label)
-                    .font(.caption.weight(.medium))
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(.primary)
             }
             .lineLimit(1)

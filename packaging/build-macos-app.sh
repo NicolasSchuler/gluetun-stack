@@ -264,13 +264,25 @@ if [ -n "$metadata_tool" ]; then
     toolchain_dir=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain
   fi
   sdk_root=$(xcrun --show-sdk-path)
-  const_list=$(find "$repo_dir/macos-app/.build" -type f -name '*.swiftconstvalues' \
-    \( -path '*Release*' -o -path '*release*' \) 2>/dev/null || true)
+  # SwiftPM's native build system (Xcode 26) emits no .swiftconstvalues, without
+  # which the processor writes nothing. Extract them here so the metadata never
+  # depends on which build system SwiftPM picked or on stale .build files.
+  const_protocols="$tmp_dir/const-extract-protocols.json"
+  const_file="$tmp_dir/GluetunStack.swiftconstvalues"
   const_tmp="$tmp_dir/swiftconstvalues.list"
-  : >"$const_tmp"
-  if [ -n "$const_list" ]; then
-    printf '%s\n' "$const_list" >"$const_tmp"
-  fi
+  printf '%s\n' '["AnyResolverProviding","AppEntity","AppEnum","AppIntent","AppIntentsPackage","AppShortcutProviding","AppShortcutsProvider","DynamicOptionsProvider","EntityQuery","IntentValueQuery","Resolver","TransientEntity"]' >"$const_protocols"
+  xcrun swiftc -swift-version 5 -target arm64-apple-macosx14.0 -sdk "$sdk_root" \
+    -parse-as-library -wmo -O -module-name GluetunStack \
+    -I "$bin_dir" -I "$bin_dir/Modules" -module-cache-path "$tmp_dir/module-cache" \
+    -emit-const-values-path "$const_file" \
+    -Xfrontend -const-gather-protocols-file -Xfrontend "$const_protocols" \
+    -c -o "$tmp_dir/GluetunStack-const.o" \
+    "$repo_dir/macos-app/Sources/GluetunStack/"*.swift
+  [ -s "$const_file" ] || {
+    printf 'FAIL: swiftc did not emit AppIntents const values\n' >&2
+    exit 1
+  }
+  printf '%s\n' "$const_file" >"$const_tmp"
   if "$metadata_tool" --help 2>&1 | grep -q -- '--xcode-version'; then
     xcode_build_ver=$(xcodebuild -version 2>/dev/null | awk '/Build version/ { print $3; exit }' || true)
     [ -n "$xcode_build_ver" ] || xcode_build_ver='16A242d'
@@ -305,13 +317,7 @@ if [ -n "$metadata_tool" ]; then
       [ -f "$src_file" ] || continue
       set -- "$@" --source-files "$src_file"
     done
-    if [ -s "$const_tmp" ]; then
-      while IFS= read -r const_file; do
-        [ -f "$const_file" ] || continue
-        set -- "$@" --swift-const-vals "$const_file"
-      done <"$const_tmp"
-    fi
-    "$metadata_tool" "$@"
+    "$metadata_tool" "$@" --swift-const-vals "$const_file"
   fi
   if [ ! -d "$app_dir/Contents/Resources/Metadata.appintents" ]; then
     printf 'FAIL: appintentsmetadataprocessor did not produce Metadata.appintents\n' >&2

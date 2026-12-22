@@ -69,11 +69,16 @@ unclean() {
 }
 
 usage() {
-  printf 'Usage: %s [--timeout SECONDS] [--runtime docker --context NAME | --runtime podman [--connection NAME]]\n' "${0##*/}"
+  printf 'Usage: %s [--timeout SECONDS] [--runtime docker --context NAME | --runtime podman [--connection NAME]]\n' \
+    "${GLUETUN_STACK_PROG:-${0##*/}}"
+  printf '\nStop the stack and verify that nothing is left running. qBittorrent gets up to\n'
+  printf '30 minutes to finish cleanly; --timeout 0 stops everything at once.\n\n'
   printf '  --timeout SECONDS  graceful window per service, overriding the\n'
   printf '                     stop_grace_period in compose.yaml\n'
   printf '  --runtime ...      only when .runtime.json is missing: the target the\n'
   printf '                     stack was started on; must match a saved record\n'
+  printf '\nExit status: 0 stopped and verified, 2 stopped but a service did not exit\n'
+  printf 'cleanly, 1 not verified as stopped.\n'
 }
 
 # Compose owns the mapping from service name to container. `-a` keeps already
@@ -422,6 +427,10 @@ for pair in $captured; do
   stop_service "${pair%%:*}" "${pair#*:}"
 done
 
+for pair in $captured; do
+  case "$pair" in gluetun:*) stack_save_gluetun_log "${pair#*:}" ;; esac
+done
+
 printf '\nRemoving the stack containers and network...\n'
 set -- down --remove-orphans
 [ -z "$stop_timeout" ] || set -- "$@" --timeout "$stop_timeout"
@@ -465,9 +474,15 @@ verify_containers_removed
 verify_network_removed
 verify_published_ports_released
 
+stop_requester=${STACK_STOP_REASON:-command}
+[ -z "${STACK_MONITOR_PID:-}" ] || stop_requester=monitor
 if [ "$teardown_failed" -eq 1 ]; then
+  stack_journal stop exit=1 "by=$stop_requester"
   fail "the stack is not fully torn down"
 fi
+stack_journal stop "exit=$((unclean_exit * 2))" "by=$stop_requester"
+# A leak whose emergency stop had failed is now known to be down.
+stack_runtime_helper confirm-leak-stopped -- "$state_dir" >/dev/null 2>&1 || :
 if [ "$unclean_exit" -eq 1 ]; then
   printf 'WARN: the stack is stopped and removed, but not every service exited cleanly\n' >&2
   exit 2

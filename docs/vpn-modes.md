@@ -25,7 +25,46 @@ default. You can [change this port](configuration.md#start-stacksh).
 
 ## Switch modes
 
-In Terminal, from the project folder, run the following command.
+- **Mac app** · Choose the mode in the window or the menu bar, or under
+  **Settings → VPN**.
+- **Terminal** · Use `reconnect`. It stops the stack, starts it with the new
+  mode and checks it. If that fails, your previous settings come back and the
+  stack stays stopped.
+
+```sh
+./gluetun-stack reconnect --mode secure-core
+```
+
+The modes are `port-forwarding`, `secure-core` and `port-forwarding-off`. Your
+countries stay the same. qBittorrent pauses while the connection changes. With
+the Homebrew CLI, leave out the `./`.
+
+`reconnect` needs a running stack. If yours is stopped, save the choice for the
+next start with `./gluetun-stack config set --vpn-mode secure-core`.
+
+Startup warns about countries that don’t offer the new mode and refuses a list
+without any matching server. In that case, change both at once:
+
+```sh
+./gluetun-stack reconnect --mode secure-core --countries Switzerland,Iceland
+```
+
+## Change exit countries
+
+- **Mac app** · Use the country menu in the window or the menu bar, or
+  **Settings → VPN** for the full list.
+- **Terminal** · List the countries your mode supports, then pass the ones you
+  want. Use the spelling from the list, for example `Korea`.
+
+```sh
+./gluetun-stack countries
+./gluetun-stack reconnect --countries Switzerland,Chile
+```
+
+To get a different server in the same countries, run
+`./gluetun-stack reconnect --exclude-current`.
+
+### Choose from a menu
 
 ```sh
 ./start-stack.sh --interactive
@@ -35,42 +74,20 @@ In Terminal, from the project folder, run the following command.
 2. [Select exit countries](#the-picker) and press **Enter** to confirm.
 3. Wait for [both startup messages](getting-started.md#start-the-stack).
 
-There’s no need to stop first. A start briefly interrupts qBittorrent.
-Startup writes a changed selection to [.env](configuration.md#the-managed-block)
-before it tests the connection. If verification fails, startup attempts
-to remove the containers. Your saved selection remains.
+There’s no need to stop first. Startup saves the selection to
+[.env](configuration.md#the-managed-block) before it tests the connection. If
+verification fails, the containers are removed and your selection stays saved.
 
-### Switch without a menu
+### Try a selection once
 
-```sh
-VPN_MODE=secure-core ./start-stack.sh
-```
-
-You can also use `port-forwarding` or `port-forwarding-off`. A mode
-change persists for future starts and keeps your saved countries.
-Setting `VPN_MODE` with `--interactive` skips the mode question and
-takes you straight to the country picker.
-
-When the server catalog is available, startup warns about incompatible
-countries and refuses a list with no matching servers. If that happens,
-use the interactive command and change both selections together.
-
-## Change exit countries
-
-**Keep the new selection** · Run `./start-stack.sh --interactive`, press
-Enter at the mode prompt and use the picker. You can also set
-`SERVER_COUNTRIES` directly in `.env`. Use the catalog’s exact spellings,
-for example `Korea`.
-
-**Try a selection once** · Set the variable for just one command.
+Variables set for a single command override the saved settings:
 
 ```sh
 SERVER_COUNTRIES='Switzerland,Chile' ./start-stack.sh
 ```
 
-Without `--interactive`, this override lasts one start, even if you
-also change modes. With `--interactive`, it preselects the countries
-in the picker and saves what you confirm.
+The countries apply to this start only. `VPN_MODE=secure-core ./start-stack.sh`
+also works, but a mode change is saved for later starts.
 
 ### The picker
 

@@ -36,10 +36,19 @@ _ANSI_ESCAPE_RE = re.compile(
 _USER_PATH_RE = re.compile(r"/(?:private/)?Users/[^/\s\"'`:;,)\]]+")
 _HOME_PATH_RE = re.compile(r"/home/[^/\s\"'`:;,)\]]+")
 _SSH_USER_RE = re.compile(r"(ssh://)[^@\s/]+@")
+# A bare `user@` counts too: tokens are often passed as the user name.
 _URL_USERINFO_RE = re.compile(
-    r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^:@/\s]+):([^@/\s]+)@"
+    r"([a-zA-Z][a-zA-Z0-9+.-]*://)(?!<REDACTED)([^@/\s\"'<>]+)@"
 )
 _URL_QUERY_RE = re.compile(r"(https?://[^\s?#\"']+)\?[^\s#\"']+")
+_MAGNET_QUERY_RE = re.compile(r"(?i)\b(magnet:)\?[^\s\"']+")
+# Webhook tokens and tracker passkeys live in the path, not the query.
+_URL_RE = re.compile(r"(?i)\b(?:https?|udp|wss?)://[^\s\"'<>]+")
+_URL_PATH_TOKEN_RE = re.compile(
+    r"(?<=/)(?=[A-Za-z0-9_-]*[0-9])(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{20,}"
+)
+_VOLUME_PATH_RE = re.compile(r"/Volumes/[^/\s\"'`:;,)\]]+")
+_LOCAL_HOSTNAME_RE = re.compile(r"(?i)\b[a-z0-9][a-z0-9-]*\.local\b(?!/)")
 _AUTH_HEADER_RE = re.compile(
     r"(?i)(Proxy-Authorization|Authorization)\s*:\s*(?:Basic|Bearer|Digest)\s+\S+"
 )
@@ -52,6 +61,11 @@ _SENSITIVE_KV_RE = re.compile(
     r"HTTPPROXY_USER|HTTPPROXY_PASSWORD|Password_PBKDF2|web_ui_password|"
     r"password|passwd|secret|token|api_key"
     r")(\s*[=:]\s*)([^\s,;'\"}\]]+)"
+)
+# Only quoted values: rewriting `"token": true` would break the JSON around it.
+_SENSITIVE_JSON_RE = re.compile(
+    r"(?i)([\"'](?:[a-z0-9_]*(?:private_?key|preshared_?key|password|passwd|secret|"
+    r"token|api_?key|webhook_url))[\"']\s*:\s*)([\"'])(?!<REDACTED)[^\"'\r\n]+\2"
 )
 _WG_KEY_LITERAL_RE = re.compile(
     r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{43}=(?![A-Za-z0-9+/=])"
@@ -178,13 +192,23 @@ def _scrub_ipv6_match(match: re.Match[str]) -> str:
     if ":" not in candidate:
         return candidate
     base = candidate.split("%", 1)[0]
-    try:
-        addr = ipaddress.IPv6Address(base)
-    except ValueError:
-        return candidate
-    if addr.is_loopback or addr.is_unspecified:
-        return candidate
-    return "<REDACTED_IP>"
+    # `ip:2a01:…` leaves a leading colon and `2a01:…:51820` a trailing port.
+    head = ":" if base.startswith(":") and not base.startswith("::") else ""
+    body = base[len(head) :]
+    for text, tail in ((body, ""), (body.rpartition(":")[0], "<PORT>")):
+        try:
+            addr = ipaddress.IPv6Address(text)
+        except ValueError:
+            continue
+        if addr.is_loopback or addr.is_unspecified:
+            return candidate
+        return f"{head}<REDACTED_IP>{':' + tail if tail else ''}"
+    return candidate
+
+
+def _scrub_url_path_tokens(match: re.Match[str]) -> str:
+    scheme, sep, rest = match.group(0).partition("://")
+    return f"{scheme}{sep}{_URL_PATH_TOKEN_RE.sub('<REDACTED_TOKEN>', rest)}"
 
 
 def redact_diagnostic_text(
@@ -204,14 +228,19 @@ def redact_diagnostic_text(
             result = result.replace(raw_path, placeholder)
     result = _USER_PATH_RE.sub("<HOME>", result)
     result = _HOME_PATH_RE.sub("<HOME>", result)
+    result = _VOLUME_PATH_RE.sub("/Volumes/<VOLUME>", result)
     result = _SSH_USER_RE.sub(r"\1<REDACTED_USER>@", result)
     result = _URL_USERINFO_RE.sub(r"\1<REDACTED_CREDENTIALS>@", result)
     result = _URL_QUERY_RE.sub(r"\1?<REDACTED_QUERY>", result)
+    result = _MAGNET_QUERY_RE.sub(r"\1?<REDACTED_QUERY>", result)
+    result = _URL_RE.sub(_scrub_url_path_tokens, result)
+    result = _LOCAL_HOSTNAME_RE.sub("<HOST>.local", result)
     result = _AUTH_HEADER_RE.sub(r"\1: <REDACTED>", result)
     result = _COOKIE_HEADER_RE.sub(r"\1: <REDACTED>", result)
     result = _SID_COOKIE_RE.sub("SID=<REDACTED>", result)
     result = _BYTEARRAY_RE.sub("@ByteArray(<REDACTED>)", result)
     result = _SENSITIVE_KV_RE.sub(r"\1\2<REDACTED>", result)
+    result = _SENSITIVE_JSON_RE.sub(r"\1\2<REDACTED>\2", result)
     result = _WG_KEY_LITERAL_RE.sub("<REDACTED_KEY>", result)
     if redact_ips:
         result = _IPV4_CANDIDATE_RE.sub(_scrub_ipv4_match, result)

@@ -9,14 +9,20 @@ import io
 import json
 import threading
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest import mock
 from urllib.parse import parse_qs
 
-from support import REPO, ScriptTestCase, load_script
+from support import REPO, ScriptTestCase
 
-STACK_CLI = load_script("stack_cli_torrent_test", "stack_cli.py")
+# support puts lib/ on sys.path, so the package imports must follow it.
+# isort: split
+from gluetun_stack import qbt_client as QBT_CLIENT
+from gluetun_stack.cli import config as CLI_CONFIG
+from gluetun_stack.cli import torrent as CLI_TORRENT
+from gluetun_stack.cli import torrent_session as CLI_TORRENT_SESSION
 
 HASH_A = "0123456789abcdef0123456789abcdef01234567"
 HASH_B = "01234567fedcba9876543210fedcba9876543210"
@@ -40,6 +46,8 @@ class _FakeQbtServer:
         self.ban_on_login = ban_on_login
         self.v53_auth = v53_auth
         self.login_attempts = 0
+        self.logouts = 0
+        self.server_state: dict[str, Any] = {"last_external_address_v4": "203.0.113.20"}
         self.requests: list[dict[str, Any]] = []
         self.torrents: list[dict[str, Any]] = [
             {
@@ -113,6 +121,7 @@ class _FakeQbtServer:
             b"7:privatei1eee"
         )
         self.export_status = 200
+        self.categories: set[str] = set()
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -181,6 +190,12 @@ class _FakeQbtServer:
                     self._send(
                         200,
                         json.dumps(outer.transfer).encode("utf-8"),
+                        content_type="application/json",
+                    )
+                elif self.path.startswith("/api/v2/sync/maindata"):
+                    self._send(
+                        200,
+                        json.dumps({"server_state": outer.server_state}).encode(),
                         content_type="application/json",
                     )
                 elif self.path.startswith("/api/v2/torrents/info"):
@@ -254,7 +269,10 @@ class _FakeQbtServer:
                 if not self._authed():
                     self._send(403, b"Forbidden")
                     return
-                if self.path == "/api/v2/torrents/add":
+                if self.path == "/api/v2/auth/logout":
+                    outer.logouts += 1
+                    self._send(200, b"")
+                elif self.path == "/api/v2/torrents/add":
                     self._send(200, b"Ok.")
                 elif self.path == "/api/v2/transfer/toggleSpeedLimitsMode":
                     outer.turtle_mode = not outer.turtle_mode
@@ -279,6 +297,39 @@ class _FakeQbtServer:
                     for item in outer.torrents:
                         if item["hash"] in target_hashes:
                             item[key] = lim
+                    self._send(200, b"")
+                elif self.path in (
+                    "/api/v2/torrents/createCategory",
+                    "/api/v2/torrents/setCategory",
+                ):
+                    form = parse_qs(raw_body.decode("utf-8"), keep_blank_values=True)
+                    name = form["category"][0]
+                    known = name in outer.categories
+                    if self.path.endswith("createCategory"):
+                        outer.categories.add(name)
+                        self._send(409 if known else 200, b"")
+                    elif name and not known:
+                        self._send(409, b"Category does not exist")
+                    else:
+                        for item in outer.torrents:
+                            if item["hash"] in form["hashes"][0].split("|"):
+                                item["category"] = name
+                        self._send(200, b"")
+                elif self.path in (
+                    "/api/v2/torrents/addTags",
+                    "/api/v2/torrents/removeTags",
+                ):
+                    form = parse_qs(raw_body.decode("utf-8"))
+                    named = set(form["tags"][0].split(","))
+                    for item in outer.torrents:
+                        if item["hash"] in form["hashes"][0].split("|"):
+                            have = {t for t in item.get("tags", "").split(", ") if t}
+                            have = (
+                                have | named
+                                if self.path.endswith("addTags")
+                                else have - named
+                            )
+                            item["tags"] = ", ".join(sorted(have))
                     self._send(200, b"")
                 elif self.path in (
                     "/api/v2/torrents/pause",
@@ -308,6 +359,57 @@ class _FakeQbtServer:
         self.server.shutdown()
         self.server.server_close()
         self._thread.join(timeout=2)
+
+
+class QbtSessionTests(ScriptTestCase):
+    def test_a_session_ends_with_the_client(self) -> None:
+        # qBittorrent keeps 15 sessions and drops the oldest, so sessions that
+        # scripts leave behind would sign out the app.
+        for v53_auth in (False, True):
+            with (
+                self.subTest(v53_auth=v53_auth),
+                _FakeQbtServer(v53_auth=v53_auth) as srv,
+            ):
+                with QBT_CLIENT.QbtLoopbackClient(port=srv.port) as client:
+                    client.login(TEST_CRED)
+                    self.assertEqual(client.external_ipv4(), "203.0.113.20")
+                    self.assertEqual(srv.logouts, 0)
+                self.assertEqual(srv.logouts, 1)
+
+    def test_a_torrent_command_leaves_no_session_behind(self) -> None:
+        state = self.temporary_directory()
+        running = mock.patch.object(
+            CLI_TORRENT_SESSION, "require_verified_qbt_running"
+        )
+        password = mock.patch.object(
+            CLI_TORRENT_SESSION, "read_qbt_password_secret", return_value=TEST_CRED
+        )
+        for arguments in (["list", "--json"], ["limit", "--json"]):
+            with (
+                self.subTest(arguments=arguments),
+                running,
+                password,
+                _FakeQbtServer() as srv,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                CLI_TORRENT.manage_torrent(REPO, state, arguments, qbt_port=srv.port)
+                self.assertEqual((srv.login_attempts, srv.logouts), (1, 1))
+
+    def test_closing_without_a_session_or_a_server_is_quiet(self) -> None:
+        with _FakeQbtServer() as srv:
+            with QBT_CLIENT.QbtLoopbackClient(port=srv.port):
+                pass
+            self.assertEqual(srv.requests, [])
+            client = QBT_CLIENT.QbtLoopbackClient(port=srv.port)
+            client.login(TEST_CRED)
+        client.close()
+
+    def test_no_reported_address_is_an_empty_answer(self) -> None:
+        with _FakeQbtServer() as srv:
+            srv.server_state = {}
+            with QBT_CLIENT.QbtLoopbackClient(port=srv.port) as client:
+                client.login(TEST_CRED)
+                self.assertEqual(client.external_ipv4(), "")
 
 
 class TorrentCLITests(ScriptTestCase):
@@ -345,16 +447,16 @@ class TorrentCLITests(ScriptTestCase):
 
     def test_validate_magnet_uri_accepts_hex_base32_and_v2_and_rejects_bad(self):
         hex_uri = f"magnet:?xt=urn:btih:{HASH_A}&dn=Ubuntu"
-        uri, info_hash = STACK_CLI._validate_magnet_uri(hex_uri)
+        uri, info_hash = QBT_CLIENT.validate_magnet_uri(hex_uri)
         self.assertEqual(uri, hex_uri)
         self.assertEqual(info_hash, HASH_A)
 
         b32 = base64.b32encode(bytes.fromhex(HASH_C)).decode("ascii")
-        _, b32_hash = STACK_CLI._validate_magnet_uri(f"magnet:?xt=urn:btih:{b32}")
+        _, b32_hash = QBT_CLIENT.validate_magnet_uri(f"magnet:?xt=urn:btih:{b32}")
         self.assertEqual(b32_hash, HASH_C)
 
         v2_hex = "ab" * 32
-        _, v2_hash = STACK_CLI._validate_magnet_uri(
+        _, v2_hash = QBT_CLIENT.validate_magnet_uri(
             f"magnet:?xt=urn:btmh:1220{v2_hex}"
         )
         self.assertEqual(v2_hash, v2_hex)
@@ -367,37 +469,37 @@ class TorrentCLITests(ScriptTestCase):
             "magnet:?xt=urn:btih:short",
         ):
             with self.assertRaises(ValueError):
-                STACK_CLI._validate_magnet_uri(bad)
+                QBT_CLIENT.validate_magnet_uri(bad)
 
     def test_validate_subfolder_rejects_traversal_and_absolute_paths(self):
-        self.assertEqual(STACK_CLI._validate_torrent_subfolder(""), "")
+        self.assertEqual(QBT_CLIENT.validate_torrent_subfolder(""), "")
         self.assertEqual(
-            STACK_CLI._validate_torrent_subfolder("Linux/ISOs"), "Linux/ISOs"
+            QBT_CLIENT.validate_torrent_subfolder("Linux/ISOs"), "Linux/ISOs"
         )
         for bad in ("/etc", "../escape", "a/../b", "a\\b", "a//b", "./a", "a\x00b"):
             with self.assertRaises(ValueError):
-                STACK_CLI._validate_torrent_subfolder(bad)
+                QBT_CLIENT.validate_torrent_subfolder(bad)
 
     def test_loopback_client_rejects_non_loopback_host(self):
-        with self.assertRaises(STACK_CLI.QbtClientError):
-            STACK_CLI.QbtLoopbackClient(host="192.168.1.10", port=8080)
+        with self.assertRaises(QBT_CLIENT.QbtClientError):
+            QBT_CLIENT.QbtLoopbackClient(host="192.168.1.10", port=8080)
 
     def test_secret_reader_enforces_existence_and_mode_600(self):
         missing = self._make_state(stored_value=None)
         with self.assertRaisesRegex(ValueError, "qbt-password"):
-            STACK_CLI._read_qbt_password_secret(missing)
+            QBT_CLIENT.read_qbt_password_secret(missing)
 
         bad_mode = self._make_state(stored_value="fake-val", secret_mode=0o644)
         with self.assertRaisesRegex(ValueError, "mode 0600"):
-            STACK_CLI._read_qbt_password_secret(bad_mode)
+            QBT_CLIENT.read_qbt_password_secret(bad_mode)
 
         ok = self._make_state(stored_value="fake-val\n", secret_mode=0o600)
-        self.assertEqual(STACK_CLI._read_qbt_password_secret(ok), "fake-val")
+        self.assertEqual(QBT_CLIENT.read_qbt_password_secret(ok), "fake-val")
 
     def test_fail_closed_gate_rejects_vpn_only_stopped_and_unmonitored(self):
         vpn_only = self._make_state(profile="vpn-only")
         with self.assertRaisesRegex(ValueError, "vpn-only"):
-            STACK_CLI.manage_torrent(REPO, vpn_only, ["list"])
+            CLI_TORRENT.manage_torrent(REPO, vpn_only, ["list"])
 
         state = self._make_state()
         for status_obj in (
@@ -407,40 +509,40 @@ class TorrentCLITests(ScriptTestCase):
         ):
             with (
                 mock.patch.object(
-                    STACK_CLI, "collect_stack_status", return_value=status_obj
+                    CLI_TORRENT_SESSION, "collect_stack_status", return_value=status_obj
                 ),
                 self.assertRaisesRegex(ValueError, "not verified and running"),
             ):
-                STACK_CLI.manage_torrent(REPO, state, ["list"])
+                CLI_TORRENT.manage_torrent(REPO, state, ["list"])
 
     def test_single_auth_failure_never_retries_login(self):
         state = self._make_state(stored_value="wrong-cred")
         with (
             _FakeQbtServer(expected_cred="right-cred") as srv,
             mock.patch.object(
-                STACK_CLI,
+                CLI_TORRENT_SESSION,
                 "collect_stack_status",
                 return_value=self._running_status(),
             ),
-            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+            mock.patch.object(CLI_TORRENT_SESSION, "port_in_use", return_value=True),
         ):
             with self.assertRaisesRegex(
-                STACK_CLI.QbtClientError, "invalid qBittorrent password"
+                QBT_CLIENT.QbtClientError, "invalid qBittorrent password"
             ):
-                STACK_CLI.manage_torrent(REPO, state, ["list"], qbt_port=srv.port)
+                CLI_TORRENT.manage_torrent(REPO, state, ["list"], qbt_port=srv.port)
             self.assertEqual(srv.login_attempts, 1)
 
         with (
             _FakeQbtServer(ban_on_login=True) as srv,
             mock.patch.object(
-                STACK_CLI,
+                CLI_TORRENT_SESSION,
                 "collect_stack_status",
                 return_value=self._running_status(),
             ),
-            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+            mock.patch.object(CLI_TORRENT_SESSION, "port_in_use", return_value=True),
         ):
-            with self.assertRaisesRegex(STACK_CLI.QbtClientError, "IP banned"):
-                STACK_CLI.manage_torrent(REPO, state, ["list"], qbt_port=srv.port)
+            with self.assertRaisesRegex(QBT_CLIENT.QbtClientError, "IP banned"):
+                CLI_TORRENT.manage_torrent(REPO, state, ["list"], qbt_port=srv.port)
             self.assertEqual(srv.login_attempts, 1)
 
     def test_list_filters_and_json_schema(self):
@@ -448,15 +550,15 @@ class TorrentCLITests(ScriptTestCase):
         with (
             _FakeQbtServer() as srv,
             mock.patch.object(
-                STACK_CLI,
+                CLI_TORRENT_SESSION,
                 "collect_stack_status",
                 return_value=self._running_status(),
             ),
-            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+            mock.patch.object(CLI_TORRENT_SESSION, "port_in_use", return_value=True),
         ):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                rc = STACK_CLI.manage_torrent(
+                rc = CLI_TORRENT.manage_torrent(
                     REPO,
                     state,
                     ["list", "--filter", "completed", "--json"],
@@ -471,7 +573,7 @@ class TorrentCLITests(ScriptTestCase):
 
             buf_active = io.StringIO()
             with contextlib.redirect_stdout(buf_active):
-                STACK_CLI.manage_torrent(
+                CLI_TORRENT.manage_torrent(
                     REPO,
                     state,
                     ["list", "--filter", "active", "--json"],
@@ -491,23 +593,23 @@ class TorrentCLITests(ScriptTestCase):
 
         # Symlink rejected before hitting API.
         with self.assertRaisesRegex(ValueError, "symbolic link"):
-            STACK_CLI.manage_torrent(REPO, state, ["add", str(symlink_file)])
+            CLI_TORRENT.manage_torrent(REPO, state, ["add", str(symlink_file)])
 
         with (
             _FakeQbtServer(webapi_version="2.11.0") as srv,
             mock.patch.object(
-                STACK_CLI,
+                CLI_TORRENT_SESSION,
                 "collect_stack_status",
                 return_value=self._running_status(),
             ),
-            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+            mock.patch.object(CLI_TORRENT_SESSION, "port_in_use", return_value=True),
         ):
             stdin_buf = io.StringIO(
                 f"magnet:?xt=urn:btih:{HASH_A}\n\n{torrent_file}\n"
             )
             out_buf = io.StringIO()
             with contextlib.redirect_stdout(out_buf):
-                rc = STACK_CLI.manage_torrent(
+                rc = CLI_TORRENT.manage_torrent(
                     REPO,
                     state,
                     ["add", "--paused", "--subfolder", "Linux", "--json", "-"],
@@ -529,6 +631,78 @@ class TorrentCLITests(ScriptTestCase):
             )
             self.assertIn(b'filename="sample.torrent"', add_reqs[1]["body"])
 
+    @contextlib.contextmanager
+    def _running_stack(self) -> Iterator[None]:
+        with (
+            mock.patch.object(
+                CLI_TORRENT_SESSION,
+                "collect_stack_status",
+                return_value=self._running_status(),
+            ),
+            mock.patch.object(CLI_TORRENT_SESSION, "port_in_use", return_value=True),
+        ):
+            yield
+
+    def test_labels_are_set_listed_and_filtered(self) -> None:
+        state = self._make_state()
+        magnet = "magnet:?xt=urn:btih:" + "c" * 40
+
+        def run(*args: str) -> str:
+            shown = io.StringIO()
+            with contextlib.redirect_stdout(shown):
+                self.assertEqual(
+                    CLI_TORRENT.manage_torrent(
+                        REPO, state, list(args), qbt_port=srv.port
+                    ),
+                    0,
+                )
+            return shown.getvalue()
+
+        with _FakeQbtServer() as srv, self._running_stack():
+            first = srv.torrents[0]["hash"]
+            run("add", "--category", "films/old", "--tag", "a", "--tag=b c", magnet)
+            body = next(
+                r["body"]
+                for r in srv.requests
+                if r["path"] == "/api/v2/torrents/add"
+            )
+            self.assertIn(b'name="category"\r\n\r\nfilms/old\r\n', body)
+            self.assertIn(b'name="tags"\r\n\r\na,b c\r\n', body)
+
+            run("label", "--category", "tv", "--tag", "new", "--tag", "hd", first)
+            # A category that exists already is no error.
+            run("label", "--category=tv", "--untag", "new", first)
+            self.assertEqual(srv.torrents[0]["category"], "tv")
+            self.assertEqual(srv.torrents[0]["tags"], "hd")
+            self.assertIn("[tv; hd]", run("list"))
+            both = ("--category", "tv", "--tag", "hd", "--json")
+            self.assertEqual(json.loads(run("list", *both))["count"], 1)
+            for other in (("--category", "films"), ("--tag", "hd", "--tag", "x")):
+                self.assertEqual(json.loads(run("list", *other, "--json"))["count"], 0)
+            run("label", "--no-category", first)
+            self.assertEqual(srv.torrents[0]["category"], "")
+
+    def test_bad_labels_never_reach_qbittorrent(self) -> None:
+        state = self._make_state()
+        with _FakeQbtServer() as srv, self._running_stack():
+            for args in (
+                ("label", "abcd"),
+                ("label", "--category", "tv"),
+                ("label", "--category", "/tv", "abcd"),
+                ("label", "--category", "a//b", "abcd"),
+                ("label", "--category", "a\\b", "abcd"),
+                ("label", "--tag", "a,b", "abcd"),
+                ("label", "--tag", "a\nb", "abcd"),
+                ("label", "--tag", "x" * 65, "abcd"),
+                ("label", "--tag"),
+                ("add", "--category", "", "magnet:?xt=urn:btih:" + "c" * 40),
+            ):
+                with self.subTest(args=args), self.assertRaises(ValueError):
+                    CLI_TORRENT.manage_torrent(
+                        REPO, state, list(args), qbt_port=srv.port
+                    )
+            self.assertEqual(srv.requests, [])
+
     def test_pause_resume_v4_vs_v5_and_prefix_resolution_and_safe_remove(self):
         state = self._make_state()
         for api_ver, pause_path, resume_path in (
@@ -539,39 +713,41 @@ class TorrentCLITests(ScriptTestCase):
                 self.subTest(api_ver=api_ver),
                 _FakeQbtServer(webapi_version=api_ver) as srv,
                 mock.patch.object(
-                    STACK_CLI,
+                    CLI_TORRENT_SESSION,
                     "collect_stack_status",
                     return_value=self._running_status(),
                 ),
-                mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+                mock.patch.object(
+                    CLI_TORRENT_SESSION, "port_in_use", return_value=True
+                ),
             ):
                 # Ambiguous prefix fails closed.
                 with self.assertRaisesRegex(ValueError, "ambiguous"):
-                    STACK_CLI.manage_torrent(
+                    CLI_TORRENT.manage_torrent(
                         REPO, state, ["pause", "01234567"], qbt_port=srv.port
                     )
                 # Unknown prefix fails closed.
                 with self.assertRaisesRegex(ValueError, "no torrent found"):
-                    STACK_CLI.manage_torrent(
+                    CLI_TORRENT.manage_torrent(
                         REPO, state, ["pause", "ffffffff"], qbt_port=srv.port
                     )
                 # remove --all is refused.
                 with self.assertRaisesRegex(ValueError, "refusing --all"):
-                    STACK_CLI.manage_torrent(
+                    CLI_TORRENT.manage_torrent(
                         REPO, state, ["remove", "--all"], qbt_port=srv.port
                     )
 
                 with contextlib.redirect_stdout(io.StringIO()):
-                    STACK_CLI.manage_torrent(
+                    CLI_TORRENT.manage_torrent(
                         REPO, state, ["pause", "012345678"], qbt_port=srv.port
                     )
-                    STACK_CLI.manage_torrent(
+                    CLI_TORRENT.manage_torrent(
                         REPO, state, ["resume", "--all"], qbt_port=srv.port
                     )
-                    STACK_CLI.manage_torrent(
+                    CLI_TORRENT.manage_torrent(
                         REPO, state, ["remove", "dead"], qbt_port=srv.port
                     )
-                    STACK_CLI.manage_torrent(
+                    CLI_TORRENT.manage_torrent(
                         REPO,
                         state,
                         ["remove", "--delete-files", "deadbeef"],
@@ -582,9 +758,7 @@ class TorrentCLITests(ScriptTestCase):
                 self.assertIn(pause_path, paths)
                 self.assertIn(resume_path, paths)
                 del_reqs = [
-                    r
-                    for r in srv.requests
-                    if r["path"] == "/api/v2/torrents/delete"
+                    r for r in srv.requests if r["path"] == "/api/v2/torrents/delete"
                 ]
                 self.assertEqual(len(del_reqs), 2)
                 self.assertIn(b"deleteFiles=false", del_reqs[0]["body"])
@@ -595,17 +769,17 @@ class TorrentCLITests(ScriptTestCase):
         fake_res = mock.Mock(returncode=3)
         with (
             mock.patch.object(
-                STACK_CLI,
+                CLI_TORRENT_SESSION,
                 "collect_stack_status",
                 return_value=self._running_status(),
             ),
-            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+            mock.patch.object(CLI_TORRENT_SESSION, "port_in_use", return_value=True),
             mock.patch.object(
-                STACK_CLI.subprocess, "run", return_value=fake_res
+                CLI_TORRENT_SESSION.subprocess, "run", return_value=fake_res
             ) as run_mock,
             self.assertRaisesRegex(ValueError, "exit 3"),
         ):
-            STACK_CLI.manage_torrent(REPO, state, ["list", "--check"])
+            CLI_TORRENT.manage_torrent(REPO, state, ["list", "--check"])
         self.assertTrue(
             str(run_mock.call_args[0][0][0]).endswith("check-connection.sh")
         )
@@ -615,33 +789,35 @@ class TorrentCLITests(ScriptTestCase):
         empty_transfer = {"dl_info_speed": 0, "up_info_speed": 0}
         self.assertIn(
             "No active torrents.",
-            STACK_CLI._format_torrent_list_human(
+            CLI_TORRENT._format_torrent_list_human(
                 empty_transfer, [], filter_name="active"
             ),
         )
         self.assertIn(
             "No completed torrents.",
-            STACK_CLI._format_torrent_list_human(
+            CLI_TORRENT._format_torrent_list_human(
                 empty_transfer, [], filter_name="completed"
             ),
         )
         self.assertIn(
             "No torrents.",
-            STACK_CLI._format_torrent_list_human(empty_transfer, [], filter_name="all"),
+            CLI_TORRENT._format_torrent_list_human(
+                empty_transfer, [], filter_name="all"
+            ),
         )
 
         with (
             _FakeQbtServer() as srv,
             mock.patch.object(
-                STACK_CLI,
+                CLI_TORRENT_SESSION,
                 "collect_stack_status",
                 return_value=self._running_status(),
             ),
-            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+            mock.patch.object(CLI_TORRENT_SESSION, "port_in_use", return_value=True),
         ):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                rc = STACK_CLI.manage_torrent(
+                rc = CLI_TORRENT.manage_torrent(
                     REPO,
                     state,
                     ["add", f"magnet:?xt=urn:btih:{HASH_A}"],
@@ -652,7 +828,7 @@ class TorrentCLITests(ScriptTestCase):
 
         help_buf = io.StringIO()
         with contextlib.redirect_stdout(help_buf):
-            STACK_CLI.manage_config(REPO, state, ["--help"])
+            CLI_CONFIG.manage_config(REPO, state, ["--help"])
         self.assertIn("[--watch-path PATH]", help_buf.getvalue())
         self.assertIn("[--tracker-mode public|private]", help_buf.getvalue())
 
@@ -672,9 +848,9 @@ class TorrentCLITests(ScriptTestCase):
             b"12:piece lengthi16384e6:pieces20:01234567890123456789"
             b"7:privatei0eee"
         )
-        self.assertTrue(STACK_CLI._torrent_is_private(priv_torrent))
-        self.assertFalse(STACK_CLI._torrent_is_private(pub_torrent))
-        self.assertFalse(STACK_CLI._torrent_is_private(zero_torrent))
+        self.assertTrue(QBT_CLIENT.torrent_is_private(priv_torrent))
+        self.assertFalse(QBT_CLIENT.torrent_is_private(pub_torrent))
+        self.assertFalse(QBT_CLIENT.torrent_is_private(zero_torrent))
 
         state = self._make_state()
         priv_path = state / "private.torrent"
@@ -685,17 +861,17 @@ class TorrentCLITests(ScriptTestCase):
         with (
             _FakeQbtServer() as srv,
             mock.patch.object(
-                STACK_CLI,
+                CLI_TORRENT_SESSION,
                 "collect_stack_status",
                 return_value=self._running_status(),
             ),
-            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+            mock.patch.object(CLI_TORRENT_SESSION, "port_in_use", return_value=True),
         ):
             # Private torrent added in public mode emits non-blocking warning.
             (state / ".env").write_text("TRACKER_MODE=public\n")
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                rc = STACK_CLI.manage_torrent(
+                rc = CLI_TORRENT.manage_torrent(
                     REPO,
                     state,
                     ["add", "--json", str(priv_path)],
@@ -713,7 +889,7 @@ class TorrentCLITests(ScriptTestCase):
             (state / ".env").write_text("TRACKER_MODE=private\n")
             out2 = io.StringIO()
             with contextlib.redirect_stdout(out2):
-                rc2 = STACK_CLI.manage_torrent(
+                rc2 = CLI_TORRENT.manage_torrent(
                     REPO,
                     state,
                     [
@@ -732,23 +908,24 @@ class TorrentCLITests(ScriptTestCase):
             self.assertTrue(any("Public torrent" in w for w in payload2["warnings"]))
 
     def test_torrent_is_private_handles_non_bytes_dict_key_cleanly(self) -> None:
-        self.assertIsNone(STACK_CLI._torrent_is_private(b"di1e1:xe"))
+        self.assertIsNone(QBT_CLIENT.torrent_is_private(b"di1e1:xe"))
 
     def test_throttle_idempotent_and_toggle_and_status(self) -> None:
         state = self._make_state()
         with (
             _FakeQbtServer() as srv,
             mock.patch.object(
-                STACK_CLI,
+                CLI_TORRENT_SESSION,
                 "collect_stack_status",
                 return_value=self._running_status(),
             ),
-            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+            mock.patch.object(CLI_TORRENT_SESSION, "port_in_use", return_value=True),
         ):
+
             def run_json(*args: str) -> dict[str, Any]:
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
-                    rc = STACK_CLI.manage_torrent(
+                    rc = CLI_TORRENT.manage_torrent(
                         REPO, state, [*args, "--json"], qbt_port=srv.port
                     )
                 self.assertEqual(rc, 0)
@@ -778,28 +955,28 @@ class TorrentCLITests(ScriptTestCase):
     def test_limit_global_alt_per_torrent_and_protected_pref_block(self) -> None:
         state = self._make_state()
         with self.assertRaisesRegex(ValueError, "cannot be combined"):
-            STACK_CLI.manage_torrent(
+            CLI_TORRENT.manage_torrent(
                 REPO, state, ["limit", "--alt", "--hash", "dead", "--down", "100"]
             )
 
         with (
             _FakeQbtServer() as srv,
             mock.patch.object(
-                STACK_CLI,
+                CLI_TORRENT_SESSION,
                 "collect_stack_status",
                 return_value=self._running_status(),
             ),
-            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+            mock.patch.object(CLI_TORRENT_SESSION, "port_in_use", return_value=True),
         ):
             # Protected QBT_SETTINGS key must always be refused by client.
-            client = STACK_CLI.QbtLoopbackClient(port=srv.port)
+            client = QBT_CLIENT.QbtLoopbackClient(port=srv.port)
             client.login(TEST_CRED)
-            with self.assertRaisesRegex(STACK_CLI.QbtClientError, "protected"):
+            with self.assertRaisesRegex(QBT_CLIENT.QbtClientError, "protected"):
                 client.set_preferences({"current_network_interface": "eth0"})
 
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                STACK_CLI.manage_torrent(
+                CLI_TORRENT.manage_torrent(
                     REPO,
                     state,
                     ["limit", "--down", "2000", "--up", "500", "--json"],
@@ -811,7 +988,7 @@ class TorrentCLITests(ScriptTestCase):
 
             buf_alt = io.StringIO()
             with contextlib.redirect_stdout(buf_alt):
-                STACK_CLI.manage_torrent(
+                CLI_TORRENT.manage_torrent(
                     REPO,
                     state,
                     ["limit", "--alt", "--down", "300", "--up", "0", "--json"],
@@ -823,7 +1000,7 @@ class TorrentCLITests(ScriptTestCase):
 
             buf_tor = io.StringIO()
             with contextlib.redirect_stdout(buf_tor):
-                STACK_CLI.manage_torrent(
+                CLI_TORRENT.manage_torrent(
                     REPO,
                     state,
                     ["limit", "--hash", "dead", "--down", "250", "--json"],
@@ -835,28 +1012,26 @@ class TorrentCLITests(ScriptTestCase):
 
     def test_schedule_pairs_hour_and_minute_and_validates_inputs(self) -> None:
         state = self._make_state()
-        (state / ".env").write_text(
-            (state / ".env").read_text() + "TZ=Europe/Zurich\n"
-        )
+        (state / ".env").write_text((state / ".env").read_text() + "TZ=Europe/Zurich\n")
         with self.assertRaisesRegex(ValueError, "HH:MM"):
-            STACK_CLI.manage_torrent(REPO, state, ["schedule", "--from", "bad"])
+            CLI_TORRENT.manage_torrent(REPO, state, ["schedule", "--from", "bad"])
         with self.assertRaisesRegex(ValueError, "24-hour time"):
-            STACK_CLI.manage_torrent(REPO, state, ["schedule", "--from", "25:00"])
+            CLI_TORRENT.manage_torrent(REPO, state, ["schedule", "--from", "25:00"])
         with self.assertRaisesRegex(ValueError, "--days"):
-            STACK_CLI.manage_torrent(REPO, state, ["schedule", "--days", "martian"])
+            CLI_TORRENT.manage_torrent(REPO, state, ["schedule", "--days", "martian"])
 
         with (
             _FakeQbtServer() as srv,
             mock.patch.object(
-                STACK_CLI,
+                CLI_TORRENT_SESSION,
                 "collect_stack_status",
                 return_value=self._running_status(),
             ),
-            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+            mock.patch.object(CLI_TORRENT_SESSION, "port_in_use", return_value=True),
         ):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                rc = STACK_CLI.manage_torrent(
+                rc = CLI_TORRENT.manage_torrent(
                     REPO,
                     state,
                     [
@@ -899,7 +1074,7 @@ class TorrentCLITests(ScriptTestCase):
         )
         # Refuse destructive action without --confirm-delete.
         with self.assertRaisesRegex(ValueError, "--confirm-delete"):
-            STACK_CLI.manage_torrent(
+            CLI_TORRENT.manage_torrent(
                 REPO,
                 state,
                 ["share-limits", "--action", "remove-with-content", "dead"],
@@ -908,16 +1083,16 @@ class TorrentCLITests(ScriptTestCase):
         with (
             _FakeQbtServer() as srv,
             mock.patch.object(
-                STACK_CLI,
+                CLI_TORRENT_SESSION,
                 "collect_stack_status",
                 return_value=self._running_status(),
             ),
-            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+            mock.patch.object(CLI_TORRENT_SESSION, "port_in_use", return_value=True),
         ):
             srv.torrents[2]["seeding_time_limit"] = 1440
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                rc = STACK_CLI.manage_torrent(
+                rc = CLI_TORRENT.manage_torrent(
                     REPO,
                     state,
                     [
@@ -956,7 +1131,7 @@ class TorrentCLITests(ScriptTestCase):
     def test_seeding_defaults_exact_max_ratio_act_and_confirm_delete(self) -> None:
         state = self._make_state()
         with self.assertRaisesRegex(ValueError, "--confirm-delete"):
-            STACK_CLI.manage_torrent(
+            CLI_TORRENT.manage_torrent(
                 REPO,
                 state,
                 ["seeding-defaults", "--action", "remove-with-content"],
@@ -965,15 +1140,15 @@ class TorrentCLITests(ScriptTestCase):
         with (
             _FakeQbtServer() as srv,
             mock.patch.object(
-                STACK_CLI,
+                CLI_TORRENT_SESSION,
                 "collect_stack_status",
                 return_value=self._running_status(),
             ),
-            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+            mock.patch.object(CLI_TORRENT_SESSION, "port_in_use", return_value=True),
         ):
             buf1 = io.StringIO()
             with contextlib.redirect_stdout(buf1):
-                STACK_CLI.manage_torrent(
+                CLI_TORRENT.manage_torrent(
                     REPO,
                     state,
                     [
@@ -1001,7 +1176,7 @@ class TorrentCLITests(ScriptTestCase):
 
             buf2 = io.StringIO()
             with contextlib.redirect_stdout(buf2):
-                STACK_CLI.manage_torrent(
+                CLI_TORRENT.manage_torrent(
                     REPO,
                     state,
                     [
@@ -1024,18 +1199,18 @@ class TorrentCLITests(ScriptTestCase):
         symlink_out.symlink_to(state.parent / "target.torrent")
 
         with self.assertRaisesRegex(ValueError, "symbolic link"):
-            STACK_CLI.manage_torrent(
+            CLI_TORRENT.manage_torrent(
                 REPO, state, ["export", "dead", "--output", str(symlink_out)]
             )
 
         with (
             _FakeQbtServer() as srv,
             mock.patch.object(
-                STACK_CLI,
+                CLI_TORRENT_SESSION,
                 "collect_stack_status",
                 return_value=self._running_status(),
             ),
-            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+            mock.patch.object(CLI_TORRENT_SESSION, "port_in_use", return_value=True),
         ):
             srv.torrents.append(
                 {
@@ -1052,7 +1227,7 @@ class TorrentCLITests(ScriptTestCase):
             )
             buf_issues = io.StringIO()
             with contextlib.redirect_stdout(buf_issues):
-                STACK_CLI.manage_torrent(
+                CLI_TORRENT.manage_torrent(
                     REPO,
                     state,
                     ["list", "--filter", "issues", "--json"],
@@ -1066,10 +1241,10 @@ class TorrentCLITests(ScriptTestCase):
             )
 
             with contextlib.redirect_stdout(io.StringIO()):
-                STACK_CLI.manage_torrent(
+                CLI_TORRENT.manage_torrent(
                     REPO, state, ["reannounce", "--all"], qbt_port=srv.port
                 )
-                STACK_CLI.manage_torrent(
+                CLI_TORRENT.manage_torrent(
                     REPO, state, ["recheck", "dead"], qbt_port=srv.port
                 )
             paths = [r["path"] for r in srv.requests]
@@ -1079,7 +1254,7 @@ class TorrentCLITests(ScriptTestCase):
             # Export private torrent warns about passkey and writes mode 0600.
             buf_exp = io.StringIO()
             with contextlib.redirect_stdout(buf_exp):
-                rc = STACK_CLI.manage_torrent(
+                rc = CLI_TORRENT.manage_torrent(
                     REPO,
                     state,
                     ["export", "dead", "--output", str(out_file), "--json"],
@@ -1094,7 +1269,7 @@ class TorrentCLITests(ScriptTestCase):
 
             # Existing file refused without --force.
             with self.assertRaisesRegex(ValueError, "--force"):
-                STACK_CLI.manage_torrent(
+                CLI_TORRENT.manage_torrent(
                     REPO,
                     state,
                     ["export", "dead", "--output", str(out_file)],
@@ -1103,36 +1278,61 @@ class TorrentCLITests(ScriptTestCase):
 
             # 409 metadata unavailable returns friendly error.
             srv.export_status = 409
-            with self.assertRaisesRegex(STACK_CLI.QbtClientError, "metadata"):
-                STACK_CLI.manage_torrent(
+            with self.assertRaisesRegex(QBT_CLIENT.QbtClientError, "metadata"):
+                CLI_TORRENT.manage_torrent(
                     REPO,
                     state,
                     ["export", "dead", "--output", str(out_file), "--force"],
                     qbt_port=srv.port,
                 )
 
+    def test_hook_output_cannot_send_terminal_escapes(self) -> None:
+        # Torrent names come from strangers; one could rewrite the terminal title
+        # or hide the lines above it.
+        state = self.temporary_directory()
+        name = "\x1b]0;owned\x07\x1b[2JLinux ISO"
+        out = io.StringIO()
+        with (
+            mock.patch.object(
+                CLI_TORRENT, "collect_stack_status", return_value={"state": "running"}
+            ),
+            mock.patch(
+                "gluetun_stack.completion_hooks.dispatch_completion",
+                return_value={"ok": True, "dispatched": True},
+            ),
+            contextlib.redirect_stdout(out),
+        ):
+            code = CLI_TORRENT.manage_torrent(
+                REPO,
+                state,
+                ["dispatch-completion", "--hash", HASH_A, "--name", name],
+            )
+        self.assertEqual(code, 0)
+        self.assertIn("DISPATCHED: ", out.getvalue())
+        self.assertIn("Linux ISO", out.getvalue())
+        self.assertNotRegex(out.getvalue(), r"[\x00-\x09\x0b-\x1f\x7f]")
 
     def test_v53_auth_204_port_scoped_cookie_and_401_failure(self) -> None:
         state = self._make_state()
         with (
             _FakeQbtServer(webapi_version="2.16.2", v53_auth=True) as srv,
             mock.patch.object(
-                STACK_CLI,
+                CLI_TORRENT_SESSION,
                 "collect_stack_status",
                 return_value=self._running_status(),
             ),
-            mock.patch.object(STACK_CLI.helpers, "port_in_use", return_value=True),
+            mock.patch.object(CLI_TORRENT_SESSION, "port_in_use", return_value=True),
         ):
-            client = STACK_CLI.QbtLoopbackClient(port=srv.port)
+            client = QBT_CLIENT.QbtLoopbackClient(port=srv.port)
             with self.assertRaisesRegex(
-                STACK_CLI.QbtClientError, "invalid qBittorrent password"
+                QBT_CLIENT.QbtClientError, "invalid qBittorrent password"
             ):
                 client.login("wrong-pass")
             self.assertEqual(srv.login_attempts, 1)
 
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                rc = STACK_CLI.manage_torrent(
+                rc = CLI_TORRENT.manage_torrent(
                     REPO, state, ["throttle", "status", "--json"], qbt_port=srv.port
                 )
             self.assertEqual(rc, 0)

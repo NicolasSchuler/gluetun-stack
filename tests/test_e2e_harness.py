@@ -61,27 +61,31 @@ class E2ESafetyInterlockTests(unittest.TestCase):
             resolved = common.validate_isolated_home(good, home_dir=fake_home)
             self.assertEqual(resolved, good.resolve(strict=False))
 
-    def test_check_no_active_macos_vpn_flags_utun_route(self) -> None:
-        def fake_utun(*_args, **_kwargs):
-            return subprocess.CompletedProcess(
-                args=[],
-                returncode=0,
-                stdout="   route to: 1.1.1.1\n  interface: utun4\n",
-                stderr="",
+    def test_live_tests_refuse_to_run_behind_a_vpn_app(self) -> None:
+        def route_through(low: str, high: str):
+            def fake_route(cmd, **_kwargs):
+                interface = low if cmd[-1] == "1.1.1.1" else high
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=0,
+                    stdout=f"   route to: {cmd[-1]}\n  interface: {interface}\n",
+                    stderr="",
+                )
+
+            return fake_route
+
+        for low, high in (("utun4", "utun4"), ("feth20", "feth20"), ("en0", "ppp0")):
+            with (
+                self.subTest(low=low, high=high),
+                self.assertRaises(common.E2ESafetyError),
+            ):
+                common.check_no_active_macos_vpn(
+                    runner=route_through(low, high), platform_name="darwin"
+                )
+        for hardware in ("en0", "en10", "bridge0"):
+            common.check_no_active_macos_vpn(
+                runner=route_through(hardware, hardware), platform_name="darwin"
             )
-
-        with self.assertRaises(common.E2ESafetyError):
-            common.check_no_active_macos_vpn(runner=fake_utun, platform_name="darwin")
-
-        def fake_en0(*_args, **_kwargs):
-            return subprocess.CompletedProcess(
-                args=[],
-                returncode=0,
-                stdout="   route to: 1.1.1.1\n  interface: en0\n",
-                stderr="",
-            )
-
-        common.check_no_active_macos_vpn(runner=fake_en0, platform_name="darwin")
 
     def test_check_no_existing_stack_containers_blocks_running_stack(self) -> None:
         def fake_ps_nonempty(*_args, **_kwargs):
@@ -128,6 +132,16 @@ class E2ESafetyInterlockTests(unittest.TestCase):
             common.build_raw_fault_rule_args(action="-I", match_args=("-F",))
         with self.assertRaises(ValueError):
             common.build_in_container_watchdog_shell(["iptables", "-F"], 10)
+        # The one rule outside the raw table opens a documentation address only.
+        hole = common.build_self_test_hole_args("-D")
+        watchdog = common.build_in_container_watchdog_shell(hole, 5)
+        self.assertIn("'198.51.100.77'", watchdog)
+        observer = (REPO_ROOT / "gluetun/observer.py").read_text()
+        self.assertIn('BYPASS_IPV4 = "198.51.100.77"', observer)
+        with self.assertRaises(ValueError):
+            common.build_in_container_watchdog_shell(
+                ["iptables", "-D", "OUTPUT", "-d", "192.0.2.1", "-j", "ACCEPT"], 5
+            )
 
     def test_markdown_report_redacts_secrets_and_private_paths(self) -> None:
         fake_state = Path("/Users/alice/.cache/gluetun-stack-e2e/run-1")

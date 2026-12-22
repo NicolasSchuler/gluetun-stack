@@ -9,7 +9,7 @@ struct SettingsVpnTab: View {
     @Bindable var model: SettingsViewModel
 
     private var stackIsRunning: Bool {
-        controller.status.state.isActiveOrTransitioning
+        controller.status.mayHaveRunningContainers
     }
 
     private func lockedWhileRunning(_ key: StackConfigKey) -> Bool {
@@ -29,7 +29,7 @@ struct SettingsVpnTab: View {
                     }
                     if draft.modeConflictsWithProfile {
                         SettingsFeedbackLabel(
-                            "Port Forwarding isn't available with the VPN Only profile. Choose Standard or Secure Core.",
+                            "Port Forwarding isn’t available with the VPN Only profile. Choose Port Forwarding Off or Secure Core.",
                             kind: .warning
                         )
                     }
@@ -123,7 +123,7 @@ struct SettingsVpnTab: View {
                 SettingLabel(
                     "Shared HTTP/HTTPS Proxy",
                     detail: isVpnOnly
-                        ? "Always on with VPN Only: it's how other apps reach the VPN."
+                        ? "Always on with VPN Only: it’s how other apps reach the VPN."
                         : "Lets other apps on this Mac send traffic through the VPN via 127.0.0.1."
                 )
             }
@@ -195,7 +195,7 @@ struct SettingsVpnTab: View {
             Toggle(isOn: $model.dnsBlockAds) {
                 SettingLabel(
                     "Block Ads",
-                    detail: "Filters ad domains in the VPN's DNS. Some public trackers or web seeds may stop resolving."
+                    detail: "Filters ad domains in the VPN’s DNS. Some public trackers or web seeds may stop resolving."
                 )
             }
             .help("Gluetun BLOCK_ADS")
@@ -204,7 +204,7 @@ struct SettingsVpnTab: View {
             Toggle(isOn: $model.dnsBlockSurveillance) {
                 SettingLabel(
                     "Block Surveillance",
-                    detail: "Filters known telemetry and surveillance domains in the VPN's DNS."
+                    detail: "Filters known telemetry and surveillance domains in the VPN’s DNS."
                 )
             }
             .help("Gluetun BLOCK_SURVEILLANCE")
@@ -243,7 +243,7 @@ struct SettingsVpnTab: View {
             Text("Connection Tuning")
         } footer: {
             SettingsFooter {
-                Text("Between 1280 and 1420. A lower value (1320 or 1280) can fix stalled TLS handshakes on PPPoE, mobile hotspots or hotel Wi-Fi. Every check verifies the live tunnel's MTU.")
+                Text("Between 1280 and 1420. A lower value (1320 or 1280) can fix stalled TLS handshakes on PPPoE, mobile hotspots or hotel Wi-Fi. Every check verifies the live tunnel’s MTU.")
             }
         }
     }

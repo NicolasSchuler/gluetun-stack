@@ -90,6 +90,18 @@ test-swift:
     cd macos-app && swift test -Xswiftc -warnings-as-errors; \
   fi
 
+# Render the documentation screenshots from sample data into docs/assets/screens/ (needs `brew install webp`)
+docs-images:
+  @xcode_dev="/Applications/Xcode.app/Contents/Developer"; \
+  if [ -z "${DEVELOPER_DIR:-}" ] \
+    && [ "$(xcode-select -p 2>/dev/null || :)" = "/Library/Developer/CommandLineTools" ] \
+    && [ -x "$xcode_dev/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift" ]; then \
+    export DEVELOPER_DIR="$xcode_dev"; \
+  fi; \
+  render_dir="$PWD/docs/assets/screens/.render"; \
+  (cd macos-app && swift run GluetunStackSnapshotter --docs "$render_dir"); \
+  ./packaging/encode-doc-images.sh --render-dir "$render_dir"
+
 # Install optional fast local pre-commit hooks (.githooks/pre-commit)
 install-hooks:
   chmod +x .githooks/pre-commit
@@ -98,3 +110,8 @@ install-hooks:
 
 # Run linters and all automated test suites
 check: lint test test-docker test-swift
+
+# Remove SwiftPM build trees, staging outputs, and local Python linter/test caches (preserves .env, .runtime.json, .monitor/, state/, and geoip/)
+clean:
+  rm -rf macos-app/.build dist .ruff_cache .pytest_cache
+  find . -maxdepth 4 -type d -name '__pycache__' -not -path './.venv/*' -exec rm -rf {} +

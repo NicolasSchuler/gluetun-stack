@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-import country_ranking as ranking
-
+from gluetun_stack import country_ranking as ranking
 from gluetun_stack.constants import (
     DEFAULT_TRACKER_MODE,
     DEFAULT_VPN_PROXY_PORT,
     DEFAULT_VPN_SOCKS5_PORT,
 )
+from gluetun_stack.dotenv import dotenv_lookup, parse_dotenv_raw
+from gluetun_stack.verb_args import expect_args
 
 DEFAULT_COUNTRIES_CSV = ",".join(ranking.DEFAULT_COUNTRIES)
 DEFAULT_DNS_UPSTREAM_RESOLVERS = "cloudflare,quad9"
@@ -385,6 +388,14 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         help_summary="Route completion webhooks via verified vpn-proxy when enabled",
     ),
     SettingSpec(
+        key="SAFETY_ALERT_WEBHOOK_ENABLED",
+        cli_flag="--safety-alert-webhook",
+        kind="bool_flag",
+        default="0",
+        cli_placeholder="on|off",
+        help_summary="Send leak and shutdown alerts to the same webhook",
+    ),
+    SettingSpec(
         key="TORRENT_COMPLETE_COMMAND",
         cli_flag="--complete-command",
         kind="literal",
@@ -454,6 +465,7 @@ def format_config_usage() -> str:
                 "Store mode-600 secrets/completion_webhook_url"
             ),
             "  --complete-webhook-url-stdin  Read webhook URL from stdin",
+            "  --complete-command-stdin  Read the completion command from stdin",
             "  --clear-complete-webhook-url  Remove secrets/completion_webhook_url",
         ]
     )
@@ -470,3 +482,29 @@ def format_config_usage() -> str:
             *flag_lines,
         ]
     )
+
+
+# Exported in a shell, these change one start only. VPN_MODE and SERVER_COUNTRIES
+# are missing because startup saves them.
+OVERRIDABLE_SETTINGS = (
+    "STACK_PROFILE",
+    "TRACKER_MODE",
+    "VPN_PROXY_ENABLED",
+    "VPN_PROXY_PORT",
+    "VPN_SOCKS5_ENABLED",
+    "VPN_SOCKS5_PORT",
+    "WIREGUARD_MTU",
+    "TORRENT_WATCH_PATH",
+)
+
+
+def verb_exported_overrides(raw: list[str]) -> int:
+    """`exported-overrides ENV_FILE`: name the saved settings the shell overrides."""
+    (env_file,) = expect_args("exported-overrides", raw, 1)
+    saved = parse_dotenv_raw(Path(env_file)) if Path(env_file).is_file() else {}
+    for key in OVERRIDABLE_SETTINGS:
+        exported = os.environ.get(key)
+        stored = dotenv_lookup(saved, key) or CONFIG_SPECS[key]["default"]
+        if exported and exported != stored:
+            print(key)
+    return 0

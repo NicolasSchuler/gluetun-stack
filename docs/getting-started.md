@@ -5,15 +5,25 @@
 By the end you’ll have qBittorrent open in your browser, a verified VPN
 connection and a monitor watching for changes on your Mac.
 
-[Choose a runtime](#choose-a-runtime) · [Get the code](#get-the-code) · [Downloads](#choose-a-downloads-folder) · [Add your key](#add-your-proton-wireguard-key) · [Check the setup](#do-a-dry-run) · [Start](#start-the-stack) · [Sign in](#open-qbittorrent)
+**Three steps**
+
+1. [Prepare a runtime and a Proton key](#before-you-begin).
+2. Set up the stack. Pick one way.
+   - [**In Terminal**](#set-up-in-terminal) · One command asks for everything it needs.
+   - [**With the Mac app**](#set-up-with-the-mac-app) · A six-step assistant. Needs Apple Silicon and macOS 14.
+   - [**By hand**](#set-up-by-hand) · Every file and command yourself.
+3. [Start](#start-the-stack) and [sign in to qBittorrent](#open-qbittorrent).
 
 ## Before you begin
 
 - **Mac and Terminal** with [Homebrew](https://brew.sh) and Git. Run
   `python3 --version`. If Python is missing or older than 3.11, run
-  `brew install python`, open a new terminal and check again.
-- **Paid Proton VPN plan** with a WireGuard configuration. You’ll create
-  one below. The default mode needs Proton’s port forwarding.
+  `brew install python`, open a new terminal and check again. The Mac app
+  brings its own Python.
+- **Paid Proton VPN plan** with a WireGuard configuration.
+  [Create one](#create-a-wireguard-configuration). The default mode needs
+  Proton’s port forwarding.
+- **A container runtime.** [Choose one](#choose-a-runtime).
 - **Public or private trackers.** By default (`TRACKER_MODE=public`),
   `trackers-sync` adds public trackers to new torrents. For private trackers,
   choose private mode during setup or run
@@ -49,9 +59,9 @@ docker --context colima version --format '{{.Server.Version}}'
 docker-compose version
 ```
 
-Look for Docker Engine 28 or newer and Docker Compose 2.20 or newer (or run
+Look for Docker Engine 28 or newer and Docker Compose 2.20.2 or newer (or run
 `docker compose version` if you already use the Compose plugin).
-[Continue to the checkout](#get-the-code).
+Then [create your WireGuard configuration](#create-a-wireguard-configuration).
 
 ### Docker Desktop
 
@@ -63,9 +73,9 @@ docker --context desktop-linux version --format '{{.Server.Version}}'
 docker compose version
 ```
 
-Look for Docker Engine 28 or newer and Docker Compose 2.20 or newer.
+Look for Docker Engine 28 or newer and Docker Compose 2.20.2 or newer.
 Leave host networking and privileged mode off.
-[Continue to the checkout](#get-the-code).
+Then [create your WireGuard configuration](#create-a-wireguard-configuration).
 
 ### Rootless Podman
 
@@ -82,7 +92,7 @@ podman machine inspect --format '{{.Rootful}}' "$machine"
 podman --connection "$machine" compose version
 ```
 
-Look for `true`, `false` and Docker Compose 2.20 or newer, in that order.
+Look for `true`, `false` and Docker Compose 2.20.2 or newer, in that order.
 [If the machine is rootful](troubleshooting.md#podman-socket-forwarding),
 resolve that before continuing.
 
@@ -101,6 +111,95 @@ If you later [run the monitor at login](maintenance.md#monitor-at-login),
 give the launch agent the same provider path.
 
 </details>
+
+## Create a WireGuard configuration
+
+1. Open [your Proton VPN account](https://account.protonvpn.com) and go to
+   **Downloads → WireGuard configuration**.
+2. Select **GNU/Linux**, a P2P server and **NAT-PMP (Port Forwarding)** for
+   the default mode. [Proton’s illustrated instructions](https://protonvpn.com/support/port-forwarding-manual-setup)
+   show the toggle. Leave qBittorrent’s own router port forwarding off.
+3. Download the configuration. The stack uses its private key and selects
+   servers according to your [VPN mode and countries](vpn-modes.md).
+
+> [!NOTE]
+> Proton configurations expire. Extend yours in the Proton account under
+> **Downloads → WireGuard configuration** before then, or create a new one and
+> [replace the key](maintenance.md#replace-the-wireguard-key).
+> `gluetun-stack status` reminds you when the installed key is almost a year old.
+
+## Set up in Terminal
+
+Get the code, then run the guided setup.
+
+```sh
+cd "$HOME"
+git clone https://github.com/NicolasSchuler/gluetun-stack.git
+cd gluetun-stack
+./gluetun-stack init
+```
+
+It asks for your runtime, a downloads folder, your time zone, the path of
+the Proton file you downloaded and a qBittorrent password. Press Return to
+accept a suggestion. It then writes your settings, installs the key without
+showing it and checks the result. No containers start yet.
+
+Look for `PASS: initialized gluetun-stack`. The last lines show the exact
+start command for your runtime. Run it, then continue with
+[what to look for](#start-the-stack).
+
+<details>
+<summary>Use Homebrew instead of a checkout</summary>
+
+```sh
+brew install NicolasSchuler/tap/gluetun-stack
+gluetun-stack init
+```
+
+Homebrew installs the latest published [release](https://github.com/NicolasSchuler/gluetun-stack/releases),
+which can be older than this guide. Your settings, key and qBittorrent
+profile go to `~/.local/share/gluetun-stack`. Use `gluetun-stack start`,
+`check` and `stop` wherever this guide shows a script.
+
+</details>
+
+<details>
+<summary>Choose a VPN mode or private trackers during setup</summary>
+
+```sh
+./gluetun-stack init --mode secure-core
+./gluetun-stack init --tracker-mode private
+```
+
+Modes are `port-forwarding` (the default), `port-forwarding-off` and
+`secure-core`. [Compare them](vpn-modes.md#which-mode-should-i-use).
+For a setup without questions, see `./gluetun-stack init --help`.
+
+</details>
+
+## Set up with the Mac app
+
+1. Download the `.dmg` from the [latest release](https://github.com/NicolasSchuler/gluetun-stack/releases/latest)
+   and [verify it](packaging.md#verify-a-download). Apple hasn’t checked this
+   app, so this step is what tells you that the file is the real one. Or run
+   `brew install --cask NicolasSchuler/tap/gluetun-stack`, which compares the
+   checksum for you.
+2. Drag **Gluetun Stack** to **Applications** and open it. macOS blocks the
+   first launch because the app isn’t notarized by Apple. Approve it in
+   **System Settings → Privacy & Security → Open Anyway**.
+3. Follow the setup assistant: runtime, downloads folder, Proton file, VPN
+   mode and qBittorrent password, then **Verify & Finish Setup**. It checks
+   everything without starting a container.
+4. Click **Start VPN**. When the window shows **Connected & Verified**, the
+   live check has passed and the monitor is watching.
+
+[Use the Mac app](app.md) explains every part of the window and menu bar.
+The app and the Homebrew CLI share one setup. A checkout keeps its own.
+
+## Set up by hand
+
+Use this if you want to see every file before it’s written. Otherwise
+continue with [the start](#start-the-stack).
 
 ## Get the code
 
@@ -169,15 +268,9 @@ Under `mounts:` include both folders as `- location:` entries with
 
 ## Add your Proton WireGuard key
 
-1. Open [your Proton VPN account](https://account.protonvpn.com) and go to
-   **Downloads → WireGuard configuration**.
-2. Select **GNU/Linux**, a P2P server and **NAT-PMP (Port Forwarding)** for
-   the default mode. [Proton’s illustrated instructions](https://protonvpn.com/support/port-forwarding-manual-setup)
-   show the toggle. Leave qBittorrent’s own router port forwarding off. If you
-   don’t want port forwarding, pass `VPN_MODE=port-forwarding-off` or
-   `VPN_MODE=secure-core` on your first dry run and start below.
-3. Download the configuration. The stack uses its private key and selects
-   servers according to your [VPN mode and countries](vpn-modes.md).
+You need the file from [Create a WireGuard configuration](#create-a-wireguard-configuration).
+If you don’t want port forwarding, pass `VPN_MODE=port-forwarding-off` or
+`VPN_MODE=secure-core` on your first dry run and start below.
 
 Edit the `conf=` path on the first line below to match your download’s
 filename, then run the whole block. It checks for a single key of the
@@ -256,8 +349,10 @@ Use `CHECK_ONLY=1` exactly. Values such as `true` are refused.
 
 ## Start the stack
 
-Use the **same runtime** as in the dry run. The first start downloads two
-container images and tries to download the local IP location database.
+If you used the guided setup, run the start command it printed. If you set
+up by hand, use the **same runtime** as in the dry run. The first start
+downloads the container images and tries to download the local IP location
+database.
 Allow a few minutes. A missing location database only affects the location
 shown in the report.
 
@@ -296,12 +391,12 @@ Downloads if you no longer need it. Keep `secrets/wireguard_private_key`.
 ## Open qBittorrent
 
 1. Open <http://127.0.0.1:8080> on your Mac.
-2. Run `./stack-compose.sh logs qbittorrent` locally to find the temporary
-   password. Keep this output private.
-3. Sign in as `admin`. Set your own password under
-   **Tools → Options → Web UI → Authentication**, then scroll down and click
-   **Save**. Until you save one, qBittorrent generates a new temporary password
-   on every start.
+2. Sign in as `admin` with the password you chose during setup.
+
+If you haven’t set a password, qBittorrent creates a temporary one on every
+start. Stop the stack and set your own with `./gluetun-stack qbt-password`,
+or run `./stack-compose.sh logs qbittorrent` to see the temporary one.
+Keep that output private.
 
 Finished downloads appear in `~/Torrents` and partial ones in
 `~/Torrents/temp` if you used the example folder.
@@ -328,7 +423,8 @@ first. Neither runtime brings the stack back automatically.
 > [!CAUTION]
 > If startup reports `LEAK:`, [confirm shutdown and investigate](troubleshooting.md#exit-3-4-leak)
 > before restarting. If shutdown or rollback was incomplete, run
-> `./stop-stack.sh --timeout 0` immediately and [verify removal](troubleshooting.md#stop-exit-1).
+> [the emergency stop](troubleshooting.md#emergency-stop) immediately and
+> [verify removal](troubleshooting.md#stop-exit-1).
 
 For other failures, [start with the terminal output](troubleshooting.md#first-collect-the-facts).
 After fixing the cause, retry with the same runtime flags. An early

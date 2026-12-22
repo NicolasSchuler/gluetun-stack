@@ -11,6 +11,7 @@ public enum BusyOperation: Equatable, Sendable {
     case updatingSettings
     case upgradingImages
     case exportingDiagnostics
+    case testingKillSwitch
 
     public var label: String {
         switch self {
@@ -22,6 +23,7 @@ public enum BusyOperation: Equatable, Sendable {
         case .updatingSettings: return "Applying setting…"
         case .upgradingImages: return "Updating container images & verifying…"
         case .exportingDiagnostics: return "Collecting redacted diagnostics…"
+        case .testingKillSwitch: return "Testing the kill switch…"
         }
     }
 }
@@ -36,8 +38,17 @@ public struct LiveLogEntry: Identifiable, Equatable, Sendable {
 @MainActor
 @Observable
 public final class AppController {
+    /// The last status that was read. Check `statusFreshness` before presenting it as
+    /// current: until the first read succeeds these are placeholders, not a stopped stack.
     public private(set) var status: StackStatus
+    /// False until one status has been read, so launch never looks like a first run.
+    public private(set) var hasLoadedStatus: Bool
+    /// Why the latest read failed; `nil` once a read succeeds again.
+    public private(set) var statusLoadError: String?
+    public private(set) var isRetryingStatusRead = false
     public internal(set) var busyOperation: BusyOperation?
+    /// The latest kill switch test of this session; `nil` before and during a test.
+    public internal(set) var killSwitchTest: KillSwitchTestReport?
     public var liveLogEntries: [LiveLogEntry] {
         liveLogLines.enumerated().map { idx, text in
             LiveLogEntry(id: logStartID + idx, text: text)
@@ -123,6 +134,7 @@ public final class AppController {
     @ObservationIgnored public let torrents: TorrentManager
     @ObservationIgnored public let powerGuard: PowerGuardManager
     @ObservationIgnored public let diskGuard: DiskGuardManager
+    @ObservationIgnored public let meteredNetwork: MeteredNetworkGuard
     @ObservationIgnored internal let dockProgress: any DockProgressPresenting
     @ObservationIgnored internal let runner: any StackCLIExecuting
     @ObservationIgnored internal let services: PlatformServices
@@ -144,6 +156,7 @@ public final class AppController {
     @ObservationIgnored internal var lastRuntimesFetchedAt: Date?
     @ObservationIgnored internal var lastLaunchdFetchedAt: Date?
     @ObservationIgnored private var lastNotifiedAlertId: Int = 0
+    @ObservationIgnored private var hasRequestedNotificationAuthorization = false
     @ObservationIgnored private var updateTimer: Timer?
     @ObservationIgnored internal var startCancelled = false
     @ObservationIgnored private var pendingLogBuffer: [String] = []
@@ -174,7 +187,8 @@ public final class AppController {
         noticeAutoDismissNanoseconds: UInt64 = 8_000_000_000,
         torrentManager: TorrentManager? = nil,
         powerGuard: PowerGuardManager? = nil,
-        diskGuard: DiskGuardManager? = nil
+        diskGuard: DiskGuardManager? = nil,
+        meteredNetwork: MeteredNetworkGuard? = nil
     ) {
         let resolvedDefaults = defaults ?? environment.resolvedUserDefaults()
         self.environment = environment
@@ -192,6 +206,8 @@ public final class AppController {
             stateDir: environment.stateDir.path
         )
         self.status = resolvedStatus
+        // Previews never poll, so their fixture is the status.
+        self.hasLoadedStatus = initialStatus != nil || !services.isLiveEnvironment
         self.torrents = torrentManager ?? TorrentManager(
             stateDir: environment.stateDir,
             defaults: resolvedDefaults,
@@ -212,6 +228,10 @@ public final class AppController {
             workspaceNotificationCenter: workspaceNotificationCenter,
             notifications: services.notifications,
             asyncProbingEnabled: services.isLiveEnvironment
+        )
+        self.meteredNetwork = meteredNetwork ?? MeteredNetworkGuard(
+            defaults: resolvedDefaults,
+            provider: services.isLiveEnvironment ? SystemNetworkPathProvider() : NoOpNetworkPathProvider()
         )
 
         if resolvedDefaults.object(forKey: Self.showCountryFlagsKey) == nil {
@@ -267,6 +287,9 @@ public final class AppController {
         liveLogLines: [String] = [],
         availableUpdate: UpdateRelease? = nil,
         acknowledgedAlertId: Int? = nil,
+        hasLoadedStatus: Bool = true,
+        statusLoadError: String? = nil,
+        killSwitchTest: KillSwitchTestReport? = nil,
         torrentManager: TorrentManager? = nil,
         workspaceNotificationCenter: NotificationCenter = NotificationCenter(),
         wakeRefreshDelayNanoseconds: UInt64 = 0
@@ -289,6 +312,9 @@ public final class AppController {
         controller.busyOperation = busyOperation
         controller.liveLogLines = liveLogLines
         controller.availableUpdate = availableUpdate
+        controller.hasLoadedStatus = hasLoadedStatus
+        controller.statusLoadError = statusLoadError
+        controller.killSwitchTest = killSwitchTest
         if let ack = acknowledgedAlertId {
             controller.acknowledgedAlertId = ack
         }
@@ -323,6 +349,7 @@ public final class AppController {
         }
         powerGuard.stopMonitoring()
         diskGuard.stopMonitoring()
+        meteredNetwork.stopMonitoring()
         torrents.shutdown()
         dockProgress.clear()
     }
@@ -341,6 +368,11 @@ public final class AppController {
             self?.reconcilePowerGuard()
             self?.reconcileDiskGuard()
             self?.updateDockProgress()
+            self?.reconcileMeteredNetworkChange()
+            self?.meteredNetwork.runPendingAction()
+        }
+        self.meteredNetwork.perform = { [weak self] action in
+            await self?.performMeteredNetworkAction(action) ?? .notReady
         }
         self.torrents.onTorrentCompleted = { [weak self] item in
             guard let self else { return }
@@ -354,6 +386,9 @@ public final class AppController {
             return self.powerGuard.requiresBackgroundPolling
                 || self.diskGuard.requiresBackgroundPolling
                 || self.status.completionHooks.anyEnabled
+        }
+        self.torrents.shouldSaveEnergy = { [weak self] in
+            self?.powerGuard.batterySnapshot.shouldSaveEnergy ?? false
         }
         self.powerGuard.onStateChanged = { [weak self] in
             self?.torrents.updatePollingSchedule()
@@ -421,13 +456,48 @@ public final class AppController {
         return Date().timeIntervalSince(last) <= seconds
     }
 
+    public var statusFreshness: StatusFreshness {
+        switch (hasLoadedStatus, statusLoadError) {
+        case (false, nil): return .loading
+        case (false, _?): return .unavailable
+        case (true, _?): return .stale
+        case (true, nil): return .current
+        }
+    }
+
+    /// Requires a status that was actually read: running setup again because of a
+    /// failed read would rewrite a working configuration.
     public var shouldShowSetupWizard: Bool {
-        showSetupWizardOverride || !status.configured.isReadyForDashboard
+        showSetupWizardOverride || (hasLoadedStatus && !status.configured.isReadyForDashboard)
+    }
+
+    /// Starting needs a known state; the stack may already be running otherwise. After a
+    /// leak it also needs a confirmed stop.
+    public var canStartStack: Bool {
+        canMutateStack && statusFreshness.hasStatus && !status.isLeakStopUnconfirmed
+    }
+
+    /// Like `canMutateStack`, except that a lifecycle lock doesn't hold back the stop
+    /// after an uncontained leak. The stop script takes that lock itself and reports it
+    /// if another command holds it.
+    public var canStopStack: Bool {
+        guard status.isLeakStopUnconfirmed else { return canMutateStack }
+        return busyOperation == nil && !environment.isRunningFromDiskImageOrTranslocation
     }
 
     public var unacknowledgedAlert: AlertRecord? {
         guard let alert = status.lastAlert else { return nil }
         return alert.id > acknowledgedAlertId ? alert : nil
+    }
+
+    /// What to check after `lastErrorMessage`, when the failed step suggests something.
+    /// The tracker keeps its hint after later actions, so it counts only for the error
+    /// that produced it.
+    public var lastErrorHint: String? {
+        guard let lastErrorMessage, operationProgress.statusDetail == lastErrorMessage else {
+            return nil
+        }
+        return operationProgress.failureHint
     }
 
     public var canMutateStack: Bool {
@@ -446,7 +516,7 @@ public final class AppController {
         installWakeObserver()
         powerGuard.startMonitoring()
         diskGuard.startMonitoring()
-        services.notifications.requestAuthorizationIfBundled()
+        meteredNetwork.startMonitoring()
 
         let watcher = MonitorStatusWatcher(monitorDir: environment.monitorDir) { [weak self] in
             Task { @MainActor [weak self] in
@@ -535,25 +605,71 @@ public final class AppController {
         if probe { args.append("--probe") }
         do {
             let result = try await runner.run(arguments: args, streamStdout: false)
-            guard result.exitCode == 0,
-                  let decoded: StackStatus = await Self.decodeJSONOffMain(StackStatus.self, from: result.stdout) else {
+            guard result.exitCode == 0 else {
+                recordStatusLoadFailure(firstActionableError(from: result))
+                return
+            }
+            guard let decoded: StackStatus = await Self.decodeJSONOffMain(StackStatus.self, from: result.stdout) else {
+                recordStatusLoadFailure("The status report has a format this version of the app doesn’t understand.")
                 return
             }
             lastStatusUpdatedAt = Date()
+            if statusLoadError != nil {
+                statusLoadError = nil
+            }
+            if !hasLoadedStatus {
+                hasLoadedStatus = true
+            }
             if self.status != decoded {
                 self.status = decoded
+            }
+            if decoded.state == .running {
+                requestNotificationAuthorizationOnce()
             }
             self.torrents.handleStackStatusChange(decoded)
             self.reconcilePowerGuard()
             self.reconcileDiskGuard()
             self.updateDockProgress()
+            self.reconcileMeteredNetworkChange()
+            self.meteredNetwork.runPendingAction()
             if let alert = decoded.lastAlert, alert.id > lastNotifiedAlertId {
                 lastNotifiedAlertId = alert.id
                 postSystemNotification(for: alert)
             }
         } catch {
-            // Leave existing status visible if CLI could not be spawned.
+            recordStatusLoadFailure(error.localizedDescription)
         }
+    }
+
+    /// Keeps the last status on screen and marks it out of date. A read that fails
+    /// silently would leave "Connected & Verified" standing with nothing behind it.
+    private func recordStatusLoadFailure(_ reason: String) {
+        let sentence = CLIMessageText.sentence(from: reason)
+        if statusLoadError != sentence {
+            statusLoadError = sentence
+        }
+    }
+
+    /// Asks once the VPN runs, when a leak alert means something to the user, rather
+    /// than beside the setup wizard at first launch. macOS shows the prompt only once.
+    private func requestNotificationAuthorizationOnce() {
+        guard !hasRequestedNotificationAuthorization else { return }
+        hasRequestedNotificationAuthorization = true
+        services.notifications.requestAuthorizationIfBundled()
+    }
+
+    /// Re-reads the status from the "Couldn't Read Stack Status" banner. Whatever broke
+    /// the first read usually broke the other launch reads too, so they repeat as well.
+    public func retryStatusRead() async {
+        guard !isRetryingStatusRead else { return }
+        isRetryingStatusRead = true
+        defer { isRetryingStatusRead = false }
+        await refreshStatus(probe: true)
+        guard statusLoadError == nil else { return }
+        async let config: Void = refreshConfig(force: true)
+        async let countries: Void = loadCountries(forMode: nil, force: true)
+        async let launchd: Void = refreshLaunchdStatus(force: true)
+        _ = await (config, countries, launchd)
     }
 
     // MARK: - Cached Metadata Queries
@@ -786,7 +902,7 @@ public final class AppController {
     internal func performAutoStopWhenDone() async {
         guard canMutateStack, status.state == .running else { return }
         await stopStack()
-        if lastErrorMessage == nil && !status.state.isActiveOrTransitioning {
+        if lastErrorMessage == nil && !status.mayHaveRunningContainers {
             services.notifications.postNotification(
                 identifier: "gluetun-auto-stop-complete",
                 title: "Downloads Finished — VPN Stopped",
@@ -796,12 +912,21 @@ public final class AppController {
     }
 
     private func postSystemNotification(for alert: AlertRecord) {
+        let nextStep: String
+        if status.isLeakStopUnconfirmed {
+            nextStep = "\(StackStatus.leakStopUnconfirmedExplanation) Open Gluetun Stack and choose Stop Everything Now."
+        } else if alert.isLeak {
+            nextStep = "Open Gluetun Stack to see what happened before you reconnect."
+        } else {
+            nextStep = "Open Gluetun Stack for details."
+        }
         services.notifications.postNotification(
             identifier: "gluetun-alert-\(alert.id)",
-            title: alert.severity == "leak"
+            title: alert.isLeak
                 ? "Gluetun Stack: Leak Detected"
                 : "Gluetun Stack Alert",
-            body: alert.message
+            body: "\(CLIMessageText.sentence(from: alert.message)) \(nextStep)",
+            isTimeSensitive: alert.isLeak
         )
     }
 

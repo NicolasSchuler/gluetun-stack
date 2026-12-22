@@ -73,7 +73,7 @@ struct VPNCountryEntity: AppEntity {
         self.name = entry.name
         var parts: [String] = []
         if let tier = entry.privacyTier {
-            parts.append(tier.uppercased())
+            parts.append("Tier \(tier.uppercased())")
         }
         if let count = entry.serverCount {
             parts.append("\(count) servers")
@@ -223,6 +223,59 @@ struct ToggleTurtleModeIntent: AppIntent {
     }
 }
 
+struct PauseAllTorrentsIntent: AppIntent {
+    static var title: LocalizedStringResource = "Pause All Torrents"
+    // periphery:ignore - read statically by Apple AppIntents metadata processor
+    static var description = IntentDescription("Pause every torrent in qBittorrent. The VPN keeps running.")
+    static var openAppWhenRun: Bool = false
+
+    @Dependency
+    private var bridge: IntentRuntimeBridge
+
+    func perform() async throws -> some IntentResult & ReturnsValue<Int> & ProvidesDialog {
+        let summary = try await bridge.pauseAllTorrents()
+        return .result(
+            value: summary.paused,
+            dialog: IntentDialog(stringLiteral: "Torrents paused. \(summary.dialogSummary)")
+        )
+    }
+}
+
+struct ResumeAllTorrentsIntent: AppIntent {
+    static var title: LocalizedStringResource = "Resume All Torrents"
+    // periphery:ignore - read statically by Apple AppIntents metadata processor
+    static var description = IntentDescription("Resume every paused torrent in qBittorrent.")
+    static var openAppWhenRun: Bool = false
+
+    @Dependency
+    private var bridge: IntentRuntimeBridge
+
+    func perform() async throws -> some IntentResult & ReturnsValue<Int> & ProvidesDialog {
+        let summary = try await bridge.resumeAllTorrents()
+        return .result(
+            value: summary.downloading + summary.seeding,
+            dialog: IntentDialog(stringLiteral: "Torrents resumed. \(summary.dialogSummary)")
+        )
+    }
+}
+
+struct GetTransferSummaryIntent: AppIntent {
+    static var title: LocalizedStringResource = "Get Transfer Summary"
+    // periphery:ignore - read statically by Apple AppIntents metadata processor
+    static var description = IntentDescription(
+        "Return how many torrents are downloading, seeding and paused, and the current speeds. Never includes torrent names."
+    )
+    static var openAppWhenRun: Bool = false
+
+    @Dependency
+    private var bridge: IntentRuntimeBridge
+
+    func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
+        let summary = try await bridge.currentTransferSummary()
+        return .result(value: summary.dialogSummary, dialog: IntentDialog(stringLiteral: summary.dialogSummary))
+    }
+}
+
 struct AddTorrentOrMagnetIntent: AppIntent {
     static var title: LocalizedStringResource = "Add Magnet or Torrent"
     // periphery:ignore - read statically by Apple AppIntents metadata processor
@@ -361,7 +414,7 @@ struct GluetunAppShortcutsProvider: AppShortcutsProvider {
                 "Rotate VPN IP with \(.applicationName)",
             ],
             shortTitle: "Rotate Exit IP",
-            systemImageName: "arrow.triangle.2.circlepath"
+            systemImageName: "shuffle"
         )
         AppShortcut(
             intent: ToggleTurtleModeIntent(),
@@ -370,6 +423,32 @@ struct GluetunAppShortcutsProvider: AppShortcutsProvider {
             ],
             shortTitle: "Toggle Turtle Mode",
             systemImageName: "tortoise.fill"
+        )
+        AppShortcut(
+            intent: PauseAllTorrentsIntent(),
+            phrases: [
+                "Pause torrents in \(.applicationName)",
+                "Pause all torrents in \(.applicationName)",
+            ],
+            shortTitle: "Pause All Torrents",
+            systemImageName: "pause.fill"
+        )
+        AppShortcut(
+            intent: ResumeAllTorrentsIntent(),
+            phrases: [
+                "Resume torrents in \(.applicationName)",
+                "Resume all torrents in \(.applicationName)",
+            ],
+            shortTitle: "Resume All Torrents",
+            systemImageName: "play.circle.fill"
+        )
+        AppShortcut(
+            intent: GetTransferSummaryIntent(),
+            phrases: [
+                "Get transfer summary from \(.applicationName)",
+            ],
+            shortTitle: "Transfer Summary",
+            systemImageName: "arrow.up.arrow.down.circle"
         )
         AppShortcut(
             intent: GetVPNStatusIntent(),

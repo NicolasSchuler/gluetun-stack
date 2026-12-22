@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
+import fcntl
 import importlib.util
 import json
 import os
@@ -34,8 +36,12 @@ LIB = REPO / "lib"
 if str(LIB) not in sys.path:
     sys.path.insert(0, str(LIB))
 
-# Re-exported for the test modules, which assert against its rule tables.
-import stack_helpers as HELPERS  # noqa: E402
+from gluetun_stack import helper_verbs as _helper_verbs  # noqa: E402
+from gluetun_stack import journal  # noqa: E402
+from gluetun_stack import runtime as _runtime  # noqa: E402
+from gluetun_stack.verb_args import strip_separator as _strip_separator  # noqa: E402
+
+JOURNAL = journal
 
 
 def load_script(module_name: str, filename: str):
@@ -114,6 +120,14 @@ def compose_service_block(path: Path, name: str) -> list[str]:
     if not inside:
         raise AssertionError(f"compose.yaml declares no {name} service")
     return block
+
+
+@contextlib.contextmanager
+def fcntl_lock_holder(path: Path):
+    """Hold an exclusive flock on path, as another process would."""
+    with path.open("rb") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
 
 
 def compose_service(path: Path, name: str) -> dict[str, object]:
@@ -268,6 +282,12 @@ import threading
 _ENGINE_LOCK = threading.Lock()
 
 TUN0_LINK_LOCAL = "fe80::2056:a4ff:fe03:1d"
+SERVICE_IDS = {
+    "gluetun": "gluetun-id",
+    "qbittorrent": "qbt-id",
+    "trackers-sync": "sync-id",
+    "vpn-proxy": "proxy-id",
+}
 
 TCP_HEADER = ("  sl  local_address rem_address   st tx_queue rx_queue"
               " tr tm->when retrnsmt   uid  timeout inode")
@@ -285,6 +305,7 @@ DEFAULT_IPTABLES_RULES = (
     "-A OUTPUT -o lo -j ACCEPT\n"
     "-A OUTPUT ! -o tun0 -p tcp -m tcp --dport 53 -j DROP\n"
     "-A OUTPUT ! -o tun0 -p udp -m udp --dport 53 -j DROP\n"
+    "-A OUTPUT -s 10.2.0.2/32 ! -o tun0 -j DROP\n"
     "-A OUTPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n"
     "-A OUTPUT -s 172.18.0.2/32 -d 172.18.0.0/16 -o eth0 -j ACCEPT\n"
     "-A OUTPUT -d 185.159.157.10/32 -o eth0 -p udp -m udp --dport 51820 -j ACCEPT\n"
@@ -364,6 +385,23 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
 
     def out_print(*values, file=None):
         print(*values, file=stdout if file is None else file)
+
+    def egress_rendezvous(name, others):
+        # Hold an address request until the others have started too.
+        root = env.get("FAKE_EGRESS_RENDEZVOUS")
+        if not root:
+            return
+        Path(f"{root}/{name}").write_text("")
+        from time import sleep
+
+        _ENGINE_LOCK.release()
+        try:
+            for _ in range(150):
+                if all(Path(f"{root}/{other}").exists() for other in others):
+                    return
+                sleep(0.1)
+        finally:
+            _ENGINE_LOCK.acquire()
 
     def listen_address_for(tun0_address):
         listen_address = env.get("FAKE_BT_LISTEN_ADDRESS", tun0_address)
@@ -584,12 +622,14 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
         sequence = json.loads(Path(sequence_path).read_text())
         counter = Path(env["FAKE_MONITOR_TICK_FILE"])
         tick = int(counter.read_text()) if counter.exists() else 0
-        if args[0] == "compose" and "ps" in args and args[-1] in (
-            "trackers-sync",
-            "vpn-proxy",
-        ):
+        # One monitor tick may list the containers twice: once at its start and
+        # once after a check. Only a sleep in between makes the next one a new tick.
+        slept = Path(str(counter) + ".slept")
+        if args[0] == "ps" and "{{.ID}}" in args and (tick == 0 or slept.exists()):
             tick += 1
             counter.write_text(str(tick))
+            if slept.exists():
+                os.unlink(str(slept))
         tick_state = sequence[min(max(0, tick - 1), len(sequence) - 1)]
     controls = (
         "COMPOSE_FILE",
@@ -947,12 +987,7 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
             missing = env.get("FAKE_PS_MISSING") or (
                 marker and Path(marker).exists()
             )
-            services = {
-                "gluetun": "gluetun-id",
-                "qbittorrent": "qbt-id",
-                "trackers-sync": "sync-id",
-                "vpn-proxy": "proxy-id",
-            }
+            services = SERVICE_IDS
             status_filter = (
                 args[args.index("--status") + 1]
                 if "--status" in args and args.index("--status") + 1 < len(args)
@@ -1030,6 +1065,13 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                             "Health": {"Status": state["health"]},
                         },
                         "NetworkSettings": {"Ports": ports_obj},
+                        "Config": {
+                            "Labels": {
+                                "com.docker.compose.service": next(
+                                    (n for n, i in SERVICE_IDS.items() if i == cid), ""
+                                ),
+                            },
+                        },
                     }
                 )
             out_print(json.dumps(items))
@@ -1166,6 +1208,27 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
         removed_networks_path.write_text(
             "\n".join(sorted(removed_networks)) + "\n"
         )
+    elif command == "ps" and "{{.ID}}" in args and "--no-trunc" in args:
+        # The monitor's list of the project's containers.
+        if env.get("FAKE_PROJECT_LIST_EXIT"):
+            return int(env["FAKE_PROJECT_LIST_EXIT"])
+        list_count_file = env.get("FAKE_PROJECT_LIST_COUNT_FILE")
+        if list_count_file:
+            count_path = Path(list_count_file)
+            list_calls = int(count_path.read_text()) if count_path.exists() else 0
+            list_calls += 1
+            count_path.write_text(str(list_calls))
+            if list_calls > int(env.get("FAKE_PROJECT_LIST_OVERSIZED_AFTER", "9999")):
+                out_print("x" * 300000)
+                return 0
+        marker = env.get("FAKE_COMPOSE_DOWN_MARKER")
+        if not env.get("FAKE_PS_MISSING") and not (marker and Path(marker).exists()):
+            for service, identifier in SERVICE_IDS.items():
+                if (
+                    service not in tick_state.get("missing", [])
+                    and identifier not in removed_containers
+                ):
+                    out_print(identifier)
     elif command in ("ps", "network"):
         failure = env.get("FAKE_LABEL_FAILURE", "")
         if failure and any(failure in argument for argument in args):
@@ -1211,12 +1274,7 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                 "label=io.podman.compose.service=",
             )):
                 service = argument.rsplit("=", 1)[1]
-                cid = {
-                    "gluetun": "gluetun-id",
-                    "qbittorrent": "qbt-id",
-                    "trackers-sync": "sync-id",
-                    "vpn-proxy": "proxy-id",
-                }.get(service)
+                cid = SERVICE_IDS.get(service)
                 if service in labelled and cid not in removed_containers:
                     out_print(cid)
     elif command == "port":
@@ -1232,6 +1290,7 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
             cid_path.write_text("vm-probe-cid\n")
         if env.get("FAKE_METADATA_FAILS_AFTER_VM"):
             Path(env["FAKE_METADATA_FAILS_AFTER_VM"]).write_text("VM ran")
+        egress_rendezvous("vm", ("host", "vpn"))
         if env.get("FAKE_ENGINE_IPV4_EXIT"):
             return int(env["FAKE_ENGINE_IPV4_EXIT"])
         out_print(env.get("FAKE_ENGINE_IP", env.get("FAKE_HOST_IP", "198.51.100.10")))
@@ -1250,6 +1309,7 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
         elif "/sys/class/net/tun0/ifindex" in joined:
             if env.get("FAKE_TUNNEL_SIGNATURE_EXIT"):
                 return int(env["FAKE_TUNNEL_SIGNATURE_EXIT"])
+            out_print("@@tunnel")
             out_print(
                 tick_state.get(
                     "tunnel_signature",
@@ -1406,6 +1466,8 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                 return int(env["FAKE_FORWARDED_PORT_EXIT"])
             if not env.get("FAKE_FORWARDED_PORT_MISSING"):
                 out_print(env.get("FAKE_FORWARDED_PORT", "6881"))
+            elif "no-file" in joined:
+                out_print("no-file")
         elif args[-1:] == [env.get("IPV6_CHECK_URL", "https://api6.ipify.org")]:
             if env.get("FAKE_VPN_IPV6_WGET_EXIT"):
                 return int(env["FAKE_VPN_IPV6_WGET_EXIT"])
@@ -1415,6 +1477,7 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
             failing_marker = env.get("FAKE_METADATA_FAILS_AFTER_ECHO")
             if failing_marker:
                 Path(failing_marker).write_text("echo answered\n")
+            egress_rendezvous("vpn", ("host", "vm"))
             out_print(env.get("FAKE_VPN_IP", "203.0.113.20"))
             return int(env.get("FAKE_VPN_IPV4_EXIT", "0"))
         else:
@@ -1443,64 +1506,6 @@ def _start_fake_engine_server(cache: Path, impl_module) -> tuple[Path, Path]:
     atexit.register(shutil.rmtree, str(short_dir), True)
     sock_path = short_dir / "e.sock"
 
-    def _fast_verify_endpoint(
-        engine: str,
-        name: str,
-        expected: str,
-        clean_env: dict[str, str],
-        err_buf: io.StringIO,
-        cwd: str,
-    ) -> int:
-        if engine not in ("podman", "docker"):
-            print("Runtime: runtime must be podman or docker", file=err_buf)
-            return 2
-        if HELPERS.RUNTIME_NAME.fullmatch(name) is None:
-            print("Runtime: invalid runtime target name", file=err_buf)
-            return 2
-        meta_cmd = (
-            ["podman", "system", "connection", "list", "--format", "json"]
-            if engine == "podman"
-            else ["docker", "context", "inspect", "--", name]
-        )
-        m_out, m_err = io.StringIO(), io.StringIO()
-        m_status = impl_module.run_fake_engine(
-            ["fake-engine.py", *meta_cmd], clean_env, m_out, m_err, cwd
-        )
-        m_raw = m_out.getvalue().encode("utf-8", errors="surrogateescape")
-        if len(m_raw) > 262144:
-            print(
-                "stack-helpers: bounded-output: command output exceeds 262144 bytes",
-                file=err_buf,
-            )
-            print(f"Runtime: could not resolve {engine} target {name}", file=err_buf)
-            return 2
-        if m_status != 0:
-            print(f"Runtime: could not resolve {engine} target {name}", file=err_buf)
-            return 2
-        try:
-            records = json.loads(m_raw.decode("utf-8"))
-            current = HELPERS.runtime_endpoint(engine, name, records)
-        except (UnicodeDecodeError, ValueError, TypeError) as exc:
-            detail = (
-                "invalid runtime metadata"
-                if isinstance(exc, (UnicodeDecodeError, json.JSONDecodeError))
-                else str(exc)
-            )
-            print(f"stack-helpers: runtime-endpoint: {detail}", file=err_buf)
-            print(f"Runtime: could not resolve {engine} target {name}", file=err_buf)
-            return 2
-        if current is None:
-            print(f"Runtime: could not resolve {engine} target {name}", file=err_buf)
-            return 2
-        if current != expected:
-            print(
-                "Runtime: the selected context/connection now points to another "
-                "endpoint; restore the saved target",
-                file=err_buf,
-            )
-            return 3
-        return 0
-
     def _fast_verified_call(
         helper_args: list[str],
         env_dict: dict[str, str],
@@ -1508,182 +1513,53 @@ def _start_fake_engine_server(cache: Path, impl_module) -> tuple[Path, Path]:
         err_buf: io.StringIO,
         cwd: str,
     ) -> int:
-        command = helper_args[0]
-        raw = helper_args[1:]
-        clean = HELPERS._strip_separator(raw)
-        clean_env = dict(env_dict)
-        for var_name in HELPERS.ROUTING_ENV_VARS:
-            clean_env.pop(var_name, None)
-        if command == "verified-engine":
-            byte_limit = int(clean[1])
-            engine, name, endpoint = clean[2], clean[3], clean[4]
-            cmd_args = HELPERS._strip_separator(clean[5:])
-            v_status = _fast_verify_endpoint(
-                engine, name, endpoint, clean_env, err_buf, cwd
+        # The production verb does the verification and builds the command;
+        # only the engine itself is answered in-process.
+        def run_fake_engine(
+            command: list[str],
+            seconds: float,
+            byte_limit: int,
+            *,
+            env: dict[str, str],
+            stderr: int | None = None,
+        ) -> tuple[int, bytes]:
+            del seconds
+            c_out, c_err = io.StringIO(), io.StringIO()
+            status = impl_module.run_fake_engine(
+                ["fake-engine.py", *command], dict(env), c_out, c_err, cwd
             )
-            if v_status != 0:
-                return v_status
-            if engine == "podman":
-                cmd = ["podman", "--connection", name, *cmd_args]
-            elif engine == "docker":
-                cmd = ["docker", "--context", name, *cmd_args]
-            else:
-                print("Runtime: no container runtime is selected", file=err_buf)
-                return 2
-            call_env = clean_env
-        else:
-            vc_args = list(clean)
-            vc_state = None
-            vc_assets = None
-            while vc_args and vc_args[0] in ("--state-dir", "--assets-dir"):
-                opt = vc_args.pop(0)
-                val = vc_args.pop(0)
-                if opt == "--state-dir":
-                    vc_state = val
-                else:
-                    vc_assets = val
-            vc_args = HELPERS._strip_separator(vc_args)
-            byte_limit = int(vc_args[1])
-            provider, engine, name, endpoint, machine, pdir, efile = vc_args[2:9]
-            cmd_args = HELPERS._strip_separator(vc_args[9:])
-            effective_state = pdir if vc_state is None else vc_state
-            effective_assets = (
-                "."
-                if vc_assets is None and effective_state == pdir
-                else (f"{effective_state}/assets" if vc_assets is None else vc_assets)
-            )
-            if (
-                _fast_verify_endpoint(engine, name, endpoint, clean_env, err_buf, cwd)
-                != 0
-            ):
-                return 2
-            env_path = Path(efile) if efile and efile != "/dev/null" else None
-            topo_profile, topo_proxy, topo_proxy_port = HELPERS.resolve_stack_topology(
-                env_path, environ=env_dict
-            )
-            topo_socks5, _ = HELPERS.resolve_socks5_config(
-                env_path,
-                proxy_enabled=topo_proxy,
-                proxy_port=topo_proxy_port,
-                environ=env_dict,
-            )
-            topo_watch = HELPERS.resolve_watch_enabled(
-                env_path, profile=topo_profile, environ=env_dict
-            )
-            topo_trackers = HELPERS.resolve_trackers_sync_enabled(
-                env_path, profile=topo_profile, environ=env_dict
-            )
-            topo_mtu = (
-                HELPERS.resolve_wireguard_mtu(env_path, environ=env_dict) is not None
-            )
-            file_args: list[str] = []
-            for compose_file in HELPERS.compose_file_paths(
-                Path(pdir),
-                engine,
-                profile=topo_profile,
-                proxy_enabled=topo_proxy,
-                watch_enabled=topo_watch,
-                trackers_sync_enabled=topo_trackers,
-                mtu_enabled=topo_mtu,
-                socks5_enabled=topo_socks5,
-            ):
-                file_args.extend(["--file", compose_file])
-            base_args = [
-                "--project-name",
-                "gluetun-stack",
-                "--project-directory",
-                effective_state,
-                *file_args,
-                "--env-file",
-                efile,
-                *cmd_args,
-            ]
-            if provider == "podman":
-                if machine:
-                    mi_out, mi_err = io.StringIO(), io.StringIO()
-                    mi_status = impl_module.run_fake_engine(
-                        [
-                            "fake-engine.py",
-                            "podman",
-                            "machine",
-                            "inspect",
-                            "--format",
-                            "{{.Rootful}}",
-                            "--",
-                            machine,
-                        ],
-                        clean_env,
-                        mi_out,
-                        mi_err,
-                        cwd,
-                    )
-                    mi_raw = mi_out.getvalue().encode("utf-8", errors="surrogateescape")
-                    if len(mi_raw) > 262144:
-                        print(
-                            "stack-helpers: bounded-output: command output exceeds "
-                            "262144 bytes",
-                            file=err_buf,
-                        )
-                        return 2
-                    if mi_status != 0:
-                        return 2
-                    if mi_out.getvalue().strip() != "false":
-                        print(
-                            "Runtime: Podman Compose requires the selected machine to "
-                            "forward its rootless socket; verify the machine Rootful "
-                            "setting before using Compose",
-                            file=err_buf,
-                        )
-                        return 2
-                cmd = ["podman", "--connection", name, "compose", *base_args]
-            elif provider == "plugin":
-                cmd = ["docker", "--context", name, "compose", *base_args]
-            elif provider == "standalone":
-                cmd = ["docker-compose", *base_args]
-            else:
-                print("Runtime: unsupported Compose provider", file=err_buf)
-                return 2
-            call_env = dict(clean_env)
-            for scrub in HELPERS.COMPOSE_SCRUB_VARS:
-                call_env.pop(scrub, None)
-            call_env["COMPOSE_PROJECT_NAME"] = "gluetun-stack"
-            call_env["COMPOSE_IGNORE_ORPHANS"] = "false"
-            call_env["COMPOSE_REMOVE_ORPHANS"] = "false"
-            call_env["STACK_ASSETS_DIR"] = effective_assets
-            call_env["STACK_STATE_DIR"] = effective_state
-            if engine == "docker":
-                call_env["DOCKER_CONTEXT"] = name
-                call_env["DOCKER_HOST"] = endpoint
-                call_env["DOCKER_TLS_VERIFY"] = ""
-                call_env["DOCKER_CERT_PATH"] = ""
-            else:
-                call_env["CONTAINER_CONNECTION"] = name
-                call_env["DOCKER_CONTEXT"] = ""
-                call_env["DOCKER_TLS_VERIFY"] = ""
-                call_env["DOCKER_CERT_PATH"] = ""
+            if stderr is None:
+                err_buf.write(c_err.getvalue())
+            output = c_out.getvalue().encode("utf-8", errors="surrogateescape")
+            # The same limits run_bounded enforces on a real engine.
+            if len(output) > byte_limit:
+                raise ValueError(f"command output exceeds {byte_limit} bytes")
+            if status == 0 and b"\0" in output:
+                raise ValueError("command output contains a NUL byte")
+            return (128 + abs(status) if status < 0 else status), output
 
-        c_out, c_err = io.StringIO(), io.StringIO()
-        c_status = impl_module.run_fake_engine(
-            ["fake-engine.py", *cmd], call_env, c_out, c_err, cwd
+        command = helper_args[0]
+        out_bytes = io.BytesIO()
+        access = _runtime.EngineAccess(
+            environ=env_dict,
+            runner=run_fake_engine,
+            stderr=err_buf,
+            stdout=out_bytes,
         )
-        if c_err.getvalue():
-            err_buf.write(c_err.getvalue())
-        c_bytes = c_out.getvalue().encode("utf-8", errors="surrogateescape")
-        if len(c_bytes) > byte_limit:
-            print(
-                f"stack-helpers: {command}: command output exceeds {byte_limit} bytes",
-                file=err_buf,
-            )
-            return 1
-        if c_status == 0 and b"\x00" in c_bytes:
-            print(
-                f"stack-helpers: {command}: command output contains a NUL byte",
-                file=err_buf,
-            )
-            return 1
-        if c_status == 0:
-            out_buf.write(c_out.getvalue())
-        return c_status
+        module_name, handler_name = _helper_verbs.VERBS[command]
+        handler = getattr(
+            importlib.import_module(f"gluetun_stack.{module_name}"), handler_name
+        )
+        try:
+            status = handler(helper_args[1:], access=access)
+        except Exception as exc:
+            report = _helper_verbs.failure_report(command, exc)
+            if report is None:
+                raise
+            message, status = report
+            print(f"stack-helpers: {message}", file=err_buf)
+        out_buf.write(out_bytes.getvalue().decode("utf-8", errors="surrogateescape"))
+        return status
 
     def _recv_exact(sock, size: int) -> bytes:
         buf = bytearray()
@@ -1741,19 +1617,15 @@ def _start_fake_engine_server(cache: Path, impl_module) -> tuple[Path, Path]:
 
             out_buf, err_buf = io.StringIO(), io.StringIO()
             if mode == b"V":
-                try:
-                    status = _fast_verified_call(
-                        args_list, env_dict, out_buf, err_buf, cwd
-                    )
-                except (ValueError, IndexError) as exc:
-                    print(f"stack-helpers: {args_list[0]}: {exc}", file=err_buf)
-                    status = 1
+                status = _fast_verified_call(
+                    args_list, env_dict, out_buf, err_buf, cwd
+                )
                 self._send_framed(status, out_buf, err_buf)
                 return
 
             if mode == b"H":
                 if args_list[:1] == ["env-value"]:
-                    clean_ev = HELPERS._strip_separator(args_list[1:])
+                    clean_ev = _strip_separator(args_list[1:])
                     if len(clean_ev) == 2 and not Path(clean_ev[0]).is_absolute():
                         args_list = [
                             "env-value",
@@ -1767,7 +1639,7 @@ def _start_fake_engine_server(cache: Path, impl_module) -> tuple[Path, Path]:
                     sys.stdin, sys.stdout, sys.stderr = in_buf, out_buf, err_buf
                     try:
                         try:
-                            status = HELPERS.main(args_list)
+                            status = _helper_verbs.main(args_list)
                         except SystemExit as exc:
                             code = exc.code
                             status = (
@@ -1971,7 +1843,7 @@ def _ensure_cached_fake_engine() -> Path:
     sock_client = _build_sock_client(cache)
     py_wrapper = cache / "fake-python3.sh"
     piped_cmds = (
-        "gluetun-settings|qbt-preferences|namespace-snapshot|listen-binding|"
+        "gluetun-settings|qbt-preferences|namespace-snapshot|"
         "ipv6-global-routes|compose-settings|monitor-inspect-batch|"
         "compose-countries|runtime-fields|control-status|sanitize-lines"
     )
@@ -2180,6 +2052,16 @@ if [ "$has_w" -eq 1 ]; then
   printf '%s' "${FAKE_WEBUI_STATUS:-403}"
   exit "${FAKE_WEBUI_EXIT:-0}"
 fi
+if [ -n "${FAKE_EGRESS_RENDEZVOUS:-}" ]; then
+  : >"$FAKE_EGRESS_RENDEZVOUS/host"
+  waited=0
+  while [ ! -e "$FAKE_EGRESS_RENDEZVOUS/vpn" ] ||
+    [ ! -e "$FAKE_EGRESS_RENDEZVOUS/vm" ]; do
+    waited=$((waited + 1))
+    [ "$waited" -le 150 ] || exit 28
+    sleep 0.1
+  done
+fi
 printf '%s\n' "${FAKE_HOST_IP:-198.51.100.10}"
 exit "${FAKE_HOST_IPV4_EXIT:-0}"
 """
@@ -2244,6 +2126,7 @@ if [ -n "${FAKE_CLOCK_FILE:-}" ] && [ -r "$FAKE_CLOCK_FILE" ]; then
   printf '%s\n' "$((now + $1))" >"$tmp"
   mv -f "$tmp" "$FAKE_CLOCK_FILE"
 fi
+[ -z "${FAKE_MONITOR_TICK_FILE:-}" ] || : >"$FAKE_MONITOR_TICK_FILE.slept"
 exit 0
 """
 
@@ -2272,6 +2155,13 @@ fi
 """
 
 
+# Without this, monitor tests would post real notifications on the developer's Mac.
+_FAKE_OSASCRIPT_SH = r"""
+#!/bin/sh
+for _a in "$@"; do printf '%s\n' "$_a"; done >"$(dirname -- "$0")/osascript.args"
+"""
+
+
 def install_fake_runtime_curl(fake_bin: Path) -> None:
     _symlink_cached(fake_bin, "curl", "fake-runtime-curl.sh", _FAKE_RUNTIME_CURL_SH)
 
@@ -2288,6 +2178,10 @@ def install_fake_podman(fake_bin: Path) -> None:
     py_target = fake_bin / "python3"
     if not py_target.exists():
         py_target.symlink_to(py_wrapper)
+    if not (fake_bin / "osascript").exists():
+        _symlink_cached(
+            fake_bin, "osascript", "fake-osascript.sh", _FAKE_OSASCRIPT_SH
+        )
 
 def build_start_stack_project(root: Path) -> Path:
     """A self-contained copy of the startup scripts and the files they require."""
@@ -2524,6 +2418,8 @@ class MonitorFixture(ScriptTestCase):
             'printf "check\\n" >>"$CHECK_LOG"\n'
             '[ -z "${CHECK_PID_FILE:-}" ] || printf "%s\\n" "$$" >"$CHECK_PID_FILE"\n'
             '[ -z "${FAKE_CHECK_SLEEP:-}" ] || sleep "$FAKE_CHECK_SLEEP"\n'
+            '[ -z "${FAKE_CHECK_REASON:-}" ] || printf \'{"reason":"%s"}\' '
+            '"$FAKE_CHECK_REASON" >"$STACK_CHECKER_REPORT_FILE"\n'
             'exit "${FAKE_CHECK_EXIT:-0}"\n',
         )
         write_executable(

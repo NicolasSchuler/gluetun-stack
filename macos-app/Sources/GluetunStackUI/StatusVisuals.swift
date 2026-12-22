@@ -171,14 +171,15 @@ public struct StatusAppearance {
         "Gluetun Stack: \(title)"
     }
 
-    /// The menu bar style actually drawn for `style`. A leak always uses the
-    /// colorized crimson glyph, even in monochrome mode, so an emergency stop
-    /// stands out from the other template states at a glance.
+    /// The menu bar style actually drawn for `style`. Leaks and warnings always use
+    /// the colorized glyph: in monochrome they differ from Connected only by a badge
+    /// of about 6 pt, too little for the one signal people glance at. In progress and
+    /// unknown have their own shape and stay monochrome.
     public static func effectiveMenuBarStyle(
         for icon: MenuBarIcon,
         requested style: MenuBarIconStyle
     ) -> MenuBarIconStyle {
-        icon == .leak ? .colorized : style
+        icon == .leak || icon == .warning ? .colorized : style
     }
 
     public func makeMenuBarImage(style: MenuBarIconStyle = .monochrome) -> NSImage {
@@ -226,10 +227,37 @@ public struct StatusAppearance {
             return ("Updating Images…", "Pulling new container images, then verifying the stack.")
         case .exportingDiagnostics:
             return ("Exporting Diagnostics…", "Collecting redacted diagnostics.")
+        case .testingKillSwitch:
+            return ("Testing Kill Switch…", "A separate container tries to get past the VPN tunnel.")
         }
     }
 
-    public static func forStatus(_ status: StackStatus, busy: BusyOperation?) -> StatusAppearance {
+    /// What the VPN covers. "Connected" alone suggests the whole Mac is protected.
+    public static func scopeExplanation(for profile: StackProfile) -> String {
+        switch profile {
+        case .full:
+            return "Only qBittorrent, and apps you point at the optional proxy, use the VPN. Safari and other apps keep using your normal connection."
+        case .vpnOnly:
+            return "Only apps you point at the shared proxy use the VPN. Safari and other apps keep using your normal connection."
+        }
+    }
+
+    /// The appearance of the controller's status, including when there is none to
+    /// show yet or the last one can no longer be confirmed.
+    @MainActor
+    public static func current(for controller: AppController) -> StatusAppearance {
+        forStatus(
+            controller.status,
+            busy: controller.busyOperation,
+            freshness: controller.statusFreshness
+        )
+    }
+
+    public static func forStatus(
+        _ status: StackStatus,
+        busy: BusyOperation?,
+        freshness: StatusFreshness = .current
+    ) -> StatusAppearance {
         if let busy {
             let copy = busyCopy(for: busy)
             return StatusAppearance(
@@ -239,15 +267,46 @@ public struct StatusAppearance {
                 tint: StatusPalette.inProgress
             )
         }
+        switch freshness {
+        case .current:
+            break
+        case .loading:
+            return StatusAppearance(
+                title: "Checking Stack Status…",
+                subtitle: "Finding out whether the VPN is running.",
+                menuBarIcon: .transitioning,
+                tint: StatusPalette.inProgress
+            )
+        case .unavailable:
+            return StatusAppearance(
+                title: "Stack Status Unknown",
+                subtitle: "The app can’t tell whether the VPN is running.",
+                menuBarIcon: .warning,
+                tint: .orange
+            )
+        case .stale:
+            // A leak stays a leak; every other last known state loses its verdict.
+            guard status.state != .leak else { break }
+            let lastKnown = forStatus(status, busy: nil)
+            return StatusAppearance(
+                title: "Status May Be Out of Date",
+                subtitle: "Last known: \(lastKnown.title)",
+                menuBarIcon: .warning,
+                tint: .orange
+            )
+        }
         switch status.state {
         case .running:
             let loc = status.vpn.locationLabel ?? "Proton VPN"
             let portText = status.vpn.forwardedPort.map { " · Port \($0)" } ?? ""
+            let coverage = status.profile == .full
+                ? "Torrents protected · Kill switch active"
+                : "Kill switch active"
             return StatusAppearance(
                 title: "Connected & Verified",
-                subtitle: "\(loc)\(portText) · Kill switch active",
+                subtitle: "\(loc) · \(coverage)",
                 menuBarPrimaryLine: "\(loc)\(portText)",
-                menuBarSecondaryLine: "Kill switch active",
+                menuBarSecondaryLine: coverage,
                 menuBarIcon: .connected,
                 tint: .green
             )
@@ -279,17 +338,17 @@ public struct StatusAppearance {
                 menuBarIcon: .warning,
                 tint: .orange
             )
-        case .stopping:
+        case .leak where status.isLeakStopUnconfirmed:
             return StatusAppearance(
-                title: "Stopping…",
-                subtitle: "Shutting down qBittorrent and Gluetun in order.",
-                menuBarIcon: .transitioning,
-                tint: .secondary
+                title: "Leak Detected — Stop Not Confirmed",
+                subtitle: StackStatus.leakStopUnconfirmedExplanation,
+                menuBarIcon: .leak,
+                tint: .red
             )
         case .leak:
             return StatusAppearance(
                 title: "Leak Detected — Stack Stopped",
-                subtitle: "Emergency shutdown complete. Review the monitor log before starting again.",
+                subtitle: "Emergency shutdown complete. Review the history before starting again.",
                 menuBarIcon: .leak,
                 tint: .red
             )
@@ -319,8 +378,8 @@ public enum StatusPalette {
     public static let inProgress: Color = .blue
     /// Download rate series and downloading progress.
     public static let download: Color = .blue
-    /// Upload rate series.
-    public static let upload: Color = .green
+    /// Upload rate series. Green is taken by "verified" and "done".
+    public static let upload: Color = .teal
 }
 
 /// The Tunnel Crab state glyph in a tinted disc. It draws the same six glyphs
@@ -447,7 +506,8 @@ public struct TransfersUnavailableMessage: Equatable {
 
     public static func forState(
         _ state: StackState,
-        busy: BusyOperation?
+        busy: BusyOperation?,
+        isLeakStopUnconfirmed: Bool = false
     ) -> TransfersUnavailableMessage {
         switch busy {
         case .starting?:
@@ -483,10 +543,13 @@ public struct TransfersUnavailableMessage: Equatable {
         case .runningUnmonitored:
             return TransfersUnavailableMessage(
                 symbolName: "eye.slash",
-                text: "Transfers are hidden until the safety monitor is watching again. Use Recheck & Restart Monitor above."
+                text: "Transfers are hidden until the safety monitor is watching again. Use Restart Monitor above."
             )
-        case .stopping:
-            return Self.stopping
+        case .leak where isLeakStopUnconfirmed:
+            return TransfersUnavailableMessage(
+                symbolName: "xmark.shield",
+                text: "Transfers may still be running outside the VPN. Choose Stop Everything Now above."
+            )
         case .leak:
             return TransfersUnavailableMessage(
                 symbolName: "xmark.shield",
@@ -521,36 +584,34 @@ public struct SafetyAlertPresentation: Equatable {
     public let recordedAt: String
 
     public init(alert: AlertRecord) {
-        isLeak = alert.severity == "leak"
+        isLeak = alert.isLeak
         title = isLeak ? "Leak Protection Triggered" : "Safety Monitor Alert"
         symbolName = isLeak ? "xmark.shield.fill" : "exclamationmark.triangle.fill"
-        message = Self.humanizedMessage(alert.message)
+        message = CLIMessageText.sentence(from: alert.message)
         recordedAt = formatAlertTimestamp(alert.timestamp)
     }
 
     public var tint: Color { isLeak ? .red : .orange }
+}
 
-    /// Turns a monitor alert line such as
-    /// `LEAK: the live check detected a leak and stopped the stack (exit 3)`
-    /// into a sentence. The title already says "leak", and a trailing process
-    /// exit code helps only in the log, which keeps the raw line.
-    public static func humanizedMessage(_ raw: String) -> String {
-        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.hasPrefix("LEAK:") {
-            text = String(text.dropFirst("LEAK:".count))
-                .trimmingCharacters(in: .whitespaces)
+/// The banner for a status that couldn't be read, shared by the Dashboard and the
+/// menu bar. `nil` while the status is current or still loading for the first time.
+public struct StatusLoadAlertPresentation: Equatable {
+    public let title: String
+    public let message: String
+
+    public init?(freshness: StatusFreshness, reason: String?) {
+        guard let reason else { return nil }
+        switch freshness {
+        case .loading, .current:
+            return nil
+        case .unavailable:
+            title = "Couldn’t Read Stack Status"
+            message = "\(reason) If the VPN is running, its safety monitor keeps watching without this app."
+        case .stale:
+            title = "Couldn’t Refresh Stack Status"
+            message = "\(reason) Details below are from the last successful check."
         }
-        if let exitCode = text.range(of: #"\s*\(exit \d+\)$"#, options: .regularExpression) {
-            text.removeSubrange(exitCode)
-        }
-        guard let first = text.first else {
-            return raw
-        }
-        text = first.uppercased() + text.dropFirst()
-        if let last = text.last, !".!?".contains(last) {
-            text += "."
-        }
-        return text
     }
 }
 
@@ -583,8 +644,8 @@ public func formatAlertTimestamp(_ iso: String) -> String {
 public extension VpnModeOption {
     var menuBarShortTitle: String {
         switch self {
-        case .portForwarding: return "Port Fwd"
-        case .portForwardingOff: return "Standard"
+        case .portForwarding: return "Port Forwarding"
+        case .portForwardingOff: return "Port Forwarding Off"
         case .secureCore: return "Secure Core"
         }
     }
@@ -592,7 +653,7 @@ public extension VpnModeOption {
     var displayTitle: String {
         switch self {
         case .portForwarding: return "Port Forwarding"
-        case .portForwardingOff: return "Standard (No Port Forwarding)"
+        case .portForwardingOff: return "Port Forwarding Off"
         case .secureCore: return "Secure Core (Multi-Hop)"
         }
     }
@@ -692,8 +753,8 @@ public struct VpnModePickerList: View {
                                 }
                             }
                             Text(option.subtitle)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(.subheadline)
+                                .foregroundStyle(Color.supportingText)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         Spacer(minLength: 0)
@@ -722,6 +783,26 @@ public func privacyTierColor(_ tier: String) -> Color {
     case "B": return .blue
     case "C": return .orange
     default: return .secondary
+    }
+}
+
+/// The tinted background and border shared by banners and the progress card.
+/// Increase Contrast strengthens both, so the panel keeps a visible edge.
+private struct TintedPanelModifier: ViewModifier {
+    let tint: Color
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        content
+            .background(shape.fill(tint.opacity(contrast == .increased ? 0.18 : 0.11)))
+            .overlay(shape.strokeBorder(tint.opacity(contrast == .increased ? 0.6 : 0.32), lineWidth: 1))
+    }
+}
+
+extension View {
+    func tintedPanel(_ tint: Color) -> some View {
+        modifier(TintedPanelModifier(tint: tint))
     }
 }
 
@@ -795,10 +876,11 @@ public struct NoticeBanner: View {
         self.actions = actions
     }
 
-    /// One action sits beside the text; several get their own row beneath it
-    /// so none of them squeezes the message.
+    /// A single secondary action sits beside the title, so the message keeps the
+    /// full width. Several actions, or the one that fixes the problem, get a row
+    /// beneath: in the 336 pt popover a prominent button would be truncated.
     private var actionsBelowText: Bool {
-        actions.count > 1
+        actions.count > 1 || actions.contains(where: \.isProminent)
     }
 
     public var body: some View {
@@ -810,9 +892,15 @@ public struct NoticeBanner: View {
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.primary)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(title)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 0)
+                    if !actionsBelowText, let action = actions.first {
+                        actionButton(action)
+                    }
+                }
                 Text(message)
                     .font(.callout)
                     .foregroundStyle(.primary.opacity(0.84))
@@ -821,6 +909,7 @@ public struct NoticeBanner: View {
                     Text(footnote)
                         .font(.subheadline)
                         .foregroundStyle(.primary.opacity(0.7))
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 1)
                 }
                 if actionsBelowText {
@@ -832,23 +921,10 @@ public struct NoticeBanner: View {
                     .padding(.top, 6)
                 }
             }
-
-            Spacer(minLength: 8)
-
-            if !actionsBelowText, let action = actions.first {
-                actionButton(action)
-            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(tint.opacity(0.11))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(tint.opacity(0.32), lineWidth: 1)
-        )
+        .tintedPanel(tint)
         .accessibilityElement(children: .contain)
     }
 
@@ -858,11 +934,13 @@ public struct NoticeBanner: View {
             Button(action.title, action: action.perform)
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .fixedSize()
                 .disabled(action.isDisabled)
         } else {
             Button(action.title, action: action.perform)
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .fixedSize()
                 .disabled(action.isDisabled)
         }
     }

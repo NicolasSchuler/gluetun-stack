@@ -3,8 +3,15 @@
 Comprehensive audit of `gluetun-stack` covering **Performance**, **Architecture, Modularity, Extensibility & Boundaries**, and **Live E2E Testing** across both the backend (~52k LOC of POSIX `sh`, Python, Compose YAML, packaging, and tests) and the native Swift/SwiftUI macOS application (`macos-app/`, ~25k LOC).
 
 - **Audit date:** 2026-12-20 (inspected against the working tree; remediated and verified across Ruff, ShellCheck, Podman fake-engine, Docker fake-engine, Swift Core/UI, real-process CLI↔Swift contract, and real macOS host APFS/`kqueue`/`hdiutil` suites)
-- **Purpose:** Actionable, checklist-driven remediation backlog designed for iterative execution (e.g., via `/goal`) while preserving every fail-closed security invariant in [`docs/architecture.md`](architecture.md) and [`AGENTS.md`](../AGENTS.md).
-- **Live execution note:** All three E2E suites (`e2e/engine_integration_e2e.py` `4/4`, `e2e/live_vpn_e2e.py` `11/11`, and `e2e/fault_injection_e2e.py` `6/6`) were executed and passed on Colima (`Docker 29.5.2`, `linux/aarch64`, 2026-12-20; recorded in [`docs/live-test-results.md`](live-test-results.md)). Rootless Podman and Docker Desktop were not installed on the host and remain offline-verified.
+- **Purpose:** Actionable, checklist-driven remediation backlog designed for iterative execution (e.g., via `/goal`) while preserving every fail-closed security invariant in [`docs/architecture.md`](../docs/architecture.md) and [`AGENTS.md`](../AGENTS.md).
+- **Live execution note:** All three E2E suites (`e2e/engine_integration_e2e.py` `4/4`, `e2e/live_vpn_e2e.py` `11/11`, and `e2e/fault_injection_e2e.py` `6/6`) were executed and passed on Colima (`Docker 29.5.2`, `linux/aarch64`, 2026-12-20; recorded in [`docs/live-test-results.md`](../docs/live-test-results.md)). Rootless Podman and Docker Desktop were not installed on the host and remain offline-verified.
+
+> **Correction, 2026-12-22.** A later review compared the ticks below with the code. Entries marked `[~]` were ticked as done but are only partly done:
+>
+> - **Startup verification:** a start still runs two full live checks, one by `start-stack.sh` and one by the monitor. The external IPv4 requests run one after another, not in parallel.
+> - **Module split:** `lib/cli_main.py` and `lib/gluetun_stack/` exist, but `stack_cli.py` and `stack_helpers.py` still hold most of the backend, still import each other, and `_dispatch` is still one long `if`/`elif` chain. `lifecycle_tx.py` contains one version check, not a shared transaction.
+> - **App split:** `AppController`, `TorrentManager` and `DashboardView` were divided into extension files. The coordinator types named in the entry don't exist.
+> - **Proxy upstream cache:** replaced. `vpn-proxy` now resolves Gluetun once and pins the address, because a refreshed name could have pointed outside the tunnel.
 
 ---
 
@@ -65,7 +72,7 @@ Live container/VPN tests require explicit operator authorization and are tracked
 | [x] | Critical | [Eliminate `__main__` recompilation & double-import of `stack_helpers.py` / `stack_cli.py`](#eliminate-__main__-recompilation--double-import-of-stack_helperspy--stack_clipy) | 2.4×–4× faster Python startup on every script/CLI call |
 | [x] | Critical | [Single-pass `.env` parsing & gate `collect_stack_status` proxy `exec` off `probe=False`](#single-pass-env-parsing--gate-collect_stack_status-proxy-exec-off-probefalse) | Eliminates 31 `.env` reads & VM `exec` per 5s poll / `run` / `torrent` call |
 | [x] | Critical | [Consolidate 20s `monitor-stack.sh` tick & stop `monitor-files.py` APFS/log churn](#consolidate-20s-monitor-stacksh-tick--stop-monitor-filespy-apfslog-churn) | >85% reduction in 24/7 background Python/CLI/VM/APFS activity |
-| [x] | Critical | [Deduplicate startup verification & batch/parallelize `check-connection.sh` and `start-stack.sh`](#deduplicate-startup-verification--batchparallelize-check-connectionsh-and-start-stacksh) | ~50–70% faster startup & live checks |
+| [~] | Critical | [Deduplicate startup verification & batch/parallelize `check-connection.sh` and `start-stack.sh`](#deduplicate-startup-verification--batchparallelize-check-connectionsh-and-start-stacksh) | ~50–70% faster startup & live checks |
 | [x] | High | [Fix `proxy-guard.py` data-plane blocking, lock contention, backlog cap & SOCKS5 micro-reads](#fix-proxy-guardpy-data-plane-blocking-lock-contention-backlog-cap--socks5-micro-reads) | Removes full-duplex stall risk, SYN drops & throughput ceiling |
 | [x] | High | [Convert `geoip-lookup.py` to `mmap` & invoke once per check](#convert-geoip-lookuppy-to-mmap--invoke-once-per-check) | Eliminates 476 MB MMDB reads per startup (9.9 ms → 0.1 ms) |
 | [x] | Medium | [Replace 5s Python healthcheck in `vpn-proxy` with lightweight probe](#replace-5s-python-healthcheck-in-vpn-proxy-with-lightweight-probe) | Eliminates 17,280 VM Python spawns/day & 5s tmpfs writes |
@@ -95,12 +102,12 @@ Live container/VPN tests require explicit operator authorization and are tracked
 
 | Status | Severity | Issue | Scope |
 | --- | --- | --- | --- |
-| [x] | High | [Break `stack_helpers.py` ↔ `stack_cli.py` circular import behind `lib/cli_main.py` & `lib/gluetun_stack/`](#break-stack_helperspy--stack_clipy-circular-import-behind-libcli_mainpy--libgluetun_stack) | Core backend package layout |
+| [~] | High | [Break `stack_helpers.py` ↔ `stack_cli.py` circular import behind `lib/cli_main.py` & `lib/gluetun_stack/`](#break-stack_helperspy--stack_clipy-circular-import-behind-libcli_mainpy--libgluetun_stack) | Core backend package layout |
 | [x] | High | [Unify Compose runner into one Python module & refactor to service-atomic Compose bases](#unify-compose-runner-into-one-python-module--refactor-to-service-atomic-compose-bases) | 13 Compose files + 3 runners |
 | [x] | High | [Unify `.env` schema, VPN mode table, secret registry & atomic file I/O into single sources of truth](#unify-env-schema-vpn-mode-table-secret-registry--atomic-file-io-into-single-sources-of-truth) | 6 config registries → 1 |
 | [x] | High | [Unify monitor state (`monitor_state.py`), harden shell↔Python IPC & add structured progress events](#unify-monitor-state-monitor_statepy-harden-shellpython-ipc--add-structured-progress-events) | Monitor / checker / CLI IPC |
 | [x] | High | [Harden `vpn-proxy` upstream network alias & clarify/optionalize completion-webhook VPN routing](#harden-vpn-proxy-upstream-network-alias--clarifyoptionalize-completion-webhook-vpn-routing) | Trust boundaries |
-| [x] | Medium | [Decompose `stack_cli.py` (9.9kL) and `stack_helpers.py` (6.9kL) into domain modules & shared `LifecycleTransaction`](#decompose-stack_clipy-99kl-and-stack_helperspy-69kl-into-domain-modules--shared-lifecycletransaction) | Long-term maintainability |
+| [~] | Medium | [Decompose `stack_cli.py` (9.9kL) and `stack_helpers.py` (6.9kL) into domain modules & shared `LifecycleTransaction`](#decompose-stack_clipy-99kl-and-stack_helperspy-69kl-into-domain-modules--shared-lifecycletransaction) | Long-term maintainability |
 | [x] | Low | [Standardize `schema_version: 1`, remove dead `_dispatch` verbs, deduplicate telemetry & update docs](#standardize-schema_version-1-remove-dead-_dispatch-verbs-deduplicate-telemetry--update-docs) | Polish & consistency |
 
 ### macOS App Architecture & Cross-Layer Contracts
@@ -109,7 +116,7 @@ Live container/VPN tests require explicit operator authorization and are tracked
 | --- | --- | --- | --- |
 | [x] | High | [Introduce `StackCLIExecuting` & platform service protocols; remove `previewMode` flags & move `DockProgressController` out of Core](#introduce-stackcliexecuting--platform-service-protocols-remove-previewmode-flags--move-dockprogresscontroller-out-of-core) | `GluetunStackCore` boundary |
 | [x] | High | [Extract typed `StackConfigClient` & drive `SettingsView` from `ConfigSettingEntry` metadata](#extract-typed-stackconfigclient--drive-settingsview-from-configsettingentry-metadata) | UI/Core boundary & blast radius |
-| [x] | High | [Decompose `AppController`, `TorrentManager`, `Models`, `SettingsView`, `DashboardView` & `TorrentInspectorView`](#decompose-appcontroller-torrentmanager-models-settingsview-dashboardview--torrentinspectorview) | God objects & mega-views |
+| [~] | High | [Decompose `AppController`, `TorrentManager`, `Models`, `SettingsView`, `DashboardView` & `TorrentInspectorView`](#decompose-appcontroller-torrentmanager-models-settingsview-dashboardview--torrentinspectorview) | God objects & mega-views |
 | [x] | High | [Persist Focus Filter revert state & reconcile Swift↔Python torrent/filter domain rules](#persist-focus-filter-revert-state--reconcile-swiftpython-torrentfilter-domain-rules) | Correctness & contract parity |
 | [x] | Medium | [Decouple `GluetunStackSnapshotter`, lock down `public private(set)` APIs & delete dead `TorrentDetailsSheetView`](#decouple-gluetunstacksnapshotter-lock-down-public-privateset-apis--delete-dead-torrentdetailssheetview) | Encapsulation & dead code |
 

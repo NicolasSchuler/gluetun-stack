@@ -62,7 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
         let revealAction = UNNotificationAction(
             identifier: TorrentManager.revealActionID,
-            title: "Reveal in Finder",
+            title: "Show in Finder",
             options: [.foreground]
         )
         let playAction = UNNotificationAction(
@@ -137,7 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                       ) {
                 let ext = safeURL.pathExtension.lowercased()
                 if DownloadPathMapper.playableMediaExtensions.contains(ext) {
-                    NSWorkspace.shared.open(safeURL)
+                    SystemWorkspaceLauncher().openMedia(safeURL)
                 } else {
                     NSWorkspace.shared.activateFileViewerSelecting([safeURL])
                 }
@@ -159,6 +159,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         } else {
             pendingIncomingURLs.append(contentsOf: urls)
         }
+    }
+
+    /// The Dock menu, rebuilt on every open so titles and enabled states are current.
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        guard let controller, !controller.environment.isRunningFromDiskImageOrTranslocation else {
+            return nil
+        }
+        var commands = [StackCommand.toggleVPN(controller), .verifyConnection(controller)]
+        if controller.status.profile == .full {
+            commands.append(.openWebUI(controller))
+        }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for command in commands {
+            let item = NSMenuItem(
+                title: command.title,
+                action: #selector(performDockCommand(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = command.perform
+            item.isEnabled = command.isEnabled
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    @objc private func performDockCommand(_ sender: NSMenuItem) {
+        (sender.representedObject as? () -> Void)?()
     }
 
     func applicationShouldHandleReopen(
@@ -183,7 +212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
 
         let hasQueuedTorrents = !controller.torrents.queuedTorrents.isEmpty
-        if !controller.status.state.isActiveOrTransitioning && hasQueuedTorrents {
+        if !controller.status.mayHaveRunningContainers && hasQueuedTorrents {
             let count = controller.torrents.queuedTorrents.count
             let alert = NSAlert()
             alert.messageText = count == 1
@@ -191,24 +220,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 : "Quit With \(count) Queued Torrents?"
             alert.informativeText =
                 "Your queued torrents are held safely in memory and have not been added yet because the VPN is stopped. Quitting will discard them."
-            alert.addButton(withTitle: "Discard & Quit")
-            alert.addButton(withTitle: "Cancel")
+            let discard = alert.addButton(withTitle: "Discard & Quit")
+            discard.hasDestructiveAction = true
+            // Return keeps the torrents: the button that loses work is never the default.
+            discard.keyEquivalent = ""
+            alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
             return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
         }
 
-        guard controller.status.state.isActiveOrTransitioning else {
+        guard controller.status.mayHaveRunningContainers else {
             return .terminateNow
+        }
+        if controller.status.isLeakStopUnconfirmed {
+            return confirmQuitDuringUncontainedLeak(sender, controller: controller)
         }
 
         let alert = NSAlert()
         alert.messageText = "Keep VPN Running in Background?"
         var info = "The host safety monitor runs independently of this app and will continue protecting your kill switch if you quit."
         if controller.powerGuard.isAutoStopActive {
-            info += "\n\nNote: \"Stop VPN when done\" is armed and will be cancelled if you quit."
+            info += "\n\nNote: “Stop VPN when done” is on. Quitting turns it off, so the VPN keeps running."
         }
         if hasQueuedTorrents {
             let count = controller.torrents.queuedTorrents.count
-            info += "\n\nNote: \(count) queued torrent(s) waiting for VPN verification will be discarded if you quit."
+            info += count == 1
+                ? "\n\nNote: 1 queued torrent is waiting for the VPN to be verified. Quitting discards it."
+                : "\n\nNote: \(count) queued torrents are waiting for the VPN to be verified. Quitting discards them."
         }
         alert.informativeText = info
         alert.addButton(withTitle: "Keep Running & Quit")
@@ -225,19 +262,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                     sender.reply(toApplicationShouldTerminate: false)
                     return
                 }
-                guard controller.canMutateStack else {
-                    sender.reply(toApplicationShouldTerminate: false)
-                    return
-                }
-                await controller.stopStack()
-                let safeToQuit = controller.lastErrorMessage == nil
-                    && !controller.status.state.isActiveOrTransitioning
-                sender.reply(toApplicationShouldTerminate: safeToQuit)
+                await self.stopThenReply(to: sender, controller: controller)
             }
             return .terminateLater
         default:
             return .terminateCancel
         }
+    }
+
+    /// Return stops everything first. Quitting alone could leave traffic outside the VPN,
+    /// so that button never answers to a key.
+    private func confirmQuitDuringUncontainedLeak(
+        _ sender: NSApplication, controller: AppController
+    ) -> NSApplication.TerminateReply {
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = "Stop Everything Before Quitting?"
+        alert.informativeText =
+            "A leak was detected, and the app couldn’t confirm that everything stopped. \(StackStatus.leakStopUnconfirmedExplanation)"
+        alert.addButton(withTitle: "Stop Everything & Quit")
+        alert.addButton(withTitle: "Cancel")
+        let quitAnyway = alert.addButton(withTitle: "Quit Without Stopping")
+        quitAnyway.hasDestructiveAction = true
+        quitAnyway.keyEquivalent = ""
+
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            Task { @MainActor in
+                await self.stopThenReply(to: sender, controller: controller)
+            }
+            return .terminateLater
+        case .alertThirdButtonReturn:
+            return .terminateNow
+        default:
+            return .terminateCancel
+        }
+    }
+
+    /// Quits only after a verified stop; otherwise the window stays and shows the error.
+    private func stopThenReply(to sender: NSApplication, controller: AppController) async {
+        guard controller.canStopStack else {
+            sender.reply(toApplicationShouldTerminate: false)
+            return
+        }
+        await controller.stopStack()
+        sender.reply(
+            toApplicationShouldTerminate: controller.lastErrorMessage == nil
+                && !controller.status.mayHaveRunningContainers
+        )
     }
 }
 
@@ -246,9 +318,7 @@ private struct MenuBarExtraLabelView: View {
     var torrents: TorrentManager
 
     var body: some View {
-        let appearance = StatusAppearance.forStatus(
-            controller.status, busy: controller.busyOperation
-        )
+        let appearance = StatusAppearance.current(for: controller)
         let style = controller.menuBarIconStyle
         let image = appearance.makeMenuBarImage(style: style)
         HStack(spacing: 4) {
@@ -257,10 +327,18 @@ private struct MenuBarExtraLabelView: View {
                 .accessibilityLabel(appearance.menuBarAccessibilityLabel)
             if let speed = torrents.menuBarSpeedLabel {
                 Text(speed)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .monospacedDigit()
+                    .font(.system(size: 12).monospacedDigit())
             }
         }
+    }
+}
+
+private struct StackCommandButton: View {
+    let command: StackCommand
+
+    var body: some View {
+        Button(command.title, action: command.perform)
+            .disabled(!command.isEnabled)
     }
 }
 
@@ -268,9 +346,10 @@ private struct MenuBarExtraLabelView: View {
 struct GluetunStackApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var controller: AppController
-    @State private var dashboardModel = DashboardViewModel()
+    @State private var dashboardModel: DashboardViewModel
     @State private var wizardModel = SetupWizardViewModel()
     @State private var settingsModel = SettingsViewModel()
+    @State private var historyModel = HistoryViewModel()
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
 
@@ -279,6 +358,9 @@ struct GluetunStackApp: App {
             dockProgress: DockProgressController()
         )
         _controller = State(initialValue: sharedController)
+        _dashboardModel = State(
+            initialValue: DashboardViewModel(defaults: sharedController.environment.resolvedUserDefaults())
+        )
         let bridge = IntentRuntimeBridge(controller: sharedController)
         AppDependencyManager.shared.add(dependency: bridge)
         appDelegate.attachController(sharedController)
@@ -327,6 +409,7 @@ struct GluetunStackApp: App {
                 .keyboardShortcut("o", modifiers: .command)
                 .disabled(
                     controller.status.profile != .full
+                        || !controller.statusFreshness.hasStatus
                         || controller.shouldShowSetupWizard
                         || controller.environment.isRunningFromDiskImageOrTranslocation
                 )
@@ -337,7 +420,7 @@ struct GluetunStackApp: App {
                         openWindow(id: "main")
                     }
                     withAnimation(Motion.stateChange) {
-                        dashboardModel.showActivityLog.toggle()
+                        dashboardModel.setActivityLogVisible(!dashboardModel.showActivityLog)
                     }
                 }
                 .keyboardShortcut("l", modifiers: .command)
@@ -358,6 +441,11 @@ struct GluetunStackApp: App {
                 Divider()
             }
             CommandMenu("VPN & Transfers") {
+                StackCommandButton(command: .toggleVPN(controller))
+                    .keyboardShortcut("s", modifiers: [.command, .shift])
+
+                Divider()
+
                 Button(controller.torrents.isTurtleModeEnabled ? "Disable Turtle Mode" : "Enable Turtle Mode") {
                     Task { _ = try? await controller.torrents.toggleTurtleMode() }
                 }
@@ -367,25 +455,20 @@ struct GluetunStackApp: App {
                         || controller.torrents.authState != .authenticated
                 )
 
-                Button("Rotate Exit IP") {
-                    Task { _ = await controller.reconnectStack(detail: "Rotating exit IP…") }
-                }
-                .keyboardShortcut("r", modifiers: [.command, .shift])
-                .disabled(!controller.canMutateStack || !controller.status.state.isActiveOrTransitioning)
+                StackCommandButton(command: .rotateExitIP(controller))
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
 
-                Button("Verify Connection") {
-                    Task { await controller.checkConnection() }
-                }
-                .keyboardShortcut("r", modifiers: .command)
-                .disabled(controller.busyOperation != nil || !controller.status.state.isActiveOrTransitioning)
+                StackCommandButton(command: .verifyConnection(controller))
+                    .keyboardShortcut("r", modifiers: .command)
+
+                StackCommandButton(command: .testKillSwitch(controller) {
+                    openWindow(id: KillSwitchTestView.windowID)
+                })
 
                 Divider()
 
-                Button("Open qBittorrent Web UI") {
-                    controller.openWebUI()
-                }
-                .keyboardShortcut("o", modifiers: [.command, .shift])
-                .disabled(controller.status.profile != .full || controller.status.state != .running)
+                StackCommandButton(command: .openWebUI(controller))
+                    .keyboardShortcut("o", modifiers: [.command, .shift])
             }
             CommandGroup(replacing: .help) {
                 Button("Gluetun Stack Help") {
@@ -407,11 +490,37 @@ struct GluetunStackApp: App {
             }
         }
 
+        // A `Window` scene lists itself in the Window menu, with this shortcut.
+        Window("History", id: HistoryView.windowID) {
+            HistoryView(controller: controller, model: historyModel)
+        }
+        .defaultSize(width: 640, height: 560)
+        .windowResizability(.contentMinSize)
+        .keyboardShortcut("y", modifiers: .command)
+        // External magnet links and .torrent files always belong to the main window.
+        .handlesExternalEvents(matching: [])
+
+        Window("Test Kill Switch", id: KillSwitchTestView.windowID) {
+            KillSwitchTestView(controller: controller)
+        }
+        .windowResizability(.contentSize)
+        .handlesExternalEvents(matching: [])
+        // Reached through "Test Kill Switch…"; the Window menu lists places, not actions.
+        .commandsRemoved()
+
         MenuBarExtra {
             MenuBarView(
                 controller: controller,
                 onOpenDashboard: {
                     openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
+                },
+                onOpenHistory: {
+                    openWindow(id: HistoryView.windowID)
+                    NSApp.activate(ignoringOtherApps: true)
+                },
+                onTestKillSwitch: {
+                    openWindow(id: KillSwitchTestView.windowID)
                     NSApp.activate(ignoringOtherApps: true)
                 },
                 onOpenVPNSettings: {

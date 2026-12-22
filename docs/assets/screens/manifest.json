@@ -1,0 +1,181 @@
+{
+  "app_version": "1.7.1",
+  "images": [
+    {
+      "file": "hero-light.webp",
+      "type": "still",
+      "theme": "light",
+      "width": 2240,
+      "height": 1556,
+      "display_width": 880,
+      "bytes": 117884,
+      "alt": "The Mac app while connected: the window shows Connected & Verified in Zurich with three Linux ISOs transferring, and the menu bar panel beside it shows the same status.",
+      "caption": "Rendered from sample data by the app’s snapshot tool."
+    },
+    {
+      "file": "lifecycle-still-light.webp",
+      "type": "still",
+      "theme": "light",
+      "width": 1520,
+      "height": 1240,
+      "display_width": 760,
+      "bytes": 95264,
+      "alt": "The window while it starts the VPN: the first three of four steps are done and the live connection check is running.",
+      "caption": "Rendered from sample data by the app’s snapshot tool."
+    },
+    {
+      "file": "setup-wizard-light.webp",
+      "type": "still",
+      "theme": "light",
+      "width": 1568,
+      "height": 1064,
+      "display_width": 720,
+      "bytes": 78832,
+      "alt": "The last of six setup steps lists the runtime, downloads folder, WireGuard file, VPN mode, tracker mode and login above a Verify & Finish Setup button.",
+      "caption": "Rendered from sample data by the app’s snapshot tool."
+    },
+    {
+      "file": "menubar-countries-light.webp",
+      "type": "still",
+      "theme": "light",
+      "width": 800,
+      "height": 1250,
+      "display_width": 400,
+      "bytes": 74474,
+      "alt": "The menu bar panel with its country list open, showing favorites, recent countries, privacy tiers and server counts.",
+      "caption": "Rendered from sample data; server counts are examples."
+    },
+    {
+      "file": "leak-alert-light.webp",
+      "type": "still",
+      "theme": "light",
+      "width": 2240,
+      "height": 1120,
+      "display_width": 880,
+      "bytes": 117488,
+      "alt": "After a simulated leak the window and the menu bar panel show Leak Detected — Stack Stopped, the reason in red, and buttons for the history and diagnostics.",
+      "caption": "A simulated leak with sample data."
+    },
+    {
+      "file": "exit-countries-light.webp",
+      "type": "still",
+      "theme": "light",
+      "width": 1488,
+      "height": 1256,
+      "display_width": 680,
+      "bytes": 90516,
+      "alt": "The VPN settings with three modes and a list of exit countries, each with its privacy tier, score and server count.",
+      "caption": "Rendered from sample data. Scores match the project’s privacy ranking; server counts are examples."
+    },
+    {
+      "file": "drop-to-add-light.webp",
+      "type": "still",
+      "theme": "light",
+      "width": 1528,
+      "height": 1472,
+      "display_width": 760,
+      "bytes": 116190,
+      "alt": "A torrent file dragged onto the connected window, which shows the target Drop to Add via Verified VPN.",
+      "caption": "Rendered from sample data by the app’s snapshot tool."
+    },
+    {
+      "file": "lifecycle-light.webp",
+      "type": "animation",
+      "theme": "light",
+      "width": 1520,
+      "height": 1240,
+      "display_width": 760,
+      "bytes": 1186318,
+      "alt": "Animation of the window going from Stopped through four startup steps to Connected & Verified, then to Leak Detected — Stack Stopped after a simulated leak.",
+      "caption": "Sample data, sped up; the leak is simulated. The app shows Connected & Verified only after the live checks pass, and a leak verdict stops the stack."
+    },
+    {
+      "file": "hero-dark.webp",
+      "type": "still",
+      "theme": "dark",
+      "width": 2240,
+      "height": 1556,
+      "display_width": 880,
+      "bytes": 106412,
+      "alt": "The Mac app while connected: the window shows Connected & Verified in Zurich with three Linux ISOs transferring, and the menu bar panel beside it shows the same status.",
+      "caption": "Rendered from sample data by the app’s snapshot tool."
+    },
+    {
+      "file": "lifecycle-still-dark.webp",
+      "type": "still",
+      "theme": "dark",
+      "width": 1520,
+      "height": 1240,
+      "display_width": 760,
+      "bytes": 95432,
+      "alt": "The window while it starts the VPN: the first three of four steps are done and the live connection check is running.",
+      "caption": "Rendered from sample data by the app’s snapshot tool."
+    },
+    {
+      "file": "setup-wizard-dark.webp",
+      "type": "still",
+      "theme": "dark",
+      "width": 1568,
+      "height": 1064,
+      "display_width": 720,
+      "bytes": 77362,
+      "alt": "The last of six setup steps lists the runtime, downloads folder, WireGuard file, VPN mode, tracker mode and login above a Verify & Finish Setup button.",
+      "caption": "Rendered from sample data by the app’s snapshot tool."
+    },
+    {
+      "file": "menubar-countries-dark.webp",
+      "type": "still",
+      "theme": "dark",
+      "width": 800,
+      "height": 1250,
+      "display_width": 400,
+      "bytes": 70806,
+      "alt": "The menu bar panel with its country list open, showing favorites, recent countries, privacy tiers and server counts.",
+      "caption": "Rendered from sample data; server counts are examples."
+    },
+    {
+      "file": "leak-alert-dark.webp",
+      "type": "still",
+      "theme": "dark",
+      "width": 2240,
+      "height": 1120,
+      "display_width": 880,
+      "bytes": 117864,
+      "alt": "After a simulated leak the window and the menu bar panel show Leak Detected — Stack Stopped, the reason in red, and buttons for the history and diagnostics.",
+      "caption": "A simulated leak with sample data."
+    },
+    {
+      "file": "exit-countries-dark.webp",
+      "type": "still",
+      "theme": "dark",
+      "width": 1488,
+      "height": 1256,
+      "display_width": 680,
+      "bytes": 89650,
+      "alt": "The VPN settings with three modes and a list of exit countries, each with its privacy tier, score and server count.",
+      "caption": "Rendered from sample data. Scores match the project’s privacy ranking; server counts are examples."
+    },
+    {
+      "file": "drop-to-add-dark.webp",
+      "type": "still",
+      "theme": "dark",
+      "width": 1528,
+      "height": 1472,
+      "display_width": 760,
+      "bytes": 39156,
+      "alt": "A torrent file dragged onto the connected window, which shows the target Drop to Add via Verified VPN.",
+      "caption": "Rendered from sample data by the app’s snapshot tool."
+    },
+    {
+      "file": "lifecycle-dark.webp",
+      "type": "animation",
+      "theme": "dark",
+      "width": 1520,
+      "height": 1240,
+      "display_width": 760,
+      "bytes": 1195064,
+      "alt": "Animation of the window going from Stopped through four startup steps to Connected & Verified, then to Leak Detected — Stack Stopped after a simulated leak.",
+      "caption": "Sample data, sped up; the leak is simulated. The app shows Connected & Verified only after the live checks pass, and a leak verdict stops the stack."
+    }
+  ]
+}

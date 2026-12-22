@@ -170,6 +170,38 @@ struct SettingsDraftTests {
         #expect(!draft.canSave(canMutate: true, foldersLocked: false, qbtLiveReady: true))
     }
 
+    @Test("A completion command never appears among the arguments, clearing it does")
+    func completionCommandStaysOffTheArguments() {
+        let controller = makeController(settings: savedVpn.merging(["TORRENT_COMPLETE_COMMAND": "/bin/old"]) { $1 })
+        let model = SettingsViewModel(selectedTab: .transfers, controller: controller)
+        model.completeCommand = " /bin/notify --token abc "
+        var draft = TransfersPaneDraft(controller: controller, torrents: controller.torrents, model: model)
+        #expect(draft.isDirty)
+        #expect(draft.newCommand == "/bin/notify --token abc")
+        #expect(draft.configUpdate().isEmpty)
+        #expect(!draft.canSave(canMutate: false, foldersLocked: false, qbtLiveReady: true))
+
+        model.completeCommand = ""
+        draft = TransfersPaneDraft(controller: controller, torrents: controller.torrents, model: model)
+        #expect(draft.newCommand == nil)
+        #expect(draft.configUpdate().values.map(\.value) == ["none"])
+    }
+
+    @Test("Safety alerts by webhook are saved only when the CLI knows the setting")
+    func safetyAlertWebhook() {
+        let known = makeController(settings: savedVpn.merging(["SAFETY_ALERT_WEBHOOK_ENABLED": "0"]) { $1 })
+        var model = SettingsViewModel(selectedTab: .transfers, controller: known)
+        model.safetyAlertWebhookEnabled = true
+        var draft = TransfersPaneDraft(controller: known, torrents: known.torrents, model: model)
+        #expect(draft.configUpdate().cliArguments() == ["--safety-alert-webhook", "on"])
+
+        let older = makeController(settings: savedVpn)
+        model = SettingsViewModel(selectedTab: .transfers, controller: older)
+        model.safetyAlertWebhookEnabled = true
+        draft = TransfersPaneDraft(controller: older, torrents: older.torrents, model: model)
+        #expect(!draft.isDirty)
+    }
+
     @Test("Clearing the watch folder is a reset, not an empty path")
     func clearingWatchFolderIsAReset() {
         let controller = makeController(
@@ -204,14 +236,30 @@ struct SettingsDraftTests {
             qbtPreferences: prefs
         )
         let model = SettingsViewModel(selectedTab: .transfers, controller: controller)
-        #expect(model.globalDlLimitKiB == "1000")
+        // 1,024,000 bytes per second has no two-decimal form, so it is kept exactly.
+        #expect(model.globalDlLimit.bytesPerSecond == 1_024_000)
+        #expect(model.globalUlLimit.text.isEmpty)
+        #expect(!TransfersPaneDraft(controller: controller, torrents: controller.torrents, model: model).qbtChanged)
 
-        model.globalDlLimitKiB = "5000"
+        model.globalDlLimit.text = "5"
         model.syncFromController(controller, force: false)
-        #expect(model.globalDlLimitKiB == "5000")
+        #expect(model.globalDlLimit.text == "5")
 
         model.syncQbtPreferences(prefs, force: false)
-        #expect(model.globalDlLimitKiB == "5000")
+        #expect(model.globalDlLimit.text == "5")
+
+        // Only the edited limit moves; the untouched ones are sent back unchanged.
+        let draft = TransfersPaneDraft(controller: controller, torrents: controller.torrents, model: model)
+        let patch = draft.qbtPatch(model.qbtFields)
+        #expect(patch.dlLimitBytesPerSec == 4_883 * 1_024)
+        #expect(patch.altDlLimitBytesPerSec == 102_400)
+        #expect(draft.canSave(canMutate: true, foldersLocked: false, qbtLiveReady: true))
+
+        model.globalDlLimit.text = "fast"
+        let invalid = TransfersPaneDraft(controller: controller, torrents: controller.torrents, model: model)
+        #expect(invalid.bandwidthChanged)
+        #expect(!invalid.canSave(canMutate: true, foldersLocked: false, qbtLiveReady: true))
+        #expect(invalid.pendingFeedback(foldersLocked: false)?.kind == .warning)
     }
 
     @Test("Closing Settings marks the model unsynced so reopening picks up fresh values")

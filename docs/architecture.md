@@ -2,7 +2,7 @@
 
 [Docs](README.md) / **Architecture** · [Verification](verification.md) · [Contributing](../CONTRIBUTING.md)
 
-[Services](#services-and-privileges) · [Security](#security-model) · [DNS](#dns-and-privacy) · [Locks](#locks-and-serialization) · [Startup](#startup) · [Checker](#checker-design-notes) · [Teardown](#teardown) · [Files](#file-map)
+[Layers](#layers) · [Services](#services-and-privileges) · [Security](#security-model) · [DNS](#dns-and-privacy) · [Locks](#locks-and-serialization) · [Startup](#startup) · [Checker](#checker-design-notes) · [Teardown](#teardown) · [Files](#file-map)
 
 <a id="the-shape-of-it"></a>
 
@@ -49,6 +49,23 @@ contributor guide.
   and set `no-new-privileges`. Track `:latest` upstream images and verify
   after pulls. Mount the WireGuard key as a Compose secret.
 
+## Layers
+
+Each layer builds on the ones below it. Whether a stack is safe is decided
+in one place, the live check, whichever layer asked.
+
+| Layer | What it does | Entry point |
+| --- | --- | --- |
+| Mac app | Shows state and runs `gluetun-stack` commands. For torrents it also uses qBittorrent’s Web API on `127.0.0.1` | [`macos-app/`](../macos-app/), [the app guide](app.md) |
+| Command line | One `gluetun-stack` command per task | [`gluetun-stack`](../gluetun-stack), [`cli/`](../lib/gluetun_stack/cli/) |
+| Lifecycle scripts | Start, check, watch and stop, under one lock | The `*.sh` files in the project folder |
+| Shared rules | Parsers, policy tables and decisions, without shell | [`lib/gluetun_stack/`](../lib/gluetun_stack/) |
+| Containers | Gluetun, qBittorrent, tracker sync and the proxy | `compose*.yaml` |
+
+The app and the command line exchange [JSON with a `schema_version`](commands.md#output-for-scripts).
+Secrets travel on standard input, because every program on the Mac can read
+another one’s arguments.
+
 ## Services and privileges
 
 [`compose.yaml`](../compose.yaml) defines three services and their startup
@@ -70,6 +87,17 @@ period extends the image’s 10-second default for slow handshakes.
 The dependency setting `restart: true` propagates an explicit Compose
 restart or recreation to dependent services. It does nothing after a
 crash.
+
+### Resource limits
+
+A runaway torrent client must not take the VPN down with it.
+
+| Service | Processes | Memory | When the VM runs out of memory |
+| --- | --- | --- | --- |
+| `gluetun` | 512 | Not limited | Ended after the others |
+| `qbittorrent` | 1,024 | Not limited, because it depends on your torrents | Ended first |
+| `trackers-sync` | 64 | 64 MiB | Ended first |
+| `vpn-proxy` | 256 | 256 MiB | Ended first |
 
 ### Linux capabilities
 
@@ -149,6 +177,11 @@ so only `gluetun` (from [`compose.yaml`](../compose.yaml)) and `vpn-proxy` run.
   `gluetun-proxy-upstream:8889`) rather than Gluetun’s kernel netns kill
   switch, whereas external client containers attached only to
   `gluetun-vpn-clients` retain a container-network kill switch.
+- **Pinned upstream:** `vpn-proxy` holds the upstream credentials and has a
+  normal route to the internet, so it must never follow a name to another
+  host. It resolves `gluetun-proxy-upstream` once at startup, accepts only a
+  private address on a directly connected network, and never resolves it
+  again. If the name isn’t resolvable yet, clients get `502` until it is.
 - **SSRF & header filtering:** [`gluetun/proxy-guard.py`](../gluetun/proxy-guard.py)
   runs in `vpn-proxy` (`docker.io/library/python:3-alpine`) **outside**
   Gluetun’s namespace, starts with only `DAC_OVERRIDE`, `SETGID`, `SETUID`
@@ -233,7 +266,10 @@ rewrite of `/etc/resolv.conf` and trigger local DNS forwarding.
    `NOT READY:`.
 3. Check live `iptables` and `ip6tables` default `DROP` policies. The first
    three `OUTPUT` rules must accept loopback and drop non-tunnel TCP
-   and UDP port 53. The [post-rules file](../gluetun/post-rules.txt)
+   and UDP port 53. In `iptables`, a fourth rule must drop packets from the
+   tunnel address (`10.2.0.2`) that would leave outside `tun0`. It has to
+   come before Gluetun’s rule for established connections, which applies
+   to every interface. The [post-rules file](../gluetun/post-rules.txt)
    is mounted read-only at `/iptables/post-rules.txt`.
 4. Require TCP and UDP service on `127.0.0.1:53`. An IPv6 wildcard
    socket may also serve IPv4. In that case the checker tests TCP on
@@ -324,6 +360,12 @@ and one retry. A busy lifecycle lock cannot delay the initial stop.
 If it blocks subsequent verified removal, the monitor keeps the verdict
 and retries on each tick.
 
+`.monitor/status.json` keeps `leak` with `last_exit_code` 4 for as long as the
+stop isn’t confirmed. The app and `gluetun-stack status` then ask for an
+emergency stop. The first verified removal, by the monitor or by
+`stop-stack.sh`, changes the code to 3. The leak itself stays visible until the
+next start.
+
 Emergency stops, fallback label checks and VM probe cleanup use the
 original Unix socket or local Podman SSH URL. A Podman identity path
 comes from verified metadata for this operation. The scripts don’t
@@ -340,11 +382,20 @@ Changed or unavailable metadata can leave shutdown unconfirmed.
 - `monitor.log` includes the monitor’s checker transcripts and VPN exit
   address. It survives teardown. Process checks work even if the log
   cannot be opened.
+- `history-YYYY-MM.jsonl` holds one JSON record per check, start, stop,
+  alert and monitor run, written by [`journal.py`](../lib/gluetun_stack/journal.py).
+  Each record carries the SHA-256 of the line before it. Free text passes
+  through the diagnostics redaction first. Twelve months are kept.
+- Writing the history can’t change an outcome. It waits at most a second
+  for its own lock, never raises, and runs after the action it records.
+  Containers always stop before a leak is written down.
+- `gluetun-last.log` keeps the redacted end of Gluetun’s log from the last
+  stop or failed check.
 - The file helper rejects symbolic links, hard links, non-regular files
   and state owned by another user. Nonblocking opens prevent a FIFO
   from hanging a start or stop.
-- Past 2,000 lines or 1 MiB, the log is truncated in place to the newest
-  1,000 lines, at most 512 KiB. The inode stays open throughout.
+- Past 20,000 lines or 4 MiB, the log is truncated in place to the newest
+  10,000 lines, at most 2 MiB. The inode stays open throughout.
 
 ### Internal environment variables
 
@@ -400,8 +451,11 @@ Handled signals exit `129`, `130` or `143`.
 **Hand off after a pass.** Startup removes the rollback trap and announces
 the first pass. Unless `MONITOR_DISABLE=1`, it passes the VPN mode to
 `nohup` and the monitor helper, which detaches with `setsid`, opens the
-private log and executes `monitor-stack.sh`. The second confirmation
-requires a fresh live check with an unchanged signature. [Monitor readiness](verification.md#continuous-watch)
+private log and executes `monitor-stack.sh`. Startup also leaves a note
+of the state it has just checked in `.monitor/startup-check.json`. If the
+monitor’s own first reading matches it exactly, the check counts and isn’t
+repeated. Any difference, or a note older than two minutes, leads to a
+fresh live check. [Monitor readiness](verification.md#continuous-watch)
 is separate from committing the start.
 
 ### Leak shutdown
@@ -458,8 +512,13 @@ combines results in priority order.
 
 [How the monitor responds to each result](verification.md#what-the-results-mean)
 
+Startup and the monitor stop the stack after any observed safety failure, so
+their checks end at the first one (`STACK_CHECK_FAIL_FAST=1`) instead of keeping
+the shutdown waiting. A check that you run continues to the leak comparison.
+
 ### External probes
 
+The address requests from the Mac, Gluetun and the VM run at the same time.
 The IP clients skip user configuration and proxies. They use HTTPS with
 one attempt, no redirects and bounded time and output. Requests inside
 Gluetun also run under `timeout`. Each echo response must fit in 64 bytes
@@ -556,7 +615,9 @@ the script allows up to five five-second probes.
 | [`update-geoip.sh`](../update-geoip.sh) | DB-IP City Lite download | URL, retries, current and previous monthly releases |
 | [`stack-compose.sh`](../stack-compose.sh) | Operator wrapper, also sourced by the lifecycle scripts, checker and monitor | Lock-free commands |
 | [`lib/container-runtime.sh`](../lib/container-runtime.sh) | Engine targeting, preflight, switch checks, immediate stop, lifecycle lock | Project name `gluetun-stack` |
-| [`lib/stack_helpers.py`](../lib/stack_helpers.py) | Shared parsers and rules | `QBT_SETTINGS` and country grammar |
+| [`lib/stack_helpers.py`](../lib/stack_helpers.py), [`lib/stack_entry.py`](../lib/stack_entry.py) | Entry points for the helper verbs the shell scripts call | Verb table in [`helper_verbs.py`](../lib/gluetun_stack/helper_verbs.py) |
+| [`lib/cli_main.py`](../lib/cli_main.py) | Entry point for the `gluetun-stack` commands written in Python | Command table in [`cli/__init__.py`](../lib/gluetun_stack/cli/__init__.py) |
+| [`lib/gluetun_stack/`](../lib/gluetun_stack/) | Shared parsers, rules and checks, one module per area; [`cli/`](../lib/gluetun_stack/cli/) holds one module per command | `QBT_SETTINGS` in [`qbt_policy.py`](../lib/gluetun_stack/qbt_policy.py), country grammar in [`catalog.py`](../lib/gluetun_stack/catalog.py) |
 | [`lib/vpn-mode.sh`](../lib/vpn-mode.sh) | Map modes to Gluetun switches | [Mode table](vpn-modes.md#under-the-hood) |
 | [`lib/monitor-lock.sh`](../lib/monitor-lock.sh) | Identify processes and stop the monitor | 10 seconds before `SIGKILL` |
 | [`lib/monitor-files.py`](../lib/monitor-files.py) | Monitor guard, private state and safe log handling | Rotation thresholds |
@@ -585,10 +646,14 @@ the script allows up to five five-second probes.
   `WIREGUARD_MTU` (`1280`–`1420`) when configured.
   The [runtime overlays](#runtime-overlays) select logging and security options.
 - [`gluetun/`](../gluetun/) contains the control policy, DNS firewall rules,
-  and [`proxy-guard.py`](../gluetun/proxy-guard.py).
+  [`proxy-guard.py`](../gluetun/proxy-guard.py), and
+  [`observer.py`](../gluetun/observer.py), which `gluetun-stack self-test`
+  runs inside Gluetun’s network to try to get around the firewall.
 - [`qbittorrent/defaults/qBittorrent.conf`](../qbittorrent/defaults/qBittorrent.conf)
   seeds a new profile.
 - [`contrib/launchd/`](../contrib/launchd/) contains the optional [login agent](maintenance.md#monitor-at-login).
+- [`e2e/`](../e2e/) contains the live tests, which need a container VM and
+  never run by themselves. `dev/` holds working notes for contributors.
 - [`tests/`](../tests/) contains the [offline tests](../CONTRIBUTING.md#how-the-tests-are-organized).
   [Ruff](../ruff.toml), [macOS CI](../.github/workflows/ci.yml) and
   [Dependabot](../.github/dependabot.yml) cover linting, tests and dependency updates.
@@ -603,7 +668,7 @@ the script allows up to five five-second probes.
 | --- | --- |
 | `.env` | User settings and managed block. Rewrites use `.env-*`. |
 | `.runtime.json` | Saved target. Writes use `.runtime-*`. |
-| `.monitor/` | Both guards, process records, readiness marker and log |
+| `.monitor/` | Both guards, process records, readiness marker, startup’s last check, history and log |
 | `secrets/` except `README.md` | WireGuard private key and (when proxy enabled) mode-600 `proxy_{client,upstream}_{user,password}` files |
 | `qbittorrent/config/` | Profile, password hash, cookies and torrent state |
 | `state/` | Gluetun state and `servers.json` catalog |

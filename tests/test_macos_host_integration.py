@@ -13,7 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT / "lib") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "lib"))
 
-import completion_hooks  # noqa: E402
+from gluetun_stack import completion_hooks  # noqa: E402
 
 
 @unittest.skipUnless(sys.platform == "darwin", "macOS-only real xattr integration")

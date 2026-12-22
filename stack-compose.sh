@@ -204,12 +204,13 @@ if [ "${0##*/}" = "stack-compose.sh" ]; then
   stack_compose_mutating=0
   case "${1:-}" in
     -h|--help)
-      printf 'Usage: stack-compose.sh SUBCOMMAND [ARGS...]\n'
-      printf 'Uses the saved runtime and fixed project files; select a runtime with start-stack.sh.\n'
+      printf 'Usage: %s SUBCOMMAND [ARGS...]\n' "${GLUETUN_STACK_PROG:-stack-compose.sh}"
+      printf '\nRun a Compose command against this stack, for example: logs gluetun\n'
+      printf 'The runtime and the project files are fixed. The start command chooses the runtime.\n'
       exit 0
       ;;
     config|ps|logs|images|ls|version|help|top|port|events|stats|volumes) ;;
-    '') printf 'Usage: stack-compose.sh SUBCOMMAND [ARGS...]\n' >&2; exit 1 ;;
+    '') printf 'Usage: %s SUBCOMMAND [ARGS...]\n' "${GLUETUN_STACK_PROG:-stack-compose.sh}" >&2; exit 1 ;;
     -*) printf 'Supply a Compose subcommand first; project and file selection are fixed\n' >&2; exit 1 ;;
     *)
       stack_compose_mutating=1

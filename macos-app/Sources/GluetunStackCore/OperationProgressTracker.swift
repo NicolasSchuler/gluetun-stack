@@ -89,7 +89,7 @@ public struct OperationProgressTracker: Equatable, Sendable {
         if profile == .vpnOnly {
             step3Title = "Proxy Guard"
         } else if vpnMode == .portForwarding {
-            step3Title = "Port Forward"
+            step3Title = "Port Forwarding"
         } else {
             step3Title = "Tunnel Binding"
         }
@@ -232,7 +232,7 @@ public struct OperationProgressTracker: Equatable, Sendable {
         case 1:
             return "WireGuard handshake failed or timed out — check your Proton private key, UDP 51820 reachability, or lower WireGuard MTU in Settings → VPN."
         case 2:
-            if stepTitle == "Port Forward" {
+            if stepTitle == "Port Forwarding" {
                 return "Port forwarding did not settle — ensure NAT-PMP is enabled in your Proton WireGuard configuration."
             }
             return "Check Activity Log for qBittorrent or proxy-guard startup diagnostics."

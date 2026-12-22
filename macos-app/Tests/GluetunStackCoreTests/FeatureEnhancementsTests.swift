@@ -619,7 +619,7 @@ struct FeatureEnhancementsTests {
         let (defaults, suite) = makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let giB: Int64 = 1_073_741_824
+        let gigabyte: Int64 = 1_000_000_000
         let stubProbe = StubVolumeProbeProvider(
             snapshot: DiskVolumeSnapshot(
                 pathExists: true,
@@ -628,7 +628,7 @@ struct FeatureEnhancementsTests {
                 volumeName: "MediaSSD",
                 volumeIdentifier: "VOL-UUID-1",
                 deviceID: 42,
-                hostAvailableBytes: 20 * giB
+                hostAvailableBytes: 20 * gigabyte
             )
         )
         let center = NotificationCenter()
@@ -640,14 +640,14 @@ struct FeatureEnhancementsTests {
             asyncProbingEnabled: false
         )
 
-        // Default is opt-in (disabled), warn 10 GiB, pause 5 GiB
+        // Default is opt-in (disabled), warn 10 GB, pause 5 GB
         #expect(guardMgr.lowDiskSafetyPauseEnabled == false)
-        #expect(guardMgr.warnThresholdGiB == 10)
-        #expect(guardMgr.pauseThresholdGiB == 5)
+        #expect(guardMgr.warnThresholdGB == 10)
+        #expect(guardMgr.pauseThresholdGB == 5)
 
         // Dual-signal min(host, container)
-        #expect(DiskGuardManager.combinedFreeBytes(hostBytes: 20 * giB, containerBytes: 8 * giB) == 8 * giB)
-        #expect(DiskGuardManager.combinedFreeBytes(hostBytes: 20 * giB, containerBytes: -1) == 20 * giB)
+        #expect(DiskGuardManager.combinedFreeBytes(hostBytes: 20 * gigabyte, containerBytes: 8 * gigabyte) == 8 * gigabyte)
+        #expect(DiskGuardManager.combinedFreeBytes(hostBytes: 20 * gigabyte, containerBytes: -1) == 20 * gigabyte)
 
         var pausedCalls: [[String]] = []
         guardMgr.onPauseActiveDownloads = { hashes in pausedCalls.append(hashes) }
@@ -658,56 +658,56 @@ struct FeatureEnhancementsTests {
             stackProfile: .full,
             authState: .authenticated,
             downloadsPath: "/Volumes/MediaSSD/Torrents",
-            containerFreeBytes: 4 * giB,
+            containerFreeBytes: 4 * gigabyte,
             activeDownloadingHashes: ["h1", "h2"]
         ))
-        #expect(guardMgr.alertState == .lowDiskWarning(freeBytes: 4 * giB))
+        #expect(guardMgr.alertState == .lowDiskWarning(freeBytes: 4 * gigabyte))
         #expect(pausedCalls.isEmpty)
 
-        // Hysteresis: rising to 11 GiB (warn 10 + < 2 GiB hysteresis) stays in warning; 12 GiB clears
+        // Hysteresis: rising to 11 GB (warn 10 + < 2 GB hysteresis) stays in warning; 12 GB clears
         stubProbe.snapshot = DiskVolumeSnapshot(
             pathExists: true, isWritable: true, isExternalVolume: true,
             volumeName: "MediaSSD", volumeIdentifier: "VOL-UUID-1", deviceID: 42,
-            hostAvailableBytes: 11 * giB
+            hostAvailableBytes: 11 * gigabyte
         )
         guardMgr.reconcile(DiskGuardInputs(
             stackState: .running, stackProfile: .full, authState: .authenticated,
             downloadsPath: "/Volumes/MediaSSD/Torrents",
-            containerFreeBytes: 11 * giB,
+            containerFreeBytes: 11 * gigabyte,
             activeDownloadingHashes: ["h1"]
         ))
-        #expect(guardMgr.alertState == .lowDiskWarning(freeBytes: 11 * giB))
+        #expect(guardMgr.alertState == .lowDiskWarning(freeBytes: 11 * gigabyte))
 
         stubProbe.snapshot = DiskVolumeSnapshot(
             pathExists: true, isWritable: true, isExternalVolume: true,
             volumeName: "MediaSSD", volumeIdentifier: "VOL-UUID-1", deviceID: 42,
-            hostAvailableBytes: 12 * giB
+            hostAvailableBytes: 12 * gigabyte
         )
         guardMgr.reconcile(DiskGuardInputs(
             stackState: .running, stackProfile: .full, authState: .authenticated,
             downloadsPath: "/Volumes/MediaSSD/Torrents",
-            containerFreeBytes: 12 * giB,
+            containerFreeBytes: 12 * gigabyte,
             activeDownloadingHashes: ["h1"]
         ))
         #expect(guardMgr.alertState == .healthy)
 
-        // Enable opt-in safety pause -> pauses active downloads below 5 GiB once and tracks hashes
+        // Enable opt-in safety pause -> pauses active downloads below 5 GB once and tracks hashes
         guardMgr.lowDiskSafetyPauseEnabled = true
         guardMgr.reconcile(DiskGuardInputs(
             stackState: .running, stackProfile: .full, authState: .authenticated,
             downloadsPath: "/Volumes/MediaSSD/Torrents",
-            containerFreeBytes: 4 * giB,
+            containerFreeBytes: 4 * gigabyte,
             activeDownloadingHashes: ["h1", "h2"]
         ))
         #expect(pausedCalls == [["h1", "h2"]])
         #expect(guardMgr.autoPausedHashes == ["h1", "h2"])
-        #expect(guardMgr.alertState == .lowDiskPaused(freeBytes: 4 * giB, pausedCount: 2))
+        #expect(guardMgr.alertState == .lowDiskPaused(freeBytes: 4 * gigabyte, pausedCount: 2))
 
         // Reconciling again does not double-pause already-tracked hashes
         guardMgr.reconcile(DiskGuardInputs(
             stackState: .running, stackProfile: .full, authState: .authenticated,
             downloadsPath: "/Volumes/MediaSSD/Torrents",
-            containerFreeBytes: 4 * giB,
+            containerFreeBytes: 4 * gigabyte,
             activeDownloadingHashes: ["h1", "h2"]
         ))
         #expect(pausedCalls.count == 1)
@@ -735,12 +735,12 @@ struct FeatureEnhancementsTests {
         stubProbe.snapshot = DiskVolumeSnapshot(
             pathExists: true, isWritable: true, isExternalVolume: true,
             volumeName: "MediaSSD", volumeIdentifier: "VOL-UUID-1", deviceID: 99,
-            hostAvailableBytes: 50 * giB
+            hostAvailableBytes: 50 * gigabyte
         )
         guardMgr.reconcile(DiskGuardInputs(
             stackState: .running, stackProfile: .full, authState: .authenticated,
             downloadsPath: "/Volumes/MediaSSD/Torrents",
-            containerFreeBytes: 50 * giB,
+            containerFreeBytes: 50 * gigabyte,
             activeDownloadingHashes: []
         ))
         #expect(guardMgr.alertState == .driveDetachedWhileRunning(volumeName: "MediaSSD", reconnectedNeedsRestart: true))
@@ -769,7 +769,7 @@ struct FeatureEnhancementsTests {
         // Port-forwarding start
         tracker.begin(operation: .starting, vpnMode: .portForwarding, profile: .full)
         #expect(tracker.steps.map(\.title) == [
-            "Prepare / Wake VM", "WireGuard Tunnel", "Port Forward", "Leak Verification",
+            "Prepare / Wake VM", "WireGuard Tunnel", "Port Forwarding", "Leak Verification",
         ])
         tracker.consumeLine("Waiting for Gluetun to report healthy...")
         #expect(tracker.activeStepIndex == 1)
@@ -904,6 +904,53 @@ struct FeatureEnhancementsTests {
         let link = canonicalRoot.appendingPathComponent("escape.mkv")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outsideFile)
         #expect(DownloadPathMapper.validateContainedHostURL(link.path, hostDownloadsPath: root.path) == nil)
+    }
+
+    @Test("Play never follows a symlink inside the downloads folder to a script")
+    func playRefusesInRootSymlinks() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let canonicalRoot = root.standardizedFileURL.resolvingSymlinksInPath()
+
+        // macOS opens a link by its target, so this pair would launch Terminal.
+        let payload = canonicalRoot.appendingPathComponent("payload.command")
+        try Data("#!/bin/sh\n".utf8).write(to: payload)
+        let link = canonicalRoot.appendingPathComponent("Movie.2026.mp4")
+        try fm.createSymbolicLink(at: link, withDestinationURL: payload)
+
+        let direct = DownloadPathMapper.resolvePrimaryMediaURL(
+            containerContentPath: "/downloads/Movie.2026.mp4",
+            containerSavePath: "/downloads",
+            hostDownloadsPath: root.path
+        )
+        #expect(direct?.isPlayableMedia == false)
+        #expect(direct?.url.lastPathComponent != "Movie.2026.mp4")
+        #expect(DownloadPathMapper.validateContainedHostURL(link.path, hostDownloadsPath: root.path) == nil)
+
+        // The same payload behind a linked folder is refused as well.
+        let real = canonicalRoot.appendingPathComponent("real")
+        try fm.createDirectory(at: real, withIntermediateDirectories: true)
+        try Data("video".utf8).write(to: real.appendingPathComponent("clip.mp4"))
+        try fm.createSymbolicLink(
+            at: canonicalRoot.appendingPathComponent("alias"),
+            withDestinationURL: real
+        )
+        let viaAlias = canonicalRoot.appendingPathComponent("alias/clip.mp4").path
+        #expect(DownloadPathMapper.validateContainedHostURL(viaAlias, hostDownloadsPath: root.path) == nil)
+
+        // A downloads folder the user reaches through their own symlink still works.
+        let userLink = fm.temporaryDirectory.appendingPathComponent("dl-link-\(UUID().uuidString)")
+        try fm.createSymbolicLink(at: userLink, withDestinationURL: canonicalRoot)
+        defer { try? fm.removeItem(at: userLink) }
+        let clip = userLink.appendingPathComponent("real/clip.mp4").path
+        #expect(DownloadPathMapper.validateContainedHostURL(clip, hostDownloadsPath: userLink.path) != nil)
+        let mapped = DownloadPathMapper.resolvePrimaryMediaURL(
+            containerContentPath: "/downloads/real/clip.mp4",
+            containerSavePath: "/downloads",
+            hostDownloadsPath: userLink.path
+        )
+        #expect(mapped?.isPlayableMedia == true)
     }
 
     @Test("MaindataSyncReducer preserves cached sorted order on no-delta ticks and OperationProgressTracker parses structured JSON events")

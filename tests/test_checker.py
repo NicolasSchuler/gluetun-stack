@@ -5,20 +5,29 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
 import time
 import unittest
+from pathlib import Path
 from typing import ClassVar
 
 from support import (
-    HELPERS,
+    JOURNAL,
     REPO,
     CheckerFixture,
     CheckerRun,
+    ScriptTestCase,
     copy_project_files,
     install_fake_podman,
     write_executable,
 )
+
+# support puts lib/ on sys.path, so the package imports must follow it.
+# isort: split
+from gluetun_stack import qbt_policy as QBT_POLICY
+from gluetun_stack import status_report as STATUS_REPORT
+from gluetun_stack import vpn_proxy as VPN_PROXY
 
 
 class CheckerTests(CheckerFixture):
@@ -193,6 +202,81 @@ class CheckerTests(CheckerFixture):
         )
         self.assert_emergency_shutdown(run)
         self.assertIn("outside the tunnel", run.result.stderr)
+
+    def test_an_ipv6_leak_that_cannot_be_stopped_exits_4(self) -> None:
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_IPV6_ROUTES="default via fe80::1 dev eth0",
+            FAKE_VPN_IPV6="2001:db8::1",
+            FAKE_STOP_FAIL_ID="qbt-id",
+        )
+        self.assertEqual(run.result.returncode, 4, run.result.stderr)
+
+    def checker_project(self):
+        project = self.temporary_directory() / "project"
+        project.mkdir()
+        copy_project_files(project, "check-connection.sh", "stack-compose.sh")
+        (project / ".env").write_text("TZ=Europe/Berlin\n")
+        return project
+
+    def test_every_check_leaves_a_record_and_a_leak_stays_visible(self) -> None:
+        project = self.checker_project()
+        run = self.run_connection_checker("8080/tcp -> 127.0.0.1:8080", project=project)
+        self.assertEqual(run.result.returncode, 0, run.result.stderr)
+        passed = JOURNAL.read_events(project)[-1]
+        self.assertEqual((passed["event"], passed["exit"]), ("check", 0))
+        self.assertEqual(passed["trigger"], "manual check")
+        kinds = {kind for kind, _ in passed["checks"]}
+        self.assertEqual(kinds, {"PASS"}, passed["checks"])
+        printed = [
+            line
+            for line in run.result.stdout.splitlines()
+            # Docker's preflight names the target before the checks begin.
+            if line[:6] == "PASS: " and "selected Docker context" not in line
+        ]
+        self.assertEqual(len(passed["checks"]), len(printed), printed)
+        self.assertFalse((project / ".monitor/status.json").exists())
+
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            project=project,
+            FAKE_VPN_IP="198.51.100.10",
+            SHOW_IPS="1",
+        )
+        self.assertEqual(run.result.returncode, 3, run.result.stderr)
+        leak = JOURNAL.read_events(project)[-1]
+        self.assertIn("equals the Mac's public address", leak["reason"])
+        status = json.loads((project / ".monitor/status.json").read_text())
+        self.assertEqual(status["state"], "leak")
+        alert = status["last_alert"]["message"]
+        self.assertIn("equals the Mac's public address", alert)
+        for path in (project / ".monitor").glob("history-*.jsonl"):
+            self.assertNotIn("198.51.100.10", path.read_text())
+
+    def test_a_leak_during_startup_stays_visible(self) -> None:
+        # Startup asks for a report to hand to the monitor, but no monitor is
+        # running yet that would record a leak.
+        project = self.checker_project()
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            project=project,
+            FAKE_VPN_IP="198.51.100.10",
+            STACK_CHECK_TRIGGER="startup",
+            STACK_CHECKER_REPORT_FILE=str(project / "report.json"),
+        )
+        self.assertEqual(run.result.returncode, 3, run.result.stderr)
+        status = json.loads((project / ".monitor/status.json").read_text())
+        self.assertEqual(status["state"], "leak")
+
+    def test_an_unusable_history_cannot_change_a_leak_verdict(self) -> None:
+        project = self.checker_project()
+        (project / ".monitor").mkdir(mode=0o700)
+        (project / ".monitor/history.lock").symlink_to(project / "elsewhere")
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", project=project, FAKE_VPN_IP="198.51.100.10"
+        )
+        self.assert_emergency_shutdown(run)
+        self.assertFalse((project / "elsewhere").exists())
 
     def test_a_global_ipv6_route_without_a_default_entry_is_probed(self) -> None:
         # `ip -6 route show default` prints nothing for a more specific route
@@ -898,7 +982,8 @@ class CheckerTests(CheckerFixture):
             FAKE_GLUETUN_ENV=self.PORT_FORWARDING_ENV,
             FAKE_FORWARDED_PORT_MISSING="1",
         )
-        self.assert_not_ready(missing_port, "not been assigned a forwarded port")
+        # The hook has already run, so waiting longer cannot produce the file.
+        self.assert_not_ready(missing_port, "may have dropped the file")
 
         unreadable_port = self.run_connection_checker(
             "8080/tcp -> 127.0.0.1:8080",
@@ -1515,6 +1600,40 @@ class CheckerTests(CheckerFixture):
         )
         self.assert_emergency_shutdown(leak_over_dns)
 
+    def test_fail_fast_reports_an_open_firewall_without_address_requests(self) -> None:
+        open_firewall = {
+            "FAKE_IPTABLES_RULES": "-P INPUT DROP\n-P FORWARD DROP\n-P OUTPUT ACCEPT"
+        }
+        for fail_fast, requests_expected in (("1", False), ("0", True)):
+            with self.subTest(fail_fast=fail_fast):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080",
+                    STACK_CHECK_FAIL_FAST=fail_fast,
+                    **open_firewall,
+                )
+                self.assertEqual(run.result.returncode, 1, run.result.stderr)
+                self.assertIn("OUTPUT is not DROP", run.result.stderr)
+                probes = [c for c in run.podman_calls if "--cidfile" in c]
+                self.assertEqual(bool(probes), requests_expected)
+
+        # Failing fast must never downgrade a leak that was already confirmed.
+        leak = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            STACK_CHECK_FAIL_FAST="1",
+            FAKE_HOST_IP="198.51.100.10",
+            FAKE_VPN_IP="198.51.100.10",
+        )
+        self.assert_emergency_shutdown(leak)
+
+    def test_address_requests_run_at_the_same_time(self) -> None:
+        # Each fake request answers only once the other two have started, so a
+        # sequential checker times out here instead of passing.
+        meeting_point = self.temporary_directory()
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", FAKE_EGRESS_RENDEZVOUS=str(meeting_point)
+        )
+        self.assertEqual(run.result.returncode, 0, run.result.stderr)
+
     def test_udp_sockets_qbt_leak_preferences_and_nat64_checks(self) -> None:
         # UDP wildcard socket fails (1) despite TCP on tun0; uTP-only on tun0 passes.
         udp_leak = self.run_connection_checker(
@@ -1688,15 +1807,13 @@ class SharedProxyCheckerTests(CheckerFixture):
     }
 
     def _make_proxy_project(self, env_text: str):
-        from support import HELPERS
-
         project = self.temporary_directory() / "project"
         project.mkdir()
         copy_project_files(project, "check-connection.sh", "stack-compose.sh")
         (project / ".env").write_text(env_text)
         (project / ".env").chmod(0o600)
-        HELPERS.ensure_proxy_secrets(project)
-        return project, HELPERS.read_proxy_client_credentials(project)
+        VPN_PROXY.ensure_proxy_secrets(project)
+        return project, VPN_PROXY.read_proxy_client_credentials(project)
 
     def test_full_profile_with_proxy_passes_without_leaking_credentials_in_argv(
         self,
@@ -1809,6 +1926,13 @@ class SharedProxyCheckerTests(CheckerFixture):
                 "Gluetun must not attach directly to gluetun-vpn-clients",
             ),
             (
+                "gluetun-missing-from-proxy-upstream",
+                "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n",
+                "8080/tcp -> 127.0.0.1:8080",
+                {"FAKE_GLUETUN_NETS": "gluetun-stack_default"},
+                "Gluetun is missing from the internal proxy-upstream network",
+            ),
+            (
                 "stray-qbittorrent-in-vpn-only",
                 "TZ=Europe/Berlin\nSTACK_PROFILE=vpn-only\n",
                 "",
@@ -1903,7 +2027,15 @@ class SharedProxyCheckerTests(CheckerFixture):
         self,
     ) -> None:
         for leak_target, env_overrides in (
-            ("host-ip", {"FAKE_PROXY_EXIT_IP": "198.51.100.10"}),
+            # The VM's address differs in each case, so only one comparison
+            # can catch the leak.
+            (
+                "host-ip",
+                {
+                    "FAKE_ENGINE_IP": "192.0.2.44",
+                    "FAKE_PROXY_EXIT_IP": "198.51.100.10",
+                },
+            ),
             (
                 "vm-ip",
                 {
@@ -1969,7 +2101,7 @@ class SharedProxyCheckerTests(CheckerFixture):
         conf_dir = project / "qbittorrent/config/qBittorrent/config"
         conf_dir.mkdir(parents=True, exist_ok=True)
         seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
-        priv_conf, _ = HELPERS.qbt_apply_tracker_mode_text(seed, "private")
+        priv_conf, _ = QBT_POLICY.qbt_apply_tracker_mode_text(seed, "private")
         (conf_dir / "qBittorrent.conf").write_text(priv_conf)
         run = self.run_connection_checker(
             "8080/tcp -> 127.0.0.1:8080",
@@ -1992,7 +2124,7 @@ class SharedProxyCheckerTests(CheckerFixture):
         conf_dir.mkdir(parents=True, exist_ok=True)
         data_dir.mkdir(parents=True, exist_ok=True)
         seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
-        priv_conf, _ = HELPERS.qbt_apply_tracker_mode_text(seed, "private")
+        priv_conf, _ = QBT_POLICY.qbt_apply_tracker_mode_text(seed, "private")
         (conf_dir / "qBittorrent.conf").write_text(priv_conf)
 
         bad_prefs = self.run_connection_checker(
@@ -2032,7 +2164,7 @@ class SharedProxyCheckerTests(CheckerFixture):
         conf_dir = project / "qbittorrent/config/qBittorrent/config"
         conf_dir.mkdir(parents=True, exist_ok=True)
         seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
-        priv_conf, _ = HELPERS.qbt_apply_tracker_mode_text(seed, "private")
+        priv_conf, _ = QBT_POLICY.qbt_apply_tracker_mode_text(seed, "private")
         (conf_dir / "qBittorrent.conf").write_text(priv_conf)
         run = self.run_connection_checker(
             "8080/tcp -> 127.0.0.1:8080",
@@ -2101,23 +2233,95 @@ class SharedProxyCheckerTests(CheckerFixture):
             )
             self.assertIn("SOCKS5h listener routes HTTPS", ok_run.result.stdout)
 
-            leak_run = self.run_connection_checker(
-                "8080/tcp -> 127.0.0.1:8080",
-                project=project,
-                FAKE_GLUETUN_ENV=json.dumps(self.PROXY_GLUETUN_ENV),
-                FAKE_PROXY_PORTS=proxy_ports,
-                FAKE_SOCKS5_EXIT_IP="198.51.100.10",
-            )
-            self.assertEqual(
-                leak_run.result.returncode,
-                3,
-                leak_run.result.stdout + leak_run.result.stderr,
-            )
-            self.assertIn("LEAK", leak_run.result.stderr)
+            for source, address in (
+                ("Mac", "198.51.100.10"),
+                ("VM", "192.0.2.44"),
+            ):
+                with self.subTest(leak_target=source):
+                    leak_run = self.run_connection_checker(
+                        "8080/tcp -> 127.0.0.1:8080",
+                        project=project,
+                        FAKE_GLUETUN_ENV=json.dumps(self.PROXY_GLUETUN_ENV),
+                        FAKE_PROXY_PORTS=proxy_ports,
+                        FAKE_ENGINE_IP="192.0.2.44",
+                        FAKE_SOCKS5_EXIT_IP=address,
+                    )
+                    self.assertEqual(
+                        leak_run.result.returncode,
+                        3,
+                        leak_run.result.stdout + leak_run.result.stderr,
+                    )
+                    self.assertIn("LEAK", leak_run.result.stderr)
         finally:
             s5_server.shutdown()
             s5_server.server_close()
             s5_thread.join(timeout=2)
+
+
+class CheckerReportVerbTests(ScriptTestCase):
+    def report_args(self, report: Path, **overrides: str) -> list[str]:
+        values = {
+            "report": str(report),
+            "exit-code": "0",
+            "vpn-mode": "port-forwarding",
+            "http-failed": "0",
+            "http-unknown": "0",
+            "stack-profile": "full",
+            "proxy-enabled": "1",
+            "proxy-port": "8890",
+            "proxy-failed": "0",
+            "proxy-unknown": "1",
+            "tracker-mode": "private",
+            "socks5-enabled": "1",
+            "socks5-port": "1081",
+            "socks5-failed": "1",
+            "socks5-unknown": "0",
+            **overrides,
+        }
+        args: list[str] = []
+        for key, value in values.items():
+            args += [f"--{key}", value]
+        return args
+
+    def test_named_options_reach_the_report(self) -> None:
+        report = self.temporary_directory() / "report.json"
+        self.assertEqual(
+            STATUS_REPORT.verb_write_checker_report(self.report_args(report)), 0
+        )
+        written = json.loads(report.read_text())
+        expected = {
+            "exit_code": 0,
+            "vpn_mode": "port-forwarding",
+            "tracker_mode": "private",
+            "webui_reachable": True,
+            "proxy_enabled": True,
+            "proxy_port": 8890,
+            "socks5_enabled": True,
+            "socks5_port": 1081,
+        }
+        self.assertEqual({key: written[key] for key in expected}, expected)
+        self.assertEqual(stat.S_IMODE(report.stat().st_mode), 0o600)
+
+        STATUS_REPORT.verb_write_checker_report(
+            self.report_args(report, **{"http-unknown": "1", "proxy-port": "x"})
+        )
+        written = json.loads(report.read_text())
+        self.assertFalse(written["webui_reachable"])
+        self.assertEqual(written["proxy_port"], 8888)
+
+    def test_unknown_and_missing_options_write_nothing(self) -> None:
+        # The checker ignores this verb's failures so reporting can never change
+        # its verdict; a misspelt option must fail rather than drop a count.
+        report = self.temporary_directory() / "report.json"
+        for args in (
+            [*self.report_args(report), "--proxy-faild", "1"],
+            self.report_args(report)[2:],
+            [*self.report_args(report), "--socks5-port"],
+            [str(report), "0"],
+        ):
+            with self.subTest(args=args[-2:]), self.assertRaises(ValueError):
+                STATUS_REPORT.verb_write_checker_report(args)
+        self.assertFalse(report.exists())
 
 
 if __name__ == "__main__":

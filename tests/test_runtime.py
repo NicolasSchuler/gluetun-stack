@@ -21,6 +21,10 @@ from support import (
     write_executable,
 )
 
+# support puts lib/ on sys.path, so the package imports must follow it.
+# isort: split
+from gluetun_stack import runtime as RUNTIME
+
 
 class RuntimeFixture(ScriptTestCase):
     def prepare(self) -> tuple[Path, Path, dict[str, str]]:
@@ -795,20 +799,17 @@ class RuntimeTests(RuntimeFixture):
 
     def test_compose_no_trunc_tracks_version_and_metadata_is_bounded(self):
         # M1: Compose 2.22 omits --no-trunc while 2.23+ includes it.
-        from support import HELPERS
 
-        self.assertFalse(HELPERS.compose_supports_no_trunc("2.22.5"))
-        self.assertTrue(HELPERS.compose_supports_no_trunc("2.23.0"))
+        self.assertFalse(RUNTIME.compose_supports_no_trunc("2.22.5"))
+        self.assertTrue(RUNTIME.compose_supports_no_trunc("2.23.0"))
 
         root, project, env = self.prepare()
         self.save_runtime(project, "docker", "colima")
         env.update(
             FAKE_COMPOSE_VERSION="2.22.5",
             FAKE_COMPOSE_PS_REJECT_NO_TRUNC="1",
-            MONITOR_MAX_TICKS="1",
         )
-        write_executable(project / "check-connection.sh", "#!/bin/sh\nexit 0\n")
-        res = self.run_script(project, env, "monitor-stack.sh")
+        res = self.run_script(project, env, "check-connection.sh")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         ps_calls = [
             c["argv"]

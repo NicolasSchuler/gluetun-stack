@@ -150,6 +150,27 @@ public enum ActivityLogLineKind: Equatable, Sendable {
     }
 }
 
+public extension Color {
+    /// Text that explains something or reports status. `.secondary` measures 3.4 to
+    /// 3.9:1 at 10–11 pt in light mode, below the 4.5:1 that small text needs, so it
+    /// stays for labels, separators and symbols whose meaning is repeated elsewhere.
+    static let supportingText = Color(nsColor: .supportingText)
+}
+
+extension NSColor {
+    static let supportingText = NSColor(name: "supportingText") { appearance in
+        let match = appearance.bestMatch(from: [
+            .aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua,
+        ])
+        switch match {
+        case .darkAqua: return NSColor(white: 1, alpha: 0.68)
+        case .accessibilityHighContrastDarkAqua: return NSColor(white: 1, alpha: 0.86)
+        case .accessibilityHighContrastAqua: return NSColor(white: 0, alpha: 0.82)
+        default: return NSColor(white: 0, alpha: 0.62)
+        }
+    }
+}
+
 /// Timing for routine state changes. Exits run faster than entrances, and
 /// Reduce Motion swaps spatial moves for crossfades.
 public enum Motion {

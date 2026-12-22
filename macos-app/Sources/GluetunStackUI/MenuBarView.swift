@@ -36,6 +36,8 @@ public struct MenuBarView: View {
     var diskGuard: DiskGuardManager
     public var onOpenDashboard: () -> Void
     public var onOpenVPNSettings: (() -> Void)?
+    public var onOpenHistory: (() -> Void)?
+    public var onTestKillSwitch: (() -> Void)?
     public var onOpenSettings: (() -> Void)?
     public var onQuit: () -> Void
 
@@ -46,6 +48,8 @@ public struct MenuBarView: View {
         controller: AppController,
         initiallyOpenCountryDrawer: Bool = false,
         onOpenDashboard: @escaping () -> Void,
+        onOpenHistory: (() -> Void)? = nil,
+        onTestKillSwitch: (() -> Void)? = nil,
         onOpenVPNSettings: (() -> Void)? = nil,
         onOpenSettings: (() -> Void)? = nil,
         onQuit: @escaping () -> Void
@@ -55,6 +59,8 @@ public struct MenuBarView: View {
         self.powerGuard = controller.powerGuard
         self.diskGuard = controller.diskGuard
         self.onOpenDashboard = onOpenDashboard
+        self.onOpenHistory = onOpenHistory
+        self.onTestKillSwitch = onTestKillSwitch
         self.onOpenVPNSettings = onOpenVPNSettings
         self.onOpenSettings = onOpenSettings
         self.onQuit = onQuit
@@ -64,9 +70,7 @@ public struct MenuBarView: View {
     }
 
     public var body: some View {
-        let appearance = StatusAppearance.forStatus(
-            controller.status, busy: controller.busyOperation
-        )
+        let appearance = StatusAppearance.current(for: controller)
 
         VStack(alignment: .leading, spacing: 12) {
             statusHeader(appearance)
@@ -161,7 +165,7 @@ public struct MenuBarView: View {
     // MARK: - Status
 
     private func statusHeader(_ appearance: StatusAppearance) -> some View {
-        let isRunning = controller.status.state == .running && controller.busyOperation == nil
+        let isRunning = appearance.menuBarIcon == .connected
         let vpn = controller.status.vpn
         return HStack(alignment: .top, spacing: 10) {
             StatusIconBadge(
@@ -181,27 +185,27 @@ public struct MenuBarView: View {
                     let flag = controller.countryFlagPrefix(for: vpn.country).map { "\($0) " } ?? ""
                     Text("\(flag)\(vpn.locationLabel ?? "Proton VPN")")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.supportingText)
                     let detail = [vpn.exitIp, vpn.forwardedPort.map { "Port \($0)" }]
                         .compactMap { $0 }
                         .joined(separator: " · ")
                     if !detail.isEmpty {
                         Text(detail)
                             .font(.subheadline.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.supportingText)
                             .textSelection(.enabled)
                     }
                 } else {
                     Text(appearance.menuBarPrimaryLine)
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.supportingText)
                         .lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let secondary = appearance.menuBarSecondaryLine {
                     Label {
                         Text(secondary)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.supportingText)
                     } icon: {
                         Image(systemName: "lock.shield.fill")
                             .foregroundStyle(appearance.tint)
@@ -210,12 +214,34 @@ public struct MenuBarView: View {
                 }
             }
             .accessibilityElement(children: .combine)
+            .help(StatusAppearance.scopeExplanation(for: controller.status.profile))
             Spacer(minLength: 0)
         }
     }
 
     @ViewBuilder
     private var alertsSection: some View {
+        if let info = StatusLoadAlertPresentation(
+            freshness: controller.statusFreshness,
+            reason: controller.statusLoadError
+        ) {
+            NoticeBanner(
+                symbol: "exclamationmark.triangle.fill",
+                tint: .orange,
+                title: info.title,
+                message: info.message,
+                actions: [
+                    NoticeAction(
+                        controller.isRetryingStatusRead ? "Checking…" : "Retry",
+                        isProminent: true,
+                        isDisabled: controller.isRetryingStatusRead
+                    ) {
+                        Task { await controller.retryStatusRead() }
+                    },
+                ]
+            )
+        }
+
         if let alert = controller.unacknowledgedAlert {
             let info = SafetyAlertPresentation(alert: alert)
             NoticeBanner(
@@ -233,11 +259,11 @@ public struct MenuBarView: View {
             NoticeBanner(
                 symbol: "eye.slash.fill",
                 tint: .orange,
-                title: "Safety Monitor Isn't Watching",
-                message: "Failed checks won't stop the stack automatically until a new monitor starts.",
+                title: "Safety Monitor Isn’t Watching",
+                message: "A leak wouldn’t stop the stack automatically until the monitor runs again.",
                 actions: [
                     NoticeAction(
-                        "Recheck & Restart Monitor",
+                        "Restart Monitor",
                         isProminent: true,
                         isDisabled: !controller.canMutateStack
                     ) {
@@ -269,6 +295,8 @@ public struct MenuBarView: View {
             )
         }
 
+        MeteredNetworkNotice(controller: controller)
+
         if case let .driveDetachedWhileRunning(vol, needsRestart) = diskGuard.alertState {
             NoticeBanner(
                 symbol: "externaldrive.badge.xmark",
@@ -284,8 +312,9 @@ public struct MenuBarView: View {
             NoticeBanner(
                 symbol: "exclamationmark.circle.fill",
                 tint: .red,
-                title: "Action Failed",
-                message: err,
+                title: "Last Action Failed",
+                message: CLIMessageText.sentence(from: err),
+                footnote: controller.lastErrorHint,
                 actionTitle: "Dismiss",
                 onAction: { controller.lastErrorMessage = nil }
             )
@@ -396,7 +425,7 @@ public struct MenuBarView: View {
                             .foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 8)
-                    .frame(width: 124, height: 28)
+                    .frame(minWidth: 124, minHeight: 28, maxHeight: 28)
                     .contentShape(Rectangle())
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -440,12 +469,12 @@ public struct MenuBarView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(detail.isEmpty ? busy.label : detail)
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.supportingText)
                         .lineLimit(2)
                     if isReconnecting(busy) && torrents.activeCount > 0 {
                         Text("Active transfers paused until verified")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.subheadline)
+                            .foregroundStyle(Color.supportingText)
                     }
                 }
                 Spacer(minLength: 0)
@@ -457,6 +486,20 @@ public struct MenuBarView: View {
                 }
             }
             .padding(.vertical, 4)
+        } else if !controller.statusFreshness.hasStatus {
+            // Offering Start or Stop would guess at the state; the banner has Retry.
+            EmptyView()
+        } else if controller.status.isLeakStopUnconfirmed {
+            let stop = StackCommand.stopEverythingNow(controller)
+            Button(action: stop.perform) {
+                Label(stop.title, systemImage: "stop.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .controlSize(.large)
+            .disabled(!stop.isEnabled)
+            .help("Stop every container at once and verify that nothing is left running")
         } else if controller.status.state.isActiveOrTransitioning {
             Button {
                 Task { await controller.stopStack() }
@@ -630,8 +673,8 @@ public struct MenuBarView: View {
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.primary)
                         Text(clip.displayName)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.subheadline)
+                            .foregroundStyle(Color.supportingText)
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
@@ -640,7 +683,7 @@ public struct MenuBarView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Add \"\(clip.displayName)\" from clipboard")
+            .help("Add “\(clip.displayName)” from clipboard")
 
             Button {
                 torrents.clearClipboardMagnet()
@@ -680,7 +723,7 @@ public struct MenuBarView: View {
 
             if let copied = viewModel.copiedNotice {
                 Label {
-                    Text(copied).foregroundStyle(.secondary)
+                    Text(copied).foregroundStyle(Color.supportingText)
                 } icon: {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                 }
@@ -703,6 +746,12 @@ public struct MenuBarView: View {
                 Task { await controller.checkConnection() }
             }
             .disabled(controller.busyOperation != nil || !state.isActiveOrTransitioning)
+
+            if let onTestKillSwitch {
+                let command = StackCommand.testKillSwitch(controller, openWindow: onTestKillSwitch)
+                Button(command.title, action: command.perform)
+                    .disabled(!command.isEnabled)
+            }
 
             Button("Rotate Exit IP") {
                 viewModel.isCountryDrawerOpen = false
@@ -741,7 +790,7 @@ public struct MenuBarView: View {
                         )
                     )
                     Toggle(
-                        "Stop VPN When Downloads Finish",
+                        "Stop VPN When Done",
                         isOn: Binding(
                             get: { powerGuard.isAutoStopActive },
                             set: { _ = powerGuard.setAutoStopWhenDone($0) }
@@ -757,6 +806,9 @@ public struct MenuBarView: View {
 
             Divider()
 
+            if let onOpenHistory {
+                Button("Show History…", action: onOpenHistory)
+            }
             if let onOpenSettings {
                 Button("Settings…", action: onOpenSettings)
             }

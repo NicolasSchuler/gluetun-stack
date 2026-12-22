@@ -37,13 +37,13 @@ struct SettingsFeedbackLabel: View {
     var body: some View {
         Label {
             Text(feedback.text)
-                .foregroundStyle(feedback.kind == .failure ? .primary : .secondary)
+                .foregroundStyle(feedback.kind == .failure ? Color.primary : Color.supportingText)
                 .fixedSize(horizontal: false, vertical: true)
         } icon: {
             Image(systemName: symbol)
                 .foregroundStyle(tint)
         }
-        .font(.caption)
+        .font(.subheadline)
     }
 
     private var symbol: String {
@@ -80,8 +80,8 @@ struct SettingLabel: View {
             Text(title)
             if let detail {
                 Text(detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.subheadline)
+                    .foregroundStyle(Color.supportingText)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -98,8 +98,8 @@ struct SettingsFooter<Content: View>: View {
         VStack(alignment: .leading, spacing: 4) {
             content
         }
-        .font(.caption)
-        .foregroundStyle(.secondary)
+        .font(.subheadline)
+        .foregroundStyle(Color.supportingText)
         .multilineTextAlignment(.leading)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -236,7 +236,7 @@ public enum DurationText {
 public enum ConfigWarningText {
     public static func humanized(_ warning: String) -> String {
         if warning.hasPrefix("switched VPN_MODE to port-forwarding-off") {
-            return "VPN mode switched to Standard: the VPN Only profile doesn't use port forwarding."
+            return "VPN mode switched to Port Forwarding Off: the VPN Only profile doesn’t use port forwarding."
         }
         if warning.hasPrefix("enabled VPN_PROXY_ENABLED=1") {
             return "Shared HTTP proxy turned on: the SOCKS5h listener requires it."
@@ -255,7 +255,7 @@ public enum WireGuardWarningText {
     ) -> String {
         switch warning.code {
         case "nat_pmp_disabled":
-            return "This file was made with NAT-PMP (Port Forwarding) off, so Port Forwarding mode would time out. Download a new configuration from Proton VPN with NAT-PMP on, or choose Standard (No Port Forwarding) \(whereToChangeMode)."
+            return "This file was made with NAT-PMP (Port Forwarding) off, so Port Forwarding mode would time out. Download a new configuration from Proton VPN with NAT-PMP on, or choose Port Forwarding Off \(whereToChangeMode)."
         case "nat_pmp_unknown":
             return "This file does not say whether NAT-PMP (Port Forwarding) is on, so it could not be checked for Port Forwarding mode in advance."
         case "moderate_nat_conflict":

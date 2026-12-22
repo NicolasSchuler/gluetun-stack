@@ -65,8 +65,8 @@ public struct CountryPickerSection: View {
                     .font(.callout.weight(.semibold))
                 Spacer()
                 Text("\(compatibleSelectedCount) compatible selected")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(Color.supportingText)
             }
 
             if !catalog.catalogAvailable {
@@ -74,7 +74,7 @@ public struct CountryPickerSection: View {
                     symbol: "globe",
                     tint: StatusPalette.inProgress,
                     title: "Showing Built-In Privacy Defaults",
-                    message: "Start the VPN once to download Proton's live server catalog and browse all available countries with server counts."
+                    message: "Start the VPN once to download Proton’s live server catalog and browse all available countries with server counts."
                 )
             }
 
@@ -83,7 +83,7 @@ public struct CountryPickerSection: View {
                     symbol: "exclamationmark.octagon.fill",
                     tint: .red,
                     title: "No Compatible Countries Selected",
-                    message: "Select at least one country supported by \(model.selectedVpnMode.title), or apply this mode's privacy defaults.",
+                    message: "Select at least one country supported by \(model.selectedVpnMode.title), or apply this mode’s privacy defaults.",
                     actionTitle: "Use Mode Defaults",
                     onAction: {
                         model.selectedCountries = Set(catalog.defaults)
@@ -200,8 +200,8 @@ public struct CountryPickerSection: View {
                 Spacer()
 
                 Text("Mixed = physical + Smart Routing")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.subheadline)
+                    .foregroundStyle(Color.supportingText)
             }
 
             // Country list container
@@ -213,7 +213,7 @@ public struct CountryPickerSection: View {
                             .foregroundStyle(.secondary)
                         Text("No matching countries")
                             .font(.callout)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.supportingText)
                     }
                     .frame(maxWidth: .infinity, minHeight: 140)
                 } else {
@@ -264,14 +264,14 @@ public struct CountryPickerSection: View {
                 if entry.recommended {
                     Text("Default")
                         .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.supportingText)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1.5)
                         .background(
                             Capsule(style: .continuous)
                                 .fill(Color.secondary.opacity(0.14))
                         )
-                        .help("Included in this VPN mode's privacy-first default country pool.")
+                        .help("Included in this VPN mode’s privacy-first default country pool.")
                 }
 
                 // Badge tints stay on the fills; their text stays primary for
@@ -315,8 +315,8 @@ public struct CountryPickerSection: View {
 
                 if let count = entry.serverCount {
                     Text("\(count) \(count == 1 ? "server" : "servers")")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(Color.supportingText)
                         .frame(width: 72, alignment: .trailing)
                 }
             }

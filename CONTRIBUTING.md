@@ -1,6 +1,6 @@
 # Contributing
 
-[Project](README.md) / **Contributing** · [Run the checks](#run-the-checks) · [Write docs](#writing-documentation) · [Update images](#bump-a-pinned-image)
+[Project](README.md) / **Contributing** · [Run the checks](#run-the-checks) · [Write docs](#writing-documentation) · [Check a new image](#check-a-new-image)
 
 Issues and pull requests are welcome. Please [report security problems
 privately](SECURITY.md#reporting-a-vulnerability).
@@ -10,18 +10,24 @@ privately](SECURITY.md#reporting-a-vulnerability).
 
 ## Run the checks
 
-Run these from the repository root. They need Python 3.11 or newer, `ruff` and
-`shellcheck`, but no VPN, container VM or Proton account.
+Run these from the repository root. They need Python 3.11 or newer, `ruff`,
+`pyright` and `shellcheck` (`brew install ruff pyright shellcheck`), but no VPN,
+container VM or Proton account.
 
 ```sh
 python3 -m unittest discover -s tests
 PYTHONPATH=tests TEST_CONTAINER_ENGINE=docker python3 -m unittest test_checker test_lifecycle test_monitor test_compose test_runtime.ProductionHelperTests test_packaging_cli test_proxy_guard test_torrent_cli test_dns_and_socks5 test_wireguard_tuning test_completion_hooks -v
 ruff check .
+pyright
 shellcheck -s sh ./*.sh gluetun-stack lib/*.sh qbittorrent/sync-trackers.sh packaging/*.sh
 ```
 
 The second command repeats the safety tests with the fake Docker engine.
 Pass all scripts to ShellCheck together so it can resolve sourced helpers.
+With [`just`](https://just.systems) installed, `just check` runs every linter
+and test, including the Mac app’s, and `just install-hooks` adds the fast ones
+to `git commit`.
+
 The [CI workflow](.github/workflows/ci.yml) runs the offline tests on macOS
 with Python 3.11, 3.13 and latest 3.x (plus Swift unit tests) for each push to
 `main` and pull request. It also runs `ruff`, `shellcheck`,
@@ -30,6 +36,19 @@ with Python 3.11, 3.13 and latest 3.x (plus Swift unit tests) for each push to
 For faster local runs across CPU cores, `python3 tests/run_tests.py` (or with
 `TEST_CONTAINER_ENGINE=docker` and module names) runs the same `unittest`
 suite in parallel.
+
+### Work on the Mac app
+
+The app is a Swift package in `macos-app/`. Building it needs Xcode, or
+Apple’s command line tools.
+
+| Command | What it does |
+| --- | --- |
+| `just test-swift` | Builds the app’s code and runs its tests. Warnings count as errors. |
+| `just install` | Builds the app and replaces `/Applications/Gluetun Stack.app`. Stop the VPN and quit the app first. |
+| `just docs-images` | Draws the [screenshots](docs/artwork.md#screenshots) again from sample data. |
+| `just lint-swift-deadcode` | Looks for unused Swift code. Needs `brew install periphery`. |
+| `just clean` | Deletes build output and Python caches, and keeps your settings and state. |
 
 ### Check a configured installation
 
@@ -61,8 +80,26 @@ test in its subject’s file and explain which behavior it protects.
 | `test_runtime_helpers.py` | `.runtime.json` safety, endpoint and machine metadata, Compose versions, lifecycle guard ownership. |
 | `test_helpers.py` | `lib/`: mode table, country grammar, dotenv reader, managed `.env` block, qBittorrent settings, namespace parsers. |
 | `test_geoip.py` | MMDB reader, decoding budgets, bounded DB-IP download. |
-| `test_trackers.py` | Tracker sync validation. |
-| [`test_documentation.py`](tests/test_documentation.py) | The first-time key import from the setup guide, using disposable files. |
+| `test_trackers.py` | `sync-trackers.sh`: which tracker addresses are accepted, download limits, writing the list. |
+| `test_proxy_guard.py` | `proxy-guard.py`: sign-in, blocked destinations, connection limits, HTTP and SOCKS5h. |
+| `test_dns_and_socks5.py` | DNS presets and blocking, the SOCKS5h overlay, the audit of attached containers. |
+| `test_wireguard_tuning.py` | Reading a Proton `.conf` file, cities, hostnames and packet size. |
+| `test_torrent_cli.py` | `gluetun-stack torrent` and its loopback client. |
+| `test_completion_hooks.py` | Commands and webhooks that run when a download finishes. |
+| `test_observe.py` | The monitor’s single reading, its signature, and when startup’s check counts. |
+| `test_self_test.py` | `gluetun-stack self-test`: what counts as an escape, and what as no answer. |
+| `test_safety_alerts.py` | Leak and shutdown alerts to a webhook, and what they reveal. |
+| `test_images.py` | `images` and `prune-images`: tested versions, and which images are never removed. |
+| `test_journal.py` | The local history: what is recorded, tamper evidence, retention. |
+| `test_packaging_cli.py` | The release archive, separate code and state folders, the unified CLI. |
+| `test_e2e_harness.py` | The interlocks that keep live tests away from your own stack. |
+| `test_macos_host_integration.py` | File and process behavior on a real Mac. Skipped elsewhere. |
+| `test_dead_code.py` | Unused helpers, drift between `justfile` and CI, broken documentation links. |
+| [`test_documentation.py`](tests/test_documentation.py) | The key import from the setup guide, the emergency stop, the app guide and its images. |
+
+The app’s tests are in `macos-app/Tests/`. The tests that need a real
+container VM are in `e2e/` and never run by themselves. See
+[Live runs](#live-runs).
 
 The fast fixtures can emulate engine and Compose verification. CI also runs
 `ProductionHelperTests` on both runtimes with those shortcuts disabled. These
@@ -112,6 +149,7 @@ Use repository-relative links so the docs work in a checkout.
 | --- | --- |
 | First installation or sign-in | [Getting started](docs/getting-started.md) |
 | Options, defaults or exit codes | [Commands](docs/commands.md) and [Configuration](docs/configuration.md) |
+| The Mac app’s wording, layout or screenshots | [Use the Mac app](docs/app.md) and [Screenshots](docs/artwork.md#screenshots) |
 | An operator task or failure | [Maintenance](docs/maintenance.md) or [Troubleshooting](docs/troubleshooting.md) |
 | Safety guarantees, checks or limits | [Verification](docs/verification.md) and [Architecture](docs/architecture.md) |
 | Application scope or key guidance for assistants | [`llms.txt`](llms.txt) |
@@ -132,30 +170,27 @@ before a command and describe what success looks like afterwards.
   the key import. Keep the first block in [Run the checks](#run-the-checks)
   consistent with [`AGENTS.md`](AGENTS.md).
 
-## Bump a pinned image
+<a id="bump-a-pinned-image"></a>
 
-Both images in `compose.yaml` track `:latest` (`qmcgaw/gluetun:latest` and
-`qbittorrentofficial/qbittorrent-nox:latest`). The Gluetun YAML anchor
-(`&gluetun-image`) also covers `trackers-sync`. Dependabot checks the
-SHA-pinned GitHub Actions weekly (required by `zizmor` in CI). Verify image
-pulls with an authorized live start before relying on a new upstream build.
+## Check a new image
 
-1. Read the Gluetun or qBittorrent release notes.
-2. Validate the configuration and pull the latest images.
+The stack follows the `latest` tag of both images, `qmcgaw/gluetun` and
+`qbittorrentofficial/qbittorrent-nox`. The tracker sync uses the same Gluetun
+image, and the proxy uses `python:3-alpine`. Nothing in the repository changes
+when a new image is released, so check each one on a real stack.
 
-   ```sh
-   ./stack-compose.sh config --quiet
-   ./stack-compose.sh pull
-   ```
-
-3. Start the stack, which recreates changed services, runs the live check,
-   attempts rollback on failure and keeps the saved VPN selection.
+1. Read the [Gluetun](https://github.com/qdm12/gluetun/releases) or
+   [qBittorrent](https://www.qbittorrent.org/news) release notes.
+2. Download the images and restart on them. If the new images don’t pass the
+   live check, this goes back to the previous ones.
 
    ```sh
-   ./start-stack.sh
+   ./gluetun-stack upgrade-images
    ```
 
-4. Run the offline checks to verify Compose and helper invariants.
+3. Confirm the image behavior below, then run the offline checks.
+
+Dependabot updates the GitHub Actions, which are pinned by commit.
 
 ### Confirm the image behavior
 

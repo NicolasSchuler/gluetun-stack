@@ -7,7 +7,7 @@ struct SettingsSecurityTab: View {
     @Bindable var model: SettingsViewModel
 
     private var stackIsRunning: Bool {
-        controller.status.state.isActiveOrTransitioning
+        controller.status.mayHaveRunningContainers
     }
 
     var body: some View {
@@ -30,8 +30,8 @@ struct SettingsSecurityTab: View {
                         )
                         .font(.callout.weight(.medium))
                         Text("Saved in the data folder, readable only by your user account and never logged.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.subheadline)
+                            .foregroundStyle(Color.supportingText)
                     }
                     Spacer()
                     Button("Replace from .conf…") {
@@ -53,6 +53,13 @@ struct SettingsSecurityTab: View {
                         }
                     }
                     .disabled(stackIsRunning || !controller.canMutateStack)
+                }
+
+                if controller.status.wireguardKeyNeedsRenewal, let age = controller.status.wireguardKeyAgeDays {
+                    SettingsFeedbackLabel(
+                        "This key is \(age) days old, and Proton configurations last a year. Extend yours at account.protonvpn.com, or replace it here.",
+                        kind: .warning
+                    )
                 }
 
                 if let preflight = model.lastWgPreflight {
@@ -94,7 +101,7 @@ struct SettingsSecurityTab: View {
                     if let msg = model.passwordSavedMessage {
                         SettingsFeedbackLabel(msg)
                     } else if !model.newPassword.isEmpty && model.newPassword != model.confirmPassword {
-                        SettingsFeedbackLabel("Passwords don't match.", kind: .failure)
+                        SettingsFeedbackLabel("Passwords don’t match.", kind: .failure)
                     }
                     Spacer()
                     Button("Change Password") {
@@ -118,8 +125,8 @@ struct SettingsSecurityTab: View {
                 Text("qBittorrent Web UI Password")
             } footer: {
                 SettingsFooter {
-                    Text("Changes qBittorrent's password, stored as a salted hash, and the copy this app uses to show your transfers, kept in a file only your user account can read.")
-                        .help("qBittorrent keeps a PBKDF2 hash; the app's copy is a mode-600 secret file.")
+                    Text("Changes qBittorrent’s password, stored as a salted hash, and the copy this app uses to show your transfers, kept in a file only your user account can read.")
+                        .help("qBittorrent keeps a PBKDF2 hash; the app’s copy is a mode-600 secret file.")
                 }
             }
 
@@ -141,8 +148,8 @@ struct SettingsSecurityTab: View {
                         )
                         .font(.callout.weight(.medium))
                         Text("Two separate passwords, one for apps on this Mac and one between the proxy and the VPN, each in a file only your user account can read. New credentials apply on the next start.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.subheadline)
+                            .foregroundStyle(Color.supportingText)
                     }
                     Spacer()
                     Button("Rotate Credentials") {
@@ -166,8 +173,8 @@ struct SettingsSecurityTab: View {
                     isExpanded: $model.showEnforcedProtections
                 ) {
                     VStack(alignment: .leading, spacing: 5) {
-                        protectionRow("Kill switch & firewall", "Inside Gluetun, traffic that doesn't use the VPN, including plain DNS, is blocked.")
-                        protectionRow("Network isolation", "qBittorrent reaches the network only through the VPN container. The shared proxy stays outside that container's network.")
+                        protectionRow("Kill switch & firewall", "Inside Gluetun, traffic that doesn’t use the VPN, including plain DNS, is blocked.")
+                        protectionRow("Network isolation", "qBittorrent reaches the network only through the VPN container. The shared proxy stays outside that container’s network.")
                         protectionRow("This Mac only", "The Web UI (127.0.0.1:8080) and the optional proxy accept connections only from this Mac. The proxy needs a password and refuses requests to private networks.")
                         protectionRow("Gluetun control server", "Reachable only inside the VPN container, and it refuses every request.")
                         protectionRow("DNS, IPv6 & restarts", "Encrypted DNS with rebinding protection. IPv6 is off. Containers never restart on their own.")
@@ -186,15 +193,15 @@ struct SettingsSecurityTab: View {
     private func protectionRow(_ title: String, _ detail: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: "checkmark.shield.fill")
-                .font(.caption)
+                .font(.subheadline)
                 .foregroundStyle(.green)
                 .accessibilityHidden(true)
             Text(title)
-                .font(.caption.weight(.medium))
+                .font(.subheadline.weight(.medium))
                 .frame(width: 140, alignment: .leading)
             Text(detail)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.subheadline)
+                .foregroundStyle(Color.supportingText)
             Spacer(minLength: 0)
         }
     }

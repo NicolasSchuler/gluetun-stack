@@ -103,7 +103,6 @@ struct MenuBarIconTests {
             (.running, .connected),
             (.starting, .transitioning),
             (.notReady, .transitioning),
-            (.stopping, .transitioning),
             (.stopped, .stopped),
             (.runningUnmonitored, .warning),
             (.degraded, .warning),
@@ -115,10 +114,10 @@ struct MenuBarIconTests {
             let appearance = StatusAppearance.forStatus(StackStatus(state: state), busy: nil)
             #expect(appearance.menuBarIcon == expectedIcon)
 
-            // A leak keeps the colorized crimson glyph even in monochrome
-            // mode, so an emergency stop stands out in the menu bar.
+            // Leaks and warnings keep the colorized glyph even in monochrome
+            // mode, so they stand out from Connected in the menu bar.
             let mono = appearance.makeMenuBarImage(style: .monochrome)
-            #expect(mono.isTemplate == (expectedIcon != .leak))
+            #expect(mono.isTemplate == ![.leak, .warning].contains(expectedIcon))
             #expect(mono.size == MenuBarIconLoader.pointSize)
             #expect(mono.accessibilityDescription == appearance.menuBarAccessibilityLabel)
 
@@ -134,6 +133,38 @@ struct MenuBarIconTests {
         for busy in busyCases {
             let appearance = StatusAppearance.forStatus(StackStatus(state: .stopped), busy: busy)
             #expect(appearance.menuBarIcon == .transitioning)
+        }
+    }
+
+    /// A status badge of about 6 pt changes fewer than 10% of the glyph. "In progress"
+    /// and "unknown" stay template images, so their shape alone has to carry the state.
+    @Test("Monochrome in-progress and unknown icons have their own silhouette at every scale")
+    func monochromeStatesDifferInShape() throws {
+        func opaquePixels(_ icon: MenuBarIcon, width: Int) throws -> Set<Int> {
+            let image = try #require(MenuBarIconLoader.loadBundledImage(for: icon, style: .monochrome))
+            let rep = try #require(
+                image.representations.compactMap { $0 as? NSBitmapImageRep }.first { $0.pixelsWide == width }
+            )
+            var pixels = Set<Int>()
+            for y in 0..<rep.pixelsHigh {
+                for x in 0..<rep.pixelsWide where (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.4 {
+                    pixels.insert(y * width + x)
+                }
+            }
+            return pixels
+        }
+
+        let pairs: [(MenuBarIcon, MenuBarIcon)] = [
+            (.unknown, .connected), (.transitioning, .connected),
+            (.unknown, .transitioning), (.unknown, .stopped), (.transitioning, .stopped),
+        ]
+        for width in [18, 36, 54] {
+            for (first, second) in pairs {
+                let a = try opaquePixels(first, width: width)
+                let b = try opaquePixels(second, width: width)
+                let changed = Double(a.symmetricDifference(b).count) / Double(a.union(b).count)
+                #expect(changed > 0.3, "\(first) and \(second) look alike at \(width)px (\(changed))")
+            }
         }
     }
 

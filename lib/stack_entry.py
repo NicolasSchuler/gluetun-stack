@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Lightweight cached-bytecode entrypoint for stack_helpers.
+"""Cached-bytecode entry point for the shell helper verbs.
 
-Executing `python3 lib/stack_helpers.py` compiles 6,900+ lines from source on
-every call because CPython never caches `.pyc` for `__main__`. Routing shell
-helper calls through this tiny shim imports `stack_helpers` from `.pyc` instead.
+CPython never caches `.pyc` for `__main__`, so the shell runs this shim and it
+imports `stack_helpers` (which checks the Python version first) from its cached
+bytecode; the verb's own module is then imported from `.pyc` as well.
 """
 
 from __future__ import annotations

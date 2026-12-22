@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import secrets
 import stat
 from contextlib import suppress
 from pathlib import Path
@@ -117,8 +116,11 @@ def open_parent_directory(
     return opener(parent), path.name
 
 
-def read_safe_bytes(path: Path, *, max_bytes: int) -> bytes:
-    """Read a regular, unshared, user-owned file without following symlinks."""
+def read_safe_bytes(path: Path, *, max_bytes: int, tail: bool = False) -> bytes:
+    """Read a regular, unshared, user-owned file without following symlinks.
+
+    A larger file raises, or yields its last max_bytes when tail is set.
+    """
     directory, name = open_parent_directory(path)
     try:
         descriptor = os.open(
@@ -127,7 +129,11 @@ def read_safe_bytes(path: Path, *, max_bytes: int) -> bytes:
             dir_fd=directory,
         )
         with os.fdopen(descriptor, "rb") as handle:
-            check_private_owner(os.fstat(handle.fileno()), regular=True)
+            info = os.fstat(handle.fileno())
+            check_private_owner(info, regular=True)
+            if tail:
+                handle.seek(max(0, info.st_size - max_bytes))
+                return handle.read(max_bytes)
             data = handle.read(max_bytes + 1)
             if len(data) > max_bytes:
                 raise ValueError(f"{path} exceeds {max_bytes} bytes")
@@ -201,7 +207,7 @@ def atomic_write_in_dir(
             finally:
                 os.close(existing)
     prefix = filename if filename.startswith(".") else f".{filename}"
-    temp_name = f"{prefix}-{secrets.token_hex(12)}"
+    temp_name = f"{prefix}-{os.urandom(12).hex()}"
     fd = os.open(
         temp_name,
         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -242,3 +248,32 @@ def write_secret_atomically(secrets_fd: int, filename: str, value: str) -> None:
         mode=0o600,
         check_existing_owner=True,
     )
+
+
+def open_runtime_directory(path: Path) -> int:
+    """Open a user-owned directory without following symlinks; caller closes it."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        check_private_owner(os.fstat(descriptor))
+    except (OSError, ValueError):
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def open_runtime_file(directory: int, name: str, *, create: bool = False) -> int:
+    """Open name as a user-owned, single-link regular file (created mode 600).
+
+    O_NOFOLLOW and O_NONBLOCK keep a planted symlink or FIFO from being used.
+    """
+    # NONBLOCK prevents a planted FIFO from hanging a lifecycle operation.
+    flags = (os.O_RDWR if create else os.O_RDONLY) | os.O_NOFOLLOW | os.O_NONBLOCK
+    if create:
+        flags |= os.O_CREAT
+    descriptor = os.open(name, flags, 0o600, dir_fd=directory)
+    try:
+        check_private_owner(os.fstat(descriptor), regular=True)
+    except (OSError, ValueError):
+        os.close(descriptor)
+        raise
+    return descriptor

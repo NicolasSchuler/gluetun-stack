@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Direct cached-bytecode entrypoint for user-facing `gluetun-stack` CLI commands.
+"""Cached-bytecode entry point for the Python `gluetun-stack` commands.
 
-Breaks the circular dispatch where `gluetun-stack` previously invoked
-`lib/stack_helpers.py` as `__main__`, which then imported `stack_cli`, which
-re-imported `stack_helpers` a second time.
+The `gluetun-stack` launcher runs ``cli_main.py COMMAND -- POSITIONALS ARGS``;
+`gluetun_stack.cli.COMMANDS` lists the commands and the positionals each takes.
 """
 
 from __future__ import annotations
@@ -20,96 +19,19 @@ def _strip_separator(args: list[str]) -> list[str]:
     return args[1:] if args and args[0] == "--" else args
 
 
-def _dispatch_cli(command: str, clean: list[str]) -> int:
-    import stack_cli
+def _report_failure(command: str, args: list[str], exc: Exception) -> None:
+    from gluetun_stack.errors import UsageError
 
-    if command == "status":
-        if len(clean) < 2:
-            raise ValueError("status requires code_dir and state_dir")
-        code_arg, state_arg, rest = clean[0], clean[1], clean[2:]
-        as_json = False
-        probe = False
-        for flag in rest:
-            if flag == "--json":
-                as_json = True
-            elif flag == "--probe":
-                probe = True
-            elif flag in ("-h", "--help"):
-                print("Usage: gluetun-stack status [--json] [--probe]")
-                return 0
-            elif flag.startswith("-"):
-                raise ValueError(f"unknown status option: {flag}")
-            else:
-                raise ValueError(f"unexpected status argument: {flag}")
-        return stack_cli.cmd_status(
-            Path(code_arg), Path(state_arg), as_json=as_json, probe=probe
-        )
-    if command == "qbt-password":
-        if len(clean) < 2:
-            raise ValueError("qbt-password requires code_dir and state_dir")
-        return stack_cli.cmd_qbt_password(
-            Path(clean[0]), Path(clean[1]), clean[2:]
-        )
-    if command == "init":
-        if len(clean) < 3:
-            raise ValueError("init requires code_dir, state_dir, and python")
-        return stack_cli.run_init(
-            Path(clean[0]), Path(clean[1]), clean[2], clean[3:]
-        )
-    if command == "launchd":
-        if len(clean) < 3:
-            raise ValueError("launchd requires code_dir, state_dir, and python")
-        return stack_cli.manage_launchd(
-            Path(clean[0]), Path(clean[1]), clean[2], clean[3:]
-        )
-    if command == "migrate":
-        if len(clean) < 2:
-            raise ValueError("migrate requires code_dir and state_dir")
-        return stack_cli.cmd_migrate(Path(clean[0]), Path(clean[1]), clean[2:])
-    if command == "config":
-        if len(clean) < 2:
-            raise ValueError("config requires code_dir and state_dir")
-        return stack_cli.manage_config(Path(clean[0]), Path(clean[1]), clean[2:])
-    if command == "countries":
-        if len(clean) < 1:
-            raise ValueError("countries requires state_dir")
-        return stack_cli.manage_countries(Path(clean[0]), clean[1:])
-    if command == "wireguard-key":
-        if len(clean) < 1:
-            raise ValueError("wireguard-key requires state_dir")
-        return stack_cli.manage_wireguard_key(Path(clean[0]), clean[1:])
-    if command == "runtime":
-        if len(clean) < 2:
-            raise ValueError("runtime requires code_dir and state_dir")
-        return stack_cli.manage_runtime(Path(clean[0]), Path(clean[1]), clean[2:])
-    if command == "proxy":
-        if len(clean) < 2:
-            raise ValueError("proxy requires code_dir and state_dir")
-        return stack_cli.manage_proxy(Path(clean[0]), Path(clean[1]), clean[2:])
-    if command == "run":
-        if len(clean) < 2:
-            raise ValueError("run requires code_dir and state_dir")
-        return stack_cli.run_via_proxy(Path(clean[0]), Path(clean[1]), clean[2:])
-    if command == "torrent":
-        if len(clean) < 2:
-            raise ValueError("torrent requires code_dir and state_dir")
-        return stack_cli.manage_torrent(Path(clean[0]), Path(clean[1]), clean[2:])
-    if command == "upgrade-images":
-        if len(clean) < 2:
-            raise ValueError("upgrade-images requires code_dir and state_dir")
-        return stack_cli.manage_upgrade_images(
-            Path(clean[0]), Path(clean[1]), clean[2:]
-        )
-    if command == "reconnect":
-        if len(clean) < 2:
-            raise ValueError("reconnect requires code_dir and state_dir")
-        return stack_cli.manage_reconnect(Path(clean[0]), Path(clean[1]), clean[2:])
-    if command == "diagnose":
-        if len(clean) < 2:
-            raise ValueError("diagnose requires code_dir and state_dir")
-        return stack_cli.manage_diagnose(Path(clean[0]), Path(clean[1]), clean[2:])
-    print(f"FAIL: unknown command: {command}", file=sys.stderr)
-    return 2
+    print(f"FAIL: {exc}", file=sys.stderr)
+    if isinstance(exc, UsageError):
+        print(f"See: gluetun-stack {command} --help", file=sys.stderr)
+    # Scripts that asked for JSON get JSON. After `run`, options belong to the
+    # command that the user wants to run.
+    if "--json" in args and command != "run":
+        import json
+
+        payload = {"schema_version": 1, "status": "error", "error": str(exc)}
+        print(json.dumps(payload, indent=2, sort_keys=True))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -121,10 +43,16 @@ def main(argv: list[str] | None = None) -> int:
     command, raw = arguments[0], arguments[1:]
     clean = _strip_separator(raw)
     try:
-        return _dispatch_cli(command, clean)
+        from gluetun_stack.cli import run_command
+
+        status = run_command(command, clean)
     except (EOFError, OSError, ValueError, KeyError, TypeError) as exc:
-        print(f"FAIL: {exc}", file=sys.stderr)
+        _report_failure(command, clean, exc)
         return 1
+    if status is None:
+        print(f"FAIL: unknown command: {command}", file=sys.stderr)
+        return 2
+    return status
 
 
 if __name__ == "__main__":

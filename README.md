@@ -2,7 +2,7 @@
   <img src="docs/assets/tunnel-crab-icon.webp" width="120" height="120" alt=""><br>
   gluetun-stack
 </h1>
-<p align="center"><strong>qBittorrent through Proton VPN on macOS</strong></p>
+<p align="center"><strong>qBittorrent through Proton VPN on macOS.<br>If the VPN fails its checks, everything stops.</strong></p>
 <p align="center">
   <a href="docs/getting-started.md"><strong>Get started</strong></a> ·
   <a href="docs/verification.md">How it works</a> ·
@@ -10,28 +10,125 @@
   <a href="docs/README.md">Docs</a>
 </p>
 
-Use qBittorrent in your browser while Gluetun routes torrent traffic through
-Proton’s WireGuard tunnel. Your other Mac apps keep their usual connection—or
-optionally opt into the verified tunnel via the authenticated loopback HTTP/HTTPS
-`CONNECT` proxy guard (`VPN_PROXY_ENABLED=1`, `gluetun-stack run`, or
-`STACK_PROFILE=vpn-only`).
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screens/hero-dark.webp">
+  <img src="docs/assets/screens/hero-light.webp" width="880" alt="The Mac app while connected: the window shows Connected &amp; Verified in Zurich with three Linux ISOs transferring, and the menu bar panel beside it shows the same status.">
+</picture>
+<br><sub>The Mac app while connected. The command line and your browser work too. Sample data.</sub>
+</p>
 
-At startup, the stack checks the VPN exit address, firewall rules and
-qBittorrent’s network settings. If the checks don’t pass in time, it tries to
-stop and remove the containers. [See how traffic flows](docs/architecture.md#how-the-services-connect).
+qBittorrent runs in a container whose only way to the internet is a Proton
+WireGuard tunnel. Your other Mac apps keep their usual connection.
+
+- **No VPN, no traffic** · qBittorrent has no network connection of its own.
+  Gluetun’s firewall keeps its internet traffic inside the tunnel, also while
+  it reconnects.
+- **Checked at every start** · The stack compares your Mac’s public address
+  with the one websites see, and inspects the firewall, DNS and qBittorrent’s
+  settings. If that doesn’t pass, it removes the containers again.
+- **Watched while it runs** · A monitor on your Mac repeats the check when
+  something changes and about once a day. On a leak it stops everything
+  and tells you. `gluetun-stack history` shows what it saw.
+- **Reachable for peers** · Proton’s forwarded port stays in sync with
+  qBittorrent.
+- **Useful beyond torrents** · An optional [local proxy](docs/commands.md#shared-vpn-proxy-commands)
+  sends other apps, or a single command, through the same tunnel.
+
+[See how traffic flows](docs/architecture.md#how-the-services-connect) · [What the checks can’t show](docs/verification.md#what-it-cannot-do) · [What leaves your Mac](docs/verification.md#trust-boundaries)
+
+## See it in action
+
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark) and (prefers-reduced-motion: no-preference)" srcset="docs/assets/screens/lifecycle-dark.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screens/lifecycle-still-dark.webp">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/screens/lifecycle-still-light.webp">
+  <img src="docs/assets/screens/lifecycle-light.webp" width="760" alt="Animation of the window going from Stopped through four startup steps to Connected &amp; Verified, then to Leak Detected — Stack Stopped after a simulated leak.">
+</picture>
+<br><sub>Start, verify, download, then a simulated leak that stops everything. Shortened, with sample data.</sub>
+</p>
+
+<table>
+<tr>
+<td width="50%" align="center" valign="top">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screens/leak-alert-dark.webp">
+  <img src="docs/assets/screens/leak-alert-light.webp" width="400" alt="After a simulated leak the window and the menu bar panel show Leak Detected — Stack Stopped, the reason in red, and buttons for the history and diagnostics.">
+</picture>
+<br><sub>A simulated leak: everything stops, and the app says why.</sub>
+</td>
+<td width="50%" align="center" valign="top">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screens/menubar-countries-dark.webp">
+  <img src="docs/assets/screens/menubar-countries-light.webp" width="400" alt="The menu bar panel with its country list open, showing favorites, recent countries, privacy tiers and server counts.">
+</picture>
+<br><sub>Switch countries from the menu bar.</sub>
+</td>
+</tr>
+<tr>
+<td width="50%" align="center" valign="top">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screens/drop-to-add-dark.webp">
+  <img src="docs/assets/screens/drop-to-add-light.webp" width="400" alt="A torrent file dragged onto the connected window, which shows the target Drop to Add via Verified VPN.">
+</picture>
+<br><sub>Drop a torrent or magnet link to add it.</sub>
+</td>
+<td width="50%" align="center" valign="top">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screens/setup-wizard-dark.webp">
+  <img src="docs/assets/screens/setup-wizard-light.webp" width="400" alt="The last of six setup steps lists the runtime, downloads folder, WireGuard file, VPN mode, tracker mode and login above a Verify &amp; Finish Setup button.">
+</picture>
+<br><sub>Six steps from download to a checked setup.</sub>
+</td>
+</tr>
+</table>
+
+[Tour the Mac app](docs/app.md)
+
+## Install
+
+**You need**
+
+- A paid [Proton VPN](https://protonvpn.com) plan with a WireGuard configuration.
+- A Mac with Colima, Docker Desktop or rootless Podman.
+  [Which one?](docs/getting-started.md#choose-a-runtime)
+- For the Mac app: Apple Silicon and macOS 14 or newer.
+
+**From source** · The newest version. The setup asks for what it needs and
+prints the start command for your runtime.
+
+```sh
+git clone https://github.com/NicolasSchuler/gluetun-stack.git
+cd gluetun-stack
+./gluetun-stack init
+```
+
+**Mac app** · Get the `.dmg` from the [latest release](https://github.com/NicolasSchuler/gluetun-stack/releases/latest)
+or use Homebrew. [macOS blocks the first launch](docs/getting-started.md#set-up-with-the-mac-app)
+because the app isn’t notarized.
+
+```sh
+brew install --cask NicolasSchuler/tap/gluetun-stack
+```
+
+**Command line with Homebrew**
+
+```sh
+brew install NicolasSchuler/tap/gluetun-stack
+gluetun-stack init
+```
+
+Packages can be older than this page. [Full setup guide](docs/getting-started.md)
 
 > [!IMPORTANT]
-> You’ll need a paid Proton VPN plan. By default (`TRACKER_MODE=public`), the
-> stack adds public trackers to new torrents. For private trackers, enable
-> opt-in [private tracker mode](docs/maintenance.md#tracker-synchronization)
-> (`TRACKER_MODE=private`), which omits `trackers-sync` and disables DHT, PeX,
-> LSD, auto-trackers, and anonymous mode.
+> The stack adds public trackers to new torrents by default. If you use
+> private trackers, run `./gluetun-stack init --tracker-mode private`.
+> [What changes](docs/maintenance.md#tracker-synchronization)
 
 ## Your first start
 
-[Set up on macOS](docs/getting-started.md) with Colima, Docker Desktop or
-rootless Podman. When you run `./start-stack.sh` with the default settings,
-look for both messages.
+Look for both messages.
 
 ```console
 PASS: … live connection check
@@ -53,8 +150,13 @@ the stack keeps qBittorrent’s listening port in sync with Proton’s forwarded
   Check the running stack. A leak verdict triggers an emergency stop.
 - [`./stop-stack.sh`](docs/commands.md#stop-stacksh)<br>
   Stop the stack and confirm the containers are gone.
+- [`./gluetun-stack history`](docs/commands.md#gluetun-stack-history)<br>
+  See past checks, starts, stops and alerts.
 - [`./start-stack.sh --interactive`](docs/vpn-modes.md)<br>
   Choose a VPN mode or change exit countries after your first start.
+
+With Homebrew, use `gluetun-stack start`, `check` and `stop`.
+**Leak alert?** [Stop everything now](docs/troubleshooting.md#emergency-stop).
 
 ## Project status
 

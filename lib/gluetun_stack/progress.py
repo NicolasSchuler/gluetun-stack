@@ -13,6 +13,7 @@ import sys
 from typing import TextIO
 
 from gluetun_stack.constants import SCHEMA_VERSION, STACK_PROGRESS_EVENTS_ENV
+from gluetun_stack.verb_args import strip_separator
 
 PROGRESS_EVENT_PREFIX = "PROGRESS_EVENT: "
 
@@ -45,3 +46,12 @@ def emit_progress_event(
         f"{json.dumps(payload, separators=(',', ':'), sort_keys=True)}\n"
     )
     target.flush()
+
+
+def verb_emit_progress(raw: list[str]) -> int:
+    """`emit-progress STAGE STEP [DETAIL]`: emit one progress event."""
+    clean = strip_separator(raw)
+    if len(clean) not in (2, 3):
+        raise ValueError("emit-progress expects stage, step[, detail]")
+    emit_progress_event(clean[0], clean[1], clean[2] if len(clean) == 3 else "")
+    return 0

@@ -31,6 +31,11 @@ services:
       - DAC_OVERRIDE
     security_opt:
       - no-new-privileges:true
+    pids_limit: 512
+    # IPv4 only, whatever a later Gluetun or runtime turns on by default: the
+    # checks treat an IPv6 answer from this namespace as a leak.
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "1"
     devices:
       - /dev/net/tun:/dev/net/tun
     # Override inherited host DNS and search domains on both runtimes: Docker's

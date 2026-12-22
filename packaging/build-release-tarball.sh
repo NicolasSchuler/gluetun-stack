@@ -110,27 +110,30 @@ for file in \
   lib/container-runtime.sh \
   lib/vpn-mode.sh \
   lib/monitor-lock.sh \
-  lib/country_ranking.py \
   lib/stack_entry.py \
   lib/cli_main.py \
   lib/stack_helpers.py \
-  lib/stack_cli.py \
-  lib/completion_hooks.py \
   lib/monitor-files.py \
   lib/select-countries.py \
   lib/geoip-lookup.py
 do
   cp -p "$repo_dir/$file" "$stage_dir/$file"
 done
-mkdir -p "$stage_dir/lib/gluetun_stack"
-for py_mod in "$repo_dir/lib/gluetun_stack/"*.py; do
-  [ -f "$py_mod" ] || continue
-  cp -p "$py_mod" "$stage_dir/lib/gluetun_stack/"
+# The package is copied by directory so a new module cannot be left out of the
+# release; caches and anything that is not Python source stay behind.
+for pkg_dir in gluetun_stack gluetun_stack/cli; do
+  mkdir -p "$stage_dir/lib/$pkg_dir"
+  for py_mod in "$repo_dir/lib/$pkg_dir/"*.py; do
+    [ -f "$py_mod" ] || continue
+    cp -p "$py_mod" "$stage_dir/lib/$pkg_dir/"
+  done
 done
 
 cp -p "$repo_dir/gluetun/control-server-auth.toml" "$stage_dir/gluetun/control-server-auth.toml"
 cp -p "$repo_dir/gluetun/post-rules.txt" "$stage_dir/gluetun/post-rules.txt"
-cp -p "$repo_dir/gluetun/proxy-guard.py" "$stage_dir/gluetun/proxy-guard.py"
+for container_script in "$repo_dir/gluetun/"*.py; do
+  cp -p "$container_script" "$stage_dir/gluetun/"
+done
 cp -p "$repo_dir/qbittorrent/sync-trackers.sh" "$stage_dir/qbittorrent/sync-trackers.sh"
 cp -p "$repo_dir/qbittorrent/defaults/qBittorrent.conf" "$stage_dir/qbittorrent/defaults/qBittorrent.conf"
 cp -p "$repo_dir/contrib/launchd/gluetun-stack-monitor.plist.example" \
@@ -139,7 +142,13 @@ cp -p "$repo_dir/contrib/launchd/gluetun-stack-monitor.plist.example" \
 chmod -R go-w "$stage_dir"
 mkdir -p "$output_dir"
 tarball="$output_dir/${stage_name}.tar.gz"
-tar -C "$tmp_dir" -czf "$tarball" "$stage_name"
+# The commit time keeps the archive identical for everyone who builds this commit.
+if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
+  SOURCE_DATE_EPOCH=$(git -C "$repo_dir" log -1 --format=%ct 2>/dev/null) ||
+    SOURCE_DATE_EPOCH=0
+fi
+python3 "$repo_dir/packaging/write-release-archive.py" \
+  "$stage_dir" "$tarball" "${SOURCE_DATE_EPOCH:-0}"
 
 checksum=$(shasum -a 256 "$tarball" | awk '{print $1}')
 printf '%s  %s\n' "$checksum" "$(basename -- "$tarball")" >"${tarball}.sha256"

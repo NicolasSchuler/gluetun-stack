@@ -272,6 +272,26 @@ def run_live_acceptance_suite(
     if chk.returncode != 0:
         return results
 
+    # 2b. An unprivileged container tries to get around the tunnel.
+    start = time.monotonic()
+    self_test = _cli(state_dir, ["self-test", "--json"], timeout=240)
+    # The report holds verdicts and sentences, never an address.
+    try:
+        parts = json.loads(self_test.stdout)["checks"]
+        verdicts = ", ".join(f"{part['id']} {part['status']}" for part in parts)
+    except (KeyError, TypeError, ValueError):
+        verdicts = "no report"
+    results.append(
+        ScenarioResult(
+            "Kill Switch Self-Test",
+            "PASS" if self_test.returncode == 0 else "FAIL",
+            time.monotonic() - start,
+            f"self-test exit {self_test.returncode}: {verdicts}",
+        )
+    )
+    if self_test.returncode != 0:
+        return results
+
     # 3. gluetun-stack run (HTTP proxy) and run --socks5 + proxy clients audit
     start = time.monotonic()
     run_http = _cli(

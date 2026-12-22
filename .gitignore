@@ -29,3 +29,4 @@ __pycache__/
 /assets/
 dist/
 macos-app/.build/
+docs/assets/screens/.render/

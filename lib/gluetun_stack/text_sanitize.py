@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import sys
 import unicodedata
+
+from gluetun_stack.verb_args import expect_args
 
 # Upstream container log substrings that look like warnings/errors but are
 # expected under this stack's hardened defaults and active verification probes.
@@ -72,3 +75,23 @@ def format_bytes_human(num_bytes: int, *, short: bool = False) -> str:
             return f"{value:.1f} {unit}"
         value /= 1024.0
     return f"{value:.1f} PiB"
+
+
+def verb_sanitize_lines(raw: list[str]) -> int:
+    """`sanitize-lines [--annotate-benign]`: print stdin printable."""
+    annotate_benign = False
+    if raw == ["--annotate-benign"]:
+        annotate_benign = True
+    else:
+        expect_args("sanitize-lines", raw, 0)
+    raw_lines = (
+        sys.stdin.buffer.read().decode("utf-8", errors="replace")
+        if hasattr(sys.stdin, "buffer")
+        else sys.stdin.read()
+    )
+    for line in raw_lines.splitlines():
+        if annotate_benign:
+            print(annotate_benign_container_log_line(line))
+        else:
+            print(printable(line))
+    return 0

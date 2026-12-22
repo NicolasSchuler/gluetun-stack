@@ -24,6 +24,10 @@ from support import (
     write_executable,
 )
 
+# support puts lib/ on sys.path, so the package imports must follow it.
+# isort: split
+from gluetun_stack import geoip as GEOIP_FILES
+
 
 class GeoIpReaderTests(GeoIpFixture):
     def test_repeated_pointers_cannot_expand_past_the_decoding_budget(self):
@@ -410,15 +414,13 @@ class GeoIpUpdateTests(ScriptTestCase):
         self.assertTrue(dir_db.is_dir())
 
         # L2: geoip-install refuses to replace a directory or symlink directly.
-        from support import HELPERS
-
         src_file = root / "fresh.mmdb"
         src_file.write_bytes(valid_db)
         with self.assertRaisesRegex(ValueError, "must be a regular file"):
-            HELPERS.geoip_install(src_file, dir_db)
+            GEOIP_FILES.geoip_install(src_file, dir_db)
         self.assertFalse((dir_db / dir_db.name).exists())
         with self.assertRaisesRegex(ValueError, "must be a regular file"):
-            HELPERS.geoip_install(src_file, sym_db)
+            GEOIP_FILES.geoip_install(src_file, sym_db)
         self.assertEqual(victim.read_text(), "keep")
 
         help_res = subprocess.run(

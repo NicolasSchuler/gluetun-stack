@@ -3,10 +3,35 @@ import GluetunStackCore
 import Observation
 import SwiftUI
 
+/// The setup steps in order, one decision each. The number is what the header and the
+/// texts that point to a step show.
+public enum SetupWizardStep: Int, CaseIterable, Sendable {
+    case runtime = 1
+    case downloads
+    case wireguardKey
+    case connection
+    case webUI
+    case review
+
+    public var title: String {
+        switch self {
+        case .runtime: return "Container Runtime"
+        case .downloads: return "Downloads Folder"
+        case .wireguardKey: return "Proton WireGuard Key"
+        case .connection: return "How Should the VPN Connect?"
+        case .webUI: return "Protect the qBittorrent Web UI"
+        case .review: return "Review & Verify"
+        }
+    }
+
+    var previous: SetupWizardStep? { SetupWizardStep(rawValue: rawValue - 1) }
+    var next: SetupWizardStep? { SetupWizardStep(rawValue: rawValue + 1) }
+}
+
 @MainActor
 @Observable
 public final class SetupWizardViewModel {
-    public var step: Int
+    public var step: SetupWizardStep
     public var selectedRuntimeId: String = ""
     public var downloadsPath: String
     public var wgConfPath: String = ""
@@ -16,7 +41,7 @@ public final class SetupWizardViewModel {
     public var qbtPassword: String = ""
     public var qbtPasswordConfirm: String = ""
 
-    public init(initialStep: Int = 1) {
+    public init(initialStep: SetupWizardStep = .runtime) {
         self.step = initialStep
         self.downloadsPath = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Torrents").path
@@ -27,9 +52,7 @@ public struct SetupWizardView: View {
     var controller: AppController
     @Bindable var model: SetupWizardViewModel
 
-    private let totalSteps = 5
-
-    public init(controller: AppController, initialStep: Int = 1) {
+    public init(controller: AppController, initialStep: SetupWizardStep = .runtime) {
         self.controller = controller
         self.model = SetupWizardViewModel(initialStep: initialStep)
     }
@@ -52,12 +75,12 @@ public struct SetupWizardView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Set Up Gluetun Stack")
                         .font(.title3.weight(.semibold))
-                    Text("Step \(model.step) of \(totalSteps) — \(stepTitle(model.step))")
+                    Text("Step \(model.step.rawValue) of \(SetupWizardStep.allCases.count) — \(model.step.title)")
                         .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.supportingText)
                 }
                 Spacer(minLength: 12)
-                ProgressView(value: Double(model.step), total: Double(totalSteps))
+                ProgressView(value: Double(model.step.rawValue), total: Double(SetupWizardStep.allCases.count))
                     .frame(width: 110)
             }
             .wizardColumn()
@@ -73,16 +96,17 @@ public struct SetupWizardView: View {
                             symbol: "exclamationmark.circle.fill",
                             tint: .red,
                             title: "Setup Check Failed",
-                            message: err
+                            message: CLIMessageText.sentence(from: err)
                         )
                     }
 
                     switch model.step {
-                    case 1: runtimeStep
-                    case 2: downloadsStep
-                    case 3: wireguardStep
-                    case 4: modeAndPasswordStep
-                    default: verifyStep
+                    case .runtime: runtimeStep
+                    case .downloads: downloadsStep
+                    case .wireguardKey: wireguardStep
+                    case .connection: connectionStep
+                    case .webUI: webUIStep
+                    case .review: verifyStep
                     }
                 }
                 .wizardColumn()
@@ -99,16 +123,20 @@ public struct SetupWizardView: View {
                     Button("Cancel") {
                         controller.showSetupWizardOverride = false
                     }
+                    .keyboardShortcut(.cancelAction)
                     .disabled(controller.busyOperation != nil)
                 }
-                if model.step > 1 {
-                    Button("Back") { model.step -= 1 }
+                if let previous = model.step.previous {
+                    Button("Back") { model.step = previous }
+                        .keyboardShortcut("[", modifiers: .command)
+                        .help("Back (⌘[)")
                         .disabled(controller.busyOperation != nil)
                 }
                 Spacer()
-                if model.step < totalSteps {
-                    Button("Continue") { model.step += 1 }
+                if let next = model.step.next {
+                    Button("Continue") { model.step = next }
                         .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
                         .disabled(!canAdvanceFromCurrentStep)
                 } else {
                     Button {
@@ -124,6 +152,7 @@ public struct SetupWizardView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
                     .disabled(controller.busyOperation != nil || selectedRuntime == nil)
                 }
             }
@@ -136,25 +165,16 @@ public struct SetupWizardView: View {
                 model.selectedRuntimeId = first.id
             }
         }
-    }
-
-    private func stepTitle(_ step: Int) -> String {
-        switch step {
-        case 1: return "Container Runtime"
-        case 2: return "Downloads Folder"
-        case 3: return "Proton WireGuard Key"
-        case 4: return "VPN Mode & qBittorrent Login"
-        default: return "Review & Verify"
-        }
+        .task { await controller.detectRuntimes() }
     }
 
     private var canAdvanceFromCurrentStep: Bool {
         switch model.step {
-        case 1: return selectedRuntime?.running == true
-        case 2: return model.downloadsPath.hasPrefix("/")
-        case 3: return !model.wgConfPath.isEmpty
-        case 4: return model.qbtPassword == model.qbtPasswordConfirm
-        default: return true
+        case .runtime: return selectedRuntime?.running == true
+        case .downloads: return model.downloadsPath.hasPrefix("/")
+        case .wireguardKey: return !model.wgConfPath.isEmpty
+        case .webUI: return model.qbtPassword == model.qbtPasswordConfirm
+        case .connection, .review: return true
         }
     }
 
@@ -166,9 +186,9 @@ public struct SetupWizardView: View {
 
     private var runtimeStep: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Gluetun Stack runs Proton WireGuard and qBittorrent inside a Linux container VM on your Mac while monitoring for leaks from macOS.")
+            Text("Gluetun Stack runs Proton WireGuard and qBittorrent inside a Linux container VM on your Mac while monitoring for leaks from macOS. \(StatusAppearance.scopeExplanation(for: .full))")
                 .font(.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.supportingText)
                 .fixedSize(horizontal: false, vertical: true)
 
             if controller.detectedRuntimes.isEmpty {
@@ -200,8 +220,8 @@ public struct SetupWizardView: View {
                                             runtimeStateBadge(running: rt.running)
                                         }
                                         Text("\(rt.engine): \(rt.name)")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                            .font(.subheadline)
+                                            .foregroundStyle(Color.supportingText)
                                     }
                                     Spacer()
                                 }
@@ -237,22 +257,49 @@ public struct SetupWizardView: View {
                 )
             }
 
-            HStack {
+            HStack(spacing: 10) {
                 Button {
-                    Task { await controller.detectRuntimes() }
+                    Task { await controller.detectRuntimes(force: true) }
                 } label: {
                     Label("Re-check Runtimes", systemImage: "arrow.clockwise")
                 }
-                Spacer()
+                // Continue stays disabled until the runtime runs; this says why.
+                if let runtime = selectedRuntime, !runtime.running {
+                    Label {
+                        Text(Self.stoppedRuntimeHint(for: runtime))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
+                    .font(.callout)
+                }
+                Spacer(minLength: 0)
             }
 
             NoticeBanner(
                 symbol: "info.circle",
                 tint: .secondary,
                 title: "Before You Start",
-                message: "Disconnect other Mac VPN apps during setup and keep port 8080 free for the qBittorrent Web UI. By default, Gluetun Stack adds public trackers to new torrents. If you use private trackers, choose Private Trackers in step 4."
+                message: "Disconnect other Mac VPN apps during setup and keep port 8080 free for the qBittorrent Web UI. By default, Gluetun Stack adds public trackers to new torrents. If you use private trackers, say so in step \(SetupWizardStep.webUI.rawValue)."
             )
         }
+    }
+
+    /// How to start a stopped runtime, with the exact command where one is needed.
+    static func stoppedRuntimeHint(for runtime: DetectedRuntime) -> LocalizedStringKey {
+        let command: String
+        if runtime.engine == "podman" {
+            command = "podman machine start"
+        } else if runtime.name == "colima" {
+            command = "colima start"
+        } else if runtime.name.hasPrefix("colima-") {
+            command = "colima start \(runtime.name.dropFirst("colima-".count))"
+        } else {
+            return "\(runtime.label) isn’t running. Open it, then click Re-check Runtimes."
+        }
+        return "\(runtime.label) isn’t running. Run `\(command)` in Terminal, then click Re-check Runtimes."
     }
 
     /// Green and orange stay on the symbol and the capsule fill; the word
@@ -281,7 +328,7 @@ public struct SetupWizardView: View {
         return VStack(alignment: .leading, spacing: 14) {
             Text("Choose where qBittorrent saves your downloads. Keep this folder inside your Mac home folder so the Linux VM can access it.")
                 .font(.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.supportingText)
                 .fixedSize(horizontal: false, vertical: true)
 
             VStack(alignment: .leading, spacing: 10) {
@@ -313,7 +360,7 @@ public struct SetupWizardView: View {
                             ? "qBittorrent sees this folder as /downloads."
                             : "Enter a full path that starts with /."
                     )
-                    .foregroundStyle(isAbsolute ? Color.secondary : Color.primary)
+                    .foregroundStyle(isAbsolute ? Color.supportingText : Color.primary)
                 }
                 .font(.subheadline)
             }
@@ -343,7 +390,7 @@ public struct SetupWizardView: View {
         return VStack(alignment: .leading, spacing: 14) {
             Text("Download a GNU/Linux WireGuard configuration from your Proton VPN account. If you use the recommended Port Forwarding mode, enable NAT-PMP (Port Forwarding) before downloading.")
                 .font(.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.supportingText)
                 .fixedSize(horizontal: false, vertical: true)
 
             VStack(alignment: .leading, spacing: 10) {
@@ -372,7 +419,7 @@ public struct SetupWizardView: View {
                             .foregroundStyle(.green)
                             .accessibilityHidden(true)
                         Text("Selected: \(URL(fileURLWithPath: model.wgConfPath).lastPathComponent)")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.supportingText)
                     }
                     .font(.subheadline)
                 }
@@ -385,15 +432,15 @@ public struct SetupWizardView: View {
                                 Image(systemName: nat ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
                                     .foregroundStyle(nat ? Color.green : Color.orange)
                             }
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.supportingText)
                         }
                         if let mod = preflight.metadata.moderateNat {
                             Text("Moderate NAT: \(mod ? "On" : "Off")")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color.supportingText)
                         }
                         if let ns = preflight.metadata.netshield {
                             Text("NetShield: \(ns)")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color.supportingText)
                         }
                     }
                     .font(.subheadline)
@@ -432,52 +479,33 @@ public struct SetupWizardView: View {
     }
 
     private func wizardMessage(for warning: WireGuardPreflightWarning) -> String {
-        WireGuardWarningText.message(for: warning, whereToChangeMode: "in step 4")
+        WireGuardWarningText.message(for: warning, whereToChangeMode: "in step \(SetupWizardStep.connection.rawValue)")
     }
 
-    private var modeAndPasswordStep: some View {
+    private var connectionStep: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("The recommended mode suits most people. You can switch at any time in Settings → VPN.")
+                .font(.callout)
+                .foregroundStyle(Color.supportingText)
+                .fixedSize(horizontal: false, vertical: true)
+            VpnModePickerList(selection: $model.vpnMode)
+            Text("Starts with 13 privacy-ranked Proton countries. The full per-mode country catalog unlocks in Settings after your first connection.")
+                .font(.subheadline)
+                .foregroundStyle(Color.supportingText)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var webUIStep: some View {
         let passwordsMatch = !model.qbtPassword.isEmpty && model.qbtPassword == model.qbtPasswordConfirm
-        let passwordsMismatch = !model.qbtPassword.isEmpty && model.qbtPassword != model.qbtPasswordConfirm
+        let passwordsMismatch = model.qbtPassword != model.qbtPasswordConfirm
 
         return VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 8) {
-                sectionTitle("VPN Mode")
-                VpnModePickerList(selection: $model.vpnMode)
-                Text("Starts with 13 privacy-ranked Proton countries. The full per-mode country catalog unlocks in Settings after your first connection.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 8) {
-                sectionTitle("Tracker Mode")
-                Picker("Tracker Mode", selection: $model.trackerMode) {
-                    ForEach(TrackerMode.allCases) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                Text(
-                    model.trackerMode == .privateTrackers
-                        ? "Turns off public tracker sync, DHT, PeX and Anonymous Mode. Peers can connect with or without encryption."
-                        : "Adds public trackers to new torrents and turns on DHT, PeX and Anonymous Mode. Peers must use encryption."
-                )
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .help(model.trackerMode.enforcedSummary)
-            }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 8) {
-                sectionTitle("qBittorrent Web UI Password")
+                sectionTitle("Web UI Password")
                 Text("The username is admin. Set your password now so you never need to look up a temporary password in the container logs.")
                     .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.supportingText)
                     .fixedSize(horizontal: false, vertical: true)
                 SecureField("New password (recommended)", text: $model.qbtPassword)
                     .textFieldStyle(.roundedBorder)
@@ -498,10 +526,32 @@ public struct SetupWizardView: View {
                             .foregroundStyle(.green)
                             .accessibilityHidden(true)
                         Text("Passwords match.")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.supportingText)
                     }
                     .font(.subheadline)
                 }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle(
+                    "I use private trackers",
+                    isOn: Binding(
+                        get: { model.trackerMode == .privateTrackers },
+                        set: { model.trackerMode = $0 ? .privateTrackers : .publicTrackers }
+                    )
+                )
+                .font(.headline)
+                Text(
+                    model.trackerMode == .privateTrackers
+                        ? "Turns off public tracker sync, DHT, PeX and Anonymous Mode, as private trackers require. Peers can connect with or without encryption."
+                        : "Leave this off if you’re unsure. New torrents get public trackers, DHT and PeX, Anonymous Mode is on, and peers must use encryption."
+                )
+                .font(.callout)
+                .foregroundStyle(Color.supportingText)
+                .fixedSize(horizontal: false, vertical: true)
+                .help(model.trackerMode.enforcedSummary)
             }
         }
     }
@@ -510,31 +560,31 @@ public struct SetupWizardView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Review your choices. Verify & Finish Setup saves them and checks your configuration without starting any containers.")
                 .font(.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.supportingText)
                 .fixedSize(horizontal: false, vertical: true)
 
             VStack(alignment: .leading, spacing: 0) {
                 summaryLine(
                     "shippingbox", "Runtime",
                     selectedRuntime?.label ?? "Not selected",
-                    editStep: 1
+                    editStep: .runtime
                 )
                 Divider().padding(.leading, 38)
-                summaryLine("folder", "Downloads", model.downloadsPath, editStep: 2)
+                summaryLine("folder", "Downloads", model.downloadsPath, editStep: .downloads)
                 Divider().padding(.leading, 38)
                 summaryLine(
                     "key.fill", "WireGuard file",
                     model.wgConfPath.isEmpty ? "Not selected" : model.wgConfPath,
-                    editStep: 3
+                    editStep: .wireguardKey
                 )
                 Divider().padding(.leading, 38)
                 summaryLine(
                     "network.badge.shield.half.filled", "VPN mode",
                     model.vpnMode.displayTitle,
-                    editStep: 4
+                    editStep: .connection
                 )
                 Divider().padding(.leading, 38)
-                summaryLine("lock.shield", "Tracker mode", model.trackerMode.title, editStep: 4)
+                summaryLine("lock.shield", "Tracker mode", model.trackerMode.title, editStep: .webUI)
                 Divider().padding(.leading, 38)
                 summaryLine(
                     "lock",
@@ -542,7 +592,7 @@ public struct SetupWizardView: View {
                     model.qbtPassword.isEmpty
                         ? "Username: admin (temporary password in the container logs)"
                         : "Username: admin (custom password)",
-                    editStep: 4
+                    editStep: .webUI
                 )
             }
             .background(
@@ -563,7 +613,7 @@ public struct SetupWizardView: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 ForEach(entries) { entry in
                                     Text(entry.text)
-                                        .font(.system(.caption, design: .monospaced))
+                                        .font(.system(.subheadline, design: .monospaced))
                                         .fixedSize(horizontal: false, vertical: true)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .id(entry.id)
@@ -603,7 +653,7 @@ public struct SetupWizardView: View {
         _ symbol: String,
         _ key: String,
         _ val: String,
-        editStep: Int
+        editStep: SetupWizardStep
     ) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Image(systemName: symbol)
@@ -624,7 +674,7 @@ public struct SetupWizardView: View {
                 .buttonStyle(.link)
                 .font(.callout)
                 .disabled(controller.busyOperation != nil)
-                .help("Go back to step \(editStep), \(stepTitle(editStep))")
+                .help("Go back to step \(editStep.rawValue), \(editStep.title)")
                 .accessibilityLabel("Edit \(key)")
         }
         .padding(.horizontal, 14)

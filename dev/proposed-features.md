@@ -1,6 +1,6 @@
 # Proposed Features & Roadmap
 
-A working backlog of proposed enhancements for `gluetun-stack` (CLI, container stack, host monitor, and `Gluetun Stack.app`). Each feature is designed to be selected, planned, implemented, and verified iteratively while preserving the repository's fail-closed security invariants ([`docs/architecture.md`](architecture.md), [`AGENTS.md`](../AGENTS.md)).
+A working backlog of proposed enhancements for `gluetun-stack` (CLI, container stack, host monitor, and `Gluetun Stack.app`). Each feature is designed to be selected, planned, implemented, and verified iteratively while preserving the repository's fail-closed security invariants ([`docs/architecture.md`](../docs/architecture.md), [`AGENTS.md`](../AGENTS.md)).
 
 ## Workflow
 
@@ -213,7 +213,7 @@ A working backlog of proposed enhancements for `gluetun-stack` (CLI, container s
 - **Guarded SOCKS5h inside isolated `vpn-proxy`:** Added opt-in [`compose.socks5.yaml`](../compose.socks5.yaml) (`VPN_SOCKS5_ENABLED=1`, `VPN_SOCKS5_PORT=1080`, loopback-only) and `Socks5GuardServer` in [`gluetun/proxy-guard.py`](../gluetun/proxy-guard.py) enforcing RFC 1929 username/password auth, the exact same SSRF blocklist, `BIND`/`UDP ASSOCIATE` rejection (`0x07`), and upstream `CONNECT` tunneling to Gluetun's `:8889` HTTP proxy (keeping Gluetun's `SOCKS5_ENABLED=off` and DNS-rebinding protection untouched).
 - **Zero-URL metadata telemetry:** Added thread-safe `ProxyTelemetry` atomically flushing strictly aggregate numeric counters to `/tmp/proxy-stats.json` (never logging hostnames, IPs, URLs, or credentials), surfaced in `gluetun-stack proxy status`, `status --json`, `DashboardView`, and `MenuBarView`.
 - **External container audit (`gluetun-stack proxy clients [--json]`):** Inspects `gluetun-vpn-clients` and attached containers on the pinned runtime, flagging any non-internal network leak path or Gluetun namespace sharing (exiting `1` on findings).
-- **Leak-proof IRC/XDCC client guide:** Added SOCKS5h recipes for WeeChat, Irssi, Halloy, Textual, `xdcc-dl`, and `ssh`/`ncat` in [`docs/clients.md`](clients.md).
+- **Leak-proof IRC/XDCC client guide:** Added SOCKS5h recipes for WeeChat, Irssi, Halloy, Textual, `xdcc-dl`, and `ssh`/`ncat` in [`docs/clients.md`](../docs/clients.md).
 
 ---
 
@@ -254,7 +254,7 @@ A working backlog of proposed enhancements for `gluetun-stack` (CLI, container s
 
 ### [x] CLI Torrent Controls, Watch Folder & Third-Party Client Guide
 
-**Status:** Implemented (offline verified on Podman + Docker fake engines, Swift tests, `ruff`, and `shellcheck`; live qBittorrent `/watch` import and VueTorrent browser render remain manual checks; see [`docs/clients.md`](clients.md)).
+**Status:** Implemented (offline verified on Podman + Docker fake engines, Swift tests, `ruff`, and `shellcheck`; live qBittorrent `/watch` import and VueTorrent browser render remain manual checks; see [`docs/clients.md`](../docs/clients.md)).
 
 **Goal:** Pair native macOS ergonomics with scriptable CLI/automation workflows and documented third-party Web API options.
 
@@ -265,7 +265,7 @@ A working backlog of proposed enhancements for `gluetun-stack` (CLI, container s
 - **Opt-in Watch Folder (`TORRENT_WATCH_PATH`):**
   - Opt-in [`compose.watch.yaml`](../compose.watch.yaml) overlay layered in `full` profile only; validates separation from stack code/state/protected directories and `DOWNLOADS_PATH`; atomically syncs `watched_folders.json` after stopping qBittorrent on start; exposed in `gluetun-stack config`, `diagnose` redaction (`<TORRENT_WATCH_PATH>`), and `Gluetun Stack.app` Settings → General.
 - **Third-Party Client & Alternative Web UI Guide:**
-  - Added [`docs/clients.md`](clients.md) covering CLI automation, Watch Folder deletion semantics + copy/staging workflows, `QBT_SETTINGS`-compatible Web API clients, and VueTorrent setup under `/config/vuetorrent` (verified with `qbt_config_problems()` tests).
+  - Added [`docs/clients.md`](../docs/clients.md) covering CLI automation, Watch Folder deletion semantics + copy/staging workflows, `QBT_SETTINGS`-compatible Web API clients, and VueTorrent setup under `/config/vuetorrent` (verified with `qbt_config_problems()` tests).
 
 ---
 

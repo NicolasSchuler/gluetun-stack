@@ -8,7 +8,14 @@
 # and local-subnet ACCEPT rules) keeps loopback DoT/127.0.0.11 intact, blocks
 # any DNS packet from leaving outside tun0, and avoids negated `-d` CIDRs that
 # Gluetun v3.41.3's rule-deletion parser (`netip.ParsePrefix`) rejects.
+#
+# The tunnel-source DROP closes a second gap. Gluetun accepts ESTABLISHED,RELATED
+# packets on every interface, so while it takes the tunnel down and up again, an
+# in-flight connection could continue out of eth0 in the clear. 10.2.0.2 is the
+# address Proton assigns to every WireGuard client. It is inserted first, so the
+# port-53 rules end up ahead of it and it still precedes the conntrack ACCEPT.
 
+iptables -I OUTPUT 2 -s 10.2.0.2/32 ! -o tun0 -j DROP
 iptables -I OUTPUT 2 ! -o tun0 -p udp --dport 53 -j DROP
 iptables -I OUTPUT 2 ! -o tun0 -p tcp --dport 53 -j DROP
 ip6tables -I OUTPUT 2 ! -o tun0 -p udp --dport 53 -j DROP

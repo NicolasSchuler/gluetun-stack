@@ -39,6 +39,9 @@ class GluetunStack < Formula
       exec "#{opt_libexec}/gluetun-stack" "$@"
     SH
     chmod 0755, bin/"gluetun-stack"
+    generate_completions_from_executable(
+      bin/"gluetun-stack", "completion", shells: [:bash, :zsh, :fish]
+    )
   end
 
   def caveats

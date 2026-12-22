@@ -18,11 +18,11 @@ cask "gluetun-stack" do
   app "Gluetun Stack.app"
 
   caveats <<~EOS
-    Gluetun Stack.app is distributed unsigned (without an Apple Developer ID).
-    On macOS 15 (Sequoia) and later, if Gatekeeper blocks opening the app or its
-    embedded Python runtime, approve it in System Settings -> Privacy & Security
-    -> Open Anyway, or remove the download quarantine attribute after verifying
-    the release SHA-256 checksum:
+    Gluetun Stack.app is not signed with an Apple Developer ID, so macOS blocks
+    the first launch. Homebrew has compared the download with its checksum.
+    Approve the app in System Settings -> Privacy & Security -> Open Anyway.
+    Only if macOS still refuses the Python that comes with the app, remove the
+    download mark, which switches Gatekeeper off for this one app:
       xattr -dr com.apple.quarantine "/Applications/Gluetun Stack.app"
 
     The app shares its state directory (~/.local/share/gluetun-stack) with the

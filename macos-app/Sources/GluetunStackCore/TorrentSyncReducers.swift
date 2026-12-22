@@ -71,6 +71,8 @@ public struct MaindataSyncReducer: Equatable, Sendable {
     public private(set) var rid: Int = 0
     public private(set) var serverState: GlobalTransferInfo = GlobalTransferInfo()
     public private(set) var torrentsByHash: [String: TorrentItem] = [:]
+    public var labels: TorrentLabels { labelsReducer.labels }
+    private var labelsReducer = TorrentLabelsReducer()
     private var cachedSortedTorrents: [TorrentItem] = []
 
     public init() {}
@@ -79,6 +81,7 @@ public struct MaindataSyncReducer: Equatable, Sendable {
         rid = 0
         serverState = GlobalTransferInfo()
         torrentsByHash = [:]
+        labelsReducer = TorrentLabelsReducer()
         cachedSortedTorrents = []
     }
 
@@ -90,6 +93,7 @@ public struct MaindataSyncReducer: Equatable, Sendable {
             cachedSortedTorrents = []
         }
         rid = response.rid
+        labelsReducer.apply(response, isFull: isFull)
 
         if let stateDelta = response.serverState {
             serverState = serverState.applying(stateDelta)

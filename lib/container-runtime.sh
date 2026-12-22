@@ -53,6 +53,15 @@ stack_require_python() {
       "$GLUETUN_STACK_PYTHON" >&2
     return 1
   fi
+  # Run from inside the Mac app: use the Python that was shipped with it.
+  case "${code_dir:-}" in
+    */*.app/Contents/Resources/stack)
+      if [ -x "${code_dir%/stack}/python/bin/python3" ]; then
+        stack_python="${code_dir%/stack}/python/bin/python3"
+        return 0
+      fi
+      ;;
+  esac
   if command -v python3 >/dev/null 2>&1; then
     stack_python=python3
     return 0
@@ -72,6 +81,24 @@ stack_helper_script() {
 # Invoke a lib/stack_helpers.py subcommand with the resolved Python interpreter.
 stack_runtime_helper() {
   "$stack_python" "$(stack_helper_script)" "$@"
+}
+
+# stack_journal EVENT [KEY=VALUE...]: add one line to the local history. It never
+# fails the caller. Call it only after the action it describes. The guard
+# descriptors are closed in a subshell: closing them in this process would
+# release its POSIX locks.
+stack_journal() {
+  (
+    exec 8>&- 9>&-
+    stack_runtime_helper journal-append -- "$state_dir" "$@"
+  ) >/dev/null 2>&1 || :
+}
+
+# Removing a container deletes its log, so keep a redacted tail of Gluetun's in
+# .monitor/gluetun-last.log. Call it only once the containers are stopped.
+stack_save_gluetun_log() {
+  { stack_engine_bounded 5 262144 logs --tail 300 "$1" 2>&1 || :; } |
+    stack_runtime_helper save-container-log -- "$state_dir" >/dev/null 2>&1 || :
 }
 
 # Read an allowlisted optional setting with shell > .env > default precedence.

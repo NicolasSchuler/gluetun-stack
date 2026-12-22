@@ -4,7 +4,7 @@ public enum DownloadPathMapper {
     public static let containerDownloadsRoot = "/downloads"
 
     /// Maps a qBittorrent container path under `/downloads` to a safe host URL
-    /// strictly contained inside `hostDownloadsPath` (including symlink checks).
+    /// strictly contained inside `hostDownloadsPath`, refusing symlinks below it.
     public static func resolveHostURL(
         containerContentPath: String?,
         containerSavePath: String?,
@@ -24,11 +24,7 @@ public enum DownloadPathMapper {
 
         let candidates = [containerContentPath, containerSavePath].compactMap { $0 }.filter { !$0.isEmpty }
         for containerPath in candidates {
-            guard let mapped = mapContainerPath(
-                containerPath,
-                canonicalRoot: canonicalRoot,
-                fileManager: fileManager
-            ) else {
+            guard let mapped = mapContainerPath(containerPath, canonicalRoot: canonicalRoot) else {
                 continue
             }
             if fileManager.fileExists(atPath: mapped.path) {
@@ -37,7 +33,7 @@ public enum DownloadPathMapper {
             // qBittorrent appends `.!qB` when incomplete files extension is enabled.
             let incomplete = URL(fileURLWithPath: mapped.path + ".!qB")
             if fileManager.fileExists(atPath: incomplete.path),
-               isPathContained(incomplete, within: canonicalRoot, fileManager: fileManager) {
+               isPathContained(incomplete, within: canonicalRoot) {
                 return incomplete
             }
         }
@@ -114,7 +110,7 @@ public enum DownloadPathMapper {
                       values.isSymbolicLink != true else {
                     continue
                 }
-                guard isPathContained(next, within: canonicalRoot, fileManager: fileManager) else {
+                guard isPathContained(next, within: canonicalRoot) else {
                     continue
                 }
                 let ext = next.pathExtension.lowercased()
@@ -133,7 +129,7 @@ public enum DownloadPathMapper {
 
     /// Re-validates an already-resolved host URL (for example from a macOS
     /// notification payload) to ensure it still exists and stays strictly inside
-    /// `hostDownloadsPath` without symlink escapes.
+    /// `hostDownloadsPath` without passing through a symlink.
     public static func validateContainedHostURL(
         _ rawPath: String,
         hostDownloadsPath: String?,
@@ -148,7 +144,7 @@ public enum DownloadPathMapper {
             .resolvingSymlinksInPath()
         let candidate = URL(fileURLWithPath: rawPath).standardizedFileURL
         guard fileManager.fileExists(atPath: candidate.path),
-              isPathContained(candidate, within: canonicalRoot, fileManager: fileManager) else {
+              isPathContained(candidate, within: canonicalRoot) else {
             return nil
         }
         return candidate
@@ -156,8 +152,7 @@ public enum DownloadPathMapper {
 
     public static func mapContainerPath(
         _ containerPath: String,
-        canonicalRoot: URL,
-        fileManager: FileManager = .default
+        canonicalRoot: URL
     ) -> URL? {
         guard containerPath == containerDownloadsRoot
             || containerPath.hasPrefix(containerDownloadsRoot + "/") else {
@@ -182,27 +177,30 @@ public enum DownloadPathMapper {
             }
         }
 
-        guard isPathContained(candidate, within: canonicalRoot, fileManager: fileManager) else {
+        guard isPathContained(candidate, within: canonicalRoot) else {
             return nil
         }
         return candidate.standardizedFileURL
     }
 
+    /// The container writes this folder, so its links are untrusted. Even a link
+    /// that stays inside the root is refused: macOS opens a link by its target, so
+    /// `Movie.mp4 -> payload.command` would pass a name check and run in Terminal.
     private static func isPathContained(
         _ candidate: URL,
-        within canonicalRoot: URL,
-        fileManager: FileManager
+        within canonicalRoot: URL
     ) -> Bool {
         let rootPath = canonicalRoot.path
-        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
 
-        // Walk up to the nearest existing ancestor to catch symlink escapes even
-        // when the leaf path has not been created yet.
+        // Walk up to the root, which may itself be reached through a symlink the
+        // user made; components that do not exist yet are simply passed over.
         var probe = candidate.standardizedFileURL
         while true {
-            if fileManager.fileExists(atPath: probe.path) || isSymlink(probe.path) {
-                let resolved = probe.resolvingSymlinksInPath().standardizedFileURL.path
-                return resolved == rootPath || resolved.hasPrefix(prefix)
+            if probe.resolvingSymlinksInPath().standardizedFileURL.path == rootPath {
+                return true
+            }
+            if isSymlink(probe.path) {
+                return false
             }
             let parent = probe.deletingLastPathComponent()
             if parent.path == probe.path {

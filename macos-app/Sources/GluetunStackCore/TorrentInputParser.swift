@@ -9,6 +9,8 @@ public enum TorrentInputError: LocalizedError, Equatable, Sendable {
     case symlinkRefused
     case invalidTorrent(String)
     case invalidSubfolder(String)
+    /// A category name or tag; the text is the whole sentence.
+    case invalidLabel(String)
 
     public var errorDescription: String? {
         switch self {
@@ -24,6 +26,8 @@ public enum TorrentInputError: LocalizedError, Equatable, Sendable {
             return "Invalid .torrent file: \(reason)"
         case let .invalidSubfolder(reason):
             return "Invalid subfolder: \(reason)"
+        case let .invalidLabel(sentence):
+            return sentence
         }
     }
 }
@@ -243,12 +247,18 @@ public enum TorrentInputParser {
         return .success(segments.map(String.init).joined(separator: "/"))
     }
 
+    /// Names come from strangers. Drops control characters and the invisible and
+    /// direction-changing ones that let `…\u{202E}4pm.exe` display as `….exe.mp4`.
+    /// Joiners (U+200C/U+200D) stay: emoji and several scripts need them.
     public static func sanitizeDisplayName(_ raw: String) -> String {
         let scalars = raw.unicodeScalars.filter { scalar in
-            if scalar.value < 0x20 || scalar.value == 0x7f {
+            switch scalar.value {
+            case 0x00...0x1F, 0x7F...0x9F, 0x061C, 0x200B, 0x200E, 0x200F,
+                 0x2028...0x202E, 0x2060...0x2069, 0xFEFF:
                 return false
+            default:
+                return true
             }
-            return true
         }
         return String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespacesAndNewlines)
     }

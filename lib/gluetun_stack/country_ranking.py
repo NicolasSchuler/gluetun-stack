@@ -11,6 +11,7 @@ from typing import NamedTuple
 
 
 class CountryPrivacyInfo(NamedTuple):
+    """One exit country's privacy rank, score, tier, EU adequacy, and intel alliance."""
     rank: int
     name: str
     score: int

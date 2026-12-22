@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import subprocess
 import unittest
 
 from support import (
+    REPO,
     TrackerSyncFixture,
 )
 
@@ -77,6 +79,62 @@ class TrackerSyncTests(TrackerSyncFixture):
         self.assertIn("unexpected tracker count", result.stdout)
         self.assertEqual(self.posted_preferences(calls), [])
 
+    def test_url_filter_accepts_only_external_trackers(self) -> None:
+        # The script's own awk filter, run once over the whole table. The tests
+        # below prove that a rejected entry stops a real synchronization.
+        script = (REPO / "qbittorrent/sync-trackers.sh").read_text()
+        awk_filter = script.split("tracker_url_awk='\n", 1)[1].split("\n'\n", 1)[0]
+        external = [
+            "https://[2606:4700:4700::1111]:6969/announce",
+            "udp://[2606:4700:4700:0:0:0:0:1111]/announce",
+            "https://tracker.example./announce",
+            "udp://tracker-one.example:1337/announce",
+        ]
+        refused = [
+            "http://127.0.0.1:8080/announce",
+            "http://localhost:8080/announce",
+            "http://10.0.0.1/announce",
+            "http://192.168.1.1/announce",
+            "http://169.254.169.254/latest",
+            "http://[::1]:8080/announce",
+            "http://[::0:1]:8080/announce",
+            "http://[0:0::1]/announce",
+            "http://[::127.0.0.1]/announce",
+            "http://[::ffff:127.0.0.1]/announce",
+            "http://[fe80::1]/announce",
+            "http://[fc00::1]/announce",
+            "http://[ff02::1]/announce",
+            "http://[2002:7f00:1::]/announce",
+            "http://[not-ipv6]/announce",
+            "http://qbittorrent:8080/announce",
+            "http://gluetun:8000/v1/vpn/status",
+            "https://bad$host.example/announce",
+            "https://foo..bar.example/announce",
+            "https://-bad.example/announce",
+            "https://1.2.3.4.5/announce",
+            "http://user@tracker.example/announce",
+            "http:///announce",
+            "http://tracker.local:8080/announce",
+            "http://localhost.localdomain:8080/announce",
+            "http://service.internal/announce",
+            "http://router.home.arpa/announce",
+            "http://198.18.0.1:6969/announce",
+            "http://127.0.0.1./announce",
+            "https://LOCALHOST/list.txt",
+            "https://10.89.0.1/list.txt",
+            "https://tracker.internal/list.txt",
+        ]
+        result = subprocess.run(
+            ["awk", awk_filter + "\n{ print is_safe_tracker_url($0) }"],
+            input="\n".join(external + refused) + "\n",
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        verdicts = dict(zip(external + refused, result.stdout.split(), strict=True))
+        self.assertEqual([u for u in external if verdicts[u] != "1"], [])
+        self.assertEqual([u for u in refused if verdicts[u] == "1"], [])
+
     def test_hardened_tracker_url_and_download_boundaries(self) -> None:
         # Oversized download, NUL bytes, backslash, >2048 chars, empty list,
         # loopback/private/userinfo/empty-host URLs are all rejected.
@@ -92,28 +150,6 @@ class TrackerSyncTests(TrackerSyncFixture):
             f"https://tracker.example/{'a' * 2040}\n",
             "\n\n",
             "http://127.0.0.1:8080/announce\n",
-            "http://localhost:8080/announce\n",
-            "http://10.0.0.1/announce\n",
-            "http://192.168.1.1/announce\n",
-            "http://169.254.169.254/latest\n",
-            "http://[::1]:8080/announce\n",
-            "http://[::0:1]:8080/announce\n",
-            "http://[0:0::1]/announce\n",
-            "http://[::127.0.0.1]/announce\n",
-            "http://[::ffff:127.0.0.1]/announce\n",
-            "http://[fe80::1]/announce\n",
-            "http://[fc00::1]/announce\n",
-            "http://[ff02::1]/announce\n",
-            "http://[2002:7f00:1::]/announce\n",
-            "http://[not-ipv6]/announce\n",
-            "http://qbittorrent:8080/announce\n",
-            "http://gluetun:8000/v1/vpn/status\n",
-            "https://bad$host.example/announce\n",
-            "https://foo..bar.example/announce\n",
-            "https://-bad.example/announce\n",
-            "https://1.2.3.4.5/announce\n",
-            "http://user@tracker.example/announce\n",
-            "http:///announce\n",
         ):
             with self.subTest(bad_list=bad_list[:40]):
                 res, bad_calls = self.run_sync(bad_list)
@@ -128,9 +164,6 @@ class TrackerSyncTests(TrackerSyncFixture):
         )
         self.assertEqual(ipv6_ok.returncode, 0, ipv6_ok.stdout + ipv6_ok.stderr)
         self.assertEqual(len(self.posted_preferences(ipv6_calls)), 1)
-
-        bad_dot, _ = self.run_sync("http://127.0.0.1./announce\n")
-        self.assertEqual(bad_dot.returncode, 1)
 
         # Non-HTTPS TRACKERS_URL is rejected at startup.
         non_https, calls = self.run_sync(
@@ -178,18 +211,7 @@ class TrackerSyncTests(TrackerSyncFixture):
         self.assertEqual(over_one.returncode, 1)
         self.assertIn("exceeds 128 bytes", over_one.stdout)
 
-        # Special-use local suffixes, benchmark IPs, and remote QBITTORRENT_URL fail.
-        for special_bad in (
-            "http://tracker.local:8080/announce\n",
-            "http://localhost.localdomain:8080/announce\n",
-            "http://service.internal/announce\n",
-            "http://router.home.arpa/announce\n",
-            "http://198.18.0.1:6969/announce\n",
-        ):
-            res_bad, bad_calls = self.run_sync(special_bad)
-            self.assertEqual(res_bad.returncode, 1, special_bad)
-            self.assertEqual(self.posted_preferences(bad_calls), [])
-
+        # A qBittorrent address outside this namespace fails.
         remote_qbt, qbt_calls = self.run_sync(
             "udp://tracker-one.example:1337/announce\n",
             QBITTORRENT_URL="http://198.51.100.10:8080",
@@ -211,10 +233,7 @@ class TrackerSyncTests(TrackerSyncFixture):
             self.assertEqual(calls_qbt, [], bad_qbt_url)
 
         for bad_trackers_url in (
-            "https://LOCALHOST/list.txt",
-            "https://10.89.0.1/list.txt",
             "https://169.254.169.254/latest/meta-data",
-            "https://tracker.internal/list.txt",
         ):
             res_trk, calls_trk = self.run_sync(
                 "udp://tracker-one.example:1337/announce\n",

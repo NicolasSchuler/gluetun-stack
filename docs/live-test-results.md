@@ -2,12 +2,9 @@
 
 [Docs](README.md) / **Live tests** · [What the checker does](verification.md) · [Offline tests](../CONTRIBUTING.md#how-the-tests-are-organized)
 
-The latest full live acceptance and controlled fault-injection run was on
-**Colima in December 2026** (closing both October 2026 open items and verifying
-full/VPN-only profiles, HTTP/SOCKS5h proxy, DoT resolvers, MTU `1380`, hooks,
-redacted diagnostics, `exit 3` leak tripwire, `restart: "no"`, and PTY monitor
-survival). Rootless Podman and Docker Desktop have only been tested offline
-(neither runtime was installed on the test host).
+The latest full live run, including deliberate faults, was on **Colima in
+December 2026**. Rootless Podman and Docker Desktop have only been tested
+offline, because neither was installed on the test Mac.
 
 [Coverage](#coverage-by-runtime) · [Changes since the run](#changed-since-the-last-live-run) · [Test procedure](#how-a-live-run-is-performed) · [Run record](#runs)
 
@@ -17,12 +14,12 @@ This table shows current live coverage by container runtime.
 
 | Area | Colima | Rootless Podman | Docker Desktop |
 | --- | --- | --- | --- |
-| Startup | [December 2026](#run-colima-december-2026-full) | Not run | Not run |
-| Isolation | [December 2026](#run-colima-december-2026-full) | Not run | Not run |
-| Leak containment | [December 2026](#run-colima-december-2026-full) | Not run | Not run |
-| Reconnect | [December 2026](#run-colima-december-2026-full) | Not run | Not run |
-| Monitor | [December 2026](#run-colima-december-2026-full) | Not run | Not run |
-| Teardown | [December 2026](#run-colima-december-2026-full) | Not run | Not run |
+| Startup | [December 2026](#run-colima-december-2026-22) | Not run | Not run |
+| Isolation | [December 2026](#run-colima-december-2026-22) | Not run | Not run |
+| Leak containment | [December 2026](#run-colima-december-2026-22) | Not run | Not run |
+| Reconnect | [December 2026](#run-colima-december-2026-22) | Not run | Not run |
+| Monitor | [December 2026](#run-colima-december-2026-22) | Not run | Not run |
+| Teardown | [December 2026](#run-colima-december-2026-22) | Not run | Not run |
 
 Isolation covers steps 2–7 of the [live procedure](#how-a-live-run-is-performed),
 plus the shared HTTP/SOCKS5h `vpn-proxy` guard (UID `65534`, `CapEff 0`,
@@ -32,9 +29,14 @@ emergency stop) remains offline-tested only.
 
 ## Changed since the last live run
 
-No code changes have been made to runtime or security scripts since the
-December 2026 Colima run (`0d32fb5` + local working-tree audit remediations);
-Rootless Podman and Docker Desktop remain offline-verified only.
+Nothing that runs the stack. Not covered by the run:
+
+- The Mac app’s screens. They have automated tests, but nobody clicked
+  through them during the run.
+- `gluetun-stack alerts` with a real push service, and
+  `gluetun-stack prune-images` on real images.
+- The [Sonarr, Radarr and Prowlarr steps](clients.md#sonarr-radarr-and-prowlarr).
+- Exit `4`, a leak whose emergency stop fails. It is tested offline only.
 
 ## How a live run is performed
 
@@ -89,6 +91,35 @@ change summary above. Mirror only the month and year in the README
 [project status](../README.md#project-status).
 
 ## Runs
+
+<a id="run-colima-december-2026-22"></a>
+
+### Colima, December 2026 (second full run)
+
+Run on 2026-12-22 on commit `17fbb4b` with the uncommitted changes of the
+following release (`git status --short` non-empty), using the runners in
+[`e2e/`](../e2e/README.md) with isolated homes. All 25 scenarios passed.
+
+Setup: Colima VM (macOS Virtualization.Framework, virtiofs), Docker 29.5.2 on
+Linux/arm64, Compose 5.8.1, no other VPN active on the Mac. Images:
+
+- `docker.io/qmcgaw/gluetun:latest`: `qmcgaw/gluetun@sha256:6de0e8b9654e44b83eb74b78777b5d8acd05d157362bdd990086745a7412a468`
+- `docker.io/qbittorrentofficial/qbittorrent-nox:latest` (`v5.3.1`): `qbittorrentofficial/qbittorrent-nox@sha256:e1f616788e97894585e831da5a104aa09c6d91526fd00d5d931fff047dc3d8bf`
+- `docker.io/library/python:3-alpine`: `python@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b`
+
+| Suite | Observed result |
+| --- | --- |
+| Real engine, no VPN (`6/6`) | Compose files, the shared proxy and an isolated qBittorrent behaved as documented. The self-test’s observer noticed an open firewall and a single open port, and confirmed a closed one. A connection in progress while the tunnel restarts escaped without `post-rules.txt` and was refused with it. |
+| Live Proton VPN (`12/12`) | Dry run, full start with the shared proxy, watch folder, MTU `1380` and custom DNS, and a separate check passed. `self-test` was blocked on every path. Reconnects to private trackers, Secure Core and forwarding off passed, as did the `vpn-only` profile. Each stop left no containers behind. |
+| Deliberate faults (`7/7`) | qBittorrent parked during a port change and recovered. The monitor outlived its terminal. Blocked DNS and a 45-second WireGuard cut stayed contained and recovered. A simulated leak ended with exit `3` and no containers. A hole opened in the firewall on purpose was found by `self-test`, which exited `1` and stopped everything. A killed Gluetun stayed down. |
+
+#### Observation limits
+
+- No torrent peer reported an address during the short run, so that part of
+  `self-test` stayed unanswered, as it is allowed to.
+- The first attempt that day failed in `self-test`. On a Mac with IPv6 it asked
+  for the Mac’s address without insisting on IPv4 and got no usable answer. It
+  reported “could not be tested”, not a pass. The run above has the fix.
 
 <a id="run-colima-december-2026-full"></a>
 

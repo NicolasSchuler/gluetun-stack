@@ -19,7 +19,7 @@ public struct TranslocationAlertView: View {
                         .font(.title3.weight(.semibold))
                     Text("macOS restricts apps opened directly from a disk image or Downloads folder.")
                         .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.supportingText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -30,11 +30,11 @@ public struct TranslocationAlertView: View {
 
             HStack(spacing: 6) {
                 Image(systemName: "folder")
-                    .font(.caption)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
                 Text("Current path: \(bundlePath)")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+                    .font(.subheadline.monospaced())
+                    .foregroundStyle(Color.supportingText)
                     .textSelection(.enabled)
                     .lineLimit(2)
             }

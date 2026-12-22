@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import ServiceManagement
+import UniformTypeIdentifiers
 import UserNotifications
 
 public protocol StackCLIExecuting: Sendable {
@@ -54,6 +55,9 @@ public final class NoOpDockProgressPresenter: DockProgressPresenting {
 
 public protocol ClipboardService: Sendable {
     @MainActor func copyString(_ value: String)
+    /// Copies a value that contains credentials: this Mac only, and marked so that
+    /// clipboard managers skip it.
+    @MainActor func copySecret(_ value: String)
     @MainActor func readString() -> String?
     @MainActor func changeCount() -> Int
 }
@@ -66,6 +70,17 @@ public final class PasteboardClipboardService: ClipboardService {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(value, forType: .string)
+    }
+
+    @MainActor
+    public func copySecret(_ value: String) {
+        let pb = NSPasteboard.general
+        pb.prepareForNewContents(with: .currentHostOnly)
+        pb.setString(value, forType: .string)
+        // Convention from nspasteboard.org that clipboard managers honour.
+        for marker in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"] {
+            pb.setString("", forType: NSPasteboard.PasteboardType(marker))
+        }
     }
 
     @MainActor
@@ -103,12 +118,15 @@ public final class PasteboardClipboardService: ClipboardService {
 public final class NoOpClipboardService: ClipboardService {
     public init() {}
     @MainActor public func copyString(_ value: String) {}
+    @MainActor public func copySecret(_ value: String) {}
     @MainActor public func readString() -> String? { nil }
     @MainActor public func changeCount() -> Int { 0 }
 }
 
 public protocol WorkspaceLauncher: Sendable {
     @MainActor func openURL(_ url: URL)
+    /// Opens a downloaded media file in a media player, never by what it contains.
+    @MainActor func openMedia(_ url: URL)
     @MainActor func openApplication(at url: URL)
     @MainActor func activateFileViewerSelecting(_ urls: [URL])
 }
@@ -119,6 +137,23 @@ public final class SystemWorkspaceLauncher: WorkspaceLauncher {
     @MainActor
     public func openURL(_ url: URL) {
         NSWorkspace.shared.open(url)
+    }
+
+    /// Picks the player from the file extension and hands it the file explicitly.
+    /// `NSWorkspace.open(url)` would let the file itself choose the app, so content
+    /// swapped for a script or link after validation could still be executed.
+    @MainActor
+    public func openMedia(_ url: URL) {
+        guard let type = UTType(filenameExtension: url.pathExtension),
+              let player = NSWorkspace.shared.urlForApplication(toOpen: type) else {
+            activateFileViewerSelecting([url])
+            return
+        }
+        NSWorkspace.shared.open(
+            [url],
+            withApplicationAt: player,
+            configuration: NSWorkspace.OpenConfiguration()
+        )
     }
 
     @MainActor
@@ -135,16 +170,19 @@ public final class SystemWorkspaceLauncher: WorkspaceLauncher {
 public final class NoOpWorkspaceLauncher: WorkspaceLauncher {
     public init() {}
     @MainActor public func openURL(_ url: URL) {}
+    @MainActor public func openMedia(_ url: URL) {}
     @MainActor public func openApplication(at url: URL) {}
     @MainActor public func activateFileViewerSelecting(_ urls: [URL]) {}
 }
 
 public protocol NotificationService: Sendable {
     func requestAuthorizationIfBundled()
+    /// `isTimeSensitive` is for leaks only: it asks macOS to deliver through a Focus.
     func postNotification(
         identifier: String,
         title: String,
         body: String,
+        isTimeSensitive: Bool,
         categoryIdentifier: String?,
         userInfo: [String: String]
     )
@@ -154,12 +192,14 @@ public extension NotificationService {
     func postNotification(
         identifier: String,
         title: String,
-        body: String
+        body: String,
+        isTimeSensitive: Bool = false
     ) {
         postNotification(
             identifier: identifier,
             title: title,
             body: body,
+            isTimeSensitive: isTimeSensitive,
             categoryIdentifier: nil,
             userInfo: [:]
         )
@@ -182,6 +222,7 @@ public final class SystemNotificationService: NotificationService {
         identifier: String,
         title: String,
         body: String,
+        isTimeSensitive: Bool,
         categoryIdentifier: String?,
         userInfo: [String: String]
     ) {
@@ -190,6 +231,12 @@ public final class SystemNotificationService: NotificationService {
         content.title = title
         content.body = body
         content.sound = .default
+        if isTimeSensitive {
+            // Breaking through a Focus needs the Time Sensitive Notifications
+            // entitlement, which an ad-hoc signed build can't carry. Without it macOS
+            // delivers an ordinary notification.
+            content.interruptionLevel = .timeSensitive
+        }
         if let categoryIdentifier {
             content.categoryIdentifier = categoryIdentifier
         }
@@ -208,6 +255,7 @@ public final class NoOpNotificationService: NotificationService {
         identifier: String,
         title: String,
         body: String,
+        isTimeSensitive: Bool,
         categoryIdentifier: String?,
         userInfo: [String: String]
     ) {}

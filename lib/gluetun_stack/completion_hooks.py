@@ -19,24 +19,18 @@ import selectors
 import signal
 import stat
 import subprocess
-import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-_LIB_DIR = str(Path(__file__).resolve().parent)
-if _LIB_DIR not in sys.path:
-    sys.path.insert(0, _LIB_DIR)
-
-from gluetun_stack.dotenv import (  # noqa: E402
+from gluetun_stack.constants import WEBHOOK_SECRET_FILENAME
+from gluetun_stack.dotenv import (
     dotenv_lookup,
     parse_dotenv_raw,
 )
-from gluetun_stack.fs_security import (  # noqa: E402
+from gluetun_stack.fs_security import (
     atomic_write_in_dir,
     check_private_owner,
     ensure_owned_subdir,
@@ -44,12 +38,11 @@ from gluetun_stack.fs_security import (  # noqa: E402
     open_dir_fd,
     write_secret_atomically,
 )
-from gluetun_stack.monitor_state import ensure_private_monitor_dir  # noqa: E402
-from gluetun_stack.text_sanitize import (  # noqa: E402
+from gluetun_stack.monitor_state import ensure_private_monitor_dir
+from gluetun_stack.text_sanitize import (
     format_bytes_human as format_human_size,
 )
 
-WEBHOOK_SECRET_FILENAME = "completion_webhook_url"  # noqa: S105
 WEBHOOK_FORMATS: tuple[str, ...] = ("generic", "ntfy", "discord", "pushover")
 DEFAULT_WEBHOOK_FORMAT = "generic"
 DEFAULT_COMPLETION_TIMEOUT = 30
@@ -92,6 +85,7 @@ def sanitize_single_line(value: str, *, max_len: int = 256) -> str:
 
 
 def parse_finder_tag(raw: str) -> str:
+    """Validated Finder tag (1-32 safe ASCII characters), or empty to disable."""
     cleaned = raw.strip()
     if not cleaned:
         return ""
@@ -104,6 +98,7 @@ def parse_finder_tag(raw: str) -> str:
 
 
 def parse_webhook_format(raw: str) -> str:
+    """Normalised webhook payload format; blank means the default."""
     cleaned = raw.strip().lower()
     if not cleaned:
         return DEFAULT_WEBHOOK_FORMAT
@@ -116,6 +111,7 @@ def parse_webhook_format(raw: str) -> str:
 
 
 def parse_completion_timeout(raw: str) -> int:
+    """Hook timeout in seconds within the allowed range; blank means the default."""
     cleaned = raw.strip()
     if not cleaned:
         return DEFAULT_COMPLETION_TIMEOUT
@@ -158,6 +154,7 @@ def validate_webhook_url(raw: str) -> str:
 
 
 def webhook_url_secret_path(state_dir: Path) -> Path:
+    """Secret file holding the completion webhook URL, kept out of .env."""
     return state_dir / "secrets" / WEBHOOK_SECRET_FILENAME
 
 
@@ -557,17 +554,28 @@ def apply_finder_tag(
     return {"status": "ok", "tag": validated_tag}
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(  # type: ignore[override]
-        self, req, fp, code, _msg, headers, _newurl
-    ):
-        raise urllib.error.HTTPError(
-            req.full_url,
-            code,
-            "redirects are disallowed for completion webhooks",
-            headers,
-            fp,
-        )
+def _webhook_opener(proxies: dict[str, str]) -> Any:
+    """Build an opener that never follows a redirect to another host."""
+    # Imported here because every CLI command loads this module, and the HTTP
+    # client is most of its start-up cost.
+    import urllib.error
+    import urllib.request
+
+    class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(  # type: ignore[override]
+            self, req, fp, code, _msg, headers, _newurl
+        ):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                "redirects are disallowed for completion webhooks",
+                headers,
+                fp,
+            )
+
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler(proxies), NoRedirectHandler()
+    )
 
 
 def build_webhook_request(
@@ -657,23 +665,22 @@ def build_webhook_request(
     )
 
 
-def _resolve_proxy_url_for_webhook(state_dir: Path) -> str | None:
+def resolve_proxy_url_for_webhook(state_dir: Path) -> str | None:
     """Build authenticated loopback HTTP proxy URL when VPN_PROXY_ENABLED=1."""
-    import stack_helpers as helpers
+    from gluetun_stack.compose import resolve_stack_topology
+    from gluetun_stack.vpn_proxy import read_proxy_client_credentials
 
     env_path = state_dir / ".env"
     if not env_path.is_file():
         return None
     try:
-        _, proxy_enabled, proxy_port = helpers.resolve_stack_topology(
-            env_path, environ={}
-        )
+        _, proxy_enabled, proxy_port = resolve_stack_topology(env_path, environ={})
     except (OSError, ValueError):
         return None
     if not proxy_enabled:
         return None
     try:
-        user, password = helpers.read_proxy_client_credentials(state_dir)
+        user, password = read_proxy_client_credentials(state_dir)
     except (OSError, ValueError):
         return None
     enc_user = urllib.parse.quote(user, safe="")
@@ -690,12 +697,34 @@ def send_webhook_notification(
     proxy_url: str | None = None,
 ) -> dict[str, Any]:
     """Send a redacted webhook notification from the host (optionally via vpn-proxy)."""
-    validated_url = validate_webhook_url(url)
     validated_fmt = parse_webhook_format(fmt)
     target_url, body, headers = build_webhook_request(
-        validated_url, validated_fmt, event
+        validate_webhook_url(url), validated_fmt, event
     )
-    req = urllib.request.Request(  # noqa: S310
+    return post_webhook(
+        target_url,
+        body,
+        headers,
+        fmt=validated_fmt,
+        timeout=timeout,
+        proxy_url=proxy_url,
+    )
+
+
+def post_webhook(
+    target_url: str,
+    body: bytes,
+    headers: dict[str, str],
+    *,
+    fmt: str,
+    timeout: float,
+    proxy_url: str | None = None,
+) -> dict[str, Any]:
+    """Post one prepared request without following redirects, and report the result."""
+    from urllib import error as urllib_error
+    from urllib import request as urllib_request
+
+    req = urllib_request.Request(  # noqa: S310
         target_url, data=body, headers=headers, method="POST"
     )
     parsed_target = urllib.parse.urlsplit(target_url)
@@ -709,32 +738,30 @@ def send_webhook_notification(
         if proxy_url and not is_loopback
         else {}
     )
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler(proxies), _NoRedirectHandler()
-    )
+    opener = _webhook_opener(proxies)
     try:
         with opener.open(req, timeout=timeout) as resp:
             resp.read(MAX_WEBHOOK_RESPONSE_BYTES)
             status_code = getattr(resp, "status", None) or resp.getcode()
             return {
                 "status": "ok",
-                "format": validated_fmt,
+                "format": fmt,
                 "http_status": int(status_code),
             }
-    except urllib.error.HTTPError as exc:
+    except urllib_error.HTTPError as exc:
         with suppress(OSError):
             exc.read(MAX_WEBHOOK_RESPONSE_BYTES)
         return {
             "status": "error",
-            "format": validated_fmt,
+            "format": fmt,
             "http_status": int(exc.code),
             "error": f"webhook returned HTTP {exc.code}",
         }
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib_error.URLError, TimeoutError, OSError) as exc:
         reason = getattr(exc, "reason", exc)
         return {
             "status": "error",
-            "format": validated_fmt,
+            "format": fmt,
             "error": sanitize_single_line(
                 f"webhook request failed: {reason}", max_len=160
             ),
@@ -962,7 +989,7 @@ def dispatch_completion(
                     }
                 proxy_url: str | None = None
                 if cfg.get("webhook_via_proxy"):
-                    proxy_url = _resolve_proxy_url_for_webhook(state_dir)
+                    proxy_url = resolve_proxy_url_for_webhook(state_dir)
                     if proxy_url is None:
                         return {
                             "status": "error",

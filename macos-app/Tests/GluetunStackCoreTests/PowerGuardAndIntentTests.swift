@@ -280,9 +280,7 @@ struct PowerGuardAndIntentTests {
                 hasQueuedOrDraftTorrents: false
             )
         )
-        for _ in 0..<40 where stopTriggerCount == 0 {
-            try? await Task.sleep(nanoseconds: 25_000_000)
-        }
+        await waitUntil { stopTriggerCount > 0 }
         #expect(stopTriggerCount == 1)
         #expect(manager.autoStopState == .off)
     }
@@ -396,5 +394,89 @@ struct PowerGuardAndIntentTests {
         )
         #expect(torrents.isTurtleModeEnabled == false)
         #expect(server.recordedPaths.contains("/api/v2/torrents/start"))
+
+        // 3. Pause All, Resume All and the summary, which never names a torrent
+        await #expect(throws: IntentActionError.self) {
+            _ = try await stoppedBridge.pauseAllTorrents()
+        }
+        try await runningBridge.applyFocusFilter(enableTurtleMode: false, transferAction: .pauseActiveTorrents)
+        _ = try await runningBridge.pauseAllTorrents()
+        let lastPause = server.recordedRequests.last { $0.path == "/api/v2/torrents/stop" }
+        #expect(lastPause?.body.contains("hashes=all") == true)
+        // Leaving the Focus must not resume what the user paused on purpose.
+        func startRequests() -> Int { server.recordedPaths.filter { $0 == "/api/v2/torrents/start" }.count }
+        let startsBefore = startRequests()
+        try await runningBridge.applyFocusFilter(enableTurtleMode: false, transferAction: .noChange)
+        #expect(startRequests() == startsBefore)
+        _ = try await runningBridge.resumeAllTorrents()
+        #expect(startRequests() == startsBefore + 1)
+        let summary = try await runningBridge.currentTransferSummary()
+        #expect(summary.total == torrents.torrents.count)
+        #expect(torrents.torrents.allSatisfy { !summary.dialogSummary.contains($0.name) })
+
+        // 4. The metered-connection action uses the same session and offers to undo itself
+        let applied = await runningController.performMeteredNetworkAction(.turtleMode)
+        #expect(applied == .changed(.turnedOnTurtleMode))
+        #expect(torrents.isTurtleModeEnabled)
+        let repeated = await runningController.performMeteredNetworkAction(.turtleMode)
+        #expect(repeated == .nothingToDo)
+        let stopped = await stoppedController.performMeteredNetworkAction(.stopVPN)
+        #expect(stopped == .nothingToDo)
+        _ = try await torrents.setTurtleMode(enabled: false)
+    }
+
+    @Test("Transfer summaries count by state and stay readable when empty")
+    func transferSummaryCounts() {
+        func item(_ hash: String, _ state: TorrentState) -> TorrentItem {
+            TorrentItem(hash: hash, name: "secret-\(hash)", size: 1, progress: 0.5, state: state)
+        }
+        let summary = TransferSummary(
+            torrents: [item("a", .downloading), item("b", .stalledUP), item("c", .stoppedDL), item("d", .error)],
+            transferInfo: GlobalTransferInfo(dlInfoSpeed: 2_000_000, upInfoSpeed: 0)
+        )
+        #expect(summary.total == 4)
+        #expect(summary.downloading == 1)
+        #expect(summary.seeding == 1)
+        #expect(summary.paused == 1)
+        #expect(!summary.dialogSummary.contains("secret"))
+        #expect(TransferSummary(torrents: [], transferInfo: GlobalTransferInfo()).dialogSummary == "No torrents are loaded.")
+    }
+
+    @Test("Background polls run less often on battery or in Low Power Mode, foreground polls don't change")
+    @MainActor
+    func backgroundPollingSavesEnergy() {
+        let manager = TorrentManager(
+            stateDir: FileManager.default.temporaryDirectory,
+            defaults: makeIsolatedDefaults(),
+            services: .preview
+        )
+        manager.externalBackgroundPollingRequired = { true }
+        var power = BatterySnapshot(hasBattery: true, powerSource: .acPower, percentage: 80, isCharging: true)
+        manager.shouldSaveEnergy = { power.shouldSaveEnergy }
+        #expect(manager.desiredPollInterval == 5_000_000_000)
+        power = BatterySnapshot(hasBattery: true, powerSource: .battery, percentage: 80)
+        #expect(manager.desiredPollInterval == 15_000_000_000)
+        power = BatterySnapshot(isLowPowerModeEnabled: true)
+        #expect(manager.desiredPollInterval == 15_000_000_000)
+        manager.setMenuBarOpen(true)
+        #expect(manager.desiredPollInterval == 2_000_000_000)
+    }
+
+    @Test("The key age is optional and warns from the same day as the CLI")
+    func wireguardKeyAge() throws {
+        func status(_ value: String) throws -> StackStatus {
+            var object = try #require(
+                JSONSerialization.jsonObject(with: JSONEncoder().encode(StackStatus())) as? [String: Any]
+            )
+            object["wireguard_key_age_days"] = try JSONSerialization.jsonObject(
+                with: Data(value.utf8), options: .fragmentsAllowed
+            )
+            return try JSONDecoder().decode(StackStatus.self, from: JSONSerialization.data(withJSONObject: object))
+        }
+        #expect(try status("null").wireguardKeyAgeDays == nil)
+        #expect(try status(#""old""#).wireguardKeyAgeDays == nil)
+        #expect(try !status("334").wireguardKeyNeedsRenewal)
+        #expect(try status("335").wireguardKeyNeedsRenewal)
+        #expect(!StackStatus().wireguardKeyNeedsRenewal)
     }
 }

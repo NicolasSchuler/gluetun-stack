@@ -11,17 +11,21 @@ import sys
 from contextlib import suppress
 from pathlib import Path
 
-from country_ranking import (
-    MIXED_ROUTING_COUNTRIES,
-    SMART_ROUTING_ONLY_COUNTRIES,
-)
-from stack_helpers import (
-    CatalogError,
+from stack_helpers import check_python_version
+
+check_python_version()
+
+from gluetun_stack.catalog import (  # noqa: E402
     cities_by_country_from_catalog,
     countries_from_catalog,
     split_cities,
     split_countries,
 )
+from gluetun_stack.country_ranking import (  # noqa: E402
+    MIXED_ROUTING_COUNTRIES,
+    SMART_ROUTING_ONLY_COUNTRIES,
+)
+from gluetun_stack.errors import CatalogError  # noqa: E402
 
 MODE_LABELS = {
     "port-forwarding": "Port forwarding",

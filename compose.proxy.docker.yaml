@@ -2,6 +2,10 @@
 services:
   vpn-proxy:
     restart: "no"
+    # Docker otherwise waits one full interval before the first probe, and every
+    # start with the proxy enabled would wait with it.
+    healthcheck:
+      start_interval: 1s
     logging:
       driver: local
       options:

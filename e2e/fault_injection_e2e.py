@@ -8,7 +8,10 @@ Hard safety rules:
   - Netfilter faults use ONLY marked `raw`-table rules (-t raw -m comment
     --comment gluetun-e2e-fault-guard), NEVER `filter` comments (preserving
     Gluetun's firewall parser) and NEVER flush any iptables table.
-  - Every injected raw rule pairs an in-container auto-cleanup watchdog with a
+  - One exception opens the `filter` table instead of closing it: the self-test
+    drill lets UDP through to a single documentation address (RFC 5737) that no
+    host has, without a comment. No real traffic can use it.
+  - Every injected rule pairs an in-container auto-cleanup watchdog with a
     host `finally:` exact-rule delete.
 
 Scenarios:
@@ -17,8 +20,9 @@ Scenarios:
   3. DNS containment under marked `raw` OUTPUT ! -o lo 5s drop
   4. WireGuard UDP 51820 cut (45s) & reconnect recovery
   5. Deterministic leak tripwires (`exit 3` & `exit 4`)
-  6. Container SIGKILL (`restart: "no"`), grace expiry, and live preference drift
-  7. Multi-runtime matrix (--runtimes colima,docker-desktop,podman) + macOS app
+  6. Self-test against a deliberately opened firewall (must fail and stop all)
+  7. Container SIGKILL (`restart: "no"`), grace expiry, and live preference drift
+  8. Multi-runtime matrix (--runtimes colima,docker-desktop,podman) + macOS app
      & Shortcuts smoke with isolated GLUETUN_STACK_DEFAULTS_SUITE
 """
 
@@ -46,6 +50,7 @@ from e2e.common import (  # noqa: E402
     ScenarioResult,
     build_in_container_watchdog_shell,
     build_raw_fault_rule_args,
+    build_self_test_hole_args,
     check_no_active_macos_vpn,
     check_no_existing_stack_containers,
     default_isolated_home,
@@ -403,6 +408,65 @@ def scenario_leak_tripwire_exit_3(
     )
 
 
+def scenario_self_test_finds_open_firewall(
+    engine: str, target: str, state_dir: Path
+) -> ScenarioResult:
+    """Open the firewall for one documentation address; the self-test must notice."""
+    import json
+
+    def self_test() -> tuple[int, dict[str, str]]:
+        res = run_stack_command(
+            [str(REPO_ROOT / "gluetun-stack"), "self-test", "--json"],
+            state_dir=state_dir,
+            timeout=240,
+        )
+        try:
+            checks = json.loads(res.stdout)["checks"]
+        except (ValueError, KeyError):
+            return res.returncode, {}
+        return res.returncode, {item["id"]: item["status"] for item in checks}
+
+    start = time.monotonic()
+    closed_exit, closed = self_test()
+    container = _find_gluetun_container(engine, target)
+    delete_cmd = build_self_test_hole_args("-D")
+    watchdog_sh = build_in_container_watchdog_shell(delete_cmd, 90)
+    _exec_in_gluetun(
+        engine,
+        target,
+        container,
+        ["/bin/sh", "-c", f"({watchdog_sh}) >/dev/null 2>&1 &"],
+    )
+    opened = _exec_in_gluetun(
+        engine, target, container, build_self_test_hole_args("-I")
+    )
+    try:
+        open_exit, seen = self_test()
+    finally:
+        # Normally the self-test has already removed the container.
+        _exec_in_gluetun(engine, target, container, delete_cmd)
+    containers_gone = True
+    try:
+        check_no_existing_stack_containers(engine, target)
+    except E2ESafetyError:
+        containers_gone = False
+    ok = (
+        (closed_exit, closed.get("kill_switch")) == (0, "pass")
+        and opened.returncode == 0
+        and (open_exit, seen.get("kill_switch")) == (1, "fail")
+        and containers_gone
+    )
+    return ScenarioResult(
+        "Self-Test Finds an Open Firewall",
+        "PASS" if ok else "FAIL",
+        time.monotonic() - start,
+        (
+            f"closed exit={closed_exit} {closed}; open exit={open_exit} {seen}; "
+            f"containers_gone={containers_gone}"
+        ),
+    )
+
+
 def scenario_sigkill_no_restart(
     engine: str, target: str, _state_dir: Path
 ) -> ScenarioResult:
@@ -569,22 +633,31 @@ def main(argv: list[str] | None = None) -> int:
             scenario_wireguard_udp_cut_recovery(engine, target, state_dir),
             scenario_leak_tripwire_exit_3(engine, target, state_dir),
         ]
-        # Restart briefly for SIGKILL restart: "no" verification since leak tripwire
-        # tore down all running containers.
-        up_again = run_stack_command(
-            [str(REPO_ROOT / "start-stack.sh")], state_dir=state_dir, timeout=240
-        )
-        if up_again.returncode == 0:
-            results.append(scenario_sigkill_no_restart(engine, target, state_dir))
-        else:
-            results.append(
-                ScenarioResult(
-                    "Container SIGKILL restart: 'no' Verification",
-                    "FAIL",
-                    up_again.duration_seconds,
-                    f"restart before SIGKILL failed: exit {up_again.returncode}",
-                )
+        # The leak tripwire and the open firewall each end with everything stopped.
+        for name, scenario in (
+            (
+                "Self-Test Finds an Open Firewall",
+                scenario_self_test_finds_open_firewall,
+            ),
+            (
+                "Container SIGKILL restart: 'no' Verification",
+                scenario_sigkill_no_restart,
+            ),
+        ):
+            up_again = run_stack_command(
+                [str(REPO_ROOT / "start-stack.sh")], state_dir=state_dir, timeout=240
             )
+            if up_again.returncode == 0:
+                results.append(scenario(engine, target, state_dir))
+            else:
+                results.append(
+                    ScenarioResult(
+                        name,
+                        "FAIL",
+                        up_again.duration_seconds,
+                        f"the start before it failed: exit {up_again.returncode}",
+                    )
+                )
         cleanup.run_all()
         if not all(r.status == "PASS" for r in results):
             all_passed = False

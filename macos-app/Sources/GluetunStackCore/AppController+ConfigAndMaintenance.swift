@@ -68,7 +68,7 @@ public extension AppController {
         if let defaults = countryCatalog?.defaults,
            !defaults.isEmpty,
            selectedSet == Set(defaults) {
-            return "Privacy Defaults (\(selected.count))"
+            return "Privacy Defaults"
         }
         if savedCountryPool.count > 1, selectedSet == Set(savedCountryPool) {
             return "Saved Pool (\(selected.count))"
@@ -183,39 +183,31 @@ public extension AppController {
         }
     }
 
+    /// The address often contains a token, so it goes through stdin: any process of
+    /// this user can read another's arguments.
     func saveCompletionWebhookURL(_ url: String) async -> Bool {
-        guard canMutateStack else { return false }
-        busyOperation = .updatingSettings
-        lastErrorMessage = nil
-        defer { busyOperation = nil }
-        do {
-            let res = try await runner.run(
-                arguments: ["config", "set", "--complete-webhook-url-stdin", "--json"],
-                stdinText: url + "\n",
-                streamStdout: false
-            )
-            if res.exitCode == 0 {
-                invalidateMetadataCaches()
-                await refreshStatus(probe: false)
-                await refreshConfig(force: true)
-                return true
-            }
-            lastErrorMessage = firstActionableError(from: res)
-            return false
-        } catch {
-            lastErrorMessage = error.localizedDescription
-            return false
-        }
+        await changeCompletionSecret(["--complete-webhook-url-stdin"], stdinText: url + "\n")
     }
 
     func clearCompletionWebhookURL() async -> Bool {
+        await changeCompletionSecret(["--clear-complete-webhook-url"], stdinText: nil)
+    }
+
+    /// The command may carry a token too, so it takes the same way as the address.
+    func saveCompletionCommand(_ command: String) async -> Bool {
+        await changeCompletionSecret(["--complete-command-stdin"], stdinText: command + "\n")
+    }
+
+    /// One secret per call: each `-stdin` flag reads the whole input.
+    private func changeCompletionSecret(_ flags: [String], stdinText: String?) async -> Bool {
         guard canMutateStack else { return false }
         busyOperation = .updatingSettings
         lastErrorMessage = nil
         defer { busyOperation = nil }
         do {
             let res = try await runner.run(
-                arguments: ["config", "set", "--clear-complete-webhook-url", "--json"],
+                arguments: ["config", "set"] + flags + ["--json"],
+                stdinText: stdinText,
                 streamStdout: false
             )
             if res.exitCode == 0 {
@@ -395,7 +387,7 @@ public extension AppController {
         case .upToDate:
             availableUpdate = nil
             if userInitiated {
-                updateCheckStatus = "You're up to date."
+                updateCheckStatus = "You’re up to date."
             }
         case let .unavailable(message):
             availableUpdate = nil
@@ -459,7 +451,7 @@ public extension AppController {
             if res.exitCode == 0 {
                 let text = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !text.isEmpty {
-                    services.clipboard.copyString(text)
+                    services.clipboard.copySecret(text)
                     return true
                 }
             }

@@ -10,6 +10,10 @@
 services:
   gluetun:
     restart: "no"
+    # When the VM runs out of memory, everything else goes before the container
+    # that holds the kill switch. Rootless Podman may not lower this value; the
+    # raised values of the other services have the same effect there.
+    oom_score_adj: -500
     logging:
       driver: local
       options:

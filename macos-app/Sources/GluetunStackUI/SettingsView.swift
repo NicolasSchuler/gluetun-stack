@@ -85,10 +85,10 @@ public final class SettingsViewModel {
     }
 
     // Transfers (Live qBittorrent Web API; aligned with QbtPreferencesSnapshot defaults)
-    public var globalDlLimitKiB: String = "0"
-    public var globalUlLimitKiB: String = "0"
-    public var altDlLimitKiB: String = "10"
-    public var altUlLimitKiB: String = "10"
+    public var globalDlLimit = SpeedLimitField()
+    public var globalUlLimit = SpeedLimitField()
+    public var altDlLimit = SpeedLimitField(bytesPerSecond: 10_240)
+    public var altUlLimit = SpeedLimitField(bytesPerSecond: 10_240)
     public var schedulerEnabled: Bool = false
     public var scheduleFromHour: Int = 8
     public var scheduleFromMin: Int = 0
@@ -120,6 +120,7 @@ public final class SettingsViewModel {
     public var completeWebhookUrlInput: String = ""
     public var completeCommand: String = ""
     public var completeTimeoutSeconds: String = "30"
+    public var safetyAlertWebhookEnabled: Bool = false
     public var hooksTestMessage: String?
     public var hooksTestSucceeded: Bool = true
     public var lastWgPreflight: WireGuardPreflightReport?
@@ -326,6 +327,7 @@ public final class SettingsViewModel {
         completeWebhookViaProxy = snap.value(for: .completeWebhookViaProxy, fallback: "0") == "1"
         completeCommand = snap.value(for: .completeCommand)
         completeTimeoutSeconds = snap.value(for: .completeTimeoutSeconds, fallback: "30")
+        safetyAlertWebhookEnabled = snap.value(for: .safetyAlertWebhookEnabled, fallback: "0") == "1"
     }
 
     private func syncTransfersFallback(_ controller: AppController) {
@@ -379,10 +381,10 @@ public final class SettingsViewModel {
         get {
             QbtPreferenceFields(
                 bandwidth: .init(
-                    globalDlLimitKiB: globalDlLimitKiB,
-                    globalUlLimitKiB: globalUlLimitKiB,
-                    altDlLimitKiB: altDlLimitKiB,
-                    altUlLimitKiB: altUlLimitKiB,
+                    globalDlLimit: globalDlLimit,
+                    globalUlLimit: globalUlLimit,
+                    altDlLimit: altDlLimit,
+                    altUlLimit: altUlLimit,
                     schedulerEnabled: schedulerEnabled,
                     scheduleFromHour: scheduleFromHour,
                     scheduleFromMin: scheduleFromMin,
@@ -410,10 +412,10 @@ public final class SettingsViewModel {
             )
         }
         set {
-            globalDlLimitKiB = newValue.bandwidth.globalDlLimitKiB
-            globalUlLimitKiB = newValue.bandwidth.globalUlLimitKiB
-            altDlLimitKiB = newValue.bandwidth.altDlLimitKiB
-            altUlLimitKiB = newValue.bandwidth.altUlLimitKiB
+            globalDlLimit = newValue.bandwidth.globalDlLimit
+            globalUlLimit = newValue.bandwidth.globalUlLimit
+            altDlLimit = newValue.bandwidth.altDlLimit
+            altUlLimit = newValue.bandwidth.altUlLimit
             schedulerEnabled = newValue.bandwidth.schedulerEnabled
             scheduleFromHour = newValue.bandwidth.scheduleFromHour
             scheduleFromMin = newValue.bandwidth.scheduleFromMin
@@ -438,13 +440,13 @@ public final class SettingsViewModel {
 }
 
 /// qBittorrent's global preferences as the Transfers pane edits them: limits
-/// as KiB/s text and durations as minutes text, in the groups the pane shows.
+/// as MB/s fields and durations as minutes text, in the groups the pane shows.
 struct QbtPreferenceFields: Equatable {
     struct Bandwidth: Equatable {
-        var globalDlLimitKiB: String
-        var globalUlLimitKiB: String
-        var altDlLimitKiB: String
-        var altUlLimitKiB: String
+        var globalDlLimit: SpeedLimitField
+        var globalUlLimit: SpeedLimitField
+        var altDlLimit: SpeedLimitField
+        var altUlLimit: SpeedLimitField
         var schedulerEnabled: Bool
         var scheduleFromHour: Int
         var scheduleFromMin: Int
@@ -487,10 +489,10 @@ extension QbtPreferenceFields {
         }
         self.init(
             bandwidth: Bandwidth(
-                globalDlLimitKiB: String(prefs.dlLimitBytesPerSec / 1_024),
-                globalUlLimitKiB: String(prefs.upLimitBytesPerSec / 1_024),
-                altDlLimitKiB: String(prefs.altDlLimitBytesPerSec / 1_024),
-                altUlLimitKiB: String(prefs.altUpLimitBytesPerSec / 1_024),
+                globalDlLimit: SpeedLimitField(bytesPerSecond: prefs.dlLimitBytesPerSec),
+                globalUlLimit: SpeedLimitField(bytesPerSecond: prefs.upLimitBytesPerSec),
+                altDlLimit: SpeedLimitField(bytesPerSecond: prefs.altDlLimitBytesPerSec),
+                altUlLimit: SpeedLimitField(bytesPerSecond: prefs.altUpLimitBytesPerSec),
                 schedulerEnabled: prefs.schedulerEnabled,
                 scheduleFromHour: prefs.scheduleFromHour,
                 scheduleFromMin: prefs.scheduleFromMin,
@@ -543,7 +545,7 @@ public struct SettingsView: View {
     }
 
     private var stackIsRunning: Bool {
-        controller.status.state.isActiveOrTransitioning
+        controller.status.mayHaveRunningContainers
     }
 
     private var qbtLiveReady: Bool {
@@ -666,7 +668,7 @@ public struct SettingsView: View {
 
     @ViewBuilder
     private func globalBanners(for tab: SettingsTab) -> some View {
-        let hasPendingRestart = controller.pendingRestartToApply && stackIsRunning
+        let hasPendingRestart = controller.pendingRestartToApply && controller.status.state.isActiveOrTransitioning
         let hasError = controller.lastErrorMessage != nil
         let needsStop = needsStopFirstNotice(tab)
         if hasPendingRestart || hasError || needsStop {
@@ -688,8 +690,9 @@ public struct SettingsView: View {
                     NoticeBanner(
                         symbol: "exclamationmark.circle.fill",
                         tint: .red,
-                        title: "Could Not Apply Setting",
-                        message: err,
+                        title: "Last Action Failed",
+                        message: CLIMessageText.sentence(from: err),
+                        footnote: controller.lastErrorHint,
                         actionTitle: "Dismiss",
                         onAction: { controller.lastErrorMessage = nil }
                     )

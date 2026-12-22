@@ -228,4 +228,42 @@ struct CLIContractTests {
         #expect(!launchd.label.isEmpty)
         #expect(!launchd.plistPath.isEmpty)
     }
+
+    @Test("Recorded history decodes into entries the History window can show")
+    func historyMatchesSwiftModels() async throws {
+        let repoRoot = Self.locateRepoRoot()
+        let (stateDir, _, _) = try makeIsolatedHome()
+        defer { try? FileManager.default.removeItem(at: stateDir.deletingLastPathComponent()) }
+
+        let monitorDir = stateDir.appendingPathComponent(".monitor")
+        try FileManager.default.createDirectory(at: monitorDir, withIntermediateDirectories: true)
+        chmod(monitorDir.path, 0o700)
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        let now = formatter.string(from: Date())
+        let lines = """
+        {"time":"\(now)","event":"start","exit":0,"prev":null}
+        {"time":"\(now)","event":"check","exit":0,"trigger":"startup","checks":[["PASS","DNS is tunnelled"]],"prev":"x"}
+
+        """
+        let historyURL = monitorDir.appendingPathComponent("history-\(now.prefix(7)).jsonl")
+        try Data(lines.utf8).write(to: historyURL)
+        chmod(historyURL.path, 0o600)
+
+        let runner = StackProcessRunner(environment: StackEnvironment(
+            codeDir: repoRoot,
+            stateDir: stateDir,
+            pythonExecutable: FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/python3")
+                ? "/opt/homebrew/bin/python3" : "/usr/bin/python3",
+            bundlePath: "/Applications/Gluetun Stack.app",
+            runtimePath: StackEnvironment.defaultRuntimePath(),
+            isRunningFromDiskImageOrTranslocation: false
+        ))
+        let res = try await runner.run(arguments: ["history", "--days", "7", "--json"], streamStdout: false)
+        #expect(res.exitCode == 0, "\(res.stderr)")
+        let response = try JSONDecoder().decode(HistoryResponse.self, from: Data(res.stdout.utf8))
+        let entries = HistoryEntry.entries(from: response.records)
+        #expect(entries.map(\.title) == ["Connection verified", "VPN started and verified"])
+        #expect(entries.first?.checks.first?.message == "DNS is tunnelled")
+    }
 }

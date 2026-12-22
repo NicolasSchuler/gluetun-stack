@@ -8,9 +8,10 @@ struct SettingsAdvancedTab: View {
     @Bindable var controller: AppController
     @Bindable var model: SettingsViewModel
     @State private var showResetConfirmation = false
+    @Environment(\.openWindow) private var openWindow
 
     private var stackIsRunning: Bool {
-        controller.status.state.isActiveOrTransitioning
+        controller.status.mayHaveRunningContainers
     }
 
     var body: some View {
@@ -22,6 +23,19 @@ struct SettingsAdvancedTab: View {
                 timeZoneSection
 
                 Section("Leak Checks") {
+                    LabeledContent {
+                        let command = StackCommand.testKillSwitch(controller) {
+                            openWindow(id: KillSwitchTestView.windowID)
+                        }
+                        Button(command.title, action: command.perform)
+                            .disabled(!command.isEnabled)
+                            .help(command.isEnabled ? "Opens the test" : "Start the VPN first")
+                    } label: {
+                        SettingLabel(
+                            "Kill Switch",
+                            detail: "Lets an independent container try to get past the VPN tunnel."
+                        )
+                    }
                     LabeledContent("VPN IP Check URL") {
                         urlField($model.ipCheckUrl, prompt: "https://api.ipify.org")
                     }
@@ -32,12 +46,12 @@ struct SettingsAdvancedTab: View {
                     Toggle(isOn: $model.showHostIPsInManualChecks) {
                         SettingLabel(
                             "Show Full IP Addresses When You Verify",
-                            detail: "Only for checks you start with Verify Connection. Background checks always hide your Mac's and the VM's IPs and record only the VPN exit IP."
+                            detail: "Only for checks you start with Verify Connection. Background checks always hide your Mac’s and the VM’s IPs and record only the VPN exit IP."
                         )
                     }
                 }
 
-                Section("Startup") {
+                Section("Startup Checks") {
                     LabeledContent {
                         HStack(spacing: 6) {
                             numberField($model.qbtUnforwardedPort, prompt: "6881")
@@ -74,8 +88,8 @@ struct SettingsAdvancedTab: View {
                             .multilineTextAlignment(.leading)
                             .font(.callout.monospaced())
                             Text("Runs on your Mac whenever the monitor records an alert or a leak shutdown. Leave it empty to rely on notifications and the monitor log.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(.subheadline)
+                                .foregroundStyle(Color.supportingText)
                         }
                         .padding(.top, 4)
                     }
@@ -166,7 +180,7 @@ struct SettingsAdvancedTab: View {
         return Section {
             LabeledContent("Container Time Zone") {
                 Menu {
-                    Button("Use This Mac's Time Zone (\(localTz))") {
+                    Button("Use This Mac’s Time Zone (\(localTz))") {
                         model.timezone = localTz
                     }
                     Divider()
@@ -189,7 +203,7 @@ struct SettingsAdvancedTab: View {
             Text("Time Zone")
         } footer: {
             SettingsFooter {
-                Text("Used by the containers, including qBittorrent's Turtle Mode schedule. This Mac uses \(localTz).")
+                Text("Used by the containers, including qBittorrent’s Turtle Mode schedule. This Mac uses \(localTz).")
             }
         }
     }
@@ -199,7 +213,7 @@ struct SettingsAdvancedTab: View {
             Toggle(isOn: $model.diagnosticsIncludeCheck) {
                 SettingLabel(
                     "Include a Live Connection Check",
-                    detail: "While the VPN runs, adds a redacted connection check. Your Mac's and the VM's IPs stay hidden."
+                    detail: "While the VPN runs, adds a redacted connection check. Your Mac’s and the VM’s IPs stay hidden."
                 )
             }
             HStack(spacing: 10) {
@@ -207,8 +221,8 @@ struct SettingsAdvancedTab: View {
                     ProgressView()
                         .controlSize(.small)
                     Text("Collecting…")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.supportingText)
                 } else if let message = model.diagnosticsMessage {
                     SettingsFeedbackLabel(message)
                 }
@@ -287,7 +301,7 @@ struct SettingsAdvancedTab: View {
     /// in one column, however long each unit reads.
     private func unitText(_ text: String) -> some View {
         Text(text)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Color.supportingText)
             .monospacedDigit()
             .frame(minWidth: 140, alignment: .leading)
     }

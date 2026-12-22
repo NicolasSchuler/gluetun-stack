@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -15,10 +15,12 @@ from gluetun_stack.constants import (
     DEFAULT_VPN_SOCKS5_PORT,
     PROJECT_NAME,
     RESERVED_INTERNAL_PORTS,
+    RESERVED_INTERNAL_PORTS_TEXT,
     STACK_PROFILES,
     TRACKER_MODES,
 )
 from gluetun_stack.dotenv import dotenv_lookup, parse_dotenv_raw
+from gluetun_stack.verb_args import expect_args, fail
 
 MIN_WIREGUARD_MTU = 1280
 MAX_WIREGUARD_MTU = 1420
@@ -203,7 +205,8 @@ def parse_proxy_port(raw: str) -> int:
         raise ValueError("VPN_PROXY_PORT must be an integer from 1024 to 65535")
     if port in RESERVED_INTERNAL_PORTS:
         raise ValueError(
-            "VPN_PROXY_PORT must not use reserved internal ports (8000, 8080, 8889)"
+            "VPN_PROXY_PORT must not use reserved internal ports "
+            f"({RESERVED_INTERNAL_PORTS_TEXT})"
         )
     return port
 
@@ -217,7 +220,8 @@ def parse_socks5_port(raw: str) -> int:
         raise ValueError("VPN_SOCKS5_PORT must be an integer from 1024 to 65535")
     if port in RESERVED_INTERNAL_PORTS:
         raise ValueError(
-            "VPN_SOCKS5_PORT must not use reserved internal ports (8000, 8080, 8889)"
+            "VPN_SOCKS5_PORT must not use reserved internal ports "
+            f"({RESERVED_INTERNAL_PORTS_TEXT})"
         )
     return port
 
@@ -473,6 +477,35 @@ def verify_docker_loopback_version(version_str: str) -> tuple[bool, str, int]:
     return True, "", 0
 
 
+def verify_pinned_docker_version(
+    run_verified_engine: Callable[..., tuple[int, bytes]],
+    engine: str,
+    name: str,
+    endpoint: str,
+    *,
+    timeout: float = 10.0,
+) -> str | None:
+    """Return an error string if a Docker Engine target is <28 or unreadable."""
+    if engine != "docker":
+        return None
+    try:
+        v_rc, v_raw = run_verified_engine(
+            engine,
+            name,
+            endpoint,
+            ["version", "--format", "{{.Server.Version}}"],
+            timeout=timeout,
+            byte_limit=16384,
+        )
+    except Exception as exc:
+        return str(exc)
+    if v_rc != 0:
+        return "could not determine the Docker server version"
+    ver_txt = v_raw.decode("utf-8", errors="replace").strip()
+    ok, err_msg, _ = verify_docker_loopback_version(ver_txt)
+    return None if ok else err_msg
+
+
 def build_compose_invocation(
     *,
     provider: str,
@@ -577,6 +610,8 @@ def summarize_batched_inspect(raw_json: str) -> dict[str, dict[str, Any]]:
                         if host_ip
                         else f"{container_port} -> {host_port}"
                     )
+        raw_config = item.get("Config")
+        labels = raw_config.get("Labels") if isinstance(raw_config, dict) else None
         entry_summary = {
             "id": cid,
             "running": bool(state.get("Running", False)),
@@ -585,9 +620,80 @@ def summarize_batched_inspect(raw_json: str) -> dict[str, dict[str, Any]]:
             "restart_count": int(item.get("RestartCount") or 0),
             "started_at": str(state.get("StartedAt") or ""),
             "ports": port_lines,
+            "labels": labels if isinstance(labels, dict) else {},
         }
         if cid:
             by_id[cid] = entry_summary
             if len(cid) >= 12:
                 by_id[cid[:12]] = entry_summary
     return by_id
+
+
+def verb_compose_files(raw: list[str]) -> int:
+    """`compose-files CODE_DIR ENGINE ENV_FILE`: print the Compose files."""
+    code_arg, engine_arg, env_arg = expect_args("compose-files", raw, 3)
+    env_path = Path(env_arg) if env_arg and env_arg != "/dev/null" else None
+    for path_str in resolve_compose_files_for_env(
+        Path(code_arg), engine_arg, env_path
+    ):
+        print(path_str)
+    return 0
+
+
+def verb_docker_loopback_version(raw: list[str]) -> int:
+    """`docker-loopback-version VERSION`: fail below Docker Engine 28."""
+    (version_arg,) = expect_args("docker-loopback-version", raw, 1)
+    ok, err_msg, err_rc = verify_docker_loopback_version(version_arg)
+    if not ok:
+        return fail(err_msg, err_rc)
+    return 0
+
+
+def verb_stack_topology(raw: list[str]) -> int:
+    """`stack-topology ENV_FILE`: print the topology lines for ENV_FILE."""
+    (env_arg,) = expect_args("stack-topology", raw, 1)
+    env_path = Path(env_arg) if env_arg and env_arg != "/dev/null" else None
+    raw_map = load_dotenv_raw_optional(env_path)
+    profile, proxy_enabled, proxy_port = resolve_stack_topology(
+        env_path, dotenv_raw=raw_map
+    )
+    socks5_enabled, socks5_port = resolve_socks5_config(
+        env_path,
+        proxy_enabled=proxy_enabled,
+        proxy_port=proxy_port,
+        dotenv_raw=raw_map,
+    )
+    watch_enabled = resolve_watch_enabled(
+        env_path, profile=profile, dotenv_raw=raw_map
+    )
+    tracker_mode = resolve_tracker_mode(env_path, dotenv_raw=raw_map)
+    trackers_sync_enabled = profile == "full" and tracker_mode == "public"
+    wireguard_mtu = resolve_wireguard_mtu(env_path, dotenv_raw=raw_map)
+    print(profile)
+    print("1" if proxy_enabled else "0")
+    print(proxy_port)
+    services = active_stack_services(
+        profile=profile,
+        proxy_enabled=proxy_enabled,
+        trackers_sync_enabled=trackers_sync_enabled,
+    )
+    print(" ".join(services))
+    print("1" if watch_enabled else "0")
+    print(tracker_mode)
+    print("1" if trackers_sync_enabled else "0")
+    print("1" if wireguard_mtu is not None else "0")
+    print("" if wireguard_mtu is None else wireguard_mtu)
+    print("1" if socks5_enabled else "0")
+    print(socks5_port)
+    return 0
+
+
+def verb_stack_dns_config(raw: list[str]) -> int:
+    """`stack-dns-config ENV_FILE`: print resolvers and block toggles."""
+    (env_arg,) = expect_args("stack-dns-config", raw, 1)
+    env_path = Path(env_arg) if env_arg and env_arg != "/dev/null" else None
+    dns_resolvers, block_ads, block_surveillance = resolve_dns_config(env_path)
+    print(dns_resolvers)
+    print(block_ads)
+    print(block_surveillance)
+    return 0

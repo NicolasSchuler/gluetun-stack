@@ -185,8 +185,8 @@ public struct TorrentInspectorContentView: View {
 @Observable
 private final class SingleInspectorModel {
     var selectedTab: TorrentInspectorTab
-    var downloadLimitKiB: String
-    var uploadLimitKiB: String
+    var downloadLimit: SpeedLimitField
+    var uploadLimit: SpeedLimitField
     var seqDl: Bool
     var firstLastPrio: Bool
     var forceStart: Bool
@@ -222,8 +222,8 @@ private final class SingleInspectorModel {
         initialPeers: [TorrentPeerItem]?
     ) {
         self.selectedTab = initialTab
-        self.downloadLimitKiB = String(item.dlLimit / 1_024)
-        self.uploadLimitKiB = String(item.upLimit / 1_024)
+        self.downloadLimit = SpeedLimitField(bytesPerSecond: Int(item.dlLimit))
+        self.uploadLimit = SpeedLimitField(bytesPerSecond: Int(item.upLimit))
         self.seqDl = item.seqDl
         self.firstLastPrio = item.firstLastPiecePrio
         self.forceStart = item.forceStart
@@ -369,9 +369,9 @@ private struct SingleTorrentInspectorView: View {
                             Text(
                                 "\(TorrentFormatters.formatBytes(item.downloadedBytes)) / \(TorrentFormatters.formatBytes(item.effectiveTotalBytes)) · \(TorrentFormatters.formatPercent(item.progress)) · \(item.state.displayLabel)"
                             )
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.supportingText)
                         }
-                        .font(.caption.monospacedDigit())
+                        .font(.subheadline.monospacedDigit())
                     }
                     Spacer(minLength: 4)
                     inspectorCloseButton(action: onClose)
@@ -384,7 +384,7 @@ private struct SingleTorrentInspectorView: View {
                     // The red glyph on the status line above marks the error;
                     // the message itself stays at full text contrast.
                     Text(err)
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.primary)
                         .lineLimit(2)
                 }
@@ -507,28 +507,32 @@ private struct SingleTorrentInspectorView: View {
                         .help("Distributed copies available in the swarm. Below 1.00 means no complete copy is currently reachable.")
                     Spacer()
                     statPair("Queue", item.priority > 0 ? "#\(item.priority)" : "—")
-                        .help("Position in qBittorrent's transfer queue")
+                        .help("Position in qBittorrent’s transfer queue")
                 }
             }
+
+            Divider()
+
+            TorrentLabelsSection(torrents: torrents, items: [item])
 
             Divider()
 
             // Speed Limits
             VStack(alignment: .leading, spacing: 6) {
                 inspectorSectionHeader("Speed Limits")
-                speedLimitRow("Download", text: $model.downloadLimitKiB)
-                speedLimitRow("Upload", text: $model.uploadLimitKiB)
+                speedLimitRow("Download", limit: $model.downloadLimit)
+                speedLimitRow("Upload", limit: $model.uploadLimit)
                 HStack {
-                    unlimitedSpeedNote()
+                    speedLimitNote(isValid: model.downloadLimit.isValid && model.uploadLimit.isValid)
                     Spacer()
                     inspectorApplyButton("Apply", accessibilityLabel: "Apply Speed Limits") {
-                        let dl = Int(model.downloadLimitKiB.trimmingCharacters(in: .whitespaces)) ?? 0
-                        let ul = Int(model.uploadLimitKiB.trimmingCharacters(in: .whitespaces)) ?? 0
+                        guard let download = model.downloadLimit.bytesPerSecond,
+                              let upload = model.uploadLimit.bytesPerSecond else { return }
                         Task {
                             if await torrents.setSpeedLimits(
                                 hashes: [item.hash],
-                                downloadKiBps: max(dl, 0),
-                                uploadKiBps: max(ul, 0)
+                                downloadBytesPerSecond: download,
+                                uploadBytesPerSecond: upload
                             ) {
                                 model.statusBanner = "Speed limits updated."
                             }
@@ -545,8 +549,8 @@ private struct SingleTorrentInspectorView: View {
 
                 HStack(spacing: 6) {
                     Text("Ratio")
-                        .font(.caption)
-                        .frame(width: 56, alignment: .leading)
+                        .font(.subheadline)
+                        .frame(width: 62, alignment: .leading)
                     Picker("", selection: $model.ratioMode) {
                         ForEach(RatioLimitMode.allCases) { m in
                             Text(m.title).tag(m)
@@ -565,8 +569,8 @@ private struct SingleTorrentInspectorView: View {
 
                 HStack(spacing: 6) {
                     Text("Seed time")
-                        .font(.caption)
-                        .frame(width: 56, alignment: .leading)
+                        .font(.subheadline)
+                        .frame(width: 62, alignment: .leading)
                     Picker("", selection: $model.seedTimePreset) {
                         ForEach(SeedingTimePreset.allCases) { p in
                             Text(p.title).tag(p)
@@ -584,9 +588,9 @@ private struct SingleTorrentInspectorView: View {
                 }
 
                 HStack(spacing: 6) {
-                    Text("Inactive")
-                        .font(.caption)
-                        .frame(width: 56, alignment: .leading)
+                    Text("Idle time")
+                        .font(.subheadline)
+                        .frame(width: 62, alignment: .leading)
                     Picker("", selection: $model.inactivePreset) {
                         ForEach(SeedingTimePreset.allCases) { p in
                             Text(p.title).tag(p)
@@ -605,9 +609,23 @@ private struct SingleTorrentInspectorView: View {
                 .help("Stop seeding after this long with no upload activity.")
 
                 HStack(spacing: 6) {
+                    Text("When")
+                        .font(.subheadline)
+                        .frame(width: 62, alignment: .leading)
+                    Picker("", selection: $model.shareMode) {
+                        ForEach(ShareLimitsMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                }
+                .help("Whether one reached limit is enough, or all of them have to be reached.")
+
+                HStack(spacing: 6) {
                     Text("Action")
-                        .font(.caption)
-                        .frame(width: 56, alignment: .leading)
+                        .font(.subheadline)
+                        .frame(width: 62, alignment: .leading)
                     Picker("", selection: $model.shareAction) {
                         ForEach(ShareLimitAction.allCases) { act in
                             Text(act.title).tag(act)
@@ -617,20 +635,6 @@ private struct SingleTorrentInspectorView: View {
                     .controlSize(.small)
                 }
                 .help("What qBittorrent does once share limits are met.")
-
-                HStack(spacing: 6) {
-                    Text("Match")
-                        .font(.caption)
-                        .frame(width: 56, alignment: .leading)
-                    Picker("", selection: $model.shareMode) {
-                        ForEach(ShareLimitsMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .labelsHidden()
-                    .controlSize(.small)
-                }
-                .help("Whether reaching any single limit or all configured limits triggers the action.")
 
                 if hasHitAndRunRisk {
                     inspectorWarning(
@@ -704,11 +708,11 @@ private struct SingleTorrentInspectorView: View {
                     )
                 )
                 .controlSize(.small)
-                .help("Start immediately, ignoring qBittorrent's active-transfer queue limits.")
+                .help("Start immediately, ignoring qBittorrent’s active-transfer queue limits.")
 
                 HStack(spacing: 6) {
                     Text("Queue")
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                     Spacer()
                     HStack(spacing: 2) {
@@ -718,12 +722,12 @@ private struct SingleTorrentInspectorView: View {
                             }
                         }
                     }
-                    .disabled(!torrents.transferInfo.queueing)
+                    .disabled(!torrents.isQueueingEnabled)
                 }
-                if !torrents.transferInfo.queueing {
+                if !torrents.isQueueingEnabled {
                     Text("Enable torrent queueing in Settings → Transfers to reorder queue priority.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.supportingText)
                 }
             }
 
@@ -776,7 +780,7 @@ private struct SingleTorrentInspectorView: View {
                     .help(
                         (item.magnetUri ?? "").isEmpty
                             ? "Magnet link unavailable for this torrent"
-                            : "Copy this torrent's magnet URI to the clipboard"
+                            : "Copy this torrent’s magnet URI to the clipboard"
                     )
 
                     Button {
@@ -793,11 +797,10 @@ private struct SingleTorrentInspectorView: View {
                     Button {
                         torrents.revealInFinder(item: item)
                     } label: {
-                        Label("Reveal", systemImage: "folder")
+                        Label("Show in Finder", systemImage: "folder")
                             .frame(maxWidth: .infinity)
                     }
                     .controlSize(.small)
-                    .help("Reveal downloaded files in Finder")
 
                     if item.isCompleted {
                         Button {
@@ -862,9 +865,9 @@ private struct SingleTorrentInspectorView: View {
                     }
                 }
                 .buttonStyle(.link)
-                .font(.caption)
+                .font(.subheadline)
                 .disabled(model.files.isEmpty)
-                Text("·").font(.caption).foregroundStyle(.secondary)
+                Text("·").font(.subheadline).foregroundStyle(.secondary)
                 Button("None") {
                     let ids = model.files.map(\.index)
                     guard !ids.isEmpty else { return }
@@ -875,7 +878,7 @@ private struct SingleTorrentInspectorView: View {
                     }
                 }
                 .buttonStyle(.link)
-                .font(.caption)
+                .font(.subheadline)
                 .disabled(model.files.isEmpty)
             }
 
@@ -883,14 +886,14 @@ private struct SingleTorrentInspectorView: View {
                 HStack {
                     Spacer()
                     ProgressView().controlSize(.small)
-                    Text("Loading files…").font(.caption).foregroundStyle(.secondary)
+                    Text("Loading files…").font(.subheadline).foregroundStyle(Color.supportingText)
                     Spacer()
                 }
                 .padding(.vertical, 20)
             } else if model.files.isEmpty {
                 Text("No file metadata available yet (waiting for peers/metadata).")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.subheadline)
+                    .foregroundStyle(Color.supportingText)
             } else {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(model.files.enumerated()), id: \.element.id) { idx, file in
@@ -913,7 +916,7 @@ private struct SingleTorrentInspectorView: View {
                                 )
                             ) {
                                 Text(file.name)
-                                    .font(.caption)
+                                    .font(.subheadline)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                     .help(file.name)
@@ -921,8 +924,8 @@ private struct SingleTorrentInspectorView: View {
                             .toggleStyle(.checkbox)
                             Spacer(minLength: 4)
                             Text("\(TorrentFormatters.formatBytes(file.size)) · \(TorrentFormatters.formatPercent(file.progress))")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
+                                .font(.subheadline.monospacedDigit())
+                                .foregroundStyle(Color.supportingText)
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
@@ -956,16 +959,17 @@ private struct SingleTorrentInspectorView: View {
                         model.trackers = await torrents.fetchTrackers(hash: item.hash)
                     }
                 } label: {
-                    Label("Reannounce", systemImage: "arrow.clockwise")
+                    Label("Reannounce", systemImage: "antenna.radiowaves.left.and.right")
                 }
-                .controlSize(.mini)
+                .controlSize(.small)
+                .help("Ask trackers for fresh peers now")
 
                 Button {
                     model.showAddTrackers.toggle()
                 } label: {
                     Label("Add…", systemImage: "plus")
                 }
-                .controlSize(.mini)
+                .controlSize(.small)
             }
 
             if model.showAddTrackers {
@@ -976,7 +980,7 @@ private struct SingleTorrentInspectorView: View {
                         )
                     }
                     TextEditor(text: $model.newTrackersText)
-                        .font(.system(.caption, design: .monospaced))
+                        .font(.system(.subheadline, design: .monospaced))
                         .frame(height: 62)
                         .overlay(
                             RoundedRectangle(cornerRadius: 5, style: .continuous)
@@ -984,14 +988,14 @@ private struct SingleTorrentInspectorView: View {
                         )
                     HStack {
                         Text("One http/https/udp/wss URL per line")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .font(.subheadline)
+                            .foregroundStyle(Color.supportingText)
                         Spacer()
                         Button("Cancel") {
                             model.showAddTrackers = false
                             model.newTrackersText = ""
                         }
-                        .controlSize(.mini)
+                        .controlSize(.small)
                         Button("Add Trackers") {
                             let raw = model.newTrackersText
                             Task {
@@ -1003,7 +1007,7 @@ private struct SingleTorrentInspectorView: View {
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .controlSize(.mini)
+                        .controlSize(.small)
                         .disabled(model.newTrackersText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
@@ -1018,7 +1022,7 @@ private struct SingleTorrentInspectorView: View {
                 HStack {
                     Spacer()
                     ProgressView().controlSize(.small)
-                    Text("Loading trackers…").font(.caption).foregroundStyle(.secondary)
+                    Text("Loading trackers…").font(.subheadline).foregroundStyle(Color.supportingText)
                     Spacer()
                 }
                 .padding(.vertical, 16)
@@ -1032,8 +1036,8 @@ private struct SingleTorrentInspectorView: View {
                     trackerListCard(realTrackers)
                 } else if sticky.isEmpty {
                     Text("No trackers reported yet.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.supportingText)
                 }
             }
         }
@@ -1046,7 +1050,7 @@ private struct SingleTorrentInspectorView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(TrackerRowPresentation.displayName(forTrackerURL: tr.url))
-                            .font(.caption.weight(.medium))
+                            .font(.subheadline.weight(.medium))
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .textSelection(.enabled)
@@ -1060,15 +1064,15 @@ private struct SingleTorrentInspectorView: View {
                         peers: tr.numPeers
                     ) {
                         Text(counts)
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(Color.supportingText)
                     }
                     if !tr.msg.isEmpty {
                         // The status badge carries the failure colour; a
                         // failure message reads at full contrast instead.
                         Text(tr.msg)
-                            .font(.caption)
-                            .foregroundStyle(tr.status.isFailure ? .primary : .secondary)
+                            .font(.subheadline)
+                            .foregroundStyle(tr.status.isFailure ? Color.primary : Color.supportingText)
                             .lineLimit(2)
                             .help(tr.msg)
                     }
@@ -1140,8 +1144,8 @@ private struct SingleTorrentInspectorView: View {
                 Spacer()
                 if !model.peers.isEmpty {
                     Text("\(incomingCount) incoming · \(encryptedCount) encrypted")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(Color.supportingText)
                 }
             }
 
@@ -1149,14 +1153,14 @@ private struct SingleTorrentInspectorView: View {
                 HStack {
                     Spacer()
                     ProgressView().controlSize(.small)
-                    Text("Loading swarm peers…").font(.caption).foregroundStyle(.secondary)
+                    Text("Loading swarm peers…").font(.subheadline).foregroundStyle(Color.supportingText)
                     Spacer()
                 }
                 .padding(.vertical, 16)
             } else if model.peers.isEmpty {
                 Text("No connected peers right now.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.subheadline)
+                    .foregroundStyle(Color.supportingText)
                     .padding(.vertical, 8)
             } else {
                 LazyVStack(spacing: 0) {
@@ -1171,16 +1175,16 @@ private struct SingleTorrentInspectorView: View {
                                    let flag = CountryFlagLookup.flag(forISOCode: peer.countryCode)
                                        ?? CountryFlagLookup.flag(forCountryName: peer.country) {
                                     Text(flag)
-                                        .font(.caption)
+                                        .font(.subheadline)
                                         .help(peerCountryLabel)
                                 } else if !peer.countryCode.isEmpty {
                                     Text(peer.countryCode.uppercased())
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
+                                        .font(.subheadline.monospaced())
+                                        .foregroundStyle(Color.supportingText)
                                         .help(peerCountryLabel)
                                 }
                                 Text(peer.client.isEmpty ? "Unknown client" : peer.client)
-                                    .font(.caption.weight(.medium))
+                                    .font(.subheadline.weight(.medium))
                                     .lineLimit(1)
                                     .truncationMode(.tail)
                                 Spacer(minLength: 4)
@@ -1209,8 +1213,8 @@ private struct SingleTorrentInspectorView: View {
                                 }
                                 Spacer(minLength: 0)
                             }
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(Color.supportingText)
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
@@ -1297,10 +1301,10 @@ private struct SingleTorrentInspectorView: View {
     private func statPair(_ label: String, _ value: String) -> some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(label)
-                .font(.caption2)
+                .font(.subheadline)
                 .foregroundStyle(.secondary)
             Text(value)
-                .font(.caption.monospacedDigit().weight(.medium))
+                .font(.subheadline.monospacedDigit().weight(.medium))
         }
     }
 }
@@ -1310,8 +1314,8 @@ private struct SingleTorrentInspectorView: View {
 @MainActor
 @Observable
 private final class MultiInspectorModel {
-    var downloadLimitKiB: String = "0"
-    var uploadLimitKiB: String = "0"
+    var downloadLimit = SpeedLimitField()
+    var uploadLimit = SpeedLimitField()
     var ratioMode: RatioLimitMode = .global
     var customRatioText: String = "2.0"
     var seedTimePreset: SeedingTimePreset = .global
@@ -1374,11 +1378,11 @@ private struct MultiTorrentInspectorView: View {
                 Text(
                     "\(TorrentFormatters.formatBytes(downloadedBytes)) / \(TorrentFormatters.formatBytes(totalBytes)) · ↓ \(TorrentFormatters.formatSpeed(combinedDL)) · ↑ \(TorrentFormatters.formatSpeed(combinedUL))"
                 )
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
+                .font(.subheadline.monospacedDigit())
+                .foregroundStyle(Color.supportingText)
                 Text("\(completedCount) completed · \(pausedCount) paused")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(Color.supportingText)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -1469,24 +1473,28 @@ private struct MultiTorrentInspectorView: View {
 
                     Divider()
 
+                    TorrentLabelsSection(torrents: torrents, items: items)
+
+                    Divider()
+
                     VStack(alignment: .leading, spacing: 6) {
                         inspectorSectionHeader("Bulk Speed Limits")
-                        speedLimitRow("Download", text: $model.downloadLimitKiB)
-                        speedLimitRow("Upload", text: $model.uploadLimitKiB)
+                        speedLimitRow("Download", limit: $model.downloadLimit)
+                        speedLimitRow("Upload", limit: $model.uploadLimit)
                         HStack {
-                            unlimitedSpeedNote()
+                            speedLimitNote(isValid: model.downloadLimit.isValid && model.uploadLimit.isValid)
                             Spacer()
                             inspectorApplyButton(
                                 "Apply to \(items.count)",
                                 accessibilityLabel: "Apply Speed Limits to \(items.count) Torrents"
                             ) {
-                                let dl = Int(model.downloadLimitKiB.trimmingCharacters(in: .whitespaces)) ?? 0
-                                let ul = Int(model.uploadLimitKiB.trimmingCharacters(in: .whitespaces)) ?? 0
+                                guard let download = model.downloadLimit.bytesPerSecond,
+                                      let upload = model.uploadLimit.bytesPerSecond else { return }
                                 Task {
                                     if await torrents.setSpeedLimits(
                                         hashes: hashes,
-                                        downloadKiBps: max(dl, 0),
-                                        uploadKiBps: max(ul, 0)
+                                        downloadBytesPerSecond: download,
+                                        uploadBytesPerSecond: upload
                                     ) {
                                         model.statusBanner = "Updated speed limits for \(items.count) torrents."
                                     }
@@ -1500,7 +1508,7 @@ private struct MultiTorrentInspectorView: View {
                     VStack(alignment: .leading, spacing: 7) {
                         inspectorSectionHeader("Bulk Share Limits")
                         HStack(spacing: 6) {
-                            Text("Ratio").font(.caption).frame(width: 56, alignment: .leading)
+                            Text("Ratio").font(.subheadline).frame(width: 62, alignment: .leading)
                             Picker("", selection: $model.ratioMode) {
                                 ForEach(RatioLimitMode.allCases) { m in Text(m.title).tag(m) }
                             }
@@ -1514,7 +1522,7 @@ private struct MultiTorrentInspectorView: View {
                             }
                         }
                         HStack(spacing: 6) {
-                            Text("Seed time").font(.caption).frame(width: 56, alignment: .leading)
+                            Text("Seed time").font(.subheadline).frame(width: 62, alignment: .leading)
                             Picker("", selection: $model.seedTimePreset) {
                                 ForEach(SeedingTimePreset.allCases) { p in Text(p.title).tag(p) }
                             }
@@ -1528,7 +1536,7 @@ private struct MultiTorrentInspectorView: View {
                             }
                         }
                         HStack(spacing: 6) {
-                            Text("Action").font(.caption).frame(width: 56, alignment: .leading)
+                            Text("Action").font(.subheadline).frame(width: 62, alignment: .leading)
                             Picker("", selection: $model.shareAction) {
                                 ForEach(ShareLimitAction.allCases) { act in Text(act.title).tag(act) }
                             }
@@ -1550,11 +1558,11 @@ private struct MultiTorrentInspectorView: View {
                         }
                     }
 
-                    if torrents.transferInfo.queueing {
+                    if torrents.isQueueingEnabled {
                         Divider()
                         HStack(spacing: 6) {
                             Text("Queue All Selected")
-                                .font(.caption)
+                                .font(.subheadline)
                                 .foregroundStyle(.secondary)
                             Spacer()
                             HStack(spacing: 2) {
@@ -1568,8 +1576,8 @@ private struct MultiTorrentInspectorView: View {
                     }
 
                     Text("Select a single torrent to inspect individual files, trackers, or swarm peers.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.supportingText)
                         .padding(.top, 4)
                 }
                 .padding(14)
@@ -1663,7 +1671,7 @@ private func inspectorStatusBanner(_ text: String) -> some View {
         Image(systemName: "checkmark.circle.fill")
             .foregroundStyle(.green)
     }
-    .font(.caption)
+    .font(.subheadline)
 }
 
 /// A caution note. Orange sits on the glyph so the text keeps full contrast.
@@ -1675,35 +1683,35 @@ private func inspectorWarning(_ text: String) -> some View {
         Image(systemName: "exclamationmark.triangle.fill")
             .foregroundStyle(.orange)
     }
-    .font(.caption2)
+    .font(.subheadline)
     .fixedSize(horizontal: false, vertical: true)
 }
 
-/// One speed-limit field. The unit stays KiB/s because the value is sent as
-/// KiB × 1,024 bytes. An empty field counts as 0, which means unlimited.
-private func speedLimitRow(_ label: String, text: Binding<String>) -> some View {
+/// One speed-limit field in MB/s. Empty or 0 means unlimited.
+private func speedLimitRow(_ label: String, limit: Binding<SpeedLimitField>) -> some View {
     HStack(spacing: 8) {
         Text(label)
-            .font(.caption)
-            .frame(width: 56, alignment: .leading)
+            .font(.subheadline)
+            .frame(width: 62, alignment: .leading)
             // The field below carries the same name for VoiceOver.
             .accessibilityHidden(true)
-        TextField("\(label) Limit", text: text, prompt: Text("Unlimited"))
+        TextField("\(label) limit in megabytes per second", text: limit.text, prompt: Text("Unlimited"))
             .textFieldStyle(.roundedBorder)
-            .frame(width: 72)
+            .frame(width: 80)
             .monospacedDigit()
-        Text("KiB/s")
-            .font(.caption)
+        Text("MB/s")
+            .font(.subheadline)
             .foregroundStyle(.secondary)
-            .help("Kibibytes per second (1 KiB = 1,024 bytes). 0 means unlimited.")
-        Spacer()
+            .help("Megabytes per second. Empty or 0 means unlimited.")
+        Spacer(minLength: 0)
     }
 }
 
-private func unlimitedSpeedNote() -> some View {
-    Text("0 means unlimited.")
-        .font(.caption)
-        .foregroundStyle(.secondary)
+/// What an empty field means, or what to correct before Apply does anything.
+private func speedLimitNote(isValid: Bool) -> some View {
+    Text(isValid ? "Empty means unlimited." : "Enter a number, such as 2.5.")
+        .font(.subheadline)
+        .foregroundStyle(isValid ? Color.supportingText : Color.orange)
 }
 
 /// A queue-position move, named for what it does to the queue.

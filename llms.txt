@@ -10,7 +10,8 @@ A paid Proton VPN plan is required. The default mode synchronizes Proton’s for
 
 - [User documentation by task](docs/README.md) · Index of user guides and glossary.
 - [First setup](docs/getting-started.md) · Choose the runtime explicitly. Startup verifies the running stack and attempts rollback if verification fails. A separate message confirms monitor readiness.
-- [Commands](docs/commands.md) · Use `./start-stack.sh`, `./check-connection.sh`, `./stop-stack.sh`, and `gluetun-stack upgrade-images` / `diagnose`. Route Compose commands through `./stack-compose.sh`. Preserve `.runtime.json` after a stop and leave global defaults alone.
+- [Commands](docs/commands.md) · Use `./start-stack.sh`, `./check-connection.sh`, `./stop-stack.sh`, and `gluetun-stack history` / `upgrade-images` / `diagnose`. Route Compose commands through `./stack-compose.sh`. Preserve `.runtime.json` after a stop and leave global defaults alone.
+- [Mac app](docs/app.md) · Every status, the window, menu bar, settings and shortcuts. The app wraps the same CLI.
 - [CLI torrent controls, watch folder & clients](docs/clients.md) · Fail-closed `gluetun-stack torrent`, opt-in `TORRENT_WATCH_PATH`, compatible Web API clients, and VueTorrent setup.
 - [Configuration](docs/configuration.md) · A dry run with `CHECK_ONLY=1` can change local files. It starts no containers and saves no runtime.
 - [VPN modes and countries](docs/vpn-modes.md) · Interactive selection requires a terminal and a server catalog from an earlier start.
@@ -21,6 +22,7 @@ A paid Proton VPN plan is required. The default mode synchronizes Proton’s for
 - [Verification](docs/verification.md#what-the-results-mean) · Checker exits are 0 passed, 1 observed failure, 2 inconclusive, 3 leak with stop confirmed, 4 leak with stop incomplete or unconfirmed, 5 not ready. Other commands have different exit codes.
 - [Troubleshooting](docs/troubleshooting.md) · A manual check can stop containers on a leak. The host monitor also initiates teardown on a failed check and after a prolonged degraded or not-ready state. Exit 4 requires urgent operator action.
 - [Limits and trust](docs/verification.md#what-it-cannot-do) · Checks sample observable state. They cannot establish anonymity or inspect every packet.
+- [Local history](docs/verification.md#look-back-at-what-happened) · `gluetun-stack history` lists checks, starts, stops and alerts. It detects damaged or edited records but cannot prove anything to a third party.
 - [Live test results](docs/live-test-results.md) · Distinguish recorded live observations from offline regression tests.
 
 ## Working in the repository

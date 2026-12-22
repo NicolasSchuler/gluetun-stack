@@ -557,9 +557,7 @@ struct CoreTests {
         #expect(controller.wakeEventCount == 0)
 
         center.post(name: NSWorkspace.didWakeNotification, object: nil)
-        for _ in 0..<20 where controller.wakeEventCount == 0 {
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
+        await waitUntil { controller.wakeEventCount > 0 }
         #expect(controller.wakeEventCount == 1)
     }
 
@@ -957,15 +955,9 @@ struct CoreTests {
         if let pidText = try? String(contentsOf: pidFile, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines),
            let grandchildPid = pid_t(pidText) {
-            var exited = false
-            for _ in 0..<40 {
-                if kill(grandchildPid, 0) != 0 && errno == ESRCH {
-                    exited = true
-                    break
-                }
-                try? await Task.sleep(nanoseconds: 50_000_000)
-            }
-            #expect(exited)
+            func hasExited() -> Bool { kill(grandchildPid, 0) != 0 && errno == ESRCH }
+            await waitUntil { hasExited() }
+            #expect(hasExited())
         }
     }
 
@@ -1302,9 +1294,7 @@ struct CoreTests {
         try? await Task.sleep(nanoseconds: 40_000_000)
         #expect(manager.noticeMessage == "Copied magnet link.")
 
-        for _ in 0..<75 where manager.noticeMessage != nil {
-            try? await Task.sleep(nanoseconds: 20_000_000)
-        }
+        await waitUntil { manager.noticeMessage == nil }
         #expect(manager.noticeMessage == nil)
 
         let controller = AppController(
@@ -1314,9 +1304,7 @@ struct CoreTests {
         defer { controller.shutdown() }
         controller.quickSwitchNotice = "Reconnected — Proton selected the same exit IP."
         #expect(controller.quickSwitchNotice != nil)
-        for _ in 0..<75 where controller.quickSwitchNotice != nil {
-            try? await Task.sleep(nanoseconds: 20_000_000)
-        }
+        await waitUntil { controller.quickSwitchNotice == nil }
         #expect(controller.quickSwitchNotice == nil)
     }
 }

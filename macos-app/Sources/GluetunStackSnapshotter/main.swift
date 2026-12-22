@@ -51,12 +51,13 @@ func renderSnapshot<V: View>(
         .frame(width: width, height: resolvedHeight)
         .background(Color(nsColor: .windowBackgroundColor))
         .environment(\.colorScheme, colorScheme)
+        .environment(\.controlActiveState, .key)
 
     let hosting = NSHostingView(rootView: wrapped)
     hosting.frame = NSRect(x: 0, y: 0, width: width, height: resolvedHeight)
     hosting.appearance = appearance
 
-    let window = NSWindow(
+    let window = FrontmostLookWindow(
         contentRect: NSRect(x: 0, y: 0, width: width, height: resolvedHeight),
         styleMask: [.borderless],
         backing: .buffered,
@@ -79,117 +80,16 @@ func renderSnapshot<V: View>(
         bytesPerRow: 0,
         bitsPerPixel: 0
     ) else {
-        throw NSError(domain: "Snapshotter", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to allocate bitmap"])
+        throw SnapshotError("could not allocate a bitmap")
     }
     rep.size = NSSize(width: width, height: resolvedHeight)
     hosting.cacheDisplay(in: hosting.bounds, to: rep)
     guard let png = rep.representation(using: .png, properties: [:]) else {
-        throw NSError(domain: "Snapshotter", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to encode PNG"])
+        throw SnapshotError("could not encode a PNG")
     }
     try png.write(to: url)
     SnapshotCounter.rendered += 1
     window.orderOut(nil)
-}
-
-func makeSampleConfigSnapshot(
-    mode: String = "port-forwarding",
-    trackerMode: String = "public"
-) -> ConfigSnapshot {
-    ConfigSnapshot(
-        schemaVersion: 1,
-        stateDir: "/Users/alex/.local/share/gluetun-stack",
-        localTz: "Europe/Berlin",
-        geoip: GeoIPStatus(exists: true, ageDays: 6, fresh: true),
-        settings: [
-            "DOWNLOADS_PATH": ConfigSettingEntry(value: "/Users/alex/Torrents", defaultValue: "", source: "env", requiresStop: true),
-            "TZ": ConfigSettingEntry(value: "Europe/Berlin", defaultValue: "UTC", source: "env", requiresRestart: true),
-            "VPN_MODE": ConfigSettingEntry(value: mode, defaultValue: "port-forwarding", source: "env", requiresRestart: true),
-            "SERVER_COUNTRIES": ConfigSettingEntry(
-                value: "Switzerland,Iceland,Norway,Japan,Costa Rica,Panama,Argentina,Chile,Moldova,Serbia,Montenegro,North Macedonia,Bosnia and Herzegovina",
-                defaultValue: "",
-                source: "env",
-                requiresRestart: true
-            ),
-            "IP_CHECK_URL": ConfigSettingEntry(value: "https://api.ipify.org", defaultValue: "https://api.ipify.org"),
-            "HOST_IP_CHECK_URL": ConfigSettingEntry(value: "", defaultValue: ""),
-            "QBT_UNFORWARDED_PORT": ConfigSettingEntry(value: "6881", defaultValue: "6881", requiresRestart: true),
-            "STARTUP_TIMEOUT_SECONDS": ConfigSettingEntry(value: "180", defaultValue: "180"),
-            "LISTEN_RECHECK_SECONDS": ConfigSettingEntry(value: "2", defaultValue: "2"),
-            "GEOIP_DB_MAX_AGE_DAYS": ConfigSettingEntry(value: "35", defaultValue: "35"),
-            "MONITOR_TICK_SECONDS": ConfigSettingEntry(value: "20", defaultValue: "20", requiresRestart: true),
-            "MONITOR_MIN_CHECK_INTERVAL_SECONDS": ConfigSettingEntry(value: "60", defaultValue: "60", requiresRestart: true),
-            "MONITOR_BACKSTOP_SECONDS": ConfigSettingEntry(value: "86400", defaultValue: "86400", requiresRestart: true),
-            "MONITOR_BACKSTOP_JITTER_SECONDS": ConfigSettingEntry(value: "1800", defaultValue: "1800", requiresRestart: true),
-            "MONITOR_UNHEALTHY_GRACE_SECONDS": ConfigSettingEntry(value: "180", defaultValue: "180", requiresRestart: true),
-            "MONITOR_MAX_CONSECUTIVE_UNKNOWN": ConfigSettingEntry(value: "4", defaultValue: "4", requiresRestart: true),
-            "MONITOR_ALERT_COMMAND": ConfigSettingEntry(value: "", defaultValue: "", requiresRestart: true),
-            "PODMAN_COMPOSE_PROVIDER": ConfigSettingEntry(value: "", defaultValue: "", requiresStop: true),
-            "AUTO_START_VM": ConfigSettingEntry(value: "0", defaultValue: "0"),
-            "TRACKER_MODE": ConfigSettingEntry(value: trackerMode, defaultValue: "public", requiresStop: true),
-        ]
-    )
-}
-
-func makeSampleCountryCatalog(secureCore: Bool = false) -> CountryCatalogResponse {
-    let defaultCountries = [
-        "Switzerland", "Iceland", "Norway", "Japan", "Costa Rica", "Panama",
-        "Argentina", "Chile", "Moldova", "Serbia", "Montenegro",
-        "North Macedonia", "Bosnia and Herzegovina",
-    ]
-    let scDefaults = [
-        "Argentina", "Chile", "Costa Rica", "Japan", "Moldova", "Norway", "Serbia",
-    ]
-    if secureCore {
-        return CountryCatalogResponse(
-            schemaVersion: 1,
-            mode: "secure-core",
-            catalogAvailable: true,
-            catalogTimestamp: 1_765_900_000,
-            selected: defaultCountries,
-            incompatibleSelected: [
-                "Bosnia and Herzegovina", "Iceland", "Montenegro",
-                "North Macedonia", "Panama", "Switzerland",
-            ],
-            defaults: scDefaults,
-            countries: [
-                CountryEntry(name: "Norway", compatible: true, selected: true, recommended: true, serverCount: 9, privacyRank: 3, privacyScore: 86, privacyTier: "B"),
-                CountryEntry(name: "Costa Rica", compatible: true, selected: true, recommended: true, serverCount: 4, privacyRank: 4, privacyScore: 84, privacyTier: "B"),
-                CountryEntry(name: "Japan", compatible: true, selected: true, recommended: true, serverCount: 16, privacyRank: 5, privacyScore: 82, privacyTier: "B"),
-                CountryEntry(name: "Argentina", compatible: true, selected: true, recommended: true, serverCount: 6, privacyRank: 7, privacyScore: 77, privacyTier: "B"),
-                CountryEntry(name: "Chile", compatible: true, selected: true, recommended: true, serverCount: 5, privacyRank: 8, privacyScore: 76, privacyTier: "B"),
-                CountryEntry(name: "Moldova", compatible: true, selected: true, recommended: true, serverCount: 3, privacyRank: 9, privacyScore: 74, privacyTier: "C"),
-                CountryEntry(name: "Serbia", compatible: true, selected: true, recommended: true, serverCount: 4, privacyRank: 10, privacyScore: 72, privacyTier: "C"),
-                CountryEntry(name: "Taiwan", compatible: true, selected: false, recommended: false, serverCount: 8, privacyRank: 15, privacyScore: 68, privacyTier: "C"),
-                CountryEntry(name: "Mexico", compatible: true, selected: false, recommended: false, serverCount: 7, privacyRank: 24, privacyScore: 61, privacyTier: "C"),
-            ]
-        )
-    }
-    return CountryCatalogResponse(
-        schemaVersion: 1,
-        mode: "port-forwarding",
-        catalogAvailable: true,
-        catalogTimestamp: 1_765_900_000,
-        selected: defaultCountries,
-        incompatibleSelected: [],
-        defaults: defaultCountries,
-        countries: [
-            CountryEntry(name: "Switzerland", compatible: true, selected: true, recommended: true, serverCount: 42, privacyRank: 1, privacyScore: 100, privacyTier: "A"),
-            CountryEntry(name: "Iceland", compatible: true, selected: true, recommended: true, serverCount: 14, privacyRank: 2, privacyScore: 95, privacyTier: "A"),
-            CountryEntry(name: "Norway", compatible: true, selected: true, recommended: true, serverCount: 24, privacyRank: 3, privacyScore: 86, privacyTier: "B"),
-            CountryEntry(name: "Costa Rica", compatible: true, selected: true, recommended: true, serverCount: 6, privacyRank: 4, privacyScore: 84, privacyTier: "B"),
-            CountryEntry(name: "Japan", compatible: true, selected: true, recommended: true, serverCount: 38, privacyRank: 5, privacyScore: 82, privacyTier: "B"),
-            CountryEntry(name: "Panama", compatible: true, selected: true, recommended: true, serverCount: 5, privacyRank: 6, privacyScore: 80, privacyTier: "B"),
-            CountryEntry(name: "Argentina", compatible: true, selected: true, recommended: true, serverCount: 12, privacyRank: 7, privacyScore: 77, privacyTier: "B"),
-            CountryEntry(name: "Chile", compatible: true, selected: true, recommended: true, serverCount: 10, privacyRank: 8, privacyScore: 76, privacyTier: "B"),
-            CountryEntry(name: "Moldova", compatible: true, selected: true, recommended: true, serverCount: 4, privacyRank: 9, privacyScore: 74, privacyTier: "C"),
-            CountryEntry(name: "Serbia", compatible: true, selected: true, recommended: true, serverCount: 8, privacyRank: 10, privacyScore: 72, privacyTier: "C"),
-            CountryEntry(name: "Montenegro", compatible: true, selected: true, recommended: true, serverCount: 3, privacyRank: 11, privacyScore: 70, privacyTier: "C"),
-            CountryEntry(name: "North Macedonia", compatible: true, selected: true, recommended: true, serverCount: 3, privacyRank: 12, privacyScore: 69, privacyTier: "C"),
-            CountryEntry(name: "Bosnia and Herzegovina", compatible: true, selected: true, recommended: true, serverCount: 2, privacyRank: 13, privacyScore: 68, privacyTier: "C"),
-            CountryEntry(name: "Taiwan", compatible: true, selected: false, recommended: false, serverCount: 16, privacyRank: 15, privacyScore: 68, privacyTier: "C"),
-            CountryEntry(name: "Netherlands", compatible: true, selected: false, recommended: false, serverCount: 95, privacyRank: nil, privacyScore: nil, privacyTier: nil),
-        ]
-    )
 }
 
 /// Renders a realistic macOS menu bar strip and zoomed gallery of all six
@@ -265,22 +165,9 @@ struct MenuBarIconsPreviewView: View {
     }
 }
 
-/// The packaged app's icon is generated from this artwork. A bare executable
-/// has no bundle icon, so the snapshots load it to show what people see.
-let appIconArtwork = URL(fileURLWithPath: #filePath)
-    .deletingLastPathComponent() // GluetunStackSnapshotter
-    .deletingLastPathComponent() // Sources
-    .deletingLastPathComponent() // macos-app
-    .deletingLastPathComponent() // repository root
-    .appendingPathComponent("docs/assets/tunnel-crab.png")
-
 @MainActor
 func runAllSnapshots(outputDir: URL) throws {
-    let app = NSApplication.shared
-    app.setActivationPolicy(.prohibited)
-    if let icon = NSImage(contentsOf: appIconArtwork) {
-        app.applicationIconImage = icon
-    }
+    try prepareSnapshotApplication()
 
     try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
 
@@ -296,7 +183,7 @@ func runAllSnapshots(outputDir: URL) throws {
         downloadsPath: "/Users/alex/Torrents",
         tz: "Europe/Berlin",
         vpnMode: "port-forwarding",
-        serverCountries: "Switzerland,Iceland,Norway,Japan,Costa Rica"
+        serverCountries: "Switzerland,Chile,Japan,Costa Rica,Mauritius"
     )
 
     // 1. Dashboard Connected
@@ -310,7 +197,8 @@ func runAllSnapshots(outputDir: URL) throws {
             monitor: MonitorInfo(running: true, pid: 4812, ready: true, lastCheckAt: "2026-12-18T05:10:00Z", lastExitCode: 0),
             runtime: RuntimeInfo(engine: "docker", name: "desktop-linux", available: true, runningContainerCount: 3),
             config: configSummary,
-            vpn: VpnInfo(mode: "port-forwarding", exitIp: "185.159.157.42", country: "Switzerland", city: "Zurich", forwardedPort: 51820),
+            completionHooks: CompletionHooksSummary(webhookFormat: "ntfy", webhookUrlConfigured: true),
+            vpn: VpnInfo(mode: "port-forwarding", exitIp: sampleExitIP, country: "Switzerland", city: "Zurich", forwardedPort: sampleForwardedPort),
             webui: WebUIInfo(url: "http://127.0.0.1:8080", username: "admin", reachable: true, passwordConfigured: true)
         ),
         configSnapshot: makeSampleConfigSnapshot(),
@@ -339,10 +227,15 @@ func runAllSnapshots(outputDir: URL) throws {
             eta: 134,
             state: .downloading,
             ratio: 0.12,
-            dlLimit: 5_000 * 1_024,
             upLimit: 500 * 1_024,
             seqDl: true,
-            firstLastPiecePrio: true
+            firstLastPiecePrio: true,
+            numSeeds: 38,
+            numComplete: 412,
+            numLeechs: 6,
+            numIncomplete: 95,
+            category: "Linux ISOs",
+            tags: "desktop, lts"
         ),
         TorrentItem(
             hash: "fedcba9876543210fedcba9876543210fedcba98",
@@ -353,10 +246,12 @@ func runAllSnapshots(outputDir: URL) throws {
             upspeed: 420_000,
             eta: 8_640_000,
             state: .uploading,
-            ratio: 1.4
+            ratio: 1.4,
+            category: "Linux ISOs",
+            tags: "server"
         ),
         TorrentItem(
-            hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            hash: "9b1c4e7f20d85a63c1f4be0972d6a835e47c10fb",
             name: "Fedora Workstation 41",
             size: 2_100_000_000,
             progress: 0.25,
@@ -367,6 +262,14 @@ func runAllSnapshots(outputDir: URL) throws {
             ratio: 0.0
         ),
     ]
+    let sampleLabels = TorrentLabels(
+        categories: [
+            TorrentCategory(name: "Linux ISOs", savePath: "/downloads/linux"),
+            TorrentCategory(name: "Talks"),
+            TorrentCategory(name: "Old Archive", savePath: "/archive"),
+        ],
+        tags: ["desktop", "lts", "server"]
+    )
     let sampleTransferInfo = GlobalTransferInfo(
         dlInfoSpeed: 12_400_000,
         upInfoSpeed: 420_000,
@@ -431,7 +334,8 @@ func runAllSnapshots(outputDir: URL) throws {
             uri: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Arch+Linux+ISO",
             displayName: "Arch Linux ISO",
             infoHash: "0123456789abcdef0123456789abcdef01234567"
-        )
+        ),
+        labels: sampleLabels
     )
 
     let sampleTrackers: [TorrentTrackerItem] = [
@@ -482,7 +386,8 @@ func runAllSnapshots(outputDir: URL) throws {
         authState: .authenticated,
         torrents: sampleTorrents,
         transferInfo: connectedController.torrents.transferInfo,
-        speedHistory: sampleHistory
+        speedHistory: sampleHistory,
+        labels: sampleLabels
     )
     multiSelectController.torrents.selectTorrent(
         hash: sampleTorrents[0].hash,
@@ -502,7 +407,8 @@ func runAllSnapshots(outputDir: URL) throws {
     singleInspectorTorrents.applyPreviewFixture(
         authState: .authenticated,
         torrents: sampleTorrents,
-        transferInfo: connectedController.torrents.transferInfo
+        transferInfo: connectedController.torrents.transferInfo,
+        labels: sampleLabels
     )
     singleInspectorTorrents.selectTorrent(
         hash: sampleTorrents[0].hash,
@@ -542,9 +448,9 @@ func runAllSnapshots(outputDir: URL) throws {
             QueuedTorrentItem(source: sampleAddSource),
             QueuedTorrentItem(
                 source: .magnet(
-                    uri: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&dn=Fedora+Workstation+41",
+                    uri: "magnet:?xt=urn:btih:9b1c4e7f20d85a63c1f4be0972d6a835e47c10fb&dn=Fedora+Workstation+41",
                     displayName: "Fedora Workstation 41",
-                    infoHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    infoHash: "9b1c4e7f20d85a63c1f4be0972d6a835e47c10fb"
                 )
             ),
         ]
@@ -672,8 +578,31 @@ func runAllSnapshots(outputDir: URL) throws {
             )
         ),
         availableUpdate: UpdateRelease(
-            version: "1.1.0",
-            releaseURL: URL(string: "https://github.com/NicolasSchuler/gluetun-stack/releases/tag/v1.1.0")!
+            version: "9.9.9",
+            releaseURL: URL(string: "https://github.com/NicolasSchuler/gluetun-stack/releases")!
+        ),
+        acknowledgedAlertId: 0
+    )
+
+    // 7b. A leak whose emergency stop is not confirmed (checker exit 4)
+    let uncontainedLeakController = AppController.makePreview(
+        environment: env,
+        initialStatus: StackStatus(
+            codeVersion: "1.0.0",
+            state: .leak,
+            configured: configured,
+            monitor: MonitorInfo(running: false, ready: false, lastCheckAt: "2026-12-18T05:15:00Z", lastExitCode: 4),
+            runtime: RuntimeInfo(engine: "docker", name: "colima", available: true, runningContainerCount: 1),
+            config: configSummary,
+            vpn: VpnInfo(mode: "port-forwarding"),
+            webui: WebUIInfo(url: "http://127.0.0.1:8080", username: "admin", reachable: false, passwordConfigured: true),
+            lastAlert: AlertRecord(
+                id: 100,
+                timestamp: "2026-12-18T05:15:00Z",
+                severity: "leak",
+                message: "LEAK: the checker detected a leak but could not stop every container: "
+                    + "the VPN exit address equals the Mac's public address"
+            )
         ),
         acknowledgedAlertId: 0
     )
@@ -693,7 +622,7 @@ func runAllSnapshots(outputDir: URL) throws {
         downloadsPath: "/Users/alex/Torrents",
         tz: "Europe/Berlin",
         vpnMode: "port-forwarding",
-        serverCountries: "Switzerland,Iceland,Norway,Japan,Costa Rica",
+        serverCountries: "Switzerland,Chile,Japan,Costa Rica,Mauritius",
         trackerMode: "private"
     )
     let privateController = AppController.makePreview(
@@ -707,7 +636,7 @@ func runAllSnapshots(outputDir: URL) throws {
             monitor: MonitorInfo(running: true, pid: 4812, ready: true, lastCheckAt: "2026-12-18T05:10:00Z", lastExitCode: 0),
             runtime: RuntimeInfo(engine: "docker", name: "colima", available: true, runningContainerCount: 2),
             config: privateConfigSummary,
-            vpn: VpnInfo(mode: "port-forwarding", exitIp: "203.0.113.42", country: "Switzerland", city: "Zurich", forwardedPort: 51820),
+            vpn: VpnInfo(mode: "port-forwarding", exitIp: sampleExitIP, country: "Switzerland", city: "Zurich", forwardedPort: sampleForwardedPort),
             webui: WebUIInfo(url: "http://127.0.0.1:8080", username: "admin", reachable: true, passwordConfigured: true)
         ),
         configSnapshot: makeSampleConfigSnapshot(trackerMode: "private"),
@@ -738,7 +667,7 @@ func runAllSnapshots(outputDir: URL) throws {
             monitor: MonitorInfo(running: true, pid: 4812, ready: true, lastCheckAt: "2026-12-18T05:10:00Z", lastExitCode: 0),
             runtime: RuntimeInfo(engine: "docker", name: "desktop-linux", available: true, runningContainerCount: 4),
             config: configSummary,
-            vpn: VpnInfo(mode: "port-forwarding", exitIp: "185.159.157.42", country: "Switzerland", city: "Zurich", forwardedPort: 51820),
+            vpn: VpnInfo(mode: "port-forwarding", exitIp: sampleExitIP, country: "Switzerland", city: "Zurich", forwardedPort: sampleForwardedPort),
             webui: WebUIInfo(url: "http://127.0.0.1:8080", username: "admin", reachable: true, passwordConfigured: true),
             proxy: ProxyInfo(
                 enabled: true,
@@ -753,9 +682,9 @@ func runAllSnapshots(outputDir: URL) throws {
         configSnapshot: connectedController.configSnapshot,
         countryCatalog: connectedController.countryCatalog,
         liveLogLines: [
-            "PASS: WireGuard handshake verified",
-            "PASS: control server refused unauthenticated access (HTTP 401)",
-            "PASS: forwarded port 51820 synced to qBittorrent",
+            "PASS: Gluetun reports healthy",
+            "PASS: Gluetun refused the unauthenticated control request",
+            "PASS: the namespace has no IPv6 route to the global internet",
         ]
     )
     crowdedController.quickSwitchNotice = "Reconnected — Proton selected the same exit IP."
@@ -864,17 +793,15 @@ func runAllSnapshots(outputDir: URL) throws {
             to: outputDir.appendingPathComponent("settings-transfers-\(suffix).png")
         )
         try renderSnapshot(
-            MenuBarView(controller: connectedController, onOpenDashboard: {}, onQuit: {}),
-            width: SnapshotSize.popoverWidth, dark: dark,
-            to: outputDir.appendingPathComponent("menubar-hud-\(suffix).png")
-        )
-        try renderSnapshot(
             MenuBarView(controller: queuedController, onOpenDashboard: {}, onQuit: {}),
             width: SnapshotSize.popoverWidth, dark: dark,
             to: outputDir.appendingPathComponent("menubar-queue-\(suffix).png")
         )
         try renderSnapshot(
-            AddTorrentSheetView(source: sampleAddSource, vpnIsReady: true, onCancel: {}, onSubmit: { _, _ in }),
+            AddTorrentSheetView(
+                source: sampleAddSource, vpnIsReady: true, hostDownloadsPath: "/Users/alex/Torrents",
+                categories: sampleLabels.categories, onCancel: {}, onSubmit: { _, _ in }
+            ),
             width: 440, dark: dark,
             to: outputDir.appendingPathComponent("sheet-add-torrent-\(suffix).png")
         )
@@ -903,26 +830,36 @@ func runAllSnapshots(outputDir: URL) throws {
             width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("dashboard-leak-\(suffix).png")
         )
-
-        // All 5 Setup Wizard steps + No Runtime state
         try renderSnapshot(
-            SetupWizardView(controller: wizardController, initialStep: 1),
+            DashboardView(controller: uncontainedLeakController),
+            width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
+            to: outputDir.appendingPathComponent("dashboard-leak-unconfirmed-\(suffix).png")
+        )
+        try renderSnapshot(
+            MenuBarView(controller: uncontainedLeakController, onOpenDashboard: {}, onQuit: {}),
+            width: SnapshotSize.popoverWidth, dark: dark,
+            to: outputDir.appendingPathComponent("menubar-leak-unconfirmed-\(suffix).png")
+        )
+
+        // All 6 Setup Wizard steps + No Runtime state
+        try renderSnapshot(
+            SetupWizardView(controller: wizardController, initialStep: .runtime),
             width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("setup-wizard-step1-\(suffix).png")
         )
         try renderSnapshot(
-            SetupWizardView(controller: wizardNoRuntimeController, initialStep: 1),
+            SetupWizardView(controller: wizardNoRuntimeController, initialStep: .runtime),
             width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("setup-wizard-step1-noruntime-\(suffix).png")
         )
-        let step2Model = SetupWizardViewModel(initialStep: 2)
+        let step2Model = SetupWizardViewModel(initialStep: .downloads)
         step2Model.downloadsPath = "/Users/alex/Torrents"
         try renderSnapshot(
             SetupWizardView(controller: wizardController, model: step2Model),
             width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("setup-wizard-step2-\(suffix).png")
         )
-        let step3Model = SetupWizardViewModel(initialStep: 3)
+        let step3Model = SetupWizardViewModel(initialStep: .wireguardKey)
         step3Model.downloadsPath = "/Users/alex/Torrents"
         step3Model.wgConfPath = "/Users/alex/Downloads/wg-CH-42.conf"
         try renderSnapshot(
@@ -931,19 +868,24 @@ func runAllSnapshots(outputDir: URL) throws {
             to: outputDir.appendingPathComponent("setup-wizard-step3-\(suffix).png")
         )
         try renderSnapshot(
-            SetupWizardView(controller: wizardController, initialStep: 4),
+            SetupWizardView(controller: wizardController, initialStep: .connection),
             width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("setup-wizard-step4-\(suffix).png")
         )
-        let step5Model = SetupWizardViewModel(initialStep: 5)
-        step5Model.downloadsPath = "/Users/alex/Torrents"
-        step5Model.wgConfPath = "/Users/alex/Downloads/wg-CH-42.conf"
-        step5Model.qbtPassword = "secret"
-        step5Model.qbtPasswordConfirm = "secret"
         try renderSnapshot(
-            SetupWizardView(controller: wizardController, model: step5Model),
+            SetupWizardView(controller: wizardController, initialStep: .webUI),
             width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
             to: outputDir.appendingPathComponent("setup-wizard-step5-\(suffix).png")
+        )
+        let reviewModel = SetupWizardViewModel(initialStep: .review)
+        reviewModel.downloadsPath = "/Users/alex/Torrents"
+        reviewModel.wgConfPath = "/Users/alex/Downloads/wg-CH-42.conf"
+        reviewModel.qbtPassword = "secret"
+        reviewModel.qbtPasswordConfirm = "secret"
+        try renderSnapshot(
+            SetupWizardView(controller: wizardController, model: reviewModel),
+            width: SnapshotSize.mainWindow.width, height: SnapshotSize.mainWindow.height, dark: dark,
+            to: outputDir.appendingPathComponent("setup-wizard-step6-\(suffix).png")
         )
 
         // Menu Bar states
@@ -1037,10 +979,10 @@ func runAllSnapshots(outputDir: URL) throws {
                 ),
                 vpn: VpnInfo(
                     mode: "port-forwarding",
-                    exitIp: "185.159.157.42",
+                    exitIp: sampleExitIP,
                     country: "Switzerland",
                     city: "Zurich",
-                    forwardedPort: 45123
+                    forwardedPort: sampleForwardedPort
                 ),
                 webui: WebUIInfo(url: "http://127.0.0.1:8080", username: "admin", reachable: true, passwordConfigured: true, credentialsSaved: true),
                 proxy: ProxyInfo(enabled: true, port: 8888, urlRedacted: "http://127.0.0.1:8888", clientsNetwork: "gluetun-vpn-clients", reachable: true, credentialsConfigured: true)
@@ -1055,14 +997,14 @@ func runAllSnapshots(outputDir: URL) throws {
                 incompatibleSelected: [],
                 defaults: makeSampleCountryCatalog().defaults,
                 countries: makeSampleCountryCatalog().countries + [
-                    CountryEntry(name: "Brazil", compatible: true, selected: false, recommended: false, serverCount: 22, privacyRank: 18, privacyScore: 62, privacyTier: "C", routing: "mixed", smartRoutingVia: "United States")
+                    CountryEntry(name: "Peru", compatible: true, selected: false, recommended: false, serverCount: 4, privacyRank: 25, privacyScore: 66, privacyTier: "C", routing: "mixed", smartRoutingVia: "United States")
                 ]
             ),
             torrentManager: quickTorrentManager
         )
         quickController.favoriteCountries = ["Switzerland"]
-        quickController.recentCountries = ["Iceland", "Japan"]
-        quickController.savedCountryPool = ["Switzerland", "Iceland", "Norway", "Japan"]
+        quickController.recentCountries = ["Japan", "Chile"]
+        quickController.savedCountryPool = ["Switzerland", "Chile", "Japan", "Costa Rica"]
 
         try renderSnapshot(
             MenuBarView(controller: quickController, onOpenDashboard: {}, onQuit: {}),
@@ -1146,6 +1088,40 @@ func runAllSnapshots(outputDir: URL) throws {
             to: outputDir.appendingPathComponent("settings-advanced-\(suffix).png")
         )
 
+        let webhookModel = SettingsViewModel(selectedTab: .transfers, controller: connectedController)
+        webhookModel.completeWebhookEnabled = true
+        // Whole panes, so the sections below the fold are reviewed too.
+        for (name, model, height) in [
+            ("transfers", webhookModel, 2_080), ("advanced", advancedModel, 1_560), ("general", generalModel, 1_120),
+        ] {
+            try renderSnapshot(
+                SettingsView(controller: connectedController, model: model, onDismiss: {}),
+                width: SnapshotSize.settingsWindow.width, height: CGFloat(height), dark: dark,
+                to: outputDir.appendingPathComponent("settings-\(name)-whole-\(suffix).png")
+            )
+        }
+
+        try renderSnapshot(
+            HistoryView(controller: connectedController, model: HistoryViewModel(entries: sampleHistoryEntries())),
+            width: 640, height: 560, dark: dark,
+            to: outputDir.appendingPathComponent("history-\(suffix).png")
+        )
+        for (name, report) in [
+            ("ready", nil),
+            ("holds", KillSwitchTestReport(verdict: .holds, checks: sampleKillSwitchChecks(status: "pass"))),
+            ("open", KillSwitchTestReport(verdict: .open, checks: sampleKillSwitchChecks(status: "fail"))),
+        ] as [(String, KillSwitchTestReport?)] {
+            try renderSnapshot(
+                KillSwitchTestView(controller: AppController.makePreview(
+                    environment: env,
+                    initialStatus: connectedController.status,
+                    killSwitchTest: report
+                )),
+                width: 460, dark: dark,
+                to: outputDir.appendingPathComponent("kill-switch-test-\(name)-\(suffix).png")
+            )
+        }
+
         // Private Tracker Mode views
         try renderSnapshot(
             DashboardView(controller: privateController),
@@ -1185,11 +1161,21 @@ func runAllSnapshots(outputDir: URL) throws {
     print("PASS: rendered \(SnapshotCounter.rendered) snapshots to \(outputDir.path)")
 }
 
-let args = CommandLine.arguments
-let outPath = args.count > 1 ? args[1] : "/tmp/gluetun-stack-snapshots"
+// `OUTPUT_DIR` renders every view for review; `--docs OUTPUT_DIR` renders the
+// published documentation images (see `just docs-images`).
+let args = Array(CommandLine.arguments.dropFirst())
 do {
     try MainActor.assumeIsolated {
-        try runAllSnapshots(outputDir: URL(fileURLWithPath: outPath))
+        if args.first == "--docs" {
+            guard args.count >= 2 else {
+                throw SnapshotError("usage: GluetunStackSnapshotter --docs OUTPUT_DIR")
+            }
+            try relaunchWithPinnedLocale()
+            try renderDocImages(outputDir: URL(fileURLWithPath: args[1]))
+        } else {
+            let outPath = args.first ?? "/tmp/gluetun-stack-snapshots"
+            try runAllSnapshots(outputDir: URL(fileURLWithPath: outPath))
+        }
     }
 } catch {
     fputs("FAIL: \(error)\n", stderr)

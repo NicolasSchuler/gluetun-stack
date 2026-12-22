@@ -22,6 +22,7 @@ public struct VPNStatusSummary: Equatable, Sendable {
     public let profile: String
     public let activeDownloads: Int
     public let turtleModeEnabled: Bool
+    public let isLeakStopUnconfirmed: Bool
 
     public init(
         state: String,
@@ -32,7 +33,8 @@ public struct VPNStatusSummary: Equatable, Sendable {
         forwardedPort: Int?,
         profile: String,
         activeDownloads: Int,
-        turtleModeEnabled: Bool
+        turtleModeEnabled: Bool,
+        isLeakStopUnconfirmed: Bool = false
     ) {
         self.state = state
         self.isRunning = isRunning
@@ -43,6 +45,7 @@ public struct VPNStatusSummary: Equatable, Sendable {
         self.profile = profile
         self.activeDownloads = activeDownloads
         self.turtleModeEnabled = turtleModeEnabled
+        self.isLeakStopUnconfirmed = isLeakStopUnconfirmed
     }
 
     public var dialogSummary: String {
@@ -53,7 +56,41 @@ public struct VPNStatusSummary: Equatable, Sendable {
             let turtlePart = turtleModeEnabled ? ", Turtle Mode on" : ""
             return "VPN is running via \(ipPart)\(locPart)\(portPart)\(turtlePart)."
         }
+        if isLeakStopUnconfirmed {
+            return "A leak was detected, and the stop isn’t confirmed. \(StackStatus.leakStopUnconfirmedExplanation)"
+        }
+        if state == StackState.leak.rawValue {
+            return "A leak was detected, and the stack was stopped."
+        }
         return "VPN is \(state)."
+    }
+}
+
+/// Totals for Shortcuts. A shortcut can pass its result on to other apps and services,
+/// so this never names a torrent.
+public struct TransferSummary: Equatable, Sendable {
+    public let total: Int
+    public let downloading: Int
+    public let seeding: Int
+    public let paused: Int
+    public let downloadBytesPerSecond: Int64
+    public let uploadBytesPerSecond: Int64
+
+    public init(torrents: [TorrentItem], transferInfo: GlobalTransferInfo) {
+        let running = torrents.filter { !$0.state.isPaused && !$0.state.isError }
+        total = torrents.count
+        downloading = running.count { !$0.state.isCompleted }
+        seeding = running.count { $0.state.isCompleted }
+        paused = torrents.count { $0.state.isPaused }
+        downloadBytesPerSecond = transferInfo.dlInfoSpeed
+        uploadBytesPerSecond = transferInfo.upInfoSpeed
+    }
+
+    public var dialogSummary: String {
+        guard total > 0 else { return "No torrents are loaded." }
+        let speeds = "Down \(TorrentFormatters.formatSpeed(downloadBytesPerSecond)), "
+            + "up \(TorrentFormatters.formatSpeed(uploadBytesPerSecond))."
+        return "\(downloading) downloading, \(seeding) seeding, \(paused) paused. \(speeds)"
     }
 }
 
@@ -171,6 +208,9 @@ public final class IntentRuntimeBridge: @unchecked Sendable {
         controller.bootstrap()
         let shouldProbe = probe || !controller.hasFreshMonitorStatus(within: 15)
         await controller.refreshStatus(probe: shouldProbe)
+        if !controller.hasLoadedStatus, let reason = controller.statusLoadError {
+            throw IntentActionError.operationFailed("Couldn’t read the stack status. \(reason)")
+        }
         if !controller.status.configured.isReadyForDashboard {
             throw IntentActionError.notConfigured
         }
@@ -187,7 +227,8 @@ public final class IntentRuntimeBridge: @unchecked Sendable {
             forwardedPort: s.vpn.forwardedPort,
             profile: s.profile.rawValue,
             activeDownloads: controller.torrents.activeDownloadingCount,
-            turtleModeEnabled: controller.torrents.isTurtleModeEnabled
+            turtleModeEnabled: controller.torrents.isTurtleModeEnabled,
+            isLeakStopUnconfirmed: s.isLeakStopUnconfirmed
         )
     }
 
@@ -213,6 +254,7 @@ public final class IntentRuntimeBridge: @unchecked Sendable {
         if controller.status.state == .running {
             return statusSummary()
         }
+        try requireConfirmedLeakStop()
         guard controller.canMutateStack else {
             throw IntentActionError.busy("Another Gluetun Stack operation is already in progress.")
         }
@@ -228,19 +270,29 @@ public final class IntentRuntimeBridge: @unchecked Sendable {
         return statusSummary()
     }
 
+    /// Refuses to start while a leaked stack may still be running.
+    private func requireConfirmedLeakStop() throws {
+        guard !controller.status.isLeakStopUnconfirmed else {
+            throw IntentActionError.operationFailed(
+                "A leak was detected, and the stop isn’t confirmed. \(StackStatus.leakStopUnconfirmedExplanation)"
+            )
+        }
+    }
+
     public func stopVPN() async throws -> VPNStatusSummary {
         try await ensureReady(probe: true)
         clearPersistedFocusState()
-        if !controller.status.state.isActiveOrTransitioning {
+        if !controller.status.mayHaveRunningContainers {
             return statusSummary()
         }
-        guard controller.canMutateStack else {
+        guard controller.canStopStack else {
             throw IntentActionError.busy("Another Gluetun Stack operation is already in progress.")
         }
         await controller.stopStack()
         if let err = controller.lastErrorMessage {
             throw IntentActionError.operationFailed(err)
         }
+        try requireConfirmedLeakStop()
         return statusSummary()
     }
 
@@ -315,16 +367,7 @@ public final class IntentRuntimeBridge: @unchecked Sendable {
 
     @discardableResult
     public func setTurtleMode(_ action: TurtleModeAction) async throws -> Bool {
-        try await ensureReady(probe: false)
-        guard controller.status.profile == .full else {
-            throw IntentActionError.vpnOnlyProfile("Turtle Mode is unavailable in VPN-only profile.")
-        }
-        guard controller.status.isVerifiedForTorrents else {
-            throw IntentActionError.vpnNotRunning("Start the VPN before changing Turtle Mode.")
-        }
-        if controller.torrents.authState != .authenticated {
-            await controller.torrents.attemptAutomaticLoginOnce()
-        }
+        try await requireTransfers(purpose: "changing Turtle Mode")
         do {
             switch action {
             case .toggle:
@@ -337,6 +380,57 @@ public final class IntentRuntimeBridge: @unchecked Sendable {
         } catch {
             throw IntentActionError.operationFailed(error.localizedDescription)
         }
+    }
+
+    /// Everything that reads or changes transfers needs a verified tunnel and a session.
+    private func requireTransfers(purpose: String) async throws {
+        try await ensureReady(probe: false)
+        guard controller.status.profile == .full else {
+            throw IntentActionError.vpnOnlyProfile("qBittorrent is off in the VPN Only profile.")
+        }
+        guard controller.status.isVerifiedForTorrents else {
+            throw IntentActionError.vpnNotRunning("Start the VPN before \(purpose).")
+        }
+        if controller.torrents.authState != .authenticated {
+            await controller.torrents.attemptAutomaticLoginOnce()
+        }
+        guard controller.torrents.authState == .authenticated else {
+            throw IntentActionError.operationFailed(
+                "Gluetun Stack isn’t signed in to qBittorrent. Open the app and enter the Web UI password."
+            )
+        }
+    }
+
+    public func pauseAllTorrents() async throws -> TransferSummary {
+        try await requireTransfers(purpose: "pausing torrents")
+        do {
+            try await controller.torrents.pauseHashes(["all"])
+        } catch {
+            throw IntentActionError.operationFailed(error.localizedDescription)
+        }
+        // Otherwise leaving a Focus would resume what this asked to pause.
+        focusPausedTorrentHashes = []
+        return transferSummary()
+    }
+
+    public func resumeAllTorrents() async throws -> TransferSummary {
+        try await requireTransfers(purpose: "resuming torrents")
+        do {
+            try await controller.torrents.resumeHashes(["all"])
+        } catch {
+            throw IntentActionError.operationFailed(error.localizedDescription)
+        }
+        return transferSummary()
+    }
+
+    public func currentTransferSummary() async throws -> TransferSummary {
+        try await requireTransfers(purpose: "asking for transfers")
+        await controller.torrents.refreshNow()
+        return transferSummary()
+    }
+
+    private func transferSummary() -> TransferSummary {
+        TransferSummary(torrents: controller.torrents.torrents, transferInfo: controller.torrents.transferInfo)
     }
 
     public func addTorrent(
@@ -374,6 +468,7 @@ public final class IntentRuntimeBridge: @unchecked Sendable {
         } else {
             throw IntentActionError.invalidInput("Provide either a magnet link or a .torrent file.")
         }
+        try requireConfirmedLeakStop()
 
         if controller.status.isVerifiedForTorrents && controller.torrents.authState != .authenticated {
             await controller.torrents.attemptAutomaticLoginOnce()
@@ -405,7 +500,7 @@ public final class IntentRuntimeBridge: @unchecked Sendable {
 
         if transferAction == .stopVPN {
             clearPersistedFocusState()
-            if controller.status.state.isActiveOrTransitioning && controller.canMutateStack {
+            if controller.status.mayHaveRunningContainers && controller.canStopStack {
                 await controller.stopStack()
             }
             return

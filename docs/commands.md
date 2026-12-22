@@ -2,22 +2,51 @@
 
 [Docs](README.md) / **Commands** · [Settings](configuration.md) · [Troubleshooting](troubleshooting.md)
 
+Everything is available through one program, `./gluetun-stack`. The six
+scripts in the project folder do the same work and accept the same options.
+
+| Program | Same as |
+| --- | --- |
+| `gluetun-stack start` | `./start-stack.sh` |
+| `gluetun-stack check` | `./check-connection.sh` |
+| `gluetun-stack stop` | `./stop-stack.sh` |
+| `gluetun-stack monitor` | `./monitor-stack.sh` |
+| `gluetun-stack compose` | `./stack-compose.sh` |
+| `gluetun-stack update-geoip` | `./update-geoip.sh` |
+
+With the Homebrew CLI, use the left column. In a checkout, both work and the
+program is `./gluetun-stack`. Run `gluetun-stack help COMMAND` for the options
+of any command.
+
 | I want to… | Use |
 | --- | --- |
+| Set up for the first time | [`gluetun-stack init`](#gluetun-stack-init) |
 | Start or change the VPN | [`./start-stack.sh`](#start-stacksh) |
+| See whether everything is running | [`gluetun-stack status`](#gluetun-stack-status) |
 | Check a running stack | [`./check-connection.sh`](#check-connectionsh) |
+| Try to get around the VPN on purpose | [`gluetun-stack self-test`](#gluetun-stack-self-test) |
 | Stop and verify removal | [`./stop-stack.sh`](#stop-stacksh) |
+| See what happened and when | [`gluetun-stack history`](#gluetun-stack-history) |
 | View containers or logs | [`./stack-compose.sh`](#stack-composesh) |
 | Restore a missing monitor | [`./monitor-stack.sh`](#monitor-stacksh) |
+| Bring the monitor back at login | [`gluetun-stack launchd`](#gluetun-stack-launchd) |
+| Change a setting | [`gluetun-stack config`](#gluetun-stack-config) |
+| Hear about leaks and shutdowns on my phone | [`gluetun-stack alerts`](#gluetun-stack-alerts) |
+| Get another exit address, country or mode | [`gluetun-stack reconnect`](#gluetun-stack-reconnect) |
+| See which countries I can use | [`gluetun-stack countries`](#gluetun-stack-countries) |
+| Replace the Proton key or the qBittorrent password | [`wireguard-key`](#gluetun-stack-wireguard-key) · [`qbt-password`](#gluetun-stack-qbt-password) |
+| Move to another container runtime | [`gluetun-stack runtime`](#gluetun-stack-runtime) |
+| See, update or clean up the container images | [`images`](#gluetun-stack-images-and-prune-images) · [`upgrade-images`](#gluetun-stack-upgrade-images) |
 | Update the location database | [`./update-geoip.sh`](#update-geoipsh) |
 | Share the VPN via proxy or run a command through it | [`gluetun-stack proxy` & `run`](#shared-vpn-proxy-commands) |
 | Add, list, throttle, seed-govern, repair, export, or manage torrents | [`gluetun-stack torrent`](clients.md#cli-torrent-controls-gluetun-stack-torrent) |
+| Complete commands with Tab | [`gluetun-stack completion`](#gluetun-stack-completion) |
 
 ## Conventions
 
 - Examples assume you’re in the project folder. The scripts also work by
   path from elsewhere. Relative settings resolve against the project folder.
-- All six scripts accept `-h` or `--help` and exit `0` after printing usage.
+- Every command accepts `-h` or `--help` and exits `0` after printing usage.
 - Run `echo "$?"` immediately after a command to see its exit code.
   Codes are specific to each command. For example, `2` means an inconclusive
   connection check or an unclean but completed stop.
@@ -231,6 +260,110 @@ The script accepts no arguments beyond help.
 - `1` means no usable copy remains, or a setting or argument is invalid.
   The stack can start without the location line.
 
+## `gluetun-stack init`
+
+Set up a new installation: choose the runtime, the downloads folder, the VPN
+mode and exit countries, install the Proton key, set the qBittorrent password
+and finish with a [dry run](verification.md#dry-run-what-it-checks). It asks for
+whatever you leave out, and starts nothing.
+
+```sh
+gluetun-stack init --wg-conf ~/Downloads/proton-wg.conf
+```
+
+- `--runtime docker --context NAME` or `--runtime podman --connection NAME` ·
+  Where the containers run.
+- `--downloads PATH` · Absolute path, created if it’s missing. Default
+  `~/Torrents`.
+- `--mode port-forwarding|port-forwarding-off|secure-core` · [Which mode?](vpn-modes.md#which-mode-should-i-use)
+- `--countries CSV` · Exit countries, for example `Switzerland,Iceland`.
+- `--tracker-mode public|private` · Use `private` with private trackers.
+- `--tz ZONE` · Time zone of the containers, for example `Europe/Zurich`.
+- `--non-interactive` · Never ask. Needs `--wg-conf`. Without
+  `--qbt-password-stdin` the qBittorrent password isn’t set yet.
+- `--skip-dry-run` · Leave out the check at the end.
+- `--force` · Replace the settings and Proton key of an existing installation.
+
+## `gluetun-stack status`
+
+Show what is running, whether the monitor is watching, the VPN mode, the result
+of the last check and warnings such as an old key. It reads local files, so it
+is quick and never wakes a container VM.
+
+- `--probe` · Ask the container engine as well.
+- `--json` · Print the same as JSON. The Mac app reads this.
+
+It exits `0` when it could report, whatever the state. To test the connection
+itself, use [`check-connection.sh`](#check-connectionsh).
+
+## `gluetun-stack countries`
+
+List the exit countries that work with a VPN mode, with the number of servers
+and [privacy tier](proton-country-privacy-ranking.md). The list comes from
+Gluetun’s own server list and falls back to built-in defaults before the first
+start.
+
+- `--mode MODE` · Look at another mode than the saved one.
+- `--json` · Print every country with its cities and servers.
+
+## `gluetun-stack runtime`
+
+Choose where the containers run. The choice is saved in `.runtime.json`, and
+every other command uses it.
+
+- `gluetun-stack runtime list` · Show the Docker contexts and Podman machines on
+  this Mac.
+- `gluetun-stack runtime select --runtime docker --context colima`
+- `gluetun-stack runtime select --runtime podman --connection podman-machine-default`
+
+Stop the stack first. Containers and settings don’t move by themselves, so
+follow [Switch runtimes](maintenance.md#switch-runtimes).
+
+## `gluetun-stack wireguard-key`
+
+Check a WireGuard file from Proton, or install its key. The key itself is never
+printed.
+
+- `gluetun-stack wireguard-key status` · Is a key installed, and is it private?
+- `gluetun-stack wireguard-key inspect --wg-conf PATH` · Read a file without
+  installing it. Warns if its options, such as NAT-PMP, don’t suit your VPN mode.
+- `gluetun-stack wireguard-key --wg-conf PATH --force` · Replace the installed
+  key. Restart the stack to use it.
+
+[Replace the WireGuard key](maintenance.md#replace-the-wireguard-key)
+
+## `gluetun-stack qbt-password`
+
+Set the password of qBittorrent’s `admin` user. Stop the stack first. It asks for
+the password twice and saves it for the Mac app and the `torrent` commands in
+`secrets/qbt_webui_password`, readable only by you.
+
+- `--password-stdin` · Read the password from standard input, for scripts and
+  password managers.
+
+## `gluetun-stack launchd`
+
+Bring the monitor back when you log in, if the containers are still running. It
+never starts the VPN.
+
+- `gluetun-stack launchd install`, `uninstall` or `status`
+- `--no-load` · Only write or read the file, without loading it.
+- `--json` · Print the status as JSON.
+
+[Monitor at login](maintenance.md#monitor-at-login)
+
+## `gluetun-stack migrate`
+
+Copy settings, keys, qBittorrent’s data and the saved runtime from an old project
+folder into the folder that the Homebrew CLI and the Mac app use.
+
+```sh
+gluetun-stack migrate ~/gluetun-stack
+```
+
+Stop the old stack first. Your old folder stays as it is. The command refuses to
+overwrite an existing installation unless you add `--force`.
+
 ## Shared VPN proxy commands
 
 When `VPN_PROXY_ENABLED=1` (or `STACK_PROFILE=vpn-only`), the unified
@@ -255,14 +388,64 @@ proxy management and fail-closed command execution:
   first), then `exec` `CMD` with `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`
   (and lowercase variants) set and `NO_PROXY=""`.
 
+## `gluetun-stack self-test`
+
+Try to send data around the running VPN and check that nothing gets out.
+
+```sh
+gluetun-stack self-test
+```
+
+```text
+PASS: Every attempt to send data around the VPN was blocked.
+PASS: Ordinary traffic goes into the VPN tunnel.
+PASS: Websites see the VPN's address, not this Mac's.
+PASS: Torrent peers see the VPN's address.
+PASS: The live check passed.
+```
+
+The [live check](#check-connectionsh) reads Gluetun's firewall rules. This
+command tests them: a small container without any privileges joins Gluetun's
+network and tries to send packets past the tunnel. The first run downloads the
+Python image it needs, about 20 MB.
+
+If anything gets out, the VPN and qBittorrent are stopped at once.
+
+| Exit code | Meaning |
+| ---: | --- |
+| `0` | Everything was blocked. |
+| `1` | Something got out. The stack was stopped, unless the last line says that stopping failed. |
+| `2` | The test could not be completed, for example because the VPN isn't running. |
+
+`UNKNOWN: No torrent peer has reported an address yet` is normal without active
+torrents and doesn't change the exit code. `--json` prints the same result for
+scripts.
+
+## `gluetun-stack history`
+
+Show past checks with their results, starts, stops, alerts, and when the
+monitor was running. The records stay on your Mac and contain no IP
+addresses or torrent names.
+
+- `gluetun-stack history` · The last 7 days, one line per event.
+- `gluetun-stack history --days 30` · Look further back. `0` shows everything
+  that is kept, up to 12 months.
+- `gluetun-stack history --details` · List every individual result of each check.
+- `gluetun-stack history --json` · Print the records as JSON.
+- `gluetun-stack history --verify` · Look for records that were changed,
+  removed or damaged. Exits `1` if it finds any.
+
+[What the history can and can’t prove](verification.md#look-back-at-what-happened)
+
 ## `gluetun-stack torrent`
 
 Fail-closed CLI torrent management against the loopback-only
 `http://127.0.0.1:8080` Web API (requires `STACK_PROFILE=full`, live monitored
 `running`/`ready` state, and mode-`0600` `secrets/qbt_webui_password`):
 
-- `gluetun-stack torrent add [--paused] [--subfolder RELPATH] [--check] [--json] TARGET [TARGET...]` (supports `-` for stdin)
-- `gluetun-stack torrent list [--filter active|all|completed] [--check] [--json]`
+- `gluetun-stack torrent add [--paused] [--subfolder RELPATH] [--category NAME] [--tag NAME...] [--check] [--json] TARGET [TARGET...]` (supports `-` for stdin)
+- `gluetun-stack torrent list [--filter active|all|completed|issues] [--category NAME] [--tag NAME...] [--check] [--json]`
+- `gluetun-stack torrent label [--category NAME | --no-category] [--tag NAME...] [--untag NAME...] [--check] [--json] HASH_OR_PREFIX [HASH_OR_PREFIX...]`
 - `gluetun-stack torrent pause [--all] [--check] [--json] [HASH_OR_PREFIX...]`
 - `gluetun-stack torrent resume [--all] [--check] [--json] [HASH_OR_PREFIX...]`
 - `gluetun-stack torrent remove [--delete-files] [--check] [--json] HASH_OR_PREFIX [HASH_OR_PREFIX...]`
@@ -278,6 +461,38 @@ Inspect, update, or reset allowlisted `.env` settings (including
 - `gluetun-stack config get [--json]`
 - `gluetun-stack config set [--auto-start-vm on|off] [--vm-start-timeout N] [--tracker-mode public|private] [OPTIONS...] [--json]`
 - `gluetun-stack config reset KEY [KEY...] [--json]`
+
+`--complete-command-stdin` and `--complete-webhook-url-stdin` read the value from
+standard input, so it doesn't end up in your shell history or the process list.
+
+## `gluetun-stack alerts`
+
+Send leak and shutdown alerts to your phone or chat, not only to this Mac.
+Alerts use the webhook that's saved for finished downloads: ntfy, Pushover,
+Discord or plain JSON.
+
+```sh
+gluetun-stack config set --complete-webhook-format ntfy --complete-webhook-url-stdin
+gluetun-stack alerts test
+gluetun-stack config set --safety-alert-webhook on
+```
+
+The first command waits for the address: paste it, press Return, then Ctrl-D.
+Alerts are off until the last command. They say what happened, without IP
+addresses. A failed delivery never delays stopping the stack.
+[Who sees what](verification.md#what-else-leaves-the-mac)
+
+## `gluetun-stack images` and `prune-images`
+
+- `gluetun-stack images [--json]` · Show which image versions are on this Mac and
+  whether this release was tested with them. Uses no network.
+- `gluetun-stack prune-images [--all] [--yes] [--json]` · Remove old Gluetun and
+  qBittorrent images that newer ones have replaced. Lists them and asks first.
+  The previous version stays as a way back unless you add `--all`.
+
+The stack follows the `latest` tag of each image. A version that wasn't tested
+isn't necessarily a problem, because every start checks the running stack.
+Python images are never removed, since other projects may use them.
 
 ## `gluetun-stack upgrade-images`
 
@@ -302,6 +517,10 @@ Rotate the VPN exit IP or switch mode/countries atomically through an ordered
 stop and verified start under `lifecycle.guard`.
 
 - `gluetun-stack reconnect [--mode MODE] [--countries CSV] [--tracker-mode public|private] [--json]`
+- `--cities CSV`, `--hostnames CSV` · Narrow the exit further.
+  `--clear-cities` and `--clear-hostnames` remove the restriction.
+- `--exclude-current` · Avoid the server you’re using now.
+- `--wireguard-mtu 1280..1420|default` · Change the tunnel’s packet size.
 - Refuses when the stack is stopped (`status: "not_running"`) or when
   `--mode port-forwarding` is requested under `STACK_PROFILE=vpn-only`.
 - Holds `lifecycle.guard` across `stop-stack.sh`, optional managed `.env`
@@ -330,6 +549,26 @@ reports. Never wakes stopped VMs or acquires `lifecycle.guard`.
 - `--include-ips`: prints a warning banner and omits IP redaction while
   continuing to redact all secrets, credentials, cookies, and private paths.
 - `--output PATH`: writes atomically with mode `0600` (refuses symlinks).
+
+## `gluetun-stack completion`
+
+Print Tab completion for zsh, bash or fish. Homebrew installs it for you.
+Otherwise add this line to `~/.zshrc` and open a new terminal:
+
+```sh
+source <(gluetun-stack completion zsh)
+```
+
+## Output for scripts
+
+With `--json`, a command prints one JSON object with a `schema_version` to
+standard output, also when it fails:
+
+```json
+{"schema_version": 1, "status": "error", "error": "what went wrong"}
+```
+
+Check the exit code first. Progress and warnings go to standard error.
 
 ## See also
 

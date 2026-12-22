@@ -50,6 +50,10 @@ services:
       - KILL
     security_opt:
       - no-new-privileges:true
+    # No memory cap: the right size depends on the VM and the torrents. If memory
+    # runs out, qBittorrent is ended first and Gluetun keeps blocking traffic.
+    oom_score_adj: 500
+    pids_limit: 1024
     environment:
       QBT_LEGAL_NOTICE: confirm
       QBT_WEBUI_PORT: "8080"

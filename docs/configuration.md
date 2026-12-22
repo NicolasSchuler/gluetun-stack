@@ -36,7 +36,9 @@ TZ=Europe/Berlin
   absolute path to an existing, writable folder shared with the VM. qBittorrent
   sees it as `/downloads`. Use a dedicated folder outside the checkout. The
   preflight rejects the checkout, its parents and protected locations such
-  as `secrets/`, `.monitor/` and `qbittorrent/`, including aliases.
+  as `secrets/`, `.monitor/` and `qbittorrent/`, including aliases. It also
+  rejects iCloud Drive and other cloud-synced folders under `~/Library`,
+  which would upload your downloads outside the tunnel.
 - **`TZ`** sets the IANA time zone for Gluetun and qBittorrent. It defaults
   to `Europe/Berlin`. Another example is `America/New_York`.
 - **`TORRENT_WATCH_PATH`** (optional, `full` profile only) mounts an existing,
@@ -90,11 +92,18 @@ VPN_PROXY_PORT=8888
   --complete-webhook-via-proxy on`) to route non-loopback webhooks fail-closed
   through the verified local `vpn-proxy`.
 
+- **Safety alerts (`SAFETY_ALERT_WEBHOOK_ENABLED`)** · With `1`, leak and shutdown
+  alerts also go to the completion webhook. Off by default.
+  [Set it up and test it](commands.md#gluetun-stack-alerts)
+
 You can also configure these via `gluetun-stack config set --profile ... --proxy on|off --proxy-port ...`
 or in `Gluetun Stack.app` (**Settings → VPN**).
 
-An exported shell variable overrides the same setting in `.env`, which
-overrides the Compose default. Most script settings belong in your shell.
+A variable exported in your shell overrides the same setting in `.env`, and
+`.env` overrides the Compose default. This applies to `start`, `check`, `stop`,
+`monitor` and `compose` in that shell. The other `gluetun-stack` commands and the
+Mac app read only `.env`, so save a setting that you want to keep. Startup prints
+a `NOTE:` when the two differ. Most script settings belong in your shell.
 The two IPv4 echo URLs below can also live in `.env`.
 
 ### Your own IP echo service
@@ -172,7 +181,7 @@ Podman connection `podman-machine-default`.
 > or [Recover a missing record](troubleshooting.md#saved-runtime-missing).
 
 Later commands verify the saved endpoint. They leave global defaults
-alone. Both engines require a [Docker Compose 2.20+ provider](getting-started.md#choose-a-runtime).
+alone. Both engines require a [Docker Compose 2.20.2+ provider](getting-started.md#choose-a-runtime).
 Docker requires Engine 28+ for startup and live checks.
 
 <details>
@@ -388,9 +397,10 @@ block startup or trigger [monitor teardown](verification.md#what-the-results-mea
 If `qbittorrent/config/qBittorrent/config/qBittorrent.conf` is missing,
 startup installs the [sanitized seed](../qbittorrent/defaults/qBittorrent.conf).
 Existing profiles keep their contents and mode `600`; when upgrading from an
-older profile that omits `Session\BlockPeersOnPrivilegedPorts` or
-`Session\WebTorrentSTUNServer`, startup backfills those two safe defaults
-right before starting containers while still rejecting explicit unsafe values.
+older profile that omits `Session\BlockPeersOnPrivilegedPorts`,
+`Session\WebTorrentSTUNServer` or `WebUI\ServerDomains`, startup backfills those
+safe defaults right before starting containers while still rejecting explicit
+unsafe values. A `ServerDomains` of `*`, qBittorrent’s own default, is replaced.
 Match section names and capitalization when repairing the file.
 
 The saved-file checks include `Connection\NAT-PMP=false`,
@@ -400,7 +410,7 @@ The saved-file checks include `Connection\NAT-PMP=false`,
 `[Preferences]` or `[WebUI]` according to `[Meta] MigrationVersion`. They
 also reject unsafe optional values when present, including autorun and
 reverse-proxy settings. Random port selection is checked live.
-The shared rules and file checks are in [`lib/stack_helpers.py`](../lib/stack_helpers.py).
+The shared rules and file checks are in [`lib/gluetun_stack/qbt_policy.py`](../lib/gluetun_stack/qbt_policy.py).
 
 </details>
 

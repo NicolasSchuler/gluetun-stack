@@ -130,16 +130,16 @@ public struct DiskGuardInputs: Equatable, Sendable {
 /// Guards downloads against low disk space and detached external volumes.
 ///
 /// Combines host `URLResourceValues` volume probes with qBittorrent's reported
-/// `/downloads` free space (`min(host, container)`), applies a 2 GiB hysteresis
+/// `/downloads` free space (`min(host, container)`), applies a 2 GB hysteresis
 /// band before clearing warnings, and auto-pauses active downloads if an external
 /// `/Volumes/...` mount detaches while the container bind mount is live.
 @MainActor
 @Observable
 public final class DiskGuardManager {
-    public static let warnThresholdOptionsGiB: [Int] = [5, 10, 20, 50]
-    public static let pauseThresholdOptionsGiB: [Int] = [2, 5, 10, 20]
-    private static let hysteresisGiB: Int64 = 2
-    private static let bytesPerGiB: Int64 = 1_073_741_824
+    public static let warnThresholdOptionsGB: [Int] = [5, 10, 20, 50]
+    public static let pauseThresholdOptionsGB: [Int] = [2, 5, 10, 20]
+    private static let hysteresisGB: Int64 = 2
+    private static let bytesPerGB: Int64 = 1_000_000_000
 
     public var lowDiskSafetyPauseEnabled: Bool {
         didSet {
@@ -149,11 +149,11 @@ public final class DiskGuardManager {
         }
     }
 
-    public var warnThresholdGiB: Int {
+    public var warnThresholdGB: Int {
         didSet {
-            let clamped = max(warnThresholdGiB, pauseThresholdGiB + 1)
-            if clamped != warnThresholdGiB {
-                warnThresholdGiB = clamped
+            let clamped = max(warnThresholdGB, pauseThresholdGB + 1)
+            if clamped != warnThresholdGB {
+                warnThresholdGB = clamped
                 return
             }
             guard clamped != oldValue else { return }
@@ -162,17 +162,17 @@ public final class DiskGuardManager {
         }
     }
 
-    public var pauseThresholdGiB: Int {
+    public var pauseThresholdGB: Int {
         didSet {
-            let clamped = min(max(pauseThresholdGiB, 1), 100)
-            if clamped != pauseThresholdGiB {
-                pauseThresholdGiB = clamped
+            let clamped = min(max(pauseThresholdGB, 1), 100)
+            if clamped != pauseThresholdGB {
+                pauseThresholdGB = clamped
                 return
             }
             guard clamped != oldValue else { return }
             defaults.set(clamped, forKey: Self.pauseThresholdKey)
-            if warnThresholdGiB <= clamped {
-                warnThresholdGiB = clamped + 5
+            if warnThresholdGB <= clamped {
+                warnThresholdGB = clamped + 5
             }
             evaluate(with: volumeSnapshot)
         }
@@ -214,6 +214,7 @@ public final class DiskGuardManager {
     @ObservationIgnored private var lastReportedAlertState: DiskGuardAlertState = .healthy
 
     private static let lowDiskEnabledKey = "diskGuardLowDiskPauseEnabled"
+    // The key names predate decimal gigabytes; the saved numbers carry over.
     private static let warnThresholdKey = "diskGuardWarnThresholdGiB"
     private static let pauseThresholdKey = "diskGuardPauseThresholdGiB"
 
@@ -235,8 +236,8 @@ public final class DiskGuardManager {
         self.lowDiskSafetyPauseEnabled = defaults.bool(forKey: Self.lowDiskEnabledKey)
         let savedPause = max(defaults.object(forKey: Self.pauseThresholdKey) as? Int ?? 5, 1)
         let savedWarn = defaults.object(forKey: Self.warnThresholdKey) as? Int ?? 10
-        self.pauseThresholdGiB = savedPause
-        self.warnThresholdGiB = max(savedWarn, savedPause + 1)
+        self.pauseThresholdGB = savedPause
+        self.warnThresholdGB = max(savedWarn, savedPause + 1)
     }
 
     deinit {
@@ -312,7 +313,7 @@ public final class DiskGuardManager {
         }
         lowDiskPausedNotified = false
         if case .lowDiskPaused(let freeBytes, _) = alertState {
-            let warnBytes = Int64(warnThresholdGiB) * Self.bytesPerGiB
+            let warnBytes = Int64(warnThresholdGB) * Self.bytesPerGB
             let next: DiskGuardAlertState = freeBytes <= warnBytes ? .lowDiskWarning(freeBytes: freeBytes) : .healthy
             if alertState != next {
                 alertState = next
@@ -475,9 +476,9 @@ public final class DiskGuardManager {
             return
         }
 
-        let warnBytes = Int64(warnThresholdGiB) * Self.bytesPerGiB
-        let pauseBytes = Int64(pauseThresholdGiB) * Self.bytesPerGiB
-        let recoveryBytes = warnBytes + (Self.hysteresisGiB * Self.bytesPerGiB)
+        let warnBytes = Int64(warnThresholdGB) * Self.bytesPerGB
+        let pauseBytes = Int64(pauseThresholdGB) * Self.bytesPerGB
+        let recoveryBytes = warnBytes + (Self.hysteresisGB * Self.bytesPerGB)
 
         if freeBytes >= recoveryBytes {
             lowDiskPausedNotified = false
@@ -494,7 +495,7 @@ public final class DiskGuardManager {
                         notifications.postNotification(
                             identifier: "gluetun-low-disk-pause",
                             title: "Low Disk Space — Downloads Paused",
-                            body: "Free space dropped to \(TorrentFormatters.formatBytes(freeBytes)) (threshold \(pauseThresholdGiB) GiB). Active downloads were paused."
+                            body: "Free space dropped to \(TorrentFormatters.formatBytes(freeBytes)) (threshold \(pauseThresholdGB) GB). Active downloads were paused."
                         )
                     }
                 }

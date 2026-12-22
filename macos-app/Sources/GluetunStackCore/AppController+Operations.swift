@@ -71,6 +71,10 @@ public extension AppController {
 
     func startStack(autoStartVM: Bool = false) async {
         guard canMutateStack else { return }
+        guard !status.isLeakStopUnconfirmed else {
+            lastErrorMessage = "The VPN can’t start after an unconfirmed stop. \(StackStatus.leakStopUnconfirmedExplanation)"
+            return
+        }
         busyOperation = .starting
         lastErrorMessage = nil
         clearLiveLogs()
@@ -131,8 +135,11 @@ public extension AppController {
         }
     }
 
+    /// Stops the stack and verifies the teardown. `nil` gives qBittorrent the script's
+    /// grace period. After an uncontained leak every stop is immediate, whoever asks.
     func stopStack(timeoutSeconds: Int? = nil) async {
-        guard canMutateStack else { return }
+        guard canStopStack else { return }
+        let timeoutSeconds = status.isLeakStopUnconfirmed ? 0 : timeoutSeconds
         busyOperation = .stopping
         lastErrorMessage = nil
         clearLiveLogs()
@@ -167,7 +174,7 @@ public extension AppController {
 
     func restartStack() async {
         await stopStack()
-        guard lastErrorMessage == nil, !status.state.isActiveOrTransitioning else { return }
+        guard lastErrorMessage == nil, !status.mayHaveRunningContainers else { return }
         await startStack()
     }
 

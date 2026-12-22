@@ -63,15 +63,6 @@ public enum TorrentState: String, Codable, Equatable, Sendable {
         self == .error || self == .missingFiles
     }
 
-    public var isIssue: Bool {
-        switch self {
-        case .error, .missingFiles, .stalledDL, .metaDL, .forcedMetaDL:
-            return true
-        default:
-            return false
-        }
-    }
-
     public var displayLabel: String {
         switch self {
         case .downloading, .forcedDL: return "Downloading"
@@ -133,6 +124,10 @@ public struct TorrentItem: Codable, Identifiable, Equatable, Sendable {
     public let maxInactiveSeedingTime: Int
     public let shareLimitAction: String?
     public let shareLimitsMode: String?
+    /// The API's own spelling; empty without a category.
+    public let category: String
+    /// Comma-separated, as qBittorrent sends them. Use `tagList`.
+    public let tags: String
 
     enum CodingKeys: String, CodingKey {
         case hash
@@ -176,12 +171,15 @@ public struct TorrentItem: Codable, Identifiable, Equatable, Sendable {
         case maxInactiveSeedingTime = "max_inactive_seeding_time"
         case shareLimitAction = "share_limit_action"
         case shareLimitsMode = "share_limits_mode"
+        case category
+        case tags
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.hash = try c.decode(String.self, forKey: .hash).lowercased()
-        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? self.hash
+        self.name = try c.decodeIfPresent(String.self, forKey: .name)
+            .map(TorrentInputParser.sanitizeDisplayName) ?? self.hash
         let rawSize = try c.decodeIfPresent(Int64.self, forKey: .size) ?? 0
         self.size = rawSize
         self.totalSize = try c.decodeIfPresent(Int64.self, forKey: .totalSize) ?? rawSize
@@ -222,6 +220,8 @@ public struct TorrentItem: Codable, Identifiable, Equatable, Sendable {
         self.maxInactiveSeedingTime = try c.decodeIfPresent(Int.self, forKey: .maxInactiveSeedingTime) ?? -1
         self.shareLimitAction = try c.decodeIfPresent(String.self, forKey: .shareLimitAction)
         self.shareLimitsMode = try c.decodeIfPresent(String.self, forKey: .shareLimitsMode)
+        self.category = try c.decodeIfPresent(String.self, forKey: .category) ?? ""
+        self.tags = try c.decodeIfPresent(String.self, forKey: .tags) ?? ""
     }
 
     public init(
@@ -265,7 +265,9 @@ public struct TorrentItem: Codable, Identifiable, Equatable, Sendable {
         maxSeedingTime: Int = -1,
         maxInactiveSeedingTime: Int = -1,
         shareLimitAction: String? = nil,
-        shareLimitsMode: String? = nil
+        shareLimitsMode: String? = nil,
+        category: String = "",
+        tags: String = ""
     ) {
         self.hash = hash.lowercased()
         self.name = name
@@ -308,13 +310,19 @@ public struct TorrentItem: Codable, Identifiable, Equatable, Sendable {
         self.maxInactiveSeedingTime = maxInactiveSeedingTime
         self.shareLimitAction = shareLimitAction
         self.shareLimitsMode = shareLimitsMode
+        self.category = category
+        self.tags = tags
+    }
+
+    public var tagList: [String] {
+        tags.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
     public var isCompleted: Bool {
         progress >= 1.0 || state.isCompleted
     }
 
-    /// Reconciled with Python `stack_cli._torrent_has_issue`: error/missingFiles
+    /// Reconciled with Python `cli/torrent.py`’s `issues` filter: error/missingFiles
     /// or stalledDL with zero connected and zero known swarm seeds.
     public var isIssue: Bool {
         if state == .error || state == .missingFiles {
@@ -393,7 +401,9 @@ public struct TorrentItem: Codable, Identifiable, Equatable, Sendable {
             maxSeedingTime: delta.maxSeedingTime ?? maxSeedingTime,
             maxInactiveSeedingTime: delta.maxInactiveSeedingTime ?? maxInactiveSeedingTime,
             shareLimitAction: delta.shareLimitAction ?? shareLimitAction,
-            shareLimitsMode: delta.shareLimitsMode ?? shareLimitsMode
+            shareLimitsMode: delta.shareLimitsMode ?? shareLimitsMode,
+            category: delta.category ?? category,
+            tags: delta.tags ?? tags
         )
     }
 
@@ -440,7 +450,9 @@ public struct TorrentItem: Codable, Identifiable, Equatable, Sendable {
             maxSeedingTime: delta.maxSeedingTime ?? -1,
             maxInactiveSeedingTime: delta.maxInactiveSeedingTime ?? -1,
             shareLimitAction: delta.shareLimitAction,
-            shareLimitsMode: delta.shareLimitsMode
+            shareLimitsMode: delta.shareLimitsMode,
+            category: delta.category ?? "",
+            tags: delta.tags ?? ""
         )
     }
 }
@@ -486,6 +498,8 @@ public struct TorrentDelta: Codable, Equatable, Sendable {
     public let maxInactiveSeedingTime: Int?
     public let shareLimitAction: String?
     public let shareLimitsMode: String?
+    public let category: String?
+    public let tags: String?
 
     enum CodingKeys: String, CodingKey {
         case name
@@ -528,6 +542,8 @@ public struct TorrentDelta: Codable, Equatable, Sendable {
         case maxInactiveSeedingTime = "max_inactive_seeding_time"
         case shareLimitAction = "share_limit_action"
         case shareLimitsMode = "share_limits_mode"
+        case category
+        case tags
     }
 }
 
@@ -542,7 +558,8 @@ public struct TorrentFileItem: Codable, Identifiable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.index = try c.decode(Int.self, forKey: .index)
-        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? "File \(index)"
+        self.name = try c.decodeIfPresent(String.self, forKey: .name)
+            .map(TorrentInputParser.sanitizeDisplayName) ?? "File \(index)"
         self.size = max(try c.decodeIfPresent(Int64.self, forKey: .size) ?? 0, 0)
         self.progress = min(max(try c.decodeIfPresent(Double.self, forKey: .progress) ?? 0, 0), 1)
         self.priority = try c.decodeIfPresent(Int.self, forKey: .priority) ?? 1
@@ -602,6 +619,11 @@ public struct GlobalTransferInfo: Codable, Equatable, Sendable {
         case globalRatio = "global_ratio"
         case queueing
         case totalPeerConnections = "total_peer_connections"
+    }
+
+    /// qBittorrent sends the ratio as text ("1.42"), or "-" before any traffic.
+    public var globalRatioLabel: String {
+        Double(globalRatio).map { TorrentFormatters.formatRatio($0) } ?? globalRatio
     }
 
     public init(from decoder: Decoder) throws {
@@ -758,6 +780,10 @@ public struct MaindataSyncResponse: Codable, Equatable, Sendable {
     public let serverState: ServerStateDelta?
     public let torrents: [String: TorrentDelta]?
     public let torrentsRemoved: [String]?
+    public let categories: [String: TorrentCategoryDelta]?
+    public let categoriesRemoved: [String]?
+    public let tags: [String]?
+    public let tagsRemoved: [String]?
 
     enum CodingKeys: String, CodingKey {
         case rid
@@ -765,6 +791,14 @@ public struct MaindataSyncResponse: Codable, Equatable, Sendable {
         case serverState = "server_state"
         case torrents
         case torrentsRemoved = "torrents_removed"
+        case categories
+        case categoriesRemoved = "categories_removed"
+        case tags
+        case tagsRemoved = "tags_removed"
+    }
+
+    var changesLabels: Bool {
+        categories != nil || categoriesRemoved != nil || tags != nil || tagsRemoved != nil
     }
 }
 
@@ -901,8 +935,8 @@ public enum ShareLimitsMode: String, CaseIterable, Identifiable, Equatable, Send
     public var title: String {
         switch self {
         case .defaultMode: return "Use Global Default"
-        case .matchAny: return "Any Limit Reached (OR)"
-        case .matchAll: return "All Limits Reached (AND)"
+        case .matchAny: return "Any Limit Is Reached"
+        case .matchAll: return "All Limits Are Reached"
         }
     }
 
@@ -1540,12 +1574,16 @@ public struct AddTorrentOptions: Equatable, Sendable {
     public var subfolder: String
     public var startPaused: Bool
     public var selectedFileIndices: Set<Int>?
+    /// Empty for no category.
+    public var category: String
 
     public init(
         subfolder: String = "",
         startPaused: Bool = false,
-        selectedFileIndices: Set<Int>? = nil
+        selectedFileIndices: Set<Int>? = nil,
+        category: String = ""
     ) {
+        self.category = category
         self.subfolder = subfolder
         self.startPaused = startPaused
         self.selectedFileIndices = selectedFileIndices
@@ -1598,49 +1636,33 @@ public struct DefaultHandlerStatus: Equatable, Sendable {
 }
 
 public enum TorrentFormatters {
-    public static func formatBytes(_ bytes: Int64) -> String {
-        let clamped = max(bytes, 0)
-        if clamped < 1_024 {
-            return "\(clamped) B"
-        }
-        let units = ["KB", "MB", "GB", "TB"]
-        var value = Double(clamped) / 1_024.0
-        var unitIndex = 0
-        while value >= 1_000.0 && unitIndex < units.count - 1 {
-            value /= 1_024.0
-            unitIndex += 1
-        }
-        if value >= 100 {
-            return String(format: "%.0f %@", value, units[unitIndex])
-        }
-        if value >= 10 {
-            return String(format: "%.1f %@", value, units[unitIndex])
-        }
-        return String(format: "%.2f %@", value, units[unitIndex])
+    /// Decimal units (1 MB = 1,000,000 bytes), so a size matches what Finder shows.
+    public static func formatBytes(_ bytes: Int64, locale: Locale = .autoupdatingCurrent) -> String {
+        max(bytes, 0).formatted(
+            ByteCountFormatStyle(style: .file, spellsOutZero: false, locale: locale)
+        )
     }
 
-    public static func formatSpeed(_ bytesPerSecond: Int64) -> String {
+    public static func formatSpeed(_ bytesPerSecond: Int64, locale: Locale = .autoupdatingCurrent) -> String {
         let clamped = max(bytesPerSecond, 0)
-        if clamped == 0 {
-            return "0 B/s"
+        if clamped < 1_000 {
+            return clamped == 0 ? "0 kB/s" : "\(clamped) B/s"
         }
-        return "\(formatBytes(clamped))/s"
+        return "\(formatBytes(clamped, locale: locale))/s"
     }
 
-    public static func formatMenuBarSpeed(_ bytesPerSecond: Int64) -> String {
+    public static func formatMenuBarSpeed(_ bytesPerSecond: Int64, locale: Locale = .autoupdatingCurrent) -> String {
         let clamped = max(bytesPerSecond, 0)
-        if clamped < 1_024 {
+        if clamped < 1_000 {
             return "↓ \(clamped)B"
         }
-        let kib = Double(clamped) / 1_024.0
-        if kib < 1_000 {
-            return String(format: "↓ %.0fK", kib)
+        // 999,500 and up would round to "1000K".
+        if clamped < 999_500 {
+            return "↓ \((Double(clamped) / 1_000).formatted(.number.precision(.fractionLength(0)).locale(locale)))K"
         }
-        let mib = kib / 1_024.0
-        if mib < 100 {
-            return String(format: "↓ %.1fM", mib)
-        }
-        return String(format: "↓ %.0fM", mib)
+        let megabytes = Double(clamped) / 1_000_000
+        let digits = megabytes < 99.95 ? 1 : 0
+        return "↓ \(megabytes.formatted(.number.precision(.fractionLength(digits)).locale(locale)))M"
     }
 
     public static func formatETA(_ seconds: Int64) -> String? {
@@ -1684,20 +1706,22 @@ public enum TorrentFormatters {
         return formatDurationMinutes(Int(clamped / 60))
     }
 
-    public static func formatRatio(_ ratio: Double) -> String {
+    /// Uses the reader's decimal separator, like the sizes and speeds beside it.
+    public static func formatRatio(_ ratio: Double, locale: Locale = .autoupdatingCurrent) -> String {
         if ratio < 0 { return "∞" }
-        return String(format: "%.2f", ratio)
+        return ratio.formatted(.number.precision(.fractionLength(2)).locale(locale))
     }
 
-    public static func formatPercent(_ progress: Double) -> String {
-        let pct = min(max(progress, 0), 1) * 100.0
-        if pct >= 100.0 {
-            return "100%"
-        }
-        if pct <= 0.0 {
-            return "0%"
-        }
-        return String(format: "%.1f%%", pct)
+    /// One decimal while in progress; "100%" only when really complete.
+    public static func formatPercent(_ progress: Double, locale: Locale = .autoupdatingCurrent) -> String {
+        let clamped = min(max(progress, 0), 1)
+        let isWhole = clamped <= 0 || clamped >= 1
+        return clamped.formatted(
+            .percent
+                .precision(.fractionLength(isWhole ? 0 : 1))
+                .rounded(rule: .down)
+                .locale(locale)
+        )
     }
 
     public static func validateTrackerURLs(_ raw: String) -> Result<[String], QbtAPIError> {

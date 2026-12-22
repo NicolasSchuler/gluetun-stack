@@ -50,11 +50,8 @@ ignore = [
 "e2e/*" = ["D101", "D103"]
 "packaging/*" = ["D101", "D103"]
 "lib/cli_main.py" = ["D101", "D103"]
-"lib/completion_hooks.py" = ["D101", "D103"]
-"lib/country_ranking.py" = ["D101", "D103"]
 "lib/monitor-files.py" = ["D101", "D103"]
 "lib/select-countries.py" = ["D101", "D103"]
-"lib/stack_cli.py" = ["D101", "D103"]
 "lib/stack_entry.py" = ["D101", "D103"]
 "lib/stack_helpers.py" = ["D101", "D103"]
 

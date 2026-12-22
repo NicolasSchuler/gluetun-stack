@@ -17,13 +17,12 @@ import unittest
 from pathlib import Path
 from typing import ClassVar
 
-from support import LIB, REPO, ScriptTestCase, write_executable
+from support import REPO, ScriptTestCase, write_executable
 
-if str(LIB) not in sys.path:
-    sys.path.insert(0, str(LIB))
-
-import completion_hooks as hooks
-import stack_cli as cli
+# support puts lib/ on sys.path, so the package imports must follow it.
+# isort: split
+from gluetun_stack import completion_hooks as hooks
+from gluetun_stack.cli import config as CLI_CONFIG
 
 
 class _CaptureWebhookHandler(http.server.BaseHTTPRequestHandler):
@@ -279,7 +278,7 @@ class CompletionHooksTests(ScriptTestCase):
         old_stdin = sys.stdin
         sys.stdin = io.StringIO(webhook_url + "\n")
         try:
-            rc = cli.manage_config(
+            rc = CLI_CONFIG.manage_config(
                 REPO,
                 self.state_dir,
                 [
@@ -314,7 +313,7 @@ class CompletionHooksTests(ScriptTestCase):
         }
         # Disable webhook for local dedup test so no network is attempted.
         self.assertEqual(
-            cli.manage_config(
+            CLI_CONFIG.manage_config(
                 REPO, self.state_dir, ["set", "--complete-webhook", "off", "--json"]
             ),
             0,
@@ -369,7 +368,7 @@ class CompletionHooksTests(ScriptTestCase):
         sys.stdin = io.StringIO("https://ntfy.sh/proxy-fail-closed-test\n")
         try:
             self.assertEqual(
-                cli.manage_config(
+                CLI_CONFIG.manage_config(
                     REPO,
                     self.state_dir,
                     [

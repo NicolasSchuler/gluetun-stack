@@ -27,6 +27,17 @@ and acknowledged on a best-effort basis. There is no bounty.
 - Startup or monitoring treating an unverified stack as verified.
 - Access to qBittorrent’s API or Gluetun’s control server from outside
   the shared network beyond the documented `127.0.0.1:8080` Web UI.
+- The shared proxy (`vpn-proxy`, HTTP and SOCKS5h) forwarding without valid
+  credentials, reaching local or private addresses, or sending traffic
+  outside the tunnel.
+- `Gluetun Stack.app`: exposing a stored secret, showing an unverified stack
+  as verified, or acting on a magnet link, `.torrent` file or link without
+  the checks the interface promises.
+- Secrets, IP addresses or torrent names appearing where the documentation
+  says they don’t, such as `gluetun-stack diagnose` output, the history,
+  completion webhooks or safety alerts.
+- `TRACKER_MODE=private` contacting public trackers or enabling DHT, peer
+  exchange or local peer discovery.
 - Unsafe handling of downloaded or container-written data on the Mac,
   including the tracker list, GeoIP database, Gluetun catalog, monitor
   files and runtime state.
@@ -39,14 +50,14 @@ and acknowledged on a best-effort basis. There is no bounty.
   or Proton VPN themselves. Please report those upstream.
 - The [trust placed in outside services](docs/verification.md#trust-boundaries),
   including Proton, public trackers, IP echo providers and DB-IP.
-- [Private trackers](docs/maintenance.md#tracker-synchronization).
-  The stack automatically adds public trackers to new torrents.
+- A private tracker’s own rules, such as which client versions it accepts.
 - Configurations the documentation warns against, such as adding another
   container to Gluetun’s network.
 
 ## Supported versions
 
-Only the latest commit on `main` is supported. Supported deployments use
+The latest [release](https://github.com/NicolasSchuler/gluetun-stack/releases/latest)
+and the latest commit on `main` are supported. Supported deployments use
 macOS with rootless Podman or local Linux Docker in Colima or Docker
 Desktop. Docker may run as root inside its VM. Remote endpoints and Linux
 hosts are out of scope.

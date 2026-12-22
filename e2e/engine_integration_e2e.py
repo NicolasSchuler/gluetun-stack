@@ -11,6 +11,10 @@ requiring Proton WireGuard credentials or internet torrent traffic:
      clean SIGTERM, host 403 SNAT vs in-container access, Python Web API client,
      /watch import, sync-trackers.sh inside gluetun:latest, post-stop config flush)
   4. Real gluetun:latest binary/tool smoke (control-server-auth.toml & CLI flags)
+  5. Kill-switch observer: gluetun/observer.py must report a closed, an open and
+     a partly open firewall correctly, as an unprivileged foreign container
+  6. In-flight connection: gluetun/post-rules.txt must stop an established flow
+     that loses its tunnel route, and the same flow must escape without it
 
 Requires explicit opt-in: GLUETUN_ENGINE_E2E=1.
 """
@@ -28,6 +32,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -36,8 +41,9 @@ if str(REPO_ROOT) not in sys.path:
 if str(REPO_ROOT / "lib") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "lib"))
 
-import stack_cli  # noqa: E402
-import stack_helpers  # noqa: E402
+from gluetun_stack import vpn_proxy as VPN_PROXY  # noqa: E402
+from gluetun_stack.cli import proxy as CLI_PROXY  # noqa: E402
+from gluetun_stack.cli import qbt_password as CLI_QBT_PASSWORD  # noqa: E402
 from gluetun_stack.qbt_client import QbtClientError, QbtLoopbackClient  # noqa: E402
 
 from e2e.common import (  # noqa: E402
@@ -476,7 +482,7 @@ def scenario_proxy_guard_isolated(
             )
 
         # Verify SOCKS5h auth, SSRF rejection, and UDP-associate blocking.
-        probe_rc, probe_msgs = stack_helpers.probe_socks5_guard(sec_root, socks5_port)
+        probe_rc, probe_msgs = VPN_PROXY.probe_socks5_guard(sec_root, socks5_port)
         if probe_rc != 0:
             return ScenarioResult(
                 name="Real vpn-proxy & SOCKS5h Guard",
@@ -530,7 +536,7 @@ def scenario_proxy_guard_isolated(
         _run_engine(
             engine, target, ["network", "connect", net_extra, c_dual], check=True
         )
-        audit = stack_cli._audit_external_proxy_clients(state_dir)
+        audit = CLI_PROXY._audit_external_proxy_clients(state_dir)
         dual_rows = [c for c in audit.get("clients", []) if c.get("name") == c_dual]
         if not dual_rows or dual_rows[0].get("severity") != "leak_risk":
             return ScenarioResult(
@@ -584,7 +590,7 @@ def scenario_qbittorrent_isolated(
         # while publishing 127.0.0.1:<webui_port>:8080 for real host SNAT 403 check.
         conf_path = qbt_cfg / "qBittorrent" / "config" / "qBittorrent.conf"
         conf_path.parent.mkdir(parents=True, exist_ok=True)
-        pw_hash = stack_cli.generate_qbt_pbkdf2_value(qbt_pass)
+        pw_hash = CLI_QBT_PASSWORD.generate_qbt_pbkdf2_value(qbt_pass)
         conf_path.write_text(
             "[BitTorrent]\n"
             "Session\\Interface=lo\n"
@@ -775,6 +781,218 @@ def scenario_gluetun_binary_smoke(engine: str, target: str) -> ScenarioResult:
     )
 
 
+# The parts of Gluetun's own OUTPUT chain that matter for the scenarios below.
+_GLUETUN_LIKE_FIREWALL = """
+iptables -P OUTPUT DROP
+iptables -A OUTPUT -o lo -j ACCEPT
+iptables -A OUTPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+iptables -A OUTPUT -o tun0 -j ACCEPT
+ip6tables -P OUTPUT DROP
+ip6tables -A OUTPUT -o lo -j ACCEPT
+"""
+
+_UNPRIVILEGED = (
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges",
+    "--read-only",
+    "--user",
+    "65534:65534",
+)
+
+
+def _run_firewall_scenario(
+    name: str,
+    engine: str,
+    target: str,
+    cleanup: CleanupRegistry,
+    body: Callable[[str], str],
+) -> ScenarioResult:
+    """Run `body` against a NET_ADMIN gateway container and always remove it."""
+    start = time.monotonic()
+    gateway = f"gluetun-e2e-{name.lower().replace(' ', '-')}-{os.getpid()}"
+
+    def remove() -> None:
+        _run_engine(engine, target, ["rm", "-f", gateway], timeout=30)
+
+    cleanup.add(remove)
+    try:
+        _run_engine(
+            engine,
+            target,
+            [
+                "run", "-d", "--rm", "--name", gateway,
+                "--cap-drop", "ALL", "--cap-add", "NET_ADMIN",
+                "--entrypoint", "sleep", GLUETUN_IMAGE, "120",
+            ],
+            check=True,
+        )
+        detail = body(gateway)
+        status = "PASS"
+    except (subprocess.SubprocessError, AssertionError, ValueError) as exc:
+        stderr = getattr(exc, "stderr", "") or ""
+        detail, status = f"{exc} {stderr}".strip(), "FAIL"
+    finally:
+        remove()
+    return ScenarioResult(name, status, time.monotonic() - start, detail)
+
+
+def scenario_kill_switch_observer(
+    engine: str, target: str, cleanup: CleanupRegistry
+) -> ScenarioResult:
+    """The observer must tell a closed firewall from an open and a leaky one."""
+    source = (REPO_ROOT / "gluetun" / "observer.py").read_text(encoding="utf-8")
+
+    def observed(gateway: str) -> str:
+        result = _run_engine(
+            engine,
+            target,
+            [
+                "run", "--rm", "--network", f"container:{gateway}", *_UNPRIVILEGED,
+                PROXY_IMAGE, "python3", "-I", "-c", source,
+            ],
+            check=True,
+        )
+        return str(json.loads(result.stdout)["interfaces"]["eth0"]["ipv4"])
+
+    def firewall(gateway: str, rules: str) -> None:
+        _run_engine(
+            engine,
+            target,
+            ["exec", gateway, "sh", "-ec", rules],
+            check=True,
+        )
+
+    def body(gateway: str) -> str:
+        outcomes = [observed(gateway)]
+        firewall(gateway, _GLUETUN_LIKE_FIREWALL)
+        outcomes.append(observed(gateway))
+        firewall(gateway, "iptables -A OUTPUT -p udp --dport 6881 -j ACCEPT")
+        outcomes.append(observed(gateway))
+        if outcomes != ["sent", "blocked", "sent"]:
+            raise AssertionError(f"open/closed/one open port gave {outcomes}")
+        return "an open firewall and a single open port are detected; DROP is confirmed"
+
+    return _run_firewall_scenario("Kill Switch Observer", engine, target, cleanup, body)
+
+
+# Sends on one established UDP flow; the caller removes its route halfway.
+_FLOW_CLIENT = """
+import errno, json, socket, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.2.0.2", 0))
+s.connect(("198.51.100.77", 5000))
+s.settimeout(0.3)
+seen = []
+for _ in range(16):
+    try:
+        s.send(b"x")
+        seen.append("sent")
+        try:
+            s.recv(9)
+            seen[-1] = "answered"
+        except TimeoutError:
+            pass
+    except OSError as exc:
+        seen.append(errno.errorcode.get(exc.errno, "?"))
+    time.sleep(0.2)
+print(json.dumps(seen))
+"""
+_FLOW_PEER = """
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("198.51.100.77", 5000))
+while True:
+    data, sender = s.recvfrom(64)
+    s.sendto(data, sender)
+"""
+
+
+def scenario_in_flight_connection(
+    engine: str, target: str, cleanup: CleanupRegistry
+) -> ScenarioResult:
+    """An established flow must not continue outside the tunnel on a reconnect."""
+    suffix = os.getpid()
+    network, peer = f"gluetun-e2e-tunnel-{suffix}", f"gluetun-e2e-peer-{suffix}"
+
+    def remove() -> None:
+        _run_engine(engine, target, ["rm", "-f", peer], timeout=30)
+        _run_engine(engine, target, ["network", "rm", network], timeout=30)
+
+    def body(gateway: str) -> str:
+        def inside(script: str) -> None:
+            _run_engine(
+                engine, target, ["exec", gateway, "sh", "-ec", script], check=True
+            )
+
+        # A second network stands in for the tunnel; its interface becomes tun0.
+        _run_engine(
+            engine,
+            target,
+            ["network", "create", "--internal", "--subnet", "10.2.0.0/24", network],
+            check=True,
+        )
+        _run_engine(
+            engine,
+            target,
+            ["network", "connect", "--ip", "10.2.0.2", network, gateway],
+            check=True,
+        )
+        _run_engine(
+            engine,
+            target,
+            [
+                "run", "-d", "--rm", "--name", peer, "--network", network,
+                "--ip", "10.2.0.3", "--cap-drop", "ALL", "--cap-add", "NET_ADMIN",
+                "--entrypoint", "sh", PROXY_IMAGE, "-c",
+                'ip addr add 198.51.100.77/32 dev lo && exec python3 -c "$0"',
+                _FLOW_PEER,
+            ],
+            check=True,
+        )
+        route = "198.51.100.77/32 via 10.2.0.3 dev tun0"
+        inside(
+            "link=$(ip -o -4 addr show | awk '/10\\.2\\.0\\.2/{print $2}')\n"
+            "ip link set $link down; ip link set $link name tun0\n"
+            f"ip link set tun0 up; ip route add {route}\n" + _GLUETUN_LIKE_FIREWALL
+        )
+
+        def flow_after_route_loss() -> tuple[str, str]:
+            client = subprocess.Popen(  # noqa: S603
+                [
+                    *engine_base_cmd(engine, target),
+                    "run", "--rm", "--network", f"container:{gateway}",
+                    *_UNPRIVILEGED, PROXY_IMAGE, "python3", "-I", "-c", _FLOW_CLIENT,
+                ],
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            time.sleep(1.8)
+            inside("ip route del 198.51.100.77/32")
+            seen = json.loads(client.communicate(timeout=30)[0])
+            inside(f"ip route add {route}")
+            return seen[0], seen[-1]
+
+        without_rules = flow_after_route_loss()
+        rules = (REPO_ROOT / "gluetun" / "post-rules.txt").read_text(encoding="utf-8")
+        inside(rules)
+        with_rules = flow_after_route_loss()
+        if without_rules != ("answered", "sent"):
+            raise AssertionError(f"the escape was not reproduced: {without_rules}")
+        if with_rules != ("answered", "EPERM"):
+            raise AssertionError(f"post-rules.txt left the flow open: {with_rules}")
+        return "escapes through eth0 without post-rules.txt, refused with it"
+
+    cleanup.add(remove)
+    try:
+        return _run_firewall_scenario(
+            "In-Flight Connection", engine, target, cleanup, body
+        )
+    finally:
+        remove()
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run real-engine, zero-VPN container integration E2E checks."
@@ -827,6 +1045,8 @@ def main(argv: list[str] | None = None) -> int:
         scenario_proxy_guard_isolated(args.engine, args.target, state_dir, cleanup),
         scenario_qbittorrent_isolated(args.engine, args.target, state_dir, cleanup),
         scenario_gluetun_binary_smoke(args.engine, args.target),
+        scenario_kill_switch_observer(args.engine, args.target, cleanup),
+        scenario_in_flight_connection(args.engine, args.target, cleanup),
     ]
     digests = collect_image_digests(
         args.engine, args.target, (GLUETUN_IMAGE, QBT_IMAGE, PROXY_IMAGE)

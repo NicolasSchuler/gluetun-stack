@@ -6,9 +6,12 @@ import base64
 import importlib.util
 import socket
 import socketserver
+import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from support import REPO
 
@@ -42,6 +45,67 @@ def _send_raw_http(port: int, payload: bytes) -> bytes:
                 break
             chunks.append(data)
         return b"".join(chunks)
+
+
+class UpstreamConnectorTests(unittest.TestCase):
+    """The upstream address is private, on-link, and never changes once chosen."""
+
+    # eth0 172.18.0.0/16 with the default route, eth1 172.19.0.0/16 on-link only.
+    ROUTES = (
+        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\n"
+        "eth0\t00000000\t010012AC\t0003\t0\t0\t0\t00000000\t0\n"
+        "eth0\t000012AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\n"
+        "eth1\t000013AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\n"
+    )
+
+    def connector(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        route_table = Path(directory.name) / "route"
+        route_table.write_text(self.ROUTES)
+        return GUARD._UpstreamConnector(
+            "gluetun-proxy-upstream", 8889, route_table=route_table
+        )
+
+    @staticmethod
+    def answers(*addresses: str):
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 8889))
+            for address in addresses
+        ]
+
+    def test_reads_directly_attached_networks(self) -> None:
+        self.assertEqual(
+            [str(net) for net in GUARD._on_link_networks(self.ROUTES)],
+            ["172.18.0.0/16", "172.19.0.0/16"],
+        )
+
+    def test_refuses_public_and_routed_answers(self) -> None:
+        for address in ("203.0.113.9", "93.184.216.34", "192.168.1.10"):
+            with (
+                self.subTest(address),
+                patch.object(
+                    GUARD.socket, "getaddrinfo", return_value=self.answers(address)
+                ),
+                patch.object(GUARD.socket, "socket") as opened,
+            ):
+                with self.assertRaises(OSError):
+                    self.connector().connect()
+                opened.assert_not_called()
+
+    def test_later_dns_answers_cannot_move_the_upstream(self) -> None:
+        connector = self.connector()
+        with patch.object(GUARD.socket, "getaddrinfo") as lookup:
+            lookup.side_effect = [
+                socket.gaierror("not started yet"),
+                self.answers("93.184.216.34", "172.19.0.2"),
+                self.answers("172.19.0.66"),
+            ]
+            with self.assertRaises(OSError):
+                connector.pin()
+            self.assertEqual(connector.pin(), "172.19.0.2")
+            self.assertEqual(connector.pin(), "172.19.0.2")
+            self.assertEqual(lookup.call_count, 2)
 
 
 class TargetValidationTests(unittest.TestCase):
@@ -165,6 +229,23 @@ class _RecordingUpstreamHandler(socketserver.BaseRequestHandler):
         )
 
 
+def _trickle_until_reply(sock: socket.socket, piece: bytes) -> bytes:
+    """Send `piece` every 0.2 s until the peer answers or closes (10 s at most)."""
+    sock.settimeout(0.2)
+    for _ in range(50):
+        try:
+            return sock.recv(4096)
+        except TimeoutError:
+            pass
+        except ConnectionError:
+            return b""
+        try:
+            sock.sendall(piece)
+        except OSError:
+            return b""
+    raise AssertionError("the guard never gave up on a trickling client")
+
+
 class ProxyGuardServerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.upstream = _RecordingUpstreamServer()
@@ -260,6 +341,7 @@ class ProxyGuardServerTests(unittest.TestCase):
             b"GET http://example.org/hello?a=1 HTTP/1.1\r\n"
             b"Host: example.org\r\n"
             b"X-Forwarded-For: 192.0.2.5\r\n"
+            b"Via: 1.1 my-mac.example\r\n"
             b"Connection: keep-alive\r\n"
             + f"Proxy-Authorization: {self.client_auth}\r\n\r\n".encode("ascii")
         )
@@ -274,6 +356,7 @@ class ProxyGuardServerTests(unittest.TestCase):
         )
         self.assertNotIn(self.client_auth.encode("ascii"), forwarded)
         self.assertNotIn(b"X-Forwarded-For", forwarded)
+        self.assertNotIn(b"Via:", forwarded)
         self.assertIn(b"Connection: close", forwarded)
 
     def test_allowed_connect_relays_tunnel_bytes_with_upstream_auth(self) -> None:
@@ -295,6 +378,56 @@ class ProxyGuardServerTests(unittest.TestCase):
         self.assertIn(
             f"Proxy-Authorization: {self.upstream_auth}".encode("ascii"), forwarded
         )
+
+    def test_trickled_headers_hit_one_deadline_for_the_whole_block(self) -> None:
+        # A per-recv timeout would restart on every byte and hold the slot forever.
+        with (
+            patch.object(GUARD, "HEADER_TIMEOUT_SECONDS", 0.6),
+            socket.create_connection(("127.0.0.1", self.port), timeout=5) as s,
+        ):
+            started = time.monotonic()
+            s.sendall(b"GET http://example.org/ HTTP/1.1\r\n")
+            reply = _trickle_until_reply(s, b"X-Slow: 1\r\n")
+        self.assertTrue(reply.startswith(b"HTTP/1.1 408 "), reply)
+        self.assertLess(time.monotonic() - started, 3.0)
+
+    def test_idle_connections_cannot_keep_a_signed_in_client_out(self) -> None:
+        limit = GUARD.MAX_PENDING_CONNECTIONS
+        idle = [
+            socket.create_connection(("127.0.0.1", self.port), timeout=5)
+            for _ in range(GUARD.MAX_ACTIVE_CONNECTIONS + limit)
+        ]
+        try:
+            request = (
+                b"GET http://example.org/ HTTP/1.1\r\nHost: example.org\r\n"
+                + f"Proxy-Authorization: {self.client_auth}\r\n\r\n".encode("ascii")
+            )
+            reply = _send_raw_http(self.port, request)
+            self.assertTrue(reply.startswith(b"HTTP/1.1 200 "), reply[:80])
+            # The oldest idle connections were closed to make room.
+            idle[0].settimeout(5)
+            self.assertEqual(idle[0].recv(1), b"")
+        finally:
+            for sock in idle:
+                sock.close()
+
+    def test_signed_in_tunnels_are_not_replaced_by_idle_connections(self) -> None:
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as tunnel:
+            tunnel.sendall(
+                b"CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n"
+                + f"Proxy-Authorization: {self.client_auth}\r\n\r\n".encode("ascii")
+            )
+            self.assertTrue(tunnel.recv(4096).startswith(b"HTTP/1.1 200 "))
+            idle = [
+                socket.create_connection(("127.0.0.1", self.port), timeout=5)
+                for _ in range(GUARD.MAX_PENDING_CONNECTIONS * 2)
+            ]
+            try:
+                tunnel.sendall(b"still-open")
+                self.assertIn(b"still-open", tunnel.recv(4096))
+            finally:
+                for sock in idle:
+                    sock.close()
 
     def test_unreachable_upstream_fails_closed_with_502(self) -> None:
         self.upstream.shutdown()
@@ -416,9 +549,20 @@ class Socks5GuardAndTelemetryTests(unittest.TestCase):
             self.assertEqual(s.recv(2), b"\x05\xff")
         self.assertEqual(self.upstream.received_requests, [])
 
+    def test_trickled_handshake_hits_one_deadline(self) -> None:
+        with (
+            patch.object(GUARD, "HEADER_TIMEOUT_SECONDS", 0.6),
+            socket.create_connection(("127.0.0.1", self.port), timeout=5) as s,
+        ):
+            started = time.monotonic()
+            s.sendall(b"\x05\xff")  # announces 255 methods, then dribbles them
+            self.assertEqual(_trickle_until_reply(s, b"\x01"), b"")
+        self.assertLess(time.monotonic() - started, 3.0)
+
     def test_rejects_bad_rfc1929_credentials(self) -> None:
-        with self._connect_and_auth(auth_val="wrong-cred") as s:
-            self.assertEqual(s.recv(2), b"\x01\x01")
+        for wrong in ({"auth_val": "wrong-cred"}, {"user": "someone-else"}):
+            with self.subTest(wrong), self._connect_and_auth(**wrong) as s:
+                self.assertEqual(s.recv(2), b"\x01\x01")
         snap = self.telemetry.snapshot()
         self.assertGreaterEqual(snap["auth_failures"], 1)
 
@@ -504,10 +648,7 @@ class Socks5GuardAndTelemetryTests(unittest.TestCase):
         self.assertGreaterEqual(snap["total_socks5_connections"], 1)
 
     def test_probe_socks5_guard_helper_passes_live_listener(self) -> None:
-        import sys
-
-        sys.path.insert(0, str(REPO / "lib"))
-        import stack_helpers
+        from gluetun_stack import vpn_proxy
 
         state_dir = Path(self.tmp_dir.name) / "state"
         secrets_dir = state_dir / "secrets"
@@ -517,7 +658,7 @@ class Socks5GuardAndTelemetryTests(unittest.TestCase):
         (secrets_dir / "proxy_client_password").write_text("clisecret\n")
         (secrets_dir / "proxy_client_password").chmod(0o600)
 
-        rc, messages = stack_helpers.probe_socks5_guard(state_dir, self.port)
+        rc, messages = vpn_proxy.probe_socks5_guard(state_dir, self.port)
         self.assertEqual(rc, 0, "\n".join(messages))
 
     def test_zero_byte_healthcheck_probes_do_not_inflate_telemetry(self) -> None:

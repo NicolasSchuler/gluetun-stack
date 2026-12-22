@@ -12,6 +12,7 @@ from gluetun_stack.fs_security import (
     open_dir_fd,
     read_safe_text,
 )
+from gluetun_stack.verb_args import expect_args, strip_separator
 
 DOTENV_ASSIGNMENT = re.compile(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)")
 ENV_BANNER = (
@@ -180,3 +181,28 @@ def update_dotenv_atomically(
         )
     finally:
         os.close(directory)
+
+
+def write_managed_env(env_path: Path, managed: dict[str, str]) -> None:
+    """Replaces the managed block in .env atomically via unified dotenv writer."""
+    update_dotenv_atomically(env_path, managed=managed)
+
+
+def verb_write_env(raw: list[str]) -> int:
+    """`write-env FILE KEY=VALUE...`: update the managed .env block."""
+    clean = strip_separator(raw)
+    if len(clean) < 2:
+        raise ValueError("write-env requires a file and assignments")
+    managed = dict(item.split("=", 1) for item in clean[1:])
+    write_managed_env(Path(clean[0]), managed)
+    return 0
+
+
+def verb_env_value(raw: list[str]) -> int:
+    """`env-value FILE KEY`: print the value; 1 when absent, 2 unreadable."""
+    file_arg, key_arg = expect_args("env-value", raw, 2)
+    value = dotenv_value(Path(file_arg), key_arg)
+    if value is None:
+        return 1
+    print(value)
+    return 0

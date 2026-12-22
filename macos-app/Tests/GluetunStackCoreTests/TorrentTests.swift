@@ -201,6 +201,24 @@ struct TorrentTests {
         #expect(rejectedTraversal == nil)
     }
 
+    @Test("Untrusted names lose invisible and direction-changing characters but keep emoji joiners")
+    func sanitizesSpoofedNames() throws {
+        // Renders as "Holiday.Video.exe.mp4" when U+202E survives.
+        let spoofed = "Holiday.Video.\u{202E}4pm.exe"
+        #expect(TorrentInputParser.sanitizeDisplayName(spoofed) == "Holiday.Video.4pm.exe")
+        #expect(TorrentInputParser.sanitizeDisplayName("a\u{200B}b\u{2066}c\u{2069}\u{009B}d\u{FEFF}\u{0007}") == "abcd")
+        #expect(TorrentInputParser.sanitizeDisplayName("Family 👨‍👩‍👧") == "Family 👨‍👩‍👧")
+
+        let magnet = TorrentInputParser.parseMagnetURI(
+            "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&dn=Holiday.Video.%E2%80%AE4pm.exe"
+        )
+        #expect(magnet?.displayName == "Holiday.Video.4pm.exe")
+
+        // Names also arrive straight from the qBittorrent API.
+        let json = try JSONSerialization.data(withJSONObject: ["hash": "AA", "name": spoofed])
+        #expect(try JSONDecoder().decode(TorrentItem.self, from: json).name == "Holiday.Video.4pm.exe")
+    }
+
     // MARK: - QbtSecretStore
 
     @Test("Stores and reads mode-600 password secret while rejecting symlinks and bad modes")
@@ -405,26 +423,158 @@ struct TorrentTests {
                 monitor: MonitorInfo(running: true, ready: true)
             )
         )
-        for _ in 0..<40 {
-            if manager.authState == .authenticated && manager.queuedTorrents.isEmpty {
-                break
-            }
-            try await Task.sleep(nanoseconds: 25_000_000)
-        }
+        await waitUntil { manager.authState == .authenticated && manager.queuedTorrents.isEmpty }
         #expect(manager.authState == .authenticated)
         #expect(manager.queuedTorrents.isEmpty)
         #expect(server.recordedPaths.contains("/api/v2/auth/login"))
         #expect(server.recordedPaths.contains("/api/v2/torrents/add"))
     }
 
+    @Test("An expired session signs in again silently; only a refusal asks for the password")
+    @MainActor
+    func torrentManagerRecoversExpiredSession() async throws {
+        let stateDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: stateDir) }
+        try QbtSecretStore.writePassword("good", stateDir: stateDir)
+        let suiteName = "gluetun-torrent-relogin-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let server = try FakeQbtLoopbackServer(webapiVersion: "2.11.4")
+        defer { server.stop() }
+
+        // An hour between polls, so every sync below is one this test asked for.
+        let manager = TorrentManager(
+            stateDir: stateDir,
+            client: try QbtWebAPIClient(baseURL: URL(string: "http://127.0.0.1:\(server.port)")!),
+            defaults: defaults,
+            services: PlatformServices(
+                clipboard: NoOpClipboardService(),
+                workspace: NoOpWorkspaceLauncher(),
+                notifications: NoOpNotificationService(),
+                loginItem: NoOpLoginItemService(),
+                isLiveEnvironment: true
+            ),
+            activePollIntervalNanoseconds: 3_600_000_000_000,
+            backgroundPollIntervalNanoseconds: 3_600_000_000_000
+        )
+        defer { manager.shutdown() }
+        manager.handleStackStatusChange(
+            StackStatus(profile: .full, state: .running, monitor: MonitorInfo(running: true, ready: true))
+        )
+        await waitUntil { manager.authState == .authenticated && !manager.torrents.isEmpty }
+        #expect(server.loginAttempts == 1)
+
+        server.expireSession()
+        await manager.refreshNow()
+        #expect(manager.authState == .authenticated)
+        #expect(manager.torrents.count == 1)
+        #expect(server.loginAttempts == 2)
+
+        // The saved password no longer matches: one attempt, then ask.
+        try QbtSecretStore.writePassword("outdated", stateDir: stateDir)
+        server.expireSession()
+        await manager.refreshNow()
+        await manager.refreshNow()
+        #expect(server.loginAttempts == 3)
+        guard case let .needsPassword(reason) = manager.authState else {
+            Issue.record("Expected a password prompt, got \(manager.authState)")
+            return
+        }
+        #expect(reason?.hasPrefix("Session expired.") == true)
+        #expect(manager.torrents.isEmpty)
+    }
+
+    @Test("Ranked names sort exactly like comparing them in Finder order")
+    @MainActor
+    func rankedSortMatchesFinderOrder() throws {
+        let suiteName = "gluetun-torrent-sort-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let manager = TorrentManager(
+            stateDir: FileManager.default.temporaryDirectory,
+            defaults: defaults,
+            services: .preview
+        )
+        let names = ["file 10", "file 9", "File 9", "élan", "elan", "zebra", "Alpha", "alpha", "file 9"]
+
+        func item(_ index: Int, _ name: String, speed: Int64) throws -> TorrentItem {
+            let json = #"{"hash":"\#(String(format: "%040d", index))","name":"\#(name)","size":100,"progress":0.5,"dlspeed":\#(speed),"upspeed":0,"eta":10,"state":"downloading","ratio":0.1,"save_path":"/downloads"}"#
+            return try JSONDecoder().decode(TorrentItem.self, from: Data(json.utf8))
+        }
+
+        // The second batch brings a new name, which has to rebuild the ranks.
+        for batch in [names, names.reversed() + ["Beta 2"]] {
+            let items = try batch.enumerated().map { try item($0.offset, $0.element, speed: Int64($0.offset % 3)) }
+            manager.applyPreviewFixture(torrents: items)
+            for ascending in [true, false] {
+                manager.sortAscending = ascending
+                manager.sortOption = .name
+                let byName = manager.filteredTorrents(filter: .all)
+                for (left, right) in zip(byName, byName.dropFirst()) {
+                    let order = left.name.localizedStandardCompare(right.name)
+                    #expect(order != (ascending ? .orderedDescending : .orderedAscending))
+                }
+                manager.sortOption = .dlSpeed
+                let bySpeed = manager.filteredTorrents(filter: .all)
+                for (left, right) in zip(bySpeed, bySpeed.dropFirst()) {
+                    if left.dlspeed == right.dlspeed {
+                        #expect(left.name.localizedStandardCompare(right.name) != .orderedDescending)
+                    } else {
+                        #expect((left.dlspeed < right.dlspeed) == ascending)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test("Row actions follow the selection at the moment they run")
+    @MainActor
+    func rowActionTargetsFollowSelection() throws {
+        let manager = TorrentManager(stateDir: FileManager.default.temporaryDirectory, services: .preview)
+        let items = try ["a", "b", "c"].map { hash in
+            try JSONDecoder().decode(
+                TorrentItem.self,
+                from: Data(#"{"hash":"\#(hash)","name":"\#(hash)","size":1,"progress":1,"dlspeed":0,"upspeed":0,"eta":0,"state":"pausedUP","ratio":0,"save_path":"/downloads"}"#.utf8)
+            )
+        }
+        manager.applyPreviewFixture(torrents: items)
+        manager.selectTorrent(hash: "a", modifier: .single, visibleOrder: items)
+        manager.selectTorrent(hash: "b", modifier: .toggle, visibleOrder: items)
+        #expect(manager.actionTargets(forRow: "a").map(\.hash) == ["a", "b"])
+
+        // Row A looks the same after this change, but its actions must not.
+        manager.selectTorrent(hash: "b", modifier: .toggle, visibleOrder: items)
+        manager.selectTorrent(hash: "c", modifier: .toggle, visibleOrder: items)
+        #expect(manager.actionTargets(forRow: "a").map(\.hash) == ["a", "c"])
+        #expect(manager.actionTargets(forRow: "b").map(\.hash) == ["b"])
+        #expect(manager.actionTargets(forRow: "gone").isEmpty)
+    }
+
     @Test("Formats speeds, bytes, ETA, and menu bar label cleanly")
     func formatterChecks() {
-        #expect(TorrentFormatters.formatBytes(512) == "512 B")
-        #expect(TorrentFormatters.formatMenuBarSpeed(12_400_000) == "↓ 11.8M")
+        // Decimal units, as in Finder.
+        let english = Locale(identifier: "en_US")
+        #expect(TorrentFormatters.formatBytes(512, locale: english) == "512 bytes")
+        #expect(TorrentFormatters.formatBytes(4_700_000_000, locale: english) == "4.7 GB")
+        // German puts a no-break space between the number and the unit.
+        #expect(TorrentFormatters.formatBytes(4_700_000_000, locale: Locale(identifier: "de_DE")) == "4,7\u{00A0}GB")
+        #expect(TorrentFormatters.formatSpeed(0, locale: english) == "0 kB/s")
+        #expect(TorrentFormatters.formatSpeed(-1, locale: english) == "0 kB/s")
+        #expect(TorrentFormatters.formatSpeed(999, locale: english) == "999 B/s")
+        #expect(TorrentFormatters.formatSpeed(5_120_000, locale: english) == "5.1 MB/s")
+        #expect(TorrentFormatters.formatMenuBarSpeed(512, locale: english) == "↓ 512B")
+        #expect(TorrentFormatters.formatMenuBarSpeed(999_499, locale: english) == "↓ 999K")
+        #expect(TorrentFormatters.formatMenuBarSpeed(999_500, locale: english) == "↓ 1.0M")
+        #expect(TorrentFormatters.formatMenuBarSpeed(12_400_000, locale: english) == "↓ 12.4M")
+        #expect(TorrentFormatters.formatMenuBarSpeed(120_400_000, locale: english) == "↓ 120M")
         #expect(TorrentFormatters.formatETA(134) == "2m 14s")
         #expect(TorrentFormatters.formatETA(8_640_000) == nil)
-        #expect(TorrentFormatters.formatPercent(0.642) == "64.2%")
-        #expect(TorrentFormatters.formatPercent(1.0) == "100%")
+        #expect(TorrentFormatters.formatPercent(0.642, locale: english) == "64.2%")
+        #expect(TorrentFormatters.formatPercent(0.9999, locale: english) == "99.9%")
+        #expect(TorrentFormatters.formatPercent(1.0, locale: english) == "100%")
+        #expect(TorrentFormatters.formatPercent(0, locale: english) == "0%")
+        #expect(TorrentFormatters.formatRatio(1.4, locale: english) == "1.40")
+        #expect(TorrentFormatters.formatRatio(1.4, locale: Locale(identifier: "de_DE")) == "1,40")
     }
 
     @Test("QbtSecretStore rejects symlinked or loose-mode secrets directory")
@@ -551,9 +701,7 @@ struct TorrentTests {
                 monitor: MonitorInfo(running: true, ready: true)
             )
         )
-        for _ in 0..<40 where manager.authState != .authenticated {
-            try await Task.sleep(nanoseconds: 25_000_000)
-        }
+        await waitUntil { manager.authState == .authenticated }
         #expect(manager.isVPNReadyForTorrents)
         #expect(manager.authState == .authenticated)
 
@@ -647,9 +795,7 @@ struct TorrentTests {
         #expect(manager.clipboardMagnet?.displayName == "Fedora ISO")
         manager.skipAddConfirmation = true
         manager.addClipboardMagnet()
-        for _ in 0..<20 where manager.queuedTorrents.count < 2 {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        await waitUntil { manager.queuedTorrents.count >= 2 }
         #expect(manager.pendingAddDraft == nil)
         #expect(manager.clipboardMagnet == nil)
         #expect(manager.queuedTorrents.count == 2)
@@ -727,6 +873,11 @@ final class FakeClipboardService: ClipboardService, @unchecked Sendable {
     }
 
     @MainActor
+    func copySecret(_ value: String) {
+        set(value)
+    }
+
+    @MainActor
     func readString() -> String? {
         lock.lock()
         defer { lock.unlock() }
@@ -797,6 +948,7 @@ final class FakeQbtLoopbackServer: @unchecked Sendable {
     private var _exportPayload: Data? = Data("d4:infod4:name8:test.isoe".utf8)
     private var _exportStatusCode: Int = 200
     private var _v53AuthMode: Bool = false
+    private var _sessionGeneration = 0
     var knownHashes: Set<String> = ["abc"]
 
     var loginAttempts: Int {
@@ -834,6 +986,12 @@ final class FakeQbtLoopbackServer: @unchecked Sendable {
     var v53AuthMode: Bool {
         get { lock.lock(); defer { lock.unlock() }; return _v53AuthMode }
         set { lock.lock(); defer { lock.unlock() }; _v53AuthMode = newValue }
+    }
+
+    /// Makes every issued cookie invalid, as a qBittorrent restart or timeout does.
+    func expireSession() {
+        lock.lock(); defer { lock.unlock() }
+        _sessionGeneration += 1
     }
 
     func enqueueMaindataResponse(_ json: String) {
@@ -968,8 +1126,9 @@ final class FakeQbtLoopbackServer: @unchecked Sendable {
 
         lock.lock()
         let useV53 = _v53AuthMode
+        let sid = "test-sid-\(_sessionGeneration)"
         lock.unlock()
-        let expectedCookie = useV53 ? "QBT_SID_\(port)=test-v53-sid" : "SID=test-sid"
+        let expectedCookie = useV53 ? "QBT_SID_\(port)=\(sid)" : "SID=\(sid)"
 
         let response: (Int, Data, String, [String])
         if pathOnly != "/api/v2/auth/login" && !cookieHeader.contains(expectedCookie) {
@@ -984,10 +1143,10 @@ final class FakeQbtLoopbackServer: @unchecked Sendable {
                         204,
                         Data(),
                         "text/plain",
-                        ["Set-Cookie: QBT_SID_\(port)=test-v53-sid; HttpOnly; SameSite=Lax; path=/"]
+                        ["Set-Cookie: \(expectedCookie); HttpOnly; SameSite=Lax; path=/"]
                     )
                 } else {
-                    response = (200, Data("Ok.".utf8), "text/plain", ["Set-Cookie: SID=test-sid; HttpOnly; Path=/"])
+                    response = (200, Data("Ok.".utf8), "text/plain", ["Set-Cookie: \(expectedCookie); HttpOnly; Path=/"])
                 }
             } else if useV53 {
                 response = (401, Data("Unauthorized".utf8), "text/plain", [])

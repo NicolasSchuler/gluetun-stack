@@ -37,6 +37,7 @@ from gluetun_stack.fs_security import (  # noqa: E402
 ENGINE_E2E_ENV = "GLUETUN_ENGINE_E2E"
 LIVE_E2E_ENV = "GLUETUN_LIVE_E2E"
 DEFAULT_PROJECT_NAME = "gluetun-stack"
+HARDWARE_INTERFACE_RE = re.compile(r"(en|bridge)[0-9]+")
 E2E_CACHE_SUBDIR = Path(".cache") / "gluetun-stack-e2e"
 RAW_FAULT_RULE_COMMENT = "gluetun-e2e-fault-guard"
 
@@ -152,27 +153,33 @@ def check_no_active_macos_vpn(
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     platform_name: str | None = None,
 ) -> None:
-    """Abort if macOS default route to 1.1.1.1 traverses a host utun* VPN interface."""
+    """Abort if this Mac's internet traffic goes through a VPN app.
+
+    Only hardware interfaces count as direct. VPN apps use `utun*` or, like
+    Viscosity, a virtual Ethernet pair (`feth*`), so a list of known tunnel
+    names would miss some. Both halves of IPv4 are asked because such apps
+    replace the default route with 0.0.0.0/1 and 128.0.0.0/1.
+    """
     plat = sys.platform if platform_name is None else platform_name
     if plat != "darwin":
         return
-    proc = runner(
-        ["/sbin/route", "-n", "get", "1.1.1.1"],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    )
-    if proc.returncode != 0:
-        return
-    for line in proc.stdout.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("interface:"):
-            iface = stripped.split(":", 1)[1].strip()
-            if iface.startswith("utun"):
+    for destination in ("1.1.1.1", "128.0.0.1"):
+        proc = runner(
+            ["/sbin/route", "-n", "get", destination],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode != 0:
+            continue
+        for line in proc.stdout.splitlines():
+            key, _, value = line.strip().partition(":")
+            iface = value.strip()
+            if key == "interface" and not HARDWARE_INTERFACE_RE.fullmatch(iface):
                 raise E2ESafetyError(
-                    f"Active macOS VPN interface detected on host route ({iface}). "
-                    "Disconnect host VPN apps before running live E2E tests."
+                    f"This Mac's internet traffic goes through {iface}, which looks "
+                    "like a VPN app. Disconnect it before running live E2E tests."
                 )
 
 
@@ -277,13 +284,31 @@ def build_raw_fault_rule_args(
     ]
 
 
+def build_self_test_hole_args(action: str) -> list[str]:
+    """Open or close the firewall for UDP to one documentation address (RFC 5737).
+
+    No host has this address, so the hole proves something without leaking.
+    `gluetun/observer.py` sends its test packets there.
+    """
+    if action not in ("-I", "-D"):
+        raise ValueError("The self-test hole can only be inserted or deleted.")
+    return [
+        "iptables",
+        action,
+        "OUTPUT",
+        *("-d", "198.51.100.77", "-p", "udp", "-j", "ACCEPT"),
+    ]
+
+
 def build_in_container_watchdog_shell(
     delete_cmd: Sequence[str], ttl_seconds: int
 ) -> str:
-    """Build a self-cleaning shell watchdog that removes a marked raw rule."""
+    """Build a self-cleaning shell watchdog that removes an injected rule."""
     if ttl_seconds < 1 or ttl_seconds > 300:
         raise ValueError("Fault watchdog TTL must be between 1 and 300 seconds.")
-    if "-t" not in delete_cmd or "raw" not in delete_cmd or "-D" not in delete_cmd:
+    if list(delete_cmd) != build_self_test_hole_args("-D") and (
+        "-t" not in delete_cmd or "raw" not in delete_cmd or "-D" not in delete_cmd
+    ):
         raise ValueError("Watchdog command must delete a specific raw-table rule.")
     quoted = " ".join(_sh_quote(part) for part in delete_cmd)
     return f"sleep {ttl_seconds}; {quoted} >/dev/null 2>&1 || true"

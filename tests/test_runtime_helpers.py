@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import io
 import json
 import os
 import shlex
@@ -14,7 +15,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from support import HELPERS, LIB
+from support import LIB
+
+# support puts lib/ on sys.path, so the package imports must follow it.
+# isort: split
+from gluetun_stack import fs_security as FS_SECURITY
+from gluetun_stack import runtime as RUNTIME
 
 HELPER = LIB / "stack_helpers.py"
 RECORD = {"engine": "docker", "name": "colima", "endpoint": "unix:///tmp/docker.sock"}
@@ -38,8 +44,7 @@ class RuntimeRecordTests(unittest.TestCase):
 
     def test_missing_record_is_empty_success(self) -> None:
         for path in (self.record, self.directory / "missing" / "runtime.json"):
-            result = self.command("runtime-load", str(path))
-            self.assertEqual((result.returncode, result.stdout), (0, ""))
+            self.assertIsNone(RUNTIME.runtime_load(path))
 
     def test_atomic_save_and_read_preserve_read_modes(self) -> None:
         self.record.write_text("previous content")
@@ -48,8 +53,7 @@ class RuntimeRecordTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.record.stat().st_mode), 0o600)
         self.record.chmod(0o640)
         self.directory.chmod(0o750)
-        result = self.command("runtime-load", str(self.record))
-        self.assertEqual(json.loads(result.stdout), RECORD)
+        self.assertEqual(RUNTIME.runtime_load(self.record), RECORD)
         self.assertEqual(stat.S_IMODE(self.record.stat().st_mode), 0o640)
         self.assertEqual(stat.S_IMODE(self.directory.stat().st_mode), 0o750)
         self.assertEqual(list(self.directory.iterdir()), [self.record])
@@ -88,10 +92,11 @@ class RuntimeRecordTests(unittest.TestCase):
                     os.mkfifo(self.record)
                 else:
                     self.record.mkdir()
-                for command in ("runtime-load", "runtime-save"):
-                    result = self.command(command, str(self.record), body=original)
-                    self.assertEqual(result.returncode, 2, result.stderr)
-                    self.assertEqual(result.stdout, "")
+                with self.assertRaises((OSError, ValueError)):
+                    RUNTIME.runtime_load(self.record)
+                result = self.command("runtime-save", str(self.record), body=original)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
                 self.assertEqual(target.read_text(), original)
                 if kind == "directory":
                     self.record.rmdir()
@@ -107,15 +112,15 @@ class RuntimeRecordTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.record.write_text(json.dumps(RECORD))
         with (
-            patch.object(HELPERS.os, "getuid", return_value=os.getuid() + 1),
+            patch.object(os, "getuid", return_value=os.getuid() + 1),
             self.assertRaisesRegex(ValueError, "current user"),
         ):
-            HELPERS.runtime_load(self.record)
+            RUNTIME.runtime_load(self.record)
         with (
-            patch.object(HELPERS.os, "getuid", return_value=os.getuid() + 1),
+            patch.object(os, "getuid", return_value=os.getuid() + 1),
             self.assertRaisesRegex(ValueError, "current user"),
         ):
-            HELPERS.check_private_owner(self.record.stat(), regular=True)
+            FS_SECURITY.check_private_owner(self.record.stat(), regular=True)
 
     def test_invalid_save_keeps_existing_record(self) -> None:
         self.record.write_text(json.dumps(RECORD))
@@ -149,22 +154,22 @@ class RuntimeRecordTests(unittest.TestCase):
             result = self.command("runtime-record", engine, "test", endpoint)
             self.assertEqual(result.returncode, 2)
             self.assertNotIn("secret", result.stderr)
-        with patch.object(HELPERS.sys, "platform", "darwin"):
+        with patch.object(sys, "platform", "darwin"):
             for host in ("localhost", "127.0.0.1", "[::1]"):
                 endpoint = f"ssh://user@{host}:1234/run/podman.sock"
                 self.assertEqual(
-                    HELPERS.runtime_record("podman", "local", endpoint)["endpoint"],
+                    RUNTIME.runtime_record("podman", "local", endpoint)["endpoint"],
                     endpoint,
                 )
         with (
-            patch.object(HELPERS.sys, "platform", "linux"),
+            patch.object(sys, "platform", "linux"),
             self.assertRaises(ValueError),
         ):
-            HELPERS.runtime_record("podman", "local", "ssh://localhost/run/socket")
+            RUNTIME.runtime_record("podman", "local", "ssh://localhost/run/socket")
 
     def test_uppercase_ssh_scheme_is_normalized(self) -> None:
-        with patch.object(HELPERS.sys, "platform", "darwin"):
-            rec = HELPERS.runtime_record(
+        with patch.object(sys, "platform", "darwin"):
+            rec = RUNTIME.runtime_record(
                 "podman",
                 "podman-machine-default",
                 "SSH://user@127.0.0.1:50000/run/podman.sock",
@@ -181,15 +186,15 @@ class RuntimeRecordTests(unittest.TestCase):
             {"Name": "colima", "Endpoints": {"docker": {"Host": RECORD["endpoint"]}}},
         ]
         self.assertEqual(
-            HELPERS.runtime_endpoint("docker", "colima", records), RECORD["endpoint"]
+            RUNTIME.runtime_endpoint("docker", "colima", records), RECORD["endpoint"]
         )
-        with patch.object(HELPERS.sys, "platform", "darwin"):
+        with patch.object(sys, "platform", "darwin"):
             machines = [
                 {"Name": "stopped machine", "Port": 0},
                 {"Name": "selected-machine", "Port": 54321},
             ]
             self.assertEqual(
-                HELPERS.podman_machine_name(
+                RUNTIME.podman_machine_name(
                     "ssh://user@127.0.0.1:54321/run/podman.sock", machines
                 ),
                 "selected-machine",
@@ -235,33 +240,45 @@ class RuntimeRecordTests(unittest.TestCase):
             ("podman", [{"Name": "colima", "URI": RECORD["endpoint"]}]),
         )
         for engine, records in fixtures:
-            result = self.command(
-                "runtime-endpoint", engine, "colima", body=json.dumps(records)
-            )
             self.assertEqual(
-                (result.returncode, result.stdout), (0, RECORD["endpoint"] + "\n")
+                RUNTIME.runtime_endpoint(engine, "colima", records), RECORD["endpoint"]
             )
-            result = self.command(
-                "runtime-endpoint", engine, "missing", body=json.dumps(records)
-            )
-            self.assertEqual(result.returncode, 3)
+            self.assertIsNone(RUNTIME.runtime_endpoint(engine, "missing", records))
         for records in ({}, [{}], [{"Name": "colima"}], "sensitive-invalid"):
-            result = self.command(
-                "runtime-endpoint", "docker", "colima", body=json.dumps(records)
+            with self.assertRaises((TypeError, ValueError)) as caught:
+                RUNTIME.runtime_endpoint("docker", "colima", records)
+            self.assertNotIn("sensitive-invalid", str(caught.exception))
+
+    def test_unusable_metadata_is_unresolved_without_echoing_it(self) -> None:
+        # The live resolution path reports the failure; the metadata may hold
+        # credentials, so none of it reaches stderr.
+        for body in (b"sensitive-invalid", b'["sensitive-invalid"]', b"{}", b"\xff"):
+            errors = io.StringIO()
+            access = RUNTIME.EngineAccess(
+                environ={},
+                runner=lambda *_args, body=body, **_kwargs: (0, body),
+                stderr=errors,
             )
-            self.assertEqual(result.returncode, 2)
-            self.assertNotIn("sensitive-invalid", result.stderr)
+            with self.subTest(body=body):
+                self.assertEqual(
+                    RUNTIME.verify_live_endpoint(
+                        "docker", "colima", RECORD["endpoint"], access=access
+                    ),
+                    2,
+                )
+                self.assertIn("could not resolve docker target", errors.getvalue())
+                self.assertNotIn("sensitive-invalid", errors.getvalue())
 
     def test_compose_version_requires_modern_structured_version(self) -> None:
         for value in (
-            "2.20.0",
+            "2.20.2",
             "v2.39.2",
             "Docker Compose version v5.0.0",
             "Docker Compose version v2.35.1-desktop.1",
         ):
-            self.assertEqual(self.command("compose-version", body=value).returncode, 0)
-        for value in ("1.29.2", "2.19.9", "junk 5.0.0", "2.20", "", "v2.20.0\njunk"):
-            self.assertEqual(self.command("compose-version", body=value).returncode, 1)
+            self.assertTrue(RUNTIME.modern_compose_version(value), value)
+        for value in ("1.29.2", "2.20.1", "junk 5.0.0", "2.20", "", "v2.20.2\njunk"):
+            self.assertFalse(RUNTIME.modern_compose_version(value), value)
 
 
 class PodmanMachineNameTests(unittest.TestCase):
@@ -274,13 +291,13 @@ class PodmanMachineNameTests(unittest.TestCase):
         ]
 
     def test_selected_endpoint_port_identifies_machine(self) -> None:
-        with patch.object(HELPERS.sys, "platform", "darwin"):
+        with patch.object(sys, "platform", "darwin"):
             self.assertEqual(
-                HELPERS.podman_machine_name(self.endpoint, self.machines),
+                RUNTIME.podman_machine_name(self.endpoint, self.machines),
                 "selected-machine",
             )
             self.assertEqual(
-                HELPERS.podman_machine_name(
+                RUNTIME.podman_machine_name(
                     self.endpoint.replace(":54321/", ":54320/"), self.machines
                 ),
                 "podman-machine-default",
@@ -300,52 +317,38 @@ class PodmanMachineNameTests(unittest.TestCase):
             [{"Name": "selected-machine", "Port": True}],
             [{"Name": "selected-machine", "Port": 65536}],
         )
-        with patch.object(HELPERS.sys, "platform", "darwin"):
+        with patch.object(sys, "platform", "darwin"):
             for machines in malformed:
                 with (
                     self.subTest(machines=machines),
                     self.assertRaises((ValueError, TypeError)),
                 ):
-                    HELPERS.podman_machine_name(self.endpoint, machines)
+                    RUNTIME.podman_machine_name(self.endpoint, machines)
 
     def test_machine_guard_requires_mac_local_ssh_with_explicit_port(self) -> None:
-        with patch.object(HELPERS.sys, "platform", "darwin"):
+        with patch.object(sys, "platform", "darwin"):
             for endpoint in (
                 "unix:///tmp/podman.sock",
                 "ssh://user@127.0.0.1/run/podman.sock",
                 "ssh://user@remote.example:54321/run/podman.sock",
             ):
                 with self.subTest(endpoint=endpoint), self.assertRaises(ValueError):
-                    HELPERS.podman_machine_name(endpoint, self.machines)
+                    RUNTIME.podman_machine_name(endpoint, self.machines)
         with (
-            patch.object(HELPERS.sys, "platform", "linux"),
+            patch.object(sys, "platform", "linux"),
             self.assertRaises(ValueError),
         ):
-            HELPERS.podman_machine_name(self.endpoint, self.machines)
+            RUNTIME.podman_machine_name(self.endpoint, self.machines)
 
-    def test_cli_failures_are_status2_without_echoing_invalid_input(self) -> None:
-        for body in ("sensitive-invalid", "{}", "[]"):
-            result = subprocess.run(
-                [sys.executable, str(HELPER), "podman-machine-name", self.endpoint],
-                input=body,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            self.assertEqual(result.returncode, 2)
-            self.assertEqual(result.stdout, "")
-            self.assertNotIn("sensitive-invalid", result.stderr)
-        if sys.platform == "darwin":
-            result = subprocess.run(
-                [sys.executable, str(HELPER), "podman-machine-name", self.endpoint],
-                input=json.dumps(self.machines),
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            self.assertEqual(
-                (result.returncode, result.stdout), (0, "selected-machine\n")
-            )
+    def test_failures_do_not_echo_invalid_machine_records(self) -> None:
+        with patch.object(sys, "platform", "darwin"):
+            for machines in ("sensitive-invalid", ["sensitive-invalid"], {}, []):
+                with (
+                    self.subTest(machines=machines),
+                    self.assertRaises((ValueError, TypeError)) as caught,
+                ):
+                    RUNTIME.podman_machine_name(self.endpoint, machines)
+                self.assertNotIn("sensitive-invalid", str(caught.exception))
 
 
 class LifecycleGuardTests(unittest.TestCase):

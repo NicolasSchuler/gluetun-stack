@@ -24,37 +24,67 @@ project_dir=$code_dir
 
 usage() {
   cat <<'EOF'
+Run qBittorrent through Proton VPN, and stop it when the VPN fails its checks.
+
 Usage: gluetun-stack COMMAND [ARGS...]
 
-Commands:
-  init          Guided or scripted first-run setup
-  start         Start and verify the VPN + qBittorrent stack
-  stop          Stop the stack and verify teardown
-  check         Verify the running stack (exit 0/1/2/3/4/5)
-  status        Show stack status (--json, --probe)
-  config        Inspect or update allowlisted .env settings (get|set|reset)
-  countries     List compatible Proton exit countries with privacy ranking
-  wireguard-key Inspect or replace secrets/wireguard_private_key from .conf
-  runtime       List local runtimes or switch saved runtime target
-  proxy         Inspect shared VPN proxy, export URL/env, or rotate secrets
-  run           Run a command through the verified shared VPN proxy
-  torrent       Add, list, pause, resume, or remove torrents fail-closed
-  upgrade-images Pull latest images, restart with verification, or roll back
-  reconnect     Rotate exit IP or switch mode/countries with verification
-  diagnose      Export a redacted troubleshooting report (--check, --json)
-  compose       Run a Compose command with pinned project and runtime
-  monitor       Run the host monitor
-  qbt-password  Set or rotate the qBittorrent Web UI password (user: admin)
-  launchd       Manage the login monitor LaunchAgent (install|uninstall|status)
-  migrate       Migrate state from an existing git checkout
-  update-geoip  Refresh the local DB-IP City Lite GeoIP database
-  version       Print the installed version
-  help          Show this message
+Set up
+  init            Guided first-run setup
+
+Every day
+  start           Start the stack and verify it
+  stop            Stop the stack and verify that it is gone
+  status          Show the current state (--json, --probe)
+  check           Verify the running stack now; stops it on a leak
+  history         Show past checks, starts, stops, and alerts
+  self-test       Try to get around the VPN and check that it is blocked
+
+VPN
+  reconnect       Get a new exit address, or switch mode and countries
+  countries       List Proton exit countries with their privacy ranking
+
+Torrents
+  torrent         Add, list, pause, resume, or remove torrents
+  qbt-password    Set the qBittorrent Web UI password (user: admin)
+
+Share the VPN with other programs
+  proxy           Show the shared VPN proxy, or rotate its credentials
+  run             Run one command through the VPN proxy
+
+Settings and upkeep
+  config          Show or change settings (get|set|reset)
+  alerts          Test the alerts for leaks and shutdowns on your phone
+  runtime         List container runtimes, or switch to another one
+  wireguard-key   Inspect or replace the Proton WireGuard key
+  images          Show the container image versions
+  upgrade-images  Update the container images, with rollback
+  prune-images    Remove old container images
+  update-geoip    Refresh the local IP location database
+  launchd         Start the monitor at login (install|uninstall|status)
+  diagnose        Export a redacted report for troubleshooting
+  migrate         Move state from an older git checkout
+  completion      Print Tab completion for your shell (bash|zsh|fish)
+
+Advanced
+  compose         Run a Compose command against this stack
+  monitor         Run the monitor in this terminal
+  version         Print the installed version
+
+Run 'gluetun-stack help COMMAND' for its options.
+Emergency stop: gluetun-stack stop --timeout 0
+Guides: https://github.com/NicolasSchuler/gluetun-stack/tree/main/docs
 EOF
 }
 
 cmd=${1:-help}
 [ "$#" -eq 0 ] || shift
+# `help COMMAND` is `COMMAND --help`.
+if [ "$cmd" = help ] && [ "$#" -gt 0 ]; then
+  cmd=$1
+  set -- --help
+fi
+# Installed users never see the scripts, so their help names the command.
+export GLUETUN_STACK_PROG="gluetun-stack $cmd"
 
 case "$cmd" in
   -h|--help|help)
@@ -87,7 +117,15 @@ case "$cmd" in
     fi
     exit 0
     ;;
-  status|init|qbt-password|launchd|migrate|config|countries|wireguard-key|runtime|proxy|run|torrent|upgrade-images|reconnect|diagnose)
+  completion)
+    # Needs no settings, and Homebrew runs it while building.
+    stack_require_python || {
+      printf 'FAIL: python3 is not installed or is not on PATH\n' >&2
+      exit 1
+    }
+    exec "$stack_python" "$code_dir/lib/cli_main.py" completion -- "$@"
+    ;;
+  status|init|qbt-password|launchd|migrate|config|countries|wireguard-key|runtime|proxy|run|torrent|upgrade-images|reconnect|history|diagnose|self-test|alerts|images|prune-images)
     stack_require_python || {
       printf 'FAIL: python3 is not installed or is not on PATH\n' >&2
       exit 1
@@ -98,7 +136,7 @@ case "$cmd" in
         exec "$stack_python" "$code_dir/lib/cli_main.py" \
           "$cmd" -- "$code_dir" "$state_dir" "$stack_python" "$@"
         ;;
-      countries|wireguard-key)
+      countries|wireguard-key|alerts|images|prune-images)
         exec "$stack_python" "$code_dir/lib/cli_main.py" \
           "$cmd" -- "$state_dir" "$@"
         ;;
@@ -109,8 +147,7 @@ case "$cmd" in
     esac
     ;;
   *)
-    printf 'FAIL: unknown command: %s\n' "$cmd" >&2
-    usage >&2
+    printf "FAIL: unknown command: %s\nRun 'gluetun-stack help' for the list of commands.\n" "$cmd" >&2
     exit 1
     ;;
 esac

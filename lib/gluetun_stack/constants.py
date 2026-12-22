@@ -14,6 +14,12 @@ DEFAULT_TRACKER_MODE = "public"
 DEFAULT_VPN_PROXY_PORT = 8888
 DEFAULT_VPN_SOCKS5_PORT = 1080
 RESERVED_INTERNAL_PORTS: tuple[int, ...] = (8000, 8080, 8889)
+# As error messages print them; the shell scripts repeat the list, and
+# tests/test_dead_code.py keeps them in step with this tuple.
+RESERVED_INTERNAL_PORTS_TEXT = ", ".join(map(str, RESERVED_INTERNAL_PORTS))
+# The address Proton assigns to every WireGuard client. gluetun/post-rules.txt
+# drops packets that carry it on any interface other than tun0.
+TUNNEL_CLIENT_ADDRESS = "10.2.0.2"
 
 VPN_MODE_SWITCH_MAP: dict[str, tuple[str, str, str]] = {
     "port-forwarding": ("on", "on", "off"),

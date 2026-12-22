@@ -6,7 +6,7 @@ struct SettingsRuntimeTab: View {
     @Bindable var model: SettingsViewModel
 
     private var stackIsRunning: Bool {
-        controller.status.state.isActiveOrTransitioning
+        controller.status.mayHaveRunningContainers
     }
 
     var body: some View {
@@ -25,8 +25,8 @@ struct SettingsRuntimeTab: View {
                             Text("No local Docker or Podman runtimes detected.")
                                 .font(.callout.weight(.medium))
                             Text("Start Docker Desktop, Colima, or a rootless Podman machine, then click Re-check.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(.subheadline)
+                                .foregroundStyle(Color.supportingText)
                         }
                         Spacer()
                         Button("Open Docker Desktop") {
@@ -36,12 +36,12 @@ struct SettingsRuntimeTab: View {
                 } else {
                     ForEach(controller.detectedRuntimes) { rt in
                         HStack(spacing: 10) {
-                            Image(
-                                systemName: rt.saved
-                                    ? "checkmark.circle.fill"
-                                    : (rt.running ? "circle" : "circle.dashed")
-                            )
-                            .foregroundStyle(rt.saved ? Color.green : Color.secondary)
+                            // A machine, not a radio button: the row itself isn't clickable.
+                            Image(systemName: rt.saved ? "shippingbox.fill" : "shippingbox")
+                                .font(.title3)
+                                .foregroundStyle(rt.saved ? Color.green : Color.secondary)
+                                .frame(width: 24)
+                                .accessibilityHidden(true)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
@@ -49,7 +49,7 @@ struct SettingsRuntimeTab: View {
                                         .font(.callout.weight(.medium))
                                     if rt.saved {
                                         Text("In Use")
-                                            .font(.caption.weight(.semibold))
+                                            .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(.primary)
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 1.5)
@@ -64,8 +64,8 @@ struct SettingsRuntimeTab: View {
                                         ? "Running · \(rt.engine): \(rt.name)"
                                         : "Stopped · \(rt.engine): \(rt.name)"
                                 )
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(.subheadline)
+                                .foregroundStyle(Color.supportingText)
                             }
 
                             Spacer()
@@ -132,9 +132,9 @@ struct SettingsRuntimeTab: View {
                 ) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Start the Container VM When Needed")
-                        Text("Start VPN wakes the pinned Colima, Docker Desktop or rootless Podman machine if it's stopped. It never switches runtimes or changes global defaults.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        Text("Start VPN wakes the pinned Colima, Docker Desktop or rootless Podman machine if it’s stopped. It never switches runtimes or changes global defaults.")
+                            .font(.subheadline)
+                            .foregroundStyle(Color.supportingText)
                     }
                 }
                 .disabled(!controller.canMutateStack)
@@ -143,16 +143,16 @@ struct SettingsRuntimeTab: View {
             Section("Container Images") {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Updates Gluetun, qBittorrent, and proxy images through the pinned runtime. Running stacks restart with live verification and automatic rollback on failure.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.supportingText)
 
                     HStack(spacing: 8) {
                         if controller.busyOperation == .upgradingImages {
                             ProgressView()
                                 .controlSize(.small)
                             Text("Updating images & verifying…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(.subheadline)
+                                .foregroundStyle(Color.supportingText)
                         }
                         Spacer()
                         if stackIsRunning {
@@ -203,14 +203,14 @@ struct SettingsRuntimeTab: View {
                                     Text(
                                         "\(shortName): \(shortDigest(img.beforeDigest ?? img.beforeId)) → \(shortDigest(img.afterDigest ?? img.afterId))"
                                     )
-                                    .font(.caption2.monospaced())
+                                    .font(.subheadline.monospaced())
                                     .foregroundStyle(.primary)
                                     .textSelection(.enabled)
                                     .fixedSize(horizontal: false, vertical: true)
                                 } else {
                                     Text("\(shortName): unchanged (\(shortDigest(img.afterDigest ?? img.afterId)))")
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
+                                        .font(.subheadline.monospaced())
+                                        .foregroundStyle(Color.supportingText)
                                         .textSelection(.enabled)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
@@ -274,8 +274,8 @@ struct SettingsRuntimeTab: View {
                             }
                         }
                         Text("Optional absolute path to a Compose binary when using rootless Podman. Leave blank for auto-detection.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.subheadline)
+                            .foregroundStyle(Color.supportingText)
                     }
                 }
             }
@@ -290,13 +290,14 @@ struct SettingsRuntimeTab: View {
             if let res = await controller.upgradeImages(pullOnly: pullOnly) {
                 model.lastImageUpgradeResult = res
                 let changedCount = res.images.filter(\.changed).count
+                let images = changedCount == 1 ? "image" : "images"
                 switch res.status {
                 case "upgraded":
-                    model.imageUpgradeMessage = "Updated \(changedCount) image(s) and verified tunnel."
+                    model.imageUpgradeMessage = "Updated \(changedCount) \(images) and verified tunnel."
                 case "pulled":
                     model.imageUpgradeMessage = res.wasRunning
-                        ? "Pulled \(changedCount) updated image(s). Restart VPN to apply."
-                        : "Pulled \(changedCount) updated image(s). Start VPN to apply."
+                        ? "Pulled \(changedCount) updated \(images). Restart VPN to apply."
+                        : "Pulled \(changedCount) updated \(images). Start VPN to apply."
                 case "up_to_date":
                     model.imageUpgradeMessage = "All container images are already up to date."
                 case "rolled_back":

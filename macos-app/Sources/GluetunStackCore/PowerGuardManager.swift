@@ -13,17 +13,26 @@ public struct BatterySnapshot: Equatable, Sendable {
     public let powerSource: PowerSourceKind
     public let percentage: Int?
     public let isCharging: Bool
+    /// Low Power Mode can also be on while the Mac is plugged in.
+    public let isLowPowerModeEnabled: Bool
 
     public init(
         hasBattery: Bool = false,
         powerSource: PowerSourceKind = .acPower,
         percentage: Int? = nil,
-        isCharging: Bool = false
+        isCharging: Bool = false,
+        isLowPowerModeEnabled: Bool = false
     ) {
         self.hasBattery = hasBattery
         self.powerSource = powerSource
         self.percentage = percentage
         self.isCharging = isCharging
+        self.isLowPowerModeEnabled = isLowPowerModeEnabled
+    }
+
+    /// Background work should run less often. Nothing the user is looking at slows down.
+    public var shouldSaveEnergy: Bool {
+        isLowPowerModeEnabled || isOnUnpluggedBattery
     }
 
     public var isOnUnpluggedBattery: Bool {
@@ -116,6 +125,7 @@ public final class IOKitPowerSourceProvider: PowerSourceProvider {
     private var runLoopSource: CFRunLoopSource?
     // periphery:ignore - retained strongly for the unretained IOKit RunLoop context pointer
     private var callbackBox: PowerSourceCallbackBox?
+    private var lowPowerModeObserver: NSObjectProtocol?
 
     public init() {}
 
@@ -124,9 +134,10 @@ public final class IOKitPowerSourceProvider: PowerSourceProvider {
     }
 
     public func currentSnapshot() -> BatterySnapshot {
+        let isLowPowerModeEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
         guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let list = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef] else {
-            return BatterySnapshot(hasBattery: false, powerSource: .acPower, percentage: nil, isCharging: false)
+            return BatterySnapshot(isLowPowerModeEnabled: isLowPowerModeEnabled)
         }
 
         for source in list {
@@ -159,15 +170,19 @@ public final class IOKitPowerSourceProvider: PowerSourceProvider {
                 hasBattery: true,
                 powerSource: powerSource,
                 percentage: pct,
-                isCharging: isCharging
+                isCharging: isCharging,
+                isLowPowerModeEnabled: isLowPowerModeEnabled
             )
         }
 
-        return BatterySnapshot(hasBattery: false, powerSource: .acPower, percentage: nil, isCharging: false)
+        return BatterySnapshot(isLowPowerModeEnabled: isLowPowerModeEnabled)
     }
 
     public func startObserving(_ handler: @escaping @Sendable () -> Void) {
         guard runLoopSource == nil else { return }
+        lowPowerModeObserver = NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: nil
+        ) { _ in handler() }
         let box = PowerSourceCallbackBox(handler)
         let context = Unmanaged.passUnretained(box).toOpaque()
         let callback: IOPowerSourceCallbackType = { rawContext in
@@ -189,6 +204,10 @@ public final class IOKitPowerSourceProvider: PowerSourceProvider {
             runLoopSource = nil
         }
         callbackBox = nil
+        if let observer = lowPowerModeObserver {
+            NotificationCenter.default.removeObserver(observer)
+            lowPowerModeObserver = nil
+        }
     }
 }
 
@@ -287,6 +306,7 @@ public final class PowerGuardManager {
     @ObservationIgnored private var isMonitoringPower = false
     @ObservationIgnored private var lastReportedRequiresBackgroundPolling = false
     @ObservationIgnored private var lastReportedAutoStopState: AutoStopState = .off
+    @ObservationIgnored private var lastReportedShouldSaveEnergy = false
 
     public static let thresholdOptions: [Int] = [10, 15, 20, 25, 30]
 
@@ -493,8 +513,12 @@ public final class PowerGuardManager {
 
     private func emitStateChangeIfNeeded() {
         let reqBg = requiresBackgroundPolling
-        if reqBg != lastReportedRequiresBackgroundPolling || autoStopState != lastReportedAutoStopState {
+        let saveEnergy = batterySnapshot.shouldSaveEnergy
+        if reqBg != lastReportedRequiresBackgroundPolling
+            || autoStopState != lastReportedAutoStopState
+            || saveEnergy != lastReportedShouldSaveEnergy {
             lastReportedRequiresBackgroundPolling = reqBg
+            lastReportedShouldSaveEnergy = saveEnergy
             lastReportedAutoStopState = autoStopState
             onStateChanged?()
         }

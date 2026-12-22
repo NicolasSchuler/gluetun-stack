@@ -16,13 +16,33 @@ project_dir=$code_dir
 env_file=.env
 helpers=$(stack_helper_script)
 
+# record_result KIND TEXT: keep a result for the local history, which
+# finish_checker writes once every phase is done.
+record_result() {
+  [ -z "${STACK_CHECKER_RESULTS_FILE:-}" ] ||
+    printf '%s\t%s\n' "$1" "$2" 2>/dev/null >>"$STACK_CHECKER_RESULTS_FILE" || :
+}
+
+# report KIND FORMAT [ARGS...]: print one result line and record it.
+report() {
+  report_kind=$1
+  shift
+  # shellcheck disable=SC2059  # every caller passes a literal format
+  report_text=$(printf "$@")
+  case "$report_kind" in
+    PASS|SKIP) printf '%s: %s\n' "$report_kind" "$report_text" ;;
+    *) printf '%s: %s\n' "$report_kind" "$report_text" >&2 ;;
+  esac
+  record_result "$report_kind" "$report_text"
+}
+
 fail() {
-  printf 'FAIL: %s\n' "$*" >&2
+  report FAIL '%s' "$*"
   exit 1
 }
 
 pass() {
-  printf 'PASS: %s\n' "$*"
+  report PASS '%s' "$*"
 }
 
 # Separates "this stack is misconfigured" from "this check could not be run".
@@ -30,7 +50,7 @@ pass() {
 # container's traffic is going, so it must not read as a verdict, must not stop
 # the stack, and must not be reported as a failure of the stack itself.
 unknown() {
-  printf 'UNKNOWN: %s\n' "$*" >&2
+  report UNKNOWN '%s' "$*"
   exit 2
 }
 
@@ -40,7 +60,7 @@ unknown() {
 # traffic anywhere it should not go, so it is not a verdict either; the monitor
 # gives it a grace window before treating persistence as failure.
 not_ready() {
-  printf 'NOT READY: %s\n' "$*" >&2
+  report 'NOT READY' '%s' "$*"
   exit 5
 }
 
@@ -49,7 +69,25 @@ helper() {
 }
 
 usage() {
-  printf 'Usage: %s\n' "${0##*/}"
+  printf 'Usage: %s\n' "${GLUETUN_STACK_PROG:-${0##*/}}"
+  cat <<'EOF'
+
+Verify the running stack: exit address, firewall, DNS, qBittorrent's settings,
+and that nothing is reachable from outside this Mac. A leak stops the stack at
+once.
+
+Environment
+  SHOW_IPS=1   Print the observed addresses (they are hidden by default)
+
+Exit status
+  0  every check passed
+  1  FAIL: something unsafe was observed
+  2  UNKNOWN: a check could not be made; this says nothing about safety
+  3  LEAK: traffic left outside the VPN; the stack was stopped
+  4  LEAK: as 3, but stopping was incomplete; run the stop command with
+     --timeout 0 now
+  5  NOT READY: the stack is still connecting, and traffic is blocked
+EOF
 }
 
 while [ "$#" -gt 0 ]; do
@@ -84,6 +122,7 @@ if [ "${STACK_CHECKER_EXEC_PID:-}" != "$$" ]; then
 fi
 
 active_check_pid=''
+egress_pids=''
 checker_tmp_dir=''
 checker_state_file=''
 checker_qbt_report_file=''
@@ -92,6 +131,14 @@ checker_vm_cid_file=''
 
 # shellcheck disable=SC2329  # invoked from the traps below
 cleanup_checker_tmp() {
+  # A verdict can arrive while other address requests are still waiting.
+  for egress_pid in $egress_pids; do
+    kill -TERM "$egress_pid" 2>/dev/null || :
+  done
+  # Each one ends its request first, which takes a moment and at most 5 seconds.
+  for egress_pid in $egress_pids; do
+    wait "$egress_pid" 2>/dev/null || :
+  done
   if [ -n "${checker_vm_cid_file:-}" ] && [ -s "$checker_vm_cid_file" ] &&
     [ -n "${stack_runtime_engine:-}" ]; then
     cleanup_vm_cid=$(cat "$checker_vm_cid_file" 2>/dev/null || :)
@@ -137,13 +184,18 @@ trap 'cleanup_checker_signal 143' TERM
 # once all running project containers are gone, or 4 if any could not be stopped
 # or verified absent.
 emergency_shutdown() {
-  printf 'LEAK: %s\n' "$*" >&2
+  leak_reason=$*
+  printf 'LEAK: %s\n' "$leak_reason" >&2
   printf 'Stopping every service in this Compose project...\n' >&2
   set --
   for stop_id in "${proxy_id:-}" "${qbt_id:-}" "${sync_id:-}" "${gluetun_id:-}"; do
     [ -z "$stop_id" ] || set -- "$@" "$stop_id"
   done
-  if [ "$#" -gt 0 ] && ! stack_stop_immediately "$@" >/dev/null 2>&1; then
+  leak_stop_status=0
+  [ "$#" -eq 0 ] || stack_stop_immediately "$@" >/dev/null 2>&1 || leak_stop_status=$?
+  # Recorded only now: nothing may delay the stop above.
+  record_result LEAK "$leak_reason"
+  if [ "$leak_stop_status" -ne 0 ]; then
     printf 'FAIL: could not stop every container; run ./stop-stack.sh --timeout 0 now\n' >&2
     exit 4
   fi
@@ -153,6 +205,7 @@ emergency_shutdown() {
     printf 'STOPPED: qBittorrent, the tracker synchronizer, and Gluetun\n' >&2
   fi
   if [ -n "${gluetun_id:-}" ]; then
+    stack_save_gluetun_log "$gluetun_id"
     gluetun_leak_logs=$(stack_engine_bounded 5 16384 logs --tail 20 "$gluetun_id" 2>/dev/null) ||
       gluetun_leak_logs=''
     if [ -n "$gluetun_leak_logs" ]; then
@@ -235,7 +288,9 @@ check_prepare() {
   runtime_status=0
   stack_runtime_preflight || runtime_status=$?
   case "$runtime_status" in
-    0) ;;
+    # The preflight prints its own result, so it is only recorded here.
+    0) [ "$stack_runtime_engine" != podman ] ||
+      record_result PASS "selected Podman connection is rootless" ;;
     1) fail 'the selected container runtime violates the runtime requirements' ;;
     *) unknown 'could not inspect the selected container runtime' ;;
   esac
@@ -535,16 +590,20 @@ EOF
     # shellcheck disable=SC2016  # Go template variables, not shell expansion
     gluetun_nets=$(stack_engine_bounded 10 65536 inspect --format '{{range $k, $v := .NetworkSettings.Networks}}{{println $k}}{{end}}' "$gluetun_id" 2>/dev/null) ||
       unknown "could not inspect Gluetun's attached networks"
+    gluetun_upstream_net=0
     while IFS= read -r net_name; do
       [ -n "$net_name" ] || continue
       case "$net_name" in
         *vpn-clients*)
           fail "Gluetun must not attach directly to $net_name (external containers must route only via vpn-proxy)"
           ;;
+        *proxy-upstream*) gluetun_upstream_net=1 ;;
       esac
     done <<EOF
 $gluetun_nets
 EOF
+    [ "$gluetun_upstream_net" -eq 1 ] ||
+      fail "Gluetun is missing from the internal proxy-upstream network that vpn-proxy forwards to"
     pass "proxy-upstream and gluetun-vpn-clients networks are internal-only and isolate Gluetun"
   fi
 
@@ -558,7 +617,7 @@ EOF
   http_failed=0
   if [ "$stack_profile" = "full" ] && [ "$qbt_running" = "true" ]; then
     if [ "$curl_available" -eq 0 ]; then
-      printf 'UNKNOWN: curl is not installed; the Web UI authentication probe from the Mac was not made\n' >&2
+      report 'UNKNOWN' 'curl is not installed; the Web UI authentication probe from the Mac was not made'
       http_unknown=1
     else
       webui_status=$(helper bounded-output 22 64 curl --disable --noproxy '*' -s -o /dev/null -w '%{http_code}' \
@@ -569,12 +628,12 @@ EOF
         # curl reports 000 when it never got a response, which leaves the question
         # open rather than answering it.
         000)
-          printf 'UNKNOWN: the Web UI did not answer a probe from the Mac; its authentication was not checked\n' >&2
+          report 'UNKNOWN' 'the Web UI did not answer a probe from the Mac; its authentication was not checked'
           http_unknown=1
           ;;
         *)
-          printf 'FAIL: an unauthenticated host request to the Web UI returned HTTP %s, expected 403\n' \
-            "$webui_status" >&2
+          report 'FAIL' 'an unauthenticated host request to the Web UI returned HTTP %s, expected 403' \
+            "$webui_status"
           http_failed=1
           ;;
       esac
@@ -587,7 +646,7 @@ EOF
   socks5_failed=0
   if [ "$stack_proxy_enabled" = "1" ] && [ "$proxy_running" = "true" ]; then
     if [ "$curl_available" -eq 0 ]; then
-      printf 'UNKNOWN: curl is not installed; the shared VPN proxy security probes were not made\n' >&2
+      report 'UNKNOWN' 'curl is not installed; the shared VPN proxy security probes were not made'
       proxy_unknown=1
     else
       proxy_unauth_status=$(helper bounded-output --always-output 22 64 curl --disable --noproxy '' \
@@ -598,12 +657,12 @@ EOF
       case "$proxy_unauth_status" in
         407) pass "the shared VPN proxy refuses unauthenticated requests (HTTP 407)" ;;
         000)
-          printf 'UNKNOWN: the shared VPN proxy did not answer an unauthenticated probe; its authentication was not checked\n' >&2
+          report 'UNKNOWN' 'the shared VPN proxy did not answer an unauthenticated probe; its authentication was not checked'
           proxy_unknown=1
           ;;
         *)
-          printf 'FAIL: an unauthenticated request to the shared VPN proxy returned HTTP %s, expected 407\n' \
-            "$proxy_unauth_status" >&2
+          report 'FAIL' 'an unauthenticated request to the shared VPN proxy returned HTTP %s, expected 407' \
+            "$proxy_unauth_status"
           proxy_failed=1
           ;;
       esac
@@ -623,13 +682,13 @@ EOF
             403) ;;
             000)
               ssrf_all_403=0
-              printf 'UNKNOWN: the shared VPN proxy did not answer SSRF probe %s\n' "$ssrf_url" >&2
+              report 'UNKNOWN' 'the shared VPN proxy did not answer SSRF probe %s' "$ssrf_url"
               proxy_unknown=1
               ;;
             *)
               ssrf_all_403=0
-              printf 'FAIL: the shared VPN proxy returned HTTP %s for forbidden target %s, expected 403\n' \
-                "$ssrf_code" "$ssrf_url" >&2
+              report 'FAIL' 'the shared VPN proxy returned HTTP %s for forbidden target %s, expected 403' \
+                "$ssrf_code" "$ssrf_url"
               proxy_failed=1
               ;;
           esac
@@ -643,13 +702,13 @@ EOF
           403) ;;
           000)
             ssrf_all_403=0
-            printf 'UNKNOWN: the shared VPN proxy did not answer CONNECT SSRF probe for 127.0.0.1:8080\n' >&2
+            report 'UNKNOWN' 'the shared VPN proxy did not answer CONNECT SSRF probe for 127.0.0.1:8080'
             proxy_unknown=1
             ;;
           *)
             ssrf_all_403=0
-            printf 'FAIL: the shared VPN proxy returned CONNECT HTTP %s for forbidden target 127.0.0.1:8080, expected 403\n' \
-              "$connect_code" >&2
+            report 'FAIL' 'the shared VPN proxy returned CONNECT HTTP %s for forbidden target 127.0.0.1:8080, expected 403' \
+              "$connect_code"
             proxy_failed=1
             ;;
         esac
@@ -658,7 +717,7 @@ EOF
           pass "the shared VPN proxy blocks loopback and internal targets (HTTP/CONNECT 403)"
         fi
       else
-        printf 'UNKNOWN: could not load shared VPN proxy client credentials for SSRF probes\n' >&2
+        report 'UNKNOWN' 'could not load shared VPN proxy client credentials for SSRF probes'
         proxy_unknown=1
       fi
     fi
@@ -699,14 +758,14 @@ EOF
       401) ;;
       2??)
         control_all_401=0
-        printf 'FAIL: Gluetun allowed an unauthenticated control request to %s (HTTP %s)\n' \
-          "$control_route" "$control_status" >&2
+        report 'FAIL' 'Gluetun allowed an unauthenticated control request to %s (HTTP %s)' \
+          "$control_route" "$control_status"
         http_failed=1
         ;;
       *)
         control_all_401=0
-        printf 'UNKNOWN: could not verify Gluetun control authentication for %s (expected HTTP 401)\n' \
-          "$control_route" >&2
+        report 'UNKNOWN' 'could not verify Gluetun control authentication for %s (expected HTTP 401)' \
+          "$control_route"
         http_unknown=1
         ;;
     esac
@@ -879,17 +938,19 @@ check_qbittorrent() {
   # alongside TCP covers uTP and DHT listeners; checking /etc/resolv.conf and
   # port-53 sockets confirms Gluetun's local DNS-over-TLS server has replaced
   # bootstrap plaintext DNS; checking iptables/ip6tables confirms default DROP
-  # policies and the non-tunnel port-53 drop rules are active.
+  # policies and the non-tunnel drop rules are active. Only listening TCP (0A) and
+  # unconnected UDP (07) sockets are read back: a busy torrent has thousands of
+  # peer connections, and their rows would overflow the output limit.
   observe_namespace_snapshot() {
     namespace_snapshot=$(stack_engine_bounded 10 1048576 exec "$gluetun_id" sh -c '
 set -e
 ip -o addr show
 printf "\n#SOCKETS\n"
-cat /proc/net/tcp
-[ ! -e /proc/net/tcp6 ] || cat /proc/net/tcp6
+awk "NR == 1 || \$4 == \"0A\"" /proc/net/tcp
+[ ! -e /proc/net/tcp6 ] || awk "NR == 1 || \$4 == \"0A\"" /proc/net/tcp6
 printf "\n#UDP\n"
-cat /proc/net/udp
-[ ! -e /proc/net/udp6 ] || cat /proc/net/udp6
+awk "NR == 1 || \$4 == \"07\"" /proc/net/udp
+[ ! -e /proc/net/udp6 ] || awk "NR == 1 || \$4 == \"07\"" /proc/net/udp6
 printf "\n#RESOLV\n"
 cat /etc/resolv.conf
 printf "\n#IPTABLES\n"
@@ -1066,14 +1127,14 @@ EOF
   else
     case "$add_trackers_enabled:$tracker_count" in
       true:[1-9]*) pass "qBittorrent has $tracker_count synchronized automatic trackers" ;;
-      *) printf 'WARN: qBittorrent has no automatic tracker list yet; see ./stack-compose.sh logs trackers-sync\n' >&2 ;;
+      *) report 'WARN' 'qBittorrent has no automatic tracker list yet; see ./stack-compose.sh logs trackers-sync' ;;
     esac
   fi
 
   if [ "$detected_vpn_mode" = "port-forwarding" ]; then
     forwarded_port=$(stack_engine_bounded 10 64 exec "$gluetun_id" sh -c '
 set -e
-[ ! -e /tmp/gluetun/forwarded_port ] || cat /tmp/gluetun/forwarded_port
+if [ -e /tmp/gluetun/forwarded_port ]; then cat /tmp/gluetun/forwarded_port; else echo no-file; fi
 ' 2>/dev/null) ||
       unknown "could not read Gluetun's forwarded-port status"
     forwarded_port=$(printf '%s' "$forwarded_port" | tr -d '[:space:]')
@@ -1081,6 +1142,10 @@ set -e
     # new port qBittorrent has not been told about. Both close inbound
     # reachability rather than open anything, so they are not ready, not wrong.
     case "$forwarded_port" in
+      # qBittorrent leaves lo only when Gluetun hands it a port, and Gluetun
+      # writes the file before that. A port without the file is not a delay.
+      no-file)
+        not_ready "Gluetun gave qBittorrent port $listen_port but wrote no /tmp/gluetun/forwarded_port file to compare it with; this Gluetun version may have dropped the file" ;;
       ''|*[!0-9]*|0*) not_ready "Gluetun has not been assigned a forwarded port yet" ;;
       8000|8080|8889) not_ready "Gluetun has not been assigned a valid forwarded port yet" ;;
     esac
@@ -1127,7 +1192,7 @@ check_ipv6_egress() {
   if [ -z "$ipv6_global_routes" ]; then
     pass "the namespace has no IPv6 route to the global internet"
     if [ -z "$ipv6_check_url" ]; then
-      printf 'SKIP: IPv6 egress check disabled by an empty IPV6_CHECK_URL\n'
+      report 'SKIP' 'IPv6 egress check disabled by an empty IPV6_CHECK_URL'
     fi
   else
     printf 'NOTE: the namespace has IPv6 routes covering global unicast or NAT64 space:\n%s\n' \
@@ -1150,6 +1215,17 @@ check_ipv6_egress() {
       unknown "$ipv6_check_url returned an unexpected body; IPv6 egress was not checked"
     fi
   fi
+}
+
+# Collects one background address request: its exit status, and its output in
+# $egress_body. Callers start the request as a plain command, never through a
+# function: the bounded runner ends its child when the checker disappears, which
+# it can only notice when the checker itself is its parent process.
+egress_result() {
+  egress_status=0
+  wait "$2" || egress_status=$?
+  egress_body=$(cat "$egress_dir/$1" 2>/dev/null) || egress_body=''
+  return "$egress_status"
 }
 
 check_ipv4_egress() {
@@ -1193,26 +1269,112 @@ check_ipv4_egress() {
   # silently degrading the leak backstop to always-pass. Both answers are still
   # parsed as IPv4 literals, so an echo service that misbehaves reads as an unmade
   # check rather than a mismatch.
-  # Capture the transfer status before normalization: a pipeline ending in tr
-  # accepts a partial address even when curl/wget timed out or rejected the body.
+  # The requests are independent, so they run at the same time and the phase
+  # takes as long as the slowest one. The verdicts below keep a fixed order and
+  # each is acted on as soon as the addresses it compares are known.
+  egress_dir=$(mktemp -d "${TMPDIR:-/tmp}/gluetun-egress.XXXXXX") ||
+    unknown "could not create a directory for the address requests"
+  checker_tmp_dir=$egress_dir
+
+  # The bounded runner reports the transfer status itself: a partial address from
+  # a request that timed out or was rejected is never used.
+  if [ "$curl_available" -eq 1 ]; then
+    "$stack_python" "$helpers" bounded-output 22 64 curl --disable --noproxy '*' -4 -fsS \
+      --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 20 \
+      -g -- "$host_ip_check_url" >"$egress_dir/host" 8>&- 9>&- &
+    host_pid=$!
+    egress_pids="$egress_pids $host_pid"
+  fi
+
+  "$stack_python" "$helpers" verified-engine 30 64 \
+    "$stack_runtime_engine" "$stack_runtime_name" "$stack_runtime_endpoint_value" -- \
+    exec "$gluetun_id" timeout -k 2 25 wget --no-config --no-proxy --no-hsts \
+    -t 1 --max-redirect=0 -qO- -4 -T 20 "$ip_check_url" >"$egress_dir/vpn" 8>&- 9>&- &
+  vpn_pid=$!
+  egress_pids="$egress_pids $vpn_pid"
+
+  # The Mac's address is only the right baseline while the container VM leaves
+  # through the Mac's own routing. A VM attached straight to the LAN — Colima's
+  # bridged network address, for one — bypasses a host VPN, so a leak out of the
+  # VM would differ from the Mac's address and pass that comparison. A
+  # throwaway container on the engine's default network asks the same echo
+  # service from outside the tunnel, and the stack's exit must differ from that
+  # too. It reuses the running Gluetun image for its GNU wget, never pulls, and
+  # gets no capabilities, mounts, or Compose labels. Even when the Mac baseline is
+  # unreachable, still check the VM baseline so a container-VM leak cannot hide.
+  engine_unknown=0
+  engine_problem=''
+  engine_ip=''
+  if ! gluetun_image=$(stack_engine_bounded 10 65536 inspect --format '{{.Image}}' "$gluetun_id" 2>/dev/null); then
+    engine_problem="could not identify Gluetun's image"
+  else
+    case "$gluetun_image" in
+      ''|-*) engine_problem="Gluetun reported an invalid image" ;;
+    esac
+  fi
+  if [ -z "$engine_problem" ]; then
+    vm_cidfile=${STACK_CHECKER_VM_CIDFILE:-$egress_dir/vm.cid}
+    rm -f "$vm_cidfile" || unknown "could not prepare the VM probe ID file"
+    "$stack_python" "$helpers" verified-engine 30 64 \
+      "$stack_runtime_engine" "$stack_runtime_name" "$stack_runtime_endpoint_value" -- \
+      run --rm --init --cidfile "$vm_cidfile" --pull=never --cap-drop ALL \
+      --security-opt no-new-privileges --read-only --user 65534:65534 \
+      --entrypoint timeout "$gluetun_image" -k 2 25 wget --no-config --no-proxy \
+      -4 -t 1 --max-redirect=0 --no-hsts -T 20 -qO- "$host_ip_check_url" \
+      >"$egress_dir/engine" 2>/dev/null 8>&- 9>&- &
+    engine_pid=$!
+    egress_pids="$egress_pids $engine_pid"
+  fi
+
+  proxy_problem=''
+  socks5_problem=''
+  if [ "${STACK_CHECKER_PROXY_ENABLED:-0}" = "1" ] &&
+    [ "${STACK_CHECKER_PROXY_RUNNING:-false}" = "true" ]; then
+    if [ "$curl_available" -eq 0 ]; then
+      proxy_problem='curl is not installed; the shared VPN proxy egress check was not made'
+    elif ! proxy_curl_cfg=$(helper curl-proxy-config -- "$state_dir" "${STACK_CHECKER_PROXY_PORT:-8888}" 2>/dev/null); then
+      proxy_problem='could not load shared VPN proxy credentials; proxy egress was not checked'
+    else
+      printf '%s' "$proxy_curl_cfg" | "$stack_python" "$helpers" bounded-output 27 64 \
+        curl --disable --noproxy '' \
+        --config - -4 -fsS --proto '=https' --proto-redir '=https' --max-redirs 0 \
+        --connect-timeout 10 --max-time 20 -g -- "$ip_check_url" >"$egress_dir/proxy" 8>&- 9>&- &
+      proxy_pid=$!
+      egress_pids="$egress_pids $proxy_pid"
+    fi
+    if [ "${STACK_CHECKER_SOCKS5_ENABLED:-0}" = "1" ]; then
+      if [ "$curl_available" -eq 0 ]; then
+        socks5_problem='curl is not installed; the SOCKS5h egress check was not made'
+      elif ! socks5_curl_cfg=$(helper curl-proxy-config --scheme socks5h -- "$state_dir" "${STACK_CHECKER_SOCKS5_PORT:-1080}" 2>/dev/null); then
+        socks5_problem='could not load SOCKS5h proxy credentials; SOCKS5h egress was not checked'
+      else
+        printf '%s' "$socks5_curl_cfg" | "$stack_python" "$helpers" bounded-output 27 64 \
+          curl --disable --noproxy '' \
+          --config - -4 -fsS --proto '=https' --proto-redir '=https' --max-redirs 0 \
+          --connect-timeout 10 --max-time 20 -g -- "$ip_check_url" >"$egress_dir/socks5" 8>&- 9>&- &
+        socks5_pid=$!
+        egress_pids="$egress_pids $socks5_pid"
+      fi
+    fi
+  fi
+
   host_unknown=0
   host_ip=''
   if [ "$curl_available" -eq 0 ]; then
-    printf 'UNKNOWN: curl is not installed; the host public-IP comparison was not made\n' >&2
+    report 'UNKNOWN' 'curl is not installed; the host public-IP comparison was not made'
     host_unknown=1
-  elif ! host_body=$(helper bounded-output 22 64 curl --disable --noproxy '*' -4 -fsS --proto '=https' --proto-redir '=https' \
-    --connect-timeout 10 --max-time 20 -g -- "$host_ip_check_url"); then
-    printf 'UNKNOWN: could not complete the IPv4 request from the Mac; the host public-IP comparison was not made\n' >&2
+  elif ! egress_result host "$host_pid"; then
+    report 'UNKNOWN' 'could not complete the IPv4 request from the Mac; the host public-IP comparison was not made'
     host_unknown=1
-  elif ! host_ip=$(helper canonical-ipv4 -- "$host_body"); then
-    printf 'UNKNOWN: %s did not answer the Mac with an unambiguous IPv4 address; the host public-IP comparison was not made\n' \
-      "$host_ip_check_url" >&2
+  elif ! host_ip=$(helper canonical-ipv4 -- "$egress_body"); then
+    report 'UNKNOWN' '%s did not answer the Mac with an unambiguous IPv4 address; the host public-IP comparison was not made' \
+      "$host_ip_check_url"
     host_unknown=1
   fi
 
-  vpn_body=$(namespace_wget 25 64 -4 -T 20 "$ip_check_url") ||
+  egress_result vpn "$vpn_pid" ||
     unknown "could not complete the IPv4 request through Gluetun; the public-IP comparison was not made"
-  vpn_ip=$(helper canonical-ipv4 -- "$vpn_body") ||
+  vpn_ip=$(helper canonical-ipv4 -- "$egress_body") ||
     unknown "$ip_check_url answered Gluetun with an ambiguous or non-IPv4 address; the public-IP comparison was not made"
   if [ "$host_unknown" -eq 0 ]; then
     if [ "$host_ip" = "$vpn_ip" ]; then
@@ -1225,41 +1387,11 @@ check_ipv4_egress() {
     pass "DNS and HTTPS work through Gluetun and the VPN exit differs from the host"
   fi
 
-  # The Mac's address is only the right baseline while the container VM leaves
-  # through the Mac's own routing. A VM attached straight to the LAN — Colima's
-  # bridged network address, for one — bypasses a host VPN, so a leak out of the
-  # VM would differ from the Mac's address and pass the comparison above. A
-  # throwaway container on the engine's default network asks the same echo
-  # service from outside the tunnel, and the stack's exit must differ from that
-  # too. It reuses the running Gluetun image for its GNU wget, never pulls, and
-  # gets no capabilities, mounts, or Compose labels. Even when the Mac baseline is
-  # unreachable, still check the VM baseline so a container-VM leak cannot hide.
-  engine_unknown=0
-  engine_ip=''
-  if ! gluetun_image=$(stack_engine_bounded 10 65536 inspect --format '{{.Image}}' "$gluetun_id" 2>/dev/null); then
-    printf "UNKNOWN: could not identify Gluetun's image; the container VM's own public address was not compared\n" >&2
+  if [ -n "$engine_problem" ]; then
+    printf "UNKNOWN: %s; the container VM's own public address was not compared\n" "$engine_problem" >&2
     engine_unknown=1
   else
-    case "$gluetun_image" in
-      ''|-*)
-        printf "UNKNOWN: Gluetun reported an invalid image; the container VM's own public address was not compared\n" >&2
-        engine_unknown=1
-        ;;
-    esac
-  fi
-  if [ "$engine_unknown" -eq 0 ]; then
-    if [ -n "${STACK_CHECKER_VM_CIDFILE:-}" ]; then
-      vm_cidfile=$STACK_CHECKER_VM_CIDFILE
-      rm -f "$vm_cidfile" || unknown "could not prepare the VM probe ID file"
-    else
-      vm_probe_dir=$(mktemp -d "${TMPDIR:-/tmp}/gluetun-vm-cid.XXXXXX") ||
-        unknown "could not create the VM probe ID directory"
-      vm_cidfile="$vm_probe_dir/vm.cid"
-    fi
-    if ! engine_body=$(stack_engine_bounded 30 64 run --rm --init --cidfile "$vm_cidfile" --pull=never --cap-drop ALL \
-      --security-opt no-new-privileges --read-only --user 65534:65534 \
-      --entrypoint timeout "$gluetun_image" -k 2 25 wget --no-config --no-proxy \
-      -4 -t 1 --max-redirect=0 --no-hsts -T 20 -qO- "$host_ip_check_url" 2>/dev/null); then
+    if ! egress_result engine "$engine_pid"; then
       if [ -s "$vm_cidfile" ]; then
         vm_cid=$(cat "$vm_cidfile" 2>/dev/null || :)
         case "$vm_cid" in
@@ -1273,13 +1405,12 @@ check_ipv4_egress() {
       fi
       printf "UNKNOWN: could not complete the IPv4 request from the container VM outside the tunnel; its own public address was not compared\n" >&2
       engine_unknown=1
-    elif ! engine_ip=$(helper canonical-ipv4 -- "$engine_body"); then
+    elif ! engine_ip=$(helper canonical-ipv4 -- "$egress_body"); then
       printf "UNKNOWN: %s did not answer the container VM with an unambiguous IPv4 address; its own public address was not compared\n" \
         "$host_ip_check_url" >&2
       engine_unknown=1
     fi
     rm -f "$vm_cidfile" || :
-    [ -z "${vm_probe_dir:-}" ] || rm -rf -- "$vm_probe_dir" || :
   fi
   if [ "$engine_unknown" -eq 0 ]; then
     if [ "$engine_ip" = "$vpn_ip" ]; then
@@ -1296,20 +1427,15 @@ check_ipv4_egress() {
   socks5_egress_ok=0
   if [ "${STACK_CHECKER_PROXY_ENABLED:-0}" = "1" ] &&
     [ "${STACK_CHECKER_PROXY_RUNNING:-false}" = "true" ]; then
-    if [ "$curl_available" -eq 0 ]; then
-      printf 'UNKNOWN: curl is not installed; the shared VPN proxy egress check was not made\n' >&2
+    if [ -n "$proxy_problem" ]; then
+      report 'UNKNOWN' '%s' "$proxy_problem"
       proxy_egress_unknown=1
-    elif ! proxy_curl_cfg=$(helper curl-proxy-config -- "$state_dir" "${STACK_CHECKER_PROXY_PORT:-8888}" 2>/dev/null); then
-      printf 'UNKNOWN: could not load shared VPN proxy credentials; proxy egress was not checked\n' >&2
+    elif ! egress_result proxy "$proxy_pid"; then
+      report 'UNKNOWN' 'could not complete the HTTPS IPv4 request through the shared VPN proxy'
       proxy_egress_unknown=1
-    elif ! proxy_body=$(printf '%s' "$proxy_curl_cfg" | helper bounded-output 27 64 curl --disable --noproxy '' \
-      --config - -4 -fsS --proto '=https' --proto-redir '=https' --max-redirs 0 \
-      --connect-timeout 10 --max-time 20 -g -- "$ip_check_url"); then
-      printf 'UNKNOWN: could not complete the HTTPS IPv4 request through the shared VPN proxy\n' >&2
-      proxy_egress_unknown=1
-    elif ! proxy_ip=$(helper canonical-ipv4 -- "$proxy_body"); then
-      printf 'UNKNOWN: %s did not answer through the shared VPN proxy with an unambiguous IPv4 address\n' \
-        "$ip_check_url" >&2
+    elif ! proxy_ip=$(helper canonical-ipv4 -- "$egress_body"); then
+      report 'UNKNOWN' '%s did not answer through the shared VPN proxy with an unambiguous IPv4 address' \
+        "$ip_check_url"
       proxy_egress_unknown=1
     else
       if [ "$host_unknown" -eq 0 ] && [ "$proxy_ip" = "$host_ip" ]; then
@@ -1334,20 +1460,15 @@ check_ipv4_egress() {
     fi
 
     if [ "${STACK_CHECKER_SOCKS5_ENABLED:-0}" = "1" ]; then
-      if [ "$curl_available" -eq 0 ]; then
-        printf 'UNKNOWN: curl is not installed; the SOCKS5h egress check was not made\n' >&2
+      if [ -n "$socks5_problem" ]; then
+        report 'UNKNOWN' '%s' "$socks5_problem"
         proxy_egress_unknown=1
-      elif ! socks5_curl_cfg=$(helper curl-proxy-config --scheme socks5h -- "$state_dir" "${STACK_CHECKER_SOCKS5_PORT:-1080}" 2>/dev/null); then
-        printf 'UNKNOWN: could not load SOCKS5h proxy credentials; SOCKS5h egress was not checked\n' >&2
+      elif ! egress_result socks5 "$socks5_pid"; then
+        report 'UNKNOWN' 'could not complete the HTTPS IPv4 request through the SOCKS5h listener'
         proxy_egress_unknown=1
-      elif ! socks5_body=$(printf '%s' "$socks5_curl_cfg" | helper bounded-output 27 64 curl --disable --noproxy '' \
-        --config - -4 -fsS --proto '=https' --proto-redir '=https' --max-redirs 0 \
-        --connect-timeout 10 --max-time 20 -g -- "$ip_check_url"); then
-        printf 'UNKNOWN: could not complete the HTTPS IPv4 request through the SOCKS5h listener\n' >&2
-        proxy_egress_unknown=1
-      elif ! socks5_ip=$(helper canonical-ipv4 -- "$socks5_body"); then
-        printf 'UNKNOWN: %s did not answer through the SOCKS5h listener with an unambiguous IPv4 address\n' \
-          "$ip_check_url" >&2
+      elif ! socks5_ip=$(helper canonical-ipv4 -- "$egress_body"); then
+        report 'UNKNOWN' '%s did not answer through the SOCKS5h listener with an unambiguous IPv4 address' \
+          "$ip_check_url"
         proxy_egress_unknown=1
       else
         if [ "$host_unknown" -eq 0 ] && [ "$socks5_ip" = "$host_ip" ]; then
@@ -1417,8 +1538,8 @@ check_ipv4_egress() {
       printf 'NOTE: the matched server is in %s, outside SERVER_COUNTRIES — expected in Secure Core, where the match is the entry hop\n' \
         "$proton_country" >&2
     else
-      printf 'WARN: the exit server is in %s, which is not in SERVER_COUNTRIES (%s)\n' \
-        "$proton_country" "$configured_countries" >&2
+      report 'WARN' 'the exit server is in %s, which is not in SERVER_COUNTRIES (%s)' \
+        "$proton_country" "$configured_countries"
     fi
   fi
 
@@ -1486,17 +1607,46 @@ run_checker_worker() {
   fi
 }
 
+# A phase killed by a signal, or one that could not start, made no observation.
+# Statuses outside the documented 0-5 therefore count as an unmade check.
+normalize_check_status() {
+  case "$1" in
+    [0-5]) printf '%s\n' "$1" ;;
+    *) printf '2\n' ;;
+  esac
+}
+
 finish_checker() {
   finish_code=$1
-  if [ -n "${STACK_CHECKER_REPORT_FILE:-}" ]; then
-    helper write-checker-report -- "$STACK_CHECKER_REPORT_FILE" "$finish_code" \
-      "${detected_vpn_mode:-}" "${checker_qbt_report_file:-}" \
-      "${checker_ipv4_report_file:-}" "${http_failed:-0}" "${http_unknown:-0}" \
-      "${STACK_CHECKER_PROFILE:-full}" "${STACK_CHECKER_PROXY_ENABLED:-0}" \
-      "${STACK_CHECKER_PROXY_PORT:-8888}" "${proxy_failed:-0}" "${proxy_unknown:-0}" \
-      "${STACK_CHECKER_TRACKER_MODE:-public}" \
-      "${STACK_CHECKER_SOCKS5_ENABLED:-0}" "${STACK_CHECKER_SOCKS5_PORT:-1080}" \
-      "${socks5_failed:-0}" "${socks5_unknown:-0}" || :
+  # Always after the verdict and any emergency stop, and never able to change it.
+  # Startup polls until the stack settles, so its interim results are not kept.
+  finish_history=$state_dir
+  case "${STACK_CHECK_TRIGGER:-}:$finish_code" in
+    startup:2|startup:5) finish_history='' ;;
+  esac
+  # The monitor records its own leaks; for any other caller the record is made here.
+  finish_monitored=${STACK_CHECKER_REPORT_FILE:+1}
+  [ "${STACK_CHECK_TRIGGER:-}" != "startup" ] || finish_monitored=''
+  if [ -n "${STACK_CHECKER_REPORT_FILE:-}" ] || [ -n "$finish_history" ]; then
+    helper write-checker-report \
+      --report "${STACK_CHECKER_REPORT_FILE:-$checker_tmp_dir/report.json}" \
+      --exit-code "$finish_code" \
+      --vpn-mode "${detected_vpn_mode:-}" \
+      --qbt-report "${checker_qbt_report_file:-}" \
+      --ipv4-report "${checker_ipv4_report_file:-}" \
+      --http-failed "${http_failed:-0}" --http-unknown "${http_unknown:-0}" \
+      --stack-profile "${STACK_CHECKER_PROFILE:-full}" \
+      --proxy-enabled "${STACK_CHECKER_PROXY_ENABLED:-0}" \
+      --proxy-port "${STACK_CHECKER_PROXY_PORT:-8888}" \
+      --proxy-failed "${proxy_failed:-0}" --proxy-unknown "${proxy_unknown:-0}" \
+      --tracker-mode "${STACK_CHECKER_TRACKER_MODE:-public}" \
+      --socks5-enabled "${STACK_CHECKER_SOCKS5_ENABLED:-0}" \
+      --socks5-port "${STACK_CHECKER_SOCKS5_PORT:-1080}" \
+      --socks5-failed "${socks5_failed:-0}" --socks5-unknown "${socks5_unknown:-0}" \
+      --results "$checker_results_file" \
+      --history "$finish_history" --trigger "${STACK_CHECK_TRIGGER:-}" \
+      --monitored "$finish_monitored" --code-dir "$code_dir" \
+      >/dev/null 2>&1 || :
   fi
   exit "$finish_code"
 }
@@ -1511,15 +1661,15 @@ checker_tmp_dir=$(cd -- "$raw_checker_tmp_dir" && pwd -P) || {
 }
 checker_state_file="$checker_tmp_dir/state"
 checker_vm_cid_file="$checker_tmp_dir/vm.cid"
-if [ -n "${STACK_CHECKER_REPORT_FILE:-}" ]; then
-  checker_qbt_report_file="$checker_tmp_dir/qbt.json"
-  checker_ipv4_report_file="$checker_tmp_dir/ipv4.json"
-fi
+checker_qbt_report_file="$checker_tmp_dir/qbt.json"
+checker_ipv4_report_file="$checker_tmp_dir/ipv4.json"
+checker_results_file="$checker_tmp_dir/results"
+export STACK_CHECKER_RESULTS_FILE="$checker_results_file"
 
 prepare_status=0
 STACK_CHECKER_STATE_FILE="$checker_state_file" run_checker_worker prepare &
 active_check_pid=$!
-wait "$active_check_pid" || prepare_status=$?
+wait "$active_check_pid" || prepare_status=$(normalize_check_status "$?")
 active_check_pid=''
 if [ "$prepare_status" -ne 0 ]; then
   finish_checker "$prepare_status"
@@ -1581,23 +1731,36 @@ export gluetun_id qbt_id sync_id proxy_id detected_vpn_mode configured_countries
   STACK_CHECKER_SOCKS5_ENABLED STACK_CHECKER_SOCKS5_PORT \
   STACK_CHECKER_VM_CIDFILE="$checker_vm_cid_file"
 
+# STACK_CHECK_FAIL_FAST=1 comes from callers that stop the stack on exit 1. For
+# them the address checks could not change the outcome, only delay the stop. A
+# check run by hand continues, because only a confirmed leak stops the stack there.
+fail_fast() {
+  [ "${STACK_CHECK_FAIL_FAST:-0}" != "1" ] || finish_checker 1
+}
+
+if [ "$http_failed" -ne 0 ] || [ "$proxy_failed" -ne 0 ]; then
+  fail_fast
+fi
+
 qbt_status=0
 STACK_CHECKER_QBT_REPORT="$checker_qbt_report_file" run_checker_worker qbittorrent &
 active_check_pid=$!
-wait "$active_check_pid" || qbt_status=$?
+wait "$active_check_pid" || qbt_status=$(normalize_check_status "$?")
 active_check_pid=''
+
+[ "$qbt_status" -ne 1 ] || fail_fast
 
 ipv6_status=0
 run_checker_worker ipv6 &
 active_check_pid=$!
-wait "$active_check_pid" || ipv6_status=$?
+wait "$active_check_pid" || ipv6_status=$(normalize_check_status "$?")
 active_check_pid=''
 case "$ipv6_status" in 3|4) finish_checker "$ipv6_status" ;; esac
 
 ipv4_status=0
 STACK_CHECKER_IPV4_REPORT="$checker_ipv4_report_file" run_checker_worker ipv4 &
 active_check_pid=$!
-wait "$active_check_pid" || ipv4_status=$?
+wait "$active_check_pid" || ipv4_status=$(normalize_check_status "$?")
 active_check_pid=''
 case "$ipv4_status" in 3|4) finish_checker "$ipv4_status" ;; esac
 if [ "$http_failed" -ne 0 ] || [ "$proxy_failed" -ne 0 ] ||
@@ -1605,7 +1768,7 @@ if [ "$http_failed" -ne 0 ] || [ "$proxy_failed" -ne 0 ] ||
   finish_checker 1
 fi
 if [ -n "$prepare_not_ready" ]; then
-  printf 'NOT READY: %s\n' "$prepare_not_ready" >&2
+  report 'NOT READY' '%s' "$prepare_not_ready"
   finish_checker 5
 fi
 if [ "$qbt_status" -eq 5 ]; then

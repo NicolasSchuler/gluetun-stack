@@ -20,6 +20,9 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    oom_score_adj: 500
+    pids_limit: 64
+    mem_limit: 64m
     read_only: true
     tmpfs:
       - /tmp:size=1m,mode=1777,noexec,nosuid,nodev

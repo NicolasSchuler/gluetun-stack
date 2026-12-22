@@ -44,7 +44,24 @@ pass() {
 }
 
 usage() {
-  printf 'Usage: %s [--interactive] [--runtime docker --context NAME | --runtime podman [--connection NAME]]\n' "${0##*/}"
+  printf 'Usage: %s [--interactive] [--runtime docker --context NAME | --runtime podman [--connection NAME]]\n' \
+    "${GLUETUN_STACK_PROG:-${0##*/}}"
+  cat <<'EOF'
+
+Start the stack, verify it, and start the monitor. If the checks do not pass in
+time, the containers are stopped and removed again.
+
+  --interactive     Choose the VPN mode and exit countries first
+  --runtime ...     Container runtime to use; needed only for the first start
+
+Environment
+  CHECK_ONLY=1               Check the setup without starting any container
+  AUTO_START_VM=1            Start the saved runtime's VM first if it is stopped
+  MONITOR_DISABLE=1          Do not start the monitor
+  STARTUP_TIMEOUT_SECONDS=N  How long to wait for a verified connection (180)
+
+Exit status: 0 when the stack is verified, anything else when it is not running.
+EOF
 }
 
 # The two spellings cannot be probed by falling back on failure: GNU `stat -f`
@@ -318,12 +335,13 @@ rollback_startup() {
     rm -f "$check_output"
     check_output=
   fi
+  [ -z "$startup_report" ] || rm -f "$startup_report"
 
   if [ "$startup_transaction_active" -eq 1 ]; then
     [ "$startup_status" -ne 0 ] || startup_status=1
     printf '\nStartup did not complete verification; stopping the stack...\n' >&2
     rollback_status=0
-    "$code_dir/stop-stack.sh" --timeout 0 || rollback_status=$?
+    STACK_STOP_REASON='startup rollback' "$code_dir/stop-stack.sh" --timeout 0 || rollback_status=$?
     case "$rollback_status" in
       0|2) ;;
       *)
@@ -333,6 +351,7 @@ rollback_startup() {
         startup_status=1
         ;;
     esac
+    stack_journal start "exit=$startup_status"
   fi
 
   exit "$startup_status"
@@ -359,6 +378,7 @@ wait_for_gluetun_health() {
       break
     fi
     if startup_deadline_reached; then
+      printf 'NOTE: Proton WireGuard configurations expire after one year unless you extend them at account.protonvpn.com\n' >&2
       fail "Gluetun did not report healthy within ${startup_timeout_seconds}s (last status: $health)"
     fi
     health_poll=$((health_poll + 1))
@@ -520,13 +540,30 @@ start_stack_monitor() {
   tail -n 5 "$monitor_log_file" 2>/dev/null | sed 's/^/  /' >&2 || :
 }
 
+# What the monitor would see right now, or nothing if it can't be read.
+read_stack_signature() {
+  # Word-split the fixed allowlisted service names from stack-topology.
+  # shellcheck disable=SC2086
+  stack_runtime_helper monitor-observe "$stack_runtime_engine" "$stack_runtime_name" \
+    "$stack_runtime_endpoint_value" "$state_dir" $stack_active_services 2>/dev/null |
+    sed -n 's/^signature=//p'
+}
+
 run_connection_check() {
   emit_progress start verify "Running live connection check"
   printf 'Running the live connection check...\n'
   check_output=$(mktemp "${TMPDIR:-/tmp}/gluetun-connection-check.XXXXXX")
   check_attempt=0
+  # The monitor accepts this check instead of repeating it, as long as the stack
+  # looks the same before the check, after it, and when the monitor starts.
+  if "$stack_python" "$code_dir/lib/monitor-files.py" "$monitor_state_dir" prepare 2>/dev/null; then
+    startup_report=$(mktemp "$state_dir/$monitor_state_dir/.checker-report.XXXXXX" 2>/dev/null) ||
+      startup_report=
+  fi
 
   while :; do
+    signature_before=
+    [ -z "$startup_report" ] || signature_before=$(read_stack_signature)
     check_status=0
     VPN_MODE="$vpn_mode" \
       STACK_PROFILE="$stack_profile" \
@@ -536,6 +573,9 @@ run_connection_check() {
       VPN_SOCKS5_PORT="$stack_socks5_port" \
       WIREGUARD_MTU="$stack_wireguard_mtu" \
       TRACKER_MODE="$stack_tracker_mode" \
+      STACK_CHECK_TRIGGER=startup \
+      STACK_CHECKER_REPORT_FILE="$startup_report" \
+      STACK_CHECK_FAIL_FAST=1 \
       "$code_dir/check-connection.sh" >"$check_output" 2>&1 &
     check_child_pid=$!
     wait "$check_child_pid" || check_status=$?
@@ -586,6 +626,13 @@ run_connection_check() {
       sleep 5
     fi
   done
+  if [ -n "$startup_report" ]; then
+    if [ -n "$signature_before" ] && [ "$signature_before" = "$(read_stack_signature)" ]; then
+      helper startup-check-save "$state_dir" "$signature_before" "$startup_report" || :
+    fi
+    rm -f "$startup_report"
+    startup_report=
+  fi
   cat "$check_output"
 }
 
@@ -705,6 +752,9 @@ fi
 [ "$preflight_status" -eq 0 ] || fail 'container runtime preflight failed'
 stack_runtime_require_loopback_publication || fail 'could not verify Docker loopback publication support'
 stack_compose_ready || fail 'a supported Compose provider is required'
+runtime_note=$(stack_runtime_helper runtime-note -- "$stack_runtime_engine" \
+  "$stack_runtime_name" "$stack_runtime_endpoint_value" 2>/dev/null) || runtime_note=''
+[ -z "$runtime_note" ] || printf 'NOTE: %s\n' "$runtime_note"
 
 [ ! -L "$env_file" ] || fail "$env_file must not be a symbolic link"
 [ -f "$env_file" ] || fail "$env_file is missing; copy .env.example and set DOWNLOADS_PATH"
@@ -751,6 +801,10 @@ else
     fail "local secret files must be regular, unshared files owned by the current user"
 fi
 pass "local secret permissions are restricted"
+
+for overridden in $(helper exported-overrides "$env_file" 2>/dev/null || :); do
+  printf 'NOTE: %s comes from your shell and is not saved; other terminals and the app use the value in .env\n' "$overridden"
+done
 
 stack_stage_assets || fail "could not stage read-only container assets"
 resolve_compose_settings
@@ -925,6 +979,7 @@ monitor_stop || fail "could not stop the previous monitor before startup"
 
 startup_transaction_active=1
 check_output=
+startup_report=
 check_child_pid=
 trap rollback_startup EXIT
 trap 'exit 129' HUP
@@ -977,6 +1032,7 @@ fi
 run_connection_check
 
 complete_startup_transaction
+stack_journal start exit=0
 pass "stack started and passed the live connection check"
 
 # Spawned only after the transaction commits, so a failed or rolled-back

@@ -7,6 +7,11 @@ Use `gluetun-stack torrent` for scriptable fail-closed control, the opt-in
 compatible Web API client / alternative Web UI against the loopback-only
 `http://127.0.0.1:8080` endpoint.
 
+The examples use `gluetun-stack`, the program that Homebrew installs. In a
+downloaded or cloned project folder, type `./gluetun-stack` instead. If you only
+have the Mac app, run
+`"/Applications/Gluetun Stack.app/Contents/Resources/stack/gluetun-stack"`.
+
 ---
 
 ## CLI Torrent Controls (`gluetun-stack torrent`)
@@ -48,6 +53,11 @@ pbpaste | gluetun-stack torrent add -
 gluetun-stack torrent list
 gluetun-stack torrent list --filter active --json
 gluetun-stack torrent list --filter issues
+
+# Group torrents with a category and tags. Labels never move files
+gluetun-stack torrent add --category films --tag 4k ./film.torrent
+gluetun-stack torrent label --category films --untag 4k abcd1234
+gluetun-stack torrent list --category films
 
 # Pause, resume, reannounce, or recheck by full hash, unique prefix (>= 4 hex chars), or --all
 gluetun-stack torrent pause abcd1234
@@ -129,6 +139,27 @@ Safety guardrails enforced across every subcommand:
   ```sh
   gluetun-stack torrent list --filter active --json | jq -r '.torrents[] | "\(.hash[0:8]) \((.progress * 100 | floor))% \(.name)"'
   ```
+
+### Add a torrent from your phone
+
+The stack only listens on your Mac, and there is no remote access. Use what
+your iPhone and Mac already share instead:
+
+- **Copy and paste:** Copy a magnet link on the iPhone, then press **⌘V** in the
+  app’s window on the Mac. This uses Apple’s
+  [Universal Clipboard](https://support.apple.com/102430). Both devices need the
+  same Apple Account and have to be near each other.
+- **AirDrop:** Send the `.torrent` file to your Mac and open it from the
+  Downloads folder. It opens in Gluetun Stack if you made it the
+  [default torrent app](app.md).
+- **From anywhere:** Save `.torrent` files to an iCloud Drive folder. In the
+  Mac’s **Shortcuts** app (macOS 26 or newer), add a **Folder** automation for
+  that folder that runs **Add Magnet or Torrent** with the new file. Don’t use
+  the iCloud folder itself as the watch folder below: qBittorrent deletes what it
+  imports, and iCloud files may not be on the Mac yet.
+
+While the VPN is off, the app keeps new torrents waiting until the connection
+is verified.
 
 ---
 
@@ -217,16 +248,52 @@ Query `GET /api/v2/app/webapiVersion` once per session to pick the right form.
   retry failed logins in a loop, which can trigger qBittorrent's 1-hour IP ban
   (`WebUI\MaxAuthenticationFailCount=5`, `WebUI\BanDuration=3600`).
 
+### Sonarr, Radarr and Prowlarr
+
+Install them as Mac apps. The Web UI listens on `127.0.0.1` only, so apps in
+other containers or on other computers can’t reach it. The steps below follow
+the apps’ own settings pages. They have not been tested with this stack.
+
+1. In Sonarr or Radarr, open **Settings → Download Clients**, add
+   **qBittorrent** and enter:
+
+   | Field | Value |
+   | --- | --- |
+   | Host | `127.0.0.1` |
+   | Port | `8080` |
+   | Username | `admin` |
+   | Password | Your `admin` password |
+   | Category | `tv-sonarr` or `radarr`, one per app |
+
+2. On the same page, add a **Remote Path Mapping**, because qBittorrent
+   calls your downloads folder `/downloads`:
+
+   | Field | Value |
+   | --- | --- |
+   | Host | `127.0.0.1` |
+   | Remote Path | `/downloads/` |
+   | Local Path | The folder that `gluetun-stack config get` shows as `DOWNLOADS_PATH` |
+
+3. These apps search from your Mac, outside the VPN. To send indexer searches
+   through the VPN, turn on the proxy with `gluetun-stack config set --proxy on`,
+   start the stack, and copy the address and credentials that
+   `gluetun-stack proxy url` prints to **Settings → Indexers → Indexer Proxies**
+   in Prowlarr. A proxy there covers only the indexers that share its tag.
+
+`gluetun-stack torrent list --category tv-sonarr` shows what one app has added.
+
 ### `QBT_SETTINGS` safety checklist
 
 Do **not** disable these settings to make a third-party client connect. Startup
 and the live checker enforce them via `QBT_SETTINGS` in
-[`lib/stack_helpers.py`](../lib/stack_helpers.py) and will fail closed if any
+[`lib/gluetun_stack/qbt_policy.py`](../lib/gluetun_stack/qbt_policy.py) and will fail closed if any
 are weakened:
 
 - `WebUI\CSRFProtection=true`
 - `WebUI\ClickjackingProtection=true`
-- `WebUI\HostHeaderValidation=true`
+- `WebUI\HostHeaderValidation=true`, with `WebUI\ServerDomains` naming hosts and
+  never `*`. The default is `127.0.0.1;localhost`. It stops a website that points
+  its own name at your Mac from talking to the Web UI
 - `WebUI\AuthSubnetWhitelistEnabled=false`
 - `WebUI\ReverseProxySupportEnabled=false`
 - `WebUI\UseUPnP=false`
@@ -278,6 +345,16 @@ enabled.
    ```sh
    gluetun-stack start
    ```
+5. Open `http://127.0.0.1:8080`.
+
+### Recovery
+
+If a broken or wrong `RootFolder` makes the Web UI unreadable:
+
+1. Stop the stack (`gluetun-stack stop`).
+2. Set `AlternativeUIEnabled=false` (or `WebUI\AlternativeUIEnabled=false`) in
+   `qbittorrent/config/qBittorrent/config/qBittorrent.conf`.
+3. Run `gluetun-stack start` to restore the built-in qBittorrent Web UI.
 
 ---
 
@@ -365,13 +442,3 @@ gluetun-stack proxy clients --json
 
 Exits `0` when all attached containers are isolated on internal-only networks
 and `1` if any leak risk or critical isolation violation is detected.
-5. Open `http://127.0.0.1:8080`.
-
-### Recovery
-
-If a broken or wrong `RootFolder` makes the Web UI unreadable:
-
-1. Stop the stack (`gluetun-stack stop`).
-2. Set `AlternativeUIEnabled=false` (or `WebUI\AlternativeUIEnabled=false`) in
-   `qbittorrent/config/qBittorrent/config/qBittorrent.conf`.
-3. Run `gluetun-stack start` to restore the built-in qBittorrent Web UI.

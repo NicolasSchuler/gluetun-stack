@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
-import sys
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from support import (
     REPO,
@@ -13,25 +14,33 @@ from support import (
     compose_service,
 )
 
-sys.path.insert(0, str(REPO / "lib"))
-import stack_cli
-import stack_helpers
+# support puts lib/ on sys.path, so the package imports must follow it.
+# isort: split
+from gluetun_stack import compose as COMPOSE
+from gluetun_stack import config_schema as CONFIG_SCHEMA
+from gluetun_stack import dotenv as DOTENV
+from gluetun_stack import netns as NETNS
+from gluetun_stack import runtime as RUNTIME
+from gluetun_stack import vpn_proxy as VPN_PROXY
+from gluetun_stack.cli import config as CLI_CONFIG
+from gluetun_stack.cli import engine as CLI_ENGINE
+from gluetun_stack.cli import proxy as CLI_PROXY
 
 
 class DnsPresetsAndBlockingTests(ScriptTestCase):
     def test_parse_dns_resolvers_presets_and_allowlist(self) -> None:
         self.assertEqual(
-            stack_helpers.parse_dns_resolvers("default"), "cloudflare,quad9"
+            COMPOSE.parse_dns_resolvers("default"), "cloudflare,quad9"
         )
         self.assertEqual(
-            stack_helpers.parse_dns_resolvers("privacy"), "quad9,libredns"
+            COMPOSE.parse_dns_resolvers("privacy"), "quad9,libredns"
         )
         self.assertEqual(
-            stack_helpers.parse_dns_resolvers("Quad9, LibreDNS, quad9"),
+            COMPOSE.parse_dns_resolvers("Quad9, LibreDNS, quad9"),
             "quad9,libredns",
         )
         self.assertEqual(
-            stack_helpers.parse_dns_resolvers("cloudflare security, quad9 secured"),
+            COMPOSE.parse_dns_resolvers("cloudflare security, quad9 secured"),
             "cloudflare security,quad9 secured",
         )
         for bad in (
@@ -43,7 +52,7 @@ class DnsPresetsAndBlockingTests(ScriptTestCase):
             "dns.google",
         ):
             with self.assertRaises(ValueError, msg=f"should reject {bad!r}"):
-                stack_helpers.parse_dns_resolvers(bad)
+                COMPOSE.parse_dns_resolvers(bad)
 
     def test_gluetun_env_enforces_mandatory_invariants_and_opt_in_dns(self) -> None:
         base_env = "\n".join(
@@ -66,7 +75,7 @@ class DnsPresetsAndBlockingTests(ScriptTestCase):
                 "SERVER_COUNTRIES=Switzerland",
             ]
         )
-        _, violations = stack_helpers.gluetun_env_settings(
+        _, violations = NETNS.gluetun_env_settings(
             base_env,
             expected_dns_resolvers="quad9,libredns",
             expected_block_ads="on",
@@ -75,13 +84,13 @@ class DnsPresetsAndBlockingTests(ScriptTestCase):
         self.assertEqual(violations, [])
 
         # BLOCK_MALICIOUS=off must fail
-        _, bad_mal = stack_helpers.gluetun_env_settings(
+        _, bad_mal = NETNS.gluetun_env_settings(
             base_env.replace("BLOCK_MALICIOUS=on", "BLOCK_MALICIOUS=off")
         )
         self.assertTrue(any("BLOCK_MALICIOUS" in v for v in bad_mal))
 
         # Disallowed DoT provider must fail
-        _, bad_dot = stack_helpers.gluetun_env_settings(
+        _, bad_dot = NETNS.gluetun_env_settings(
             base_env.replace(
                 "DNS_UPSTREAM_RESOLVERS=quad9,libredns",
                 "DNS_UPSTREAM_RESOLVERS=quad9 unsecured",
@@ -90,7 +99,7 @@ class DnsPresetsAndBlockingTests(ScriptTestCase):
         self.assertTrue(any("DNS_UPSTREAM_RESOLVERS" in v for v in bad_dot))
 
         # Mismatched BLOCK_ADS must fail
-        _, mismatch = stack_helpers.gluetun_env_settings(
+        _, mismatch = NETNS.gluetun_env_settings(
             base_env,
             expected_dns_resolvers="quad9,libredns",
             expected_block_ads="off",
@@ -112,7 +121,7 @@ class DnsPresetsAndBlockingTests(ScriptTestCase):
         self.assertEqual(base_env["BLOCK_MALICIOUS"], '"on"')
         # Both profiles share compose.yaml as the sole Gluetun DNS definition.
         for profile in ("full", "vpn-only"):
-            files = stack_helpers.compose_file_paths(
+            files = COMPOSE.compose_file_paths(
                 REPO, "docker", profile=profile, proxy_enabled=True
             )
             self.assertEqual(files[0], str(REPO / "compose.yaml"))
@@ -124,7 +133,7 @@ class Socks5OverlayAndClientAuditTests(ScriptTestCase):
         self.assertEqual(
             svc["ports"], ['"127.0.0.1:${VPN_SOCKS5_PORT:-1080}:1080/tcp"']
         )
-        with_s5 = stack_helpers.compose_file_paths(
+        with_s5 = COMPOSE.compose_file_paths(
             REPO,
             "docker",
             profile="full",
@@ -132,7 +141,7 @@ class Socks5OverlayAndClientAuditTests(ScriptTestCase):
             socks5_enabled=True,
         )
         self.assertTrue(any(p.endswith("compose.socks5.yaml") for p in with_s5))
-        without_s5 = stack_helpers.compose_file_paths(
+        without_s5 = COMPOSE.compose_file_paths(
             REPO,
             "docker",
             profile="full",
@@ -145,20 +154,20 @@ class Socks5OverlayAndClientAuditTests(ScriptTestCase):
         self,
     ) -> None:
         with self.assertRaises(ValueError):
-            stack_helpers.resolve_socks5_config(
+            COMPOSE.resolve_socks5_config(
                 None,
                 proxy_enabled=False,
                 proxy_port=8888,
                 environ={"VPN_SOCKS5_ENABLED": "1"},
             )
         with self.assertRaises(ValueError):
-            stack_helpers.resolve_socks5_config(
+            COMPOSE.resolve_socks5_config(
                 None,
                 proxy_enabled=True,
                 proxy_port=8888,
                 environ={"VPN_SOCKS5_ENABLED": "1", "VPN_SOCKS5_PORT": "8888"},
             )
-        enabled, port = stack_helpers.resolve_socks5_config(
+        enabled, port = COMPOSE.resolve_socks5_config(
             None,
             proxy_enabled=True,
             proxy_port=8888,
@@ -166,6 +175,47 @@ class Socks5OverlayAndClientAuditTests(ScriptTestCase):
         )
         self.assertTrue(enabled)
         self.assertEqual(port, 1081)
+
+    def test_an_unreadable_client_is_never_reported_as_no_client(self) -> None:
+        network = json.dumps([{"Internal": True, "Containers": {"a": {}, "b": {}}}])
+        one = json.dumps([{"Id": "a", "Name": "/a"}])
+        answers = {
+            "network inspect": (0, network),
+            "network ls": (0, "gluetun-vpn-clients"),
+            "ps": (0, "a\nb"),
+            "inspect": (0, one),
+        }
+
+        def fake_run(
+            command: list[str], *_args: object, **_kwargs: object
+        ) -> tuple[int, bytes]:
+            name = " ".join(command[1:3]) if command[1] == "network" else command[1]
+            status, text = answers[name]
+            return status, text.encode()
+
+        for name, answer in {
+            "one of two containers": ("inspect", (0, one)),
+            "inspect failed": ("inspect", (1, "")),
+            "list failed": ("ps", (1, "")),
+            "network unreadable": ("network inspect", (1, "")),
+        }.items():
+            with (
+                self.subTest(name),
+                patch.dict(answers, dict([answer])),
+                patch.object(CLI_PROXY, "pinned_engine_cmd", return_value=(["e"], {})),
+                patch.object(CLI_PROXY, "find_service_container_id", return_value="g"),
+                patch.object(CLI_PROXY, "run_bounded", side_effect=fake_run),
+                self.assertRaises(ValueError),
+            ):
+                CLI_PROXY._audit_external_proxy_clients(Path("/nonexistent"))
+        absent = {"network inspect": (1, ""), "network ls": (0, "bridge")}
+        with (
+            patch.dict(answers, absent),
+            patch.object(CLI_PROXY, "pinned_engine_cmd", return_value=(["e"], {})),
+            patch.object(CLI_PROXY, "run_bounded", side_effect=fake_run),
+        ):
+            report = CLI_PROXY._audit_external_proxy_clients(Path("/nonexistent"))
+        self.assertFalse(report["network_present"])
 
     def test_audit_proxy_clients_detects_isolated_vs_leak_risk_vs_critical(
         self,
@@ -217,7 +267,7 @@ class Socks5OverlayAndClientAuditTests(ScriptTestCase):
                 "NetworkSettings": {"Networks": {"gluetun-vpn-clients": {}}},
             },
         ]
-        report = stack_helpers.audit_proxy_clients(
+        report = VPN_PROXY.audit_proxy_clients(
             True,
             containers,
             extra_network_internal={"bridge": False},
@@ -248,7 +298,7 @@ class Socks5OverlayAndClientAuditTests(ScriptTestCase):
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = stack_cli.manage_config(
+            rc = CLI_CONFIG.manage_config(
                 REPO,
                 state,
                 [
@@ -277,7 +327,7 @@ class Socks5OverlayAndClientAuditTests(ScriptTestCase):
             ("VPN_SOCKS5_PORT", "1081"),
         ):
             self.assertIn(key, res["updated"])
-            self.assertEqual(stack_helpers.dotenv_value(env_file, key), expected)
+            self.assertEqual(DOTENV.dotenv_value(env_file, key), expected)
         for key in (
             "DNS_UPSTREAM_RESOLVERS",
             "DNS_BLOCK_ADS",
@@ -285,11 +335,11 @@ class Socks5OverlayAndClientAuditTests(ScriptTestCase):
             "VPN_SOCKS5_ENABLED",
             "VPN_SOCKS5_PORT",
         ):
-            self.assertIn(key, stack_cli.DIAGNOSE_ENV_ALLOWLIST)
+            self.assertIn(key, CONFIG_SCHEMA.DIAGNOSE_ENV_ALLOWLIST)
 
         # Verify socks5 url generation
-        stack_helpers.ensure_proxy_secrets(state)
-        s5_url = stack_cli._build_proxy_url(state, 1081, scheme="socks5h")
+        VPN_PROXY.ensure_proxy_secrets(state)
+        s5_url = CLI_PROXY._build_proxy_url(state, 1081, scheme="socks5h")
         self.assertTrue(s5_url.startswith("socks5h://"))
         self.assertTrue(s5_url.endswith("@127.0.0.1:1081"))
 
@@ -305,17 +355,14 @@ class Socks5OverlayAndClientAuditTests(ScriptTestCase):
             return 0, b"{}"
 
         with (
-            patch.object(stack_helpers, "_verify_live_endpoint", return_value=0),
+            patch.object(CLI_ENGINE, "verify_live_endpoint", return_value=0),
             patch.object(
-                stack_cli,
+                CLI_ENGINE,
                 "_resolve_compose_ready",
                 return_value=("plugin", "2.29.0", ""),
             ),
-            patch.object(
-                stack_helpers, "_run_bounded", side_effect=fake_run_bounded
-            ),
         ):
-            rc_cap, _ = stack_cli._run_verified_compose_capture(
+            rc_cap, _ = CLI_ENGINE._run_verified_compose_capture(
                 REPO,
                 state,
                 {
@@ -324,6 +371,7 @@ class Socks5OverlayAndClientAuditTests(ScriptTestCase):
                     "endpoint": "unix:///tmp/colima.sock",
                 },
                 ["config", "--format", "json"],
+                access=RUNTIME.EngineAccess(runner=fake_run_bounded),
             )
         self.assertEqual(rc_cap, 0)
         self.assertTrue(

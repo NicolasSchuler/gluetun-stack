@@ -313,7 +313,21 @@ class QbtLoopbackClient:
         self._uses_v5: bool | None = None
         self._conn: http.client.HTTPConnection | None = None
 
+    def logout(self) -> None:
+        """End this session. qBittorrent keeps only 15 and drops the oldest, so a
+        script that leaves its sessions behind would sign out the app.
+        """
+        if self._session_cookie is not None:
+            with suppress(QbtClientError):
+                self._request("POST", "/api/v2/auth/logout", body=b"")
+            self._session_cookie = None
+
     def close(self) -> None:
+        """Log out and close the connection."""
+        self.logout()
+        self._disconnect()
+
+    def _disconnect(self) -> None:
         if self._conn is not None:
             with suppress(OSError):
                 self._conn.close()
@@ -364,14 +378,14 @@ class QbtLoopbackClient:
                     header_map.setdefault(key.lower(), []).append(value)
                 conn_hdr = " ".join(header_map.get("connection", [])).lower()
                 if resp.will_close or "close" in conn_hdr:
-                    self.close()
+                    self._disconnect()
             except (
                 http.client.RemoteDisconnected,
                 http.client.BadStatusLine,
                 BrokenPipeError,
                 ConnectionResetError,
             ) as exc:
-                self.close()
+                self._disconnect()
                 if attempt == 0 and reused and method == "GET":
                     reused = False
                     continue
@@ -379,13 +393,13 @@ class QbtLoopbackClient:
                     f"could not reach qBittorrent on 127.0.0.1:{self.port}: {exc}"
                 ) from None
             except (OSError, http.client.HTTPException) as exc:
-                self.close()
+                self._disconnect()
                 raise QbtClientError(
                     f"could not reach qBittorrent on 127.0.0.1:{self.port}: {exc}"
                 ) from None
             else:
                 if len(raw) > max_bytes:
-                    self.close()
+                    self._disconnect()
                     raise QbtClientError("qBittorrent response exceeded safety limit")
                 return resp.status, header_map, raw
         raise QbtClientError(f"could not reach qBittorrent on 127.0.0.1:{self.port}")
@@ -506,6 +520,18 @@ class QbtLoopbackClient:
             raise QbtClientError("unexpected response shape from qBittorrent")
         return torrents
 
+    def external_ipv4(self) -> str:
+        """Return the public IPv4 address that peers reported, or an empty string."""
+        status, _, raw = self._request("GET", "/api/v2/sync/maindata?rid=0")
+        self._ensure_authorized(status)
+        if status != 200:
+            raise QbtClientError(f"qBittorrent sync/maindata error ({status})")
+        parsed = json.loads(raw.decode("utf-8"))
+        state = parsed.get("server_state") if isinstance(parsed, dict) else None
+        if not isinstance(state, dict):
+            return ""
+        return str(state.get("last_external_address_v4") or "")
+
     def fetch_snapshot(self) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         info_status, _, info_raw = self._request("GET", "/api/v2/transfer/info")
         self._ensure_authorized(info_status)
@@ -551,7 +577,13 @@ class QbtLoopbackClient:
         return f"multipart/form-data; boundary={boundary}", b"".join(chunks)
 
     def add_magnet(
-        self, uri: str, *, save_path: str = "/downloads", paused: bool = False
+        self,
+        uri: str,
+        *,
+        save_path: str = "/downloads",
+        paused: bool = False,
+        category: str = "",
+        tags: Sequence[str] = (),
     ) -> None:
         is_v5 = self.uses_v5()
         fields = [
@@ -560,6 +592,11 @@ class QbtLoopbackClient:
         ]
         if is_v5:
             fields.append(("paused", "true" if paused else "false"))
+        # qBittorrent creates a category or tag that does not exist yet.
+        if category:
+            fields.append(("category", category))
+        if tags:
+            fields.append(("tags", ",".join(tags)))
         fields.append(("urls", uri))
         ctype, body = self._build_multipart(fields)
         status, _, raw = self._request(
@@ -579,6 +616,8 @@ class QbtLoopbackClient:
         *,
         save_path: str = "/downloads",
         paused: bool = False,
+        category: str = "",
+        tags: Sequence[str] = (),
     ) -> None:
         is_v5 = self.uses_v5()
         fields = [
@@ -587,6 +626,11 @@ class QbtLoopbackClient:
         ]
         if is_v5:
             fields.append(("paused", "true" if paused else "false"))
+        # qBittorrent creates a category or tag that does not exist yet.
+        if category:
+            fields.append(("category", category))
+        if tags:
+            fields.append(("tags", ",".join(tags)))
         ctype, body = self._build_multipart(
             fields, file_part=("torrents", filename, payload)
         )
@@ -716,6 +760,39 @@ class QbtLoopbackClient:
             "/api/v2/torrents/reannounce",
             [("hashes", "|".join(h.lower() for h in hashes))],
         )
+
+    def set_category(self, hashes: Sequence[str], category: str) -> None:
+        """Move torrents into a category, or out of any when it is empty."""
+        if not hashes:
+            return
+        if category:
+            encoded = urlencode([("category", category), ("savePath", "")])
+            status, _, _ = self._request(
+                "POST",
+                "/api/v2/torrents/createCategory",
+                body=encoded.encode("utf-8"),
+                content_type="application/x-www-form-urlencoded; charset=utf-8",
+            )
+            self._ensure_authorized(status)
+            # 409 says that it already exists. Any other problem shows up below.
+        self._post_form(
+            "/api/v2/torrents/setCategory",
+            [("hashes", "|".join(h.lower() for h in hashes)), ("category", category)],
+        )
+
+    def change_tags(
+        self, hashes: Sequence[str], *, add: Sequence[str], remove: Sequence[str]
+    ) -> None:
+        """Remove some tags from torrents, then add others."""
+        for verb, tags in (("removeTags", remove), ("addTags", add)):
+            if hashes and tags:
+                self._post_form(
+                    f"/api/v2/torrents/{verb}",
+                    [
+                        ("hashes", "|".join(h.lower() for h in hashes)),
+                        ("tags", ",".join(tags)),
+                    ],
+                )
 
     def recheck(self, hashes: Sequence[str]) -> None:
         if not hashes:

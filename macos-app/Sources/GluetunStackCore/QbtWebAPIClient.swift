@@ -212,6 +212,9 @@ public actor QbtWebAPIClient {
         }
     }
 
+    /// Categories and tags as of the last `syncMaindata`, which carries them along.
+    public var labels: TorrentLabels { syncReducer.labels }
+
     // MARK: - Preferences (Allowlisted Minimal Delta Only)
 
     public func fetchPreferences() async throws -> QbtPreferencesSnapshot {
@@ -253,6 +256,10 @@ public actor QbtWebAPIClient {
             throw QbtAPIError.invalidInput(err.localizedDescription)
         }
 
+        let category = options.category.isEmpty
+            ? ""
+            : try TorrentInputParser.validateCategoryName(options.category).get()
+
         let isV5 = (try? await usesV5Endpoints()) ?? false
         let savePath = subfolder.isEmpty ? "/downloads" : "/downloads/\(subfolder)"
 
@@ -278,6 +285,9 @@ public actor QbtWebAPIClient {
         }
 
         appendField("savepath", savePath)
+        if !category.isEmpty {
+            appendField("category", category)
+        }
         appendField(isV5 ? "stopped" : "paused", shouldAddStopped ? "true" : "false")
         if isV5 {
             appendField("paused", shouldAddStopped ? "true" : "false")
@@ -606,11 +616,11 @@ public actor QbtWebAPIClient {
 
     // MARK: - Helpers
 
-    private func normalizedHashes(_ hashes: [String]) -> String {
+    func normalizedHashes(_ hashes: [String]) -> String {
         hashes.map { $0 == "all" ? "all" : $0.lowercased() }.joined(separator: "|")
     }
 
-    private func postForm(path: String, fields: [(String, String)]) async throws {
+    func postForm(path: String, fields: [(String, String)]) async throws {
         var request = makeRequest(path: path, method: "POST")
         request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
         request.httpBody = Data(formEncode(fields).utf8)

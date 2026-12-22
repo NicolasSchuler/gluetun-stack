@@ -200,6 +200,9 @@ jobs:
         # The scripts call `python3` from PATH, which setup-python provides.
         run: python3 tests/run_tests.py -v
       - name: Docker safety regressions
+        # The engine and the Python version vary independently, so one version
+        # covers the engine without repeating most of the suite on the others.
+        if: matrix.python-version == '3.x'
         env:
           PYTHONPATH: tests
           TEST_CONTAINER_ENGINE: docker

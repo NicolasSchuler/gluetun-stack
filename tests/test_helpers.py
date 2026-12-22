@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import socket
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 import unittest
@@ -15,11 +18,48 @@ from pathlib import Path
 from unittest.mock import patch
 
 from support import (
-    HELPERS,
     LIB,
     REPO,
     ScriptTestCase,
     gluetun_environment,
+)
+
+# support puts lib/ on sys.path, so the package imports must follow it.
+# isort: split
+import stack_helpers
+from gluetun_stack import catalog as CATALOG
+from gluetun_stack import compose as COMPOSE
+from gluetun_stack import compose_checks as COMPOSE_CHECKS
+from gluetun_stack import constants as CONSTANTS
+from gluetun_stack import dotenv as DOTENV
+from gluetun_stack import errors as ERRORS
+from gluetun_stack import fs_security as FS_SECURITY
+from gluetun_stack import geoip as GEOIP_FILES
+from gluetun_stack import helper_verbs as HELPER_VERBS
+from gluetun_stack import host_paths as HOST_PATHS
+from gluetun_stack import monitor_state as MONITOR_STATE
+from gluetun_stack import netns as NETNS
+from gluetun_stack import qbt_policy as QBT_POLICY
+from gluetun_stack import runtime_notes as RUNTIME_NOTES
+from gluetun_stack import vpn_proxy as VPN_PROXY
+from gluetun_stack.cli import diagnose as DIAGNOSE
+
+# The shape of `iptables -S` on a running stack with gluetun/post-rules.txt loaded.
+LIVE_IPTABLES_RULES = (
+    "-P INPUT DROP\n"
+    "-P FORWARD DROP\n"
+    "-P OUTPUT DROP\n"
+    "-A INPUT -i lo -j ACCEPT\n"
+    "-A INPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n"
+    "-A INPUT -d 172.18.0.0/16 -i eth0 -j ACCEPT\n"
+    "-A OUTPUT -o lo -j ACCEPT\n"
+    "-A OUTPUT ! -o tun0 -p tcp -m tcp --dport 53 -j DROP\n"
+    "-A OUTPUT ! -o tun0 -p udp -m udp --dport 53 -j DROP\n"
+    "-A OUTPUT -s 10.2.0.2/32 ! -o tun0 -j DROP\n"
+    "-A OUTPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n"
+    "-A OUTPUT -s 172.18.0.2/32 -d 172.18.0.0/16 -o eth0 -j ACCEPT\n"
+    "-A OUTPUT -d 185.159.157.10/32 -o eth0 -p udp -m udp --dport 51820 -j ACCEPT\n"
+    "-A OUTPUT -o tun0 -j ACCEPT"
 )
 
 
@@ -82,7 +122,7 @@ class CountryGrammarTests(ScriptTestCase):
             json.dumps({"version": 1, "protonvpn": {"servers": [valid_server]}})
         )
         self.assertEqual(
-            HELPERS.countries_from_catalog(catalog, "port-forwarding-off"),
+            CATALOG.countries_from_catalog(catalog, "port-forwarding-off"),
             ["Switzerland"],
         )
 
@@ -103,8 +143,8 @@ class CountryGrammarTests(ScriptTestCase):
                         {"version": 1, "protonvpn": {"servers": [malicious_server]}}
                     )
                 )
-                with self.assertRaises(HELPERS.CatalogError):
-                    HELPERS.countries_from_catalog(
+                with self.assertRaises(ERRORS.CatalogError):
+                    CATALOG.countries_from_catalog(
                         catalog, "port-forwarding-off"
                     )
 
@@ -125,7 +165,7 @@ class CountryGrammarTests(ScriptTestCase):
             )
         )
         self.assertEqual(
-            HELPERS.countries_from_catalog(catalog, "port-forwarding-off"),
+            CATALOG.countries_from_catalog(catalog, "port-forwarding-off"),
             ["Switzerland"],
         )
         for injection in (
@@ -146,8 +186,8 @@ class CountryGrammarTests(ScriptTestCase):
                     }
                 )
             )
-            with self.assertRaises(HELPERS.CatalogError):
-                HELPERS.countries_from_catalog(catalog, "port-forwarding-off")
+            with self.assertRaises(ERRORS.CatalogError):
+                CATALOG.countries_from_catalog(catalog, "port-forwarding-off")
 
 
 class DotenvTests(ScriptTestCase):
@@ -172,14 +212,14 @@ class DotenvTests(ScriptTestCase):
             "DOWNLOADS_PATH=${HOME}/qbit\n"
         )
         self.assertEqual(
-            HELPERS.dotenv_value(path, "IP_CHECK_URL"), "https://kept.example/ip"
+            DOTENV.dotenv_value(path, "IP_CHECK_URL"), "https://kept.example/ip"
         )
-        self.assertEqual(HELPERS.dotenv_value(path, "EMPTY"), "")
+        self.assertEqual(DOTENV.dotenv_value(path, "EMPTY"), "")
         self.assertEqual(
-            HELPERS.dotenv_value(path, "QUOTED"), "https://double.example/ip"
+            DOTENV.dotenv_value(path, "QUOTED"), "https://double.example/ip"
         )
         # Interpolation elsewhere stays Compose's business and is not an error.
-        self.assertIsNone(HELPERS.dotenv_value(path, "MISSING"))
+        self.assertIsNone(DOTENV.dotenv_value(path, "MISSING"))
 
     def test_interpolation_in_the_requested_key_is_refused(self):
         for line in ('IP_CHECK_URL=${BASE}/ip', 'IP_CHECK_URL="${BASE}/ip"'):
@@ -209,7 +249,7 @@ class ManagedEnvTests(ScriptTestCase):
             "SERVER_COUNTRIES = Chile\n"
             "# SERVER_COUNTRIES=commented stays\n"
         )
-        HELPERS.write_managed_env(
+        DOTENV.write_managed_env(
             path, {"VPN_MODE": "port-forwarding", "SERVER_COUNTRIES": "Switzerland"}
         )
         lines = path.read_text().splitlines()
@@ -231,18 +271,20 @@ class QbittorrentSettingsTests(ScriptTestCase):
 
     def test_the_tracked_seed_satisfies_the_startup_check(self):
         seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
-        self.assertEqual(HELPERS.qbt_config_problems(seed), [])
+        self.assertEqual(QBT_POLICY.qbt_config_problems(seed), [])
 
     def test_qbittorrent_values_must_be_in_their_effective_sections(self):
         seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
         misplaced = seed.replace("[BitTorrent]", "[Other]")
-        problems = HELPERS.qbt_config_problems(misplaced)
+        problems = QBT_POLICY.qbt_config_problems(misplaced)
         self.assertTrue(any("Session\\Encryption" in problem for problem in problems))
         self.assertTrue(any("must be bound" in problem for problem in problems))
         duplicate = seed.replace(
             "Session\\Interface=lo", "Session\\Interface=lo\nSession\\Interface=eth0"
         )
-        self.assertIn("duplicate settings", HELPERS.qbt_config_problems(duplicate)[0])
+        self.assertIn(
+            "duplicate settings", QBT_POLICY.qbt_config_problems(duplicate)[0]
+        )
         for extra_block, expected in (
             ("\n[%41utoRun]\nenabled=true\n", "[AutoRun]"),
             ("\n[AutoRun\\OnTorrentAdded]\nEnabled=true\n", "[AutoRun]"),
@@ -254,13 +296,13 @@ class QbittorrentSettingsTests(ScriptTestCase):
             ("\n[%ZZ]\nKey=1\n", "malformed or duplicate"),
         ):
             with self.subTest(extra_block=extra_block):
-                problems = HELPERS.qbt_config_problems(seed + extra_block)
+                problems = QBT_POLICY.qbt_config_problems(seed + extra_block)
                 self.assertTrue(
                     any(expected in problem for problem in problems), problems
                 )
         # Unrelated keys in [General] remain accepted.
         self.assertEqual(
-            HELPERS.qbt_config_problems(seed + "\n[General]\nUnrelated=1\n"), []
+            QBT_POLICY.qbt_config_problems(seed + "\n[General]\nUnrelated=1\n"), []
         )
 
     def test_a_missing_line_or_interface_is_reported(self):
@@ -269,23 +311,23 @@ class QbittorrentSettingsTests(ScriptTestCase):
             "WebUI\\CSRFProtection=true", "WebUI\\CSRFProtection=false"
         )
         broken = broken.replace("Session\\Interface=lo", "Session\\Interface=eth0")
-        problems = HELPERS.qbt_config_problems(broken)
+        problems = QBT_POLICY.qbt_config_problems(broken)
         self.assertEqual(len(problems), 2, problems)
 
     def safe_preferences(self) -> dict[str, object]:
         preferences = {
-            key: expected for _, key, expected in HELPERS.QBT_SETTINGS if key
+            key: expected for _, key, expected in QBT_POLICY.QBT_SETTINGS if key
         }
         preferences.update(current_network_interface="tun0", listen_port=6881)
         return preferences
 
     def test_runtime_violations_are_named(self):
         preferences = self.safe_preferences()
-        self.assertEqual(HELPERS.evaluate_preferences(preferences)[1], [])
+        self.assertEqual(QBT_POLICY.evaluate_preferences(preferences)[1], [])
         preferences["autorun_enabled"] = True
         # bool is an int subclass: True must not satisfy "encryption == 1".
         preferences["encryption"] = True
-        violations = HELPERS.evaluate_preferences(preferences)[1]
+        violations = QBT_POLICY.evaluate_preferences(preferences)[1]
         self.assertEqual(len(violations), 2, violations)
         self.assertTrue(any("autorun_enabled" in v for v in violations))
         self.assertTrue(any("encryption" in v for v in violations))
@@ -295,7 +337,7 @@ class QbittorrentSettingsTests(ScriptTestCase):
         # parked state (lo, port 0) always reads random_port=true.
         parked = self.safe_preferences()
         parked.update(current_network_interface="lo", listen_port=0, random_port=True)
-        self.assertEqual(HELPERS.evaluate_preferences(parked)[1], [])
+        self.assertEqual(QBT_POLICY.evaluate_preferences(parked)[1], [])
         for change in (
             {"current_network_interface": "tun0"},
             {"current_network_interface": "eth0"},
@@ -305,26 +347,26 @@ class QbittorrentSettingsTests(ScriptTestCase):
         ):
             with self.subTest(**change):
                 preferences = dict(parked, **change)
-                violations = HELPERS.evaluate_preferences(preferences)[1]
+                violations = QBT_POLICY.evaluate_preferences(preferences)[1]
                 self.assertTrue(any("random_port" in v for v in violations))
         # Parking excuses nothing else.
         parked["upnp"] = True
-        violations = HELPERS.evaluate_preferences(parked)[1]
+        violations = QBT_POLICY.evaluate_preferences(parked)[1]
         self.assertEqual(len(violations), 1, violations)
         self.assertIn("upnp", violations[0])
         # A parked state still has to report the preference at all.
         parked["upnp"] = False
         del parked["random_port"]
-        with self.assertRaises(HELPERS.PreferencesError):
-            HELPERS.evaluate_preferences(parked)
+        with self.assertRaises(QBT_POLICY.PreferencesError):
+            QBT_POLICY.evaluate_preferences(parked)
         parked["upnp"] = True
-        self.assertIn("upnp", HELPERS.evaluate_preferences(parked)[1][0])
+        self.assertIn("upnp", QBT_POLICY.evaluate_preferences(parked)[1][0])
 
     def test_a_missing_safety_preference_is_not_a_pass(self):
         preferences = self.safe_preferences()
         del preferences["autorun_on_torrent_added_enabled"]
-        with self.assertRaises(HELPERS.PreferencesError):
-            HELPERS.evaluate_preferences(preferences)
+        with self.assertRaises(QBT_POLICY.PreferencesError):
+            QBT_POLICY.evaluate_preferences(preferences)
 
 
 class NamespaceParserTests(ScriptTestCase):
@@ -334,10 +376,11 @@ class NamespaceParserTests(ScriptTestCase):
             "-P INPUT DROP\n-P FORWARD DROP\n-P OUTPUT DROP\n"
             f"{loopback}\n"
             "-A OUTPUT ! -o tun0 -p tcp -m tcp --dport 53 -j DROP\n"
-            "-A OUTPUT ! -o tun0 -p udp --dport 53 -j DROP"
+            "-A OUTPUT ! -o tun0 -p udp --dport 53 -j DROP\n"
+            "-A OUTPUT -s 10.2.0.2/32 ! -o tun0 -j DROP"
         )
         for ipv6 in (False, True):
-            self.assertIsNone(HELPERS._firewall_rule_problem(rules, ipv6=ipv6))
+            self.assertIsNone(NETNS._firewall_rule_problem(rules, ipv6=ipv6))
             for bad in (
                 rules.replace("tcp --dport", "tcp ! --dport"),
                 rules.replace("-p udp", "! -p udp"),
@@ -347,23 +390,25 @@ class NamespaceParserTests(ScriptTestCase):
                 rules.replace("-p udp", "-p tcp"),
             ):
                 with self.subTest(ipv6=ipv6, rules=bad):
-                    self.assertIsNotNone(HELPERS._firewall_rule_problem(bad, ipv6=ipv6))
+                    self.assertIsNotNone(NETNS._firewall_rule_problem(bad, ipv6=ipv6))
 
     def test_ipv6_routes_keep_only_global_paths(self):
-        table = "\n".join((
-            "fe80::/64 dev eth0 proto kernel metric 256 pref medium",
-            "fd00::/8 dev eth0 metric 1024",
-            "unreachable 2000::/3 dev lo",
-            "2001:db8::/32 via fe80::1 dev eth0",
-            "default via fe80::1 dev eth0",
-            "    nexthop via fe80::2 dev eth0",
-        ))
+        table = "\n".join(
+            (
+                "fe80::/64 dev eth0 proto kernel metric 256 pref medium",
+                "fd00::/8 dev eth0 metric 1024",
+                "unreachable 2000::/3 dev lo",
+                "2001:db8::/32 via fe80::1 dev eth0",
+                "default via fe80::1 dev eth0",
+                "    nexthop via fe80::2 dev eth0",
+            )
+        )
         self.assertEqual(
-            HELPERS.ipv6_global_routes(table),
+            NETNS.ipv6_global_routes(table),
             ["2001:db8::/32 via fe80::1 dev eth0", "default via fe80::1 dev eth0"],
         )
         with self.assertRaises(ValueError):
-            HELPERS.ipv6_global_routes("wormhole 2000::/3 dev eth0")
+            NETNS.ipv6_global_routes("wormhole 2000::/3 dev eth0")
 
     def test_listen_binding_reads_kernel_byte_order(self):
         addresses = "3: tun0    inet 10.2.0.2/32 scope global tun0"
@@ -372,29 +417,25 @@ class NamespaceParserTests(ScriptTestCase):
         on_tun0 = "   0: 0200020A:1AE1 00000000:0000 0A 0"
         wildcard = "   1: 00000000:1AE1 00000000:0000 0A 0"
         self.assertEqual(
-            HELPERS.listen_binding(addresses, f"{header}\n{on_tun0}", 6881),
+            NETNS.listen_binding(addresses, f"{header}\n{on_tun0}", 6881),
             "bound 10.2.0.2",
         )
         self.assertEqual(
-            HELPERS.listen_binding(addresses, f"{header}\n{on_tun0}\n{wildcard}", 6881),
+            NETNS.listen_binding(addresses, f"{header}\n{on_tun0}\n{wildcard}", 6881),
             "elsewhere 0.0.0.0",
         )
+        self.assertEqual(NETNS.listen_binding(addresses, header, 6881), "not-listening")
         self.assertEqual(
-            HELPERS.listen_binding(addresses, header, 6881), "not-listening"
-        )
-        self.assertEqual(
-            HELPERS.listen_binding("", f"{header}\n{on_tun0}", 6881),
+            NETNS.listen_binding("", f"{header}\n{on_tun0}", 6881),
             "elsewhere 10.2.0.2",
         )
-        self.assertEqual(
-            HELPERS.listen_binding("", header, 6881), "no-tunnel-interface"
-        )
+        self.assertEqual(NETNS.listen_binding("", header, 6881), "no-tunnel-interface")
 
     def test_ipv4_canonicalization_rejects_ambiguous_spellings(self):
-        self.assertEqual(HELPERS.canonical_ipv4("203.0.113.7"), "203.0.113.7")
+        self.assertEqual(NETNS.canonical_ipv4("203.0.113.7"), "203.0.113.7")
         for value in ("203.000.113.007", "2001:db8::1", "<html>", ""):
             with self.subTest(value=value):
-                self.assertIsNone(HELPERS.canonical_ipv4(value))
+                self.assertIsNone(NETNS.canonical_ipv4(value))
 
 
 class CatalogTests(ScriptTestCase):
@@ -429,16 +470,29 @@ class CatalogTests(ScriptTestCase):
 
     def countries_for_mode(self, catalog: Path, mode: str, selected: str):
         return subprocess.run(
-            [sys.executable, str(LIB / "stack_helpers.py"), "countries-for-mode",
-             "--catalog", str(catalog), "--mode", mode, "--selected", selected],
-            capture_output=True, text=True, check=False,
+            [
+                sys.executable,
+                str(LIB / "stack_helpers.py"),
+                "countries-for-mode",
+                "--catalog",
+                str(catalog),
+                "--mode",
+                mode,
+                "--selected",
+                selected,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
         )
 
     def test_mode_compatibility_is_checked_before_startup(self):
-        catalog = self.write_catalog([
-            {"vpn": "wireguard", "country": "Switzerland", "secure_core": True},
-            {"vpn": "wireguard", "country": "Chile", "port_forward": True},
-        ])
+        catalog = self.write_catalog(
+            [
+                {"vpn": "wireguard", "country": "Switzerland", "secure_core": True},
+                {"vpn": "wireguard", "country": "Chile", "port_forward": True},
+            ]
+        )
         some = self.countries_for_mode(catalog, "secure-core", "Switzerland,Chile")
         self.assertEqual(some.returncode, 0, some.stderr)
         self.assertEqual(some.stdout.strip(), "Chile")
@@ -450,13 +504,17 @@ class CatalogTests(ScriptTestCase):
         self.assertEqual(missing.returncode, 3)
 
     def test_printed_catalog_text_cannot_carry_terminal_escapes(self):
-        catalog = self.write_catalog([{
-            "country": "Switzerland\x1b]0;owned\x07",
-            "server_name": "CH#1\x1b[2J",
-            "ips": ["203.0.113.20"],
-        }])
+        catalog = self.write_catalog(
+            [
+                {
+                    "country": "Switzerland\x1b]0;owned\x07",
+                    "server_name": "CH#1\x1b[2J",
+                    "ips": ["203.0.113.20"],
+                }
+            ]
+        )
         self.assertEqual(
-            HELPERS.proton_server(catalog, "203.0.113.20"),
+            CATALOG.proton_server(catalog, "203.0.113.20"),
             ("Switzerland]0;owned", "CH#1[2J"),
         )
 
@@ -465,41 +523,181 @@ class CatalogTests(ScriptTestCase):
             [{"vpn": "wireguard", "country": "Iceland", "port_forward": True}]
         )
         self.assertEqual(
-            HELPERS.countries_from_catalog(catalog, "port-forwarding"),
+            CATALOG.countries_from_catalog(catalog, "port-forwarding"),
             ["Iceland"],
         )
         flat = self.temporary_directory() / "flat.json"
         flat.write_text(
-            json.dumps(
-                {"servers": [{"vpn": "wireguard", "country": "Iceland"}]}
-            )
+            json.dumps({"servers": [{"vpn": "wireguard", "country": "Iceland"}]})
         )
-        with self.assertRaises(HELPERS.CatalogError):
-            HELPERS.load_servers(flat)
+        with self.assertRaises(ERRORS.CatalogError):
+            CATALOG.load_servers(flat)
+
+
+class RuntimeNoteTests(unittest.TestCase):
+    ENDPOINT = "unix:///Users/me/.docker/run/docker.sock"
+
+    def note(self, answer, engine="docker", name="desktop-linux", endpoint=ENDPOINT):
+        with patch.object(
+            RUNTIME_NOTES, "run_bounded", return_value=(0, answer)
+        ) as run:
+            return RUNTIME_NOTES.runtime_note(engine, name, endpoint), run.call_count
+
+    def test_an_old_docker_desktop_is_named(self) -> None:
+        for version, warned in {
+            b"Docker Desktop 4.96.3 (1)\n": True,
+            b"Docker Desktop 4.97.0 (2)\n": False,
+            b"Docker Desktop 5.0.0 (3)\n": False,
+            b"Docker Engine - Community\n": False,
+            b"": False,
+        }.items():
+            with self.subTest(version):
+                note, _ = self.note(version)
+                self.assertEqual("CVE-2026-99999" in (note or ""), warned, note)
+
+    def test_untested_runtimes_are_named(self) -> None:
+        orbstack = "unix:///Users/me/.orbstack/run/docker.sock"
+        self.assertIn("OrbStack", self.note(b"", name="orbstack")[0] or "")
+        self.assertIn(
+            "OrbStack", self.note(b"", name="default", endpoint=orbstack)[0] or ""
+        )
+        podman = (
+            "podman",
+            "mine",
+            "ssh://core@127.0.0.1:2222/run/user/501/podman/podman.sock",
+        )
+        machines = [
+            {"Name": "other", "Port": 1111, "VMType": "applehv"},
+            {"Name": "mine", "Port": 2222, "VMType": "libkrun"},
+        ]
+        listed = json.dumps(machines).encode()
+        self.assertIn("libkrun", self.note(listed, *podman)[0] or "")
+        machines[0]["VMType"], machines[1]["VMType"] = "libkrun", "applehv"
+        self.assertIsNone(self.note(json.dumps(machines).encode(), *podman)[0])
+        self.assertIsNone(self.note(b"not json", *podman)[0])
+
+    def test_colima_costs_no_question(self) -> None:
+        colima = "unix:///Users/me/.colima/default/docker.sock"
+        self.assertEqual(
+            self.note(b"", name="colima", endpoint=colima), (None, 0)
+        )
+
+    def test_a_question_without_an_answer_gives_no_note(self) -> None:
+        with patch.object(RUNTIME_NOTES, "run_bounded", side_effect=OSError):
+            self.assertIsNone(
+                RUNTIME_NOTES.runtime_note("docker", "desktop-linux", self.ENDPOINT)
+            )
+
+
+class BoundedCommandSignalTests(unittest.TestCase):
+    def test_a_second_signal_does_not_interrupt_the_cleanup(self) -> None:
+        # The second signal arrives at the worst moment: just before the kill.
+        script = '''
+import os, signal, subprocess, sys
+from gluetun_stack import process
+real = os.killpg
+def killpg(group, number):
+    os.kill(os.getpid(), signal.SIGTERM)
+    real(group, number)
+os.killpg = killpg
+select = __import__("select")
+wait = select.select
+def first_signal(*arguments):
+    os.kill(os.getpid(), signal.SIGTERM)
+    return wait(*arguments)
+select.select = first_signal
+real_popen = subprocess.Popen
+def popen(*arguments, **options):
+    child = real_popen(*arguments, **options)
+    print(child.pid, flush=True)
+    return child
+subprocess.Popen = popen
+print(process.run_bounded(["sleep", "30"], 20, 64)[0])
+'''
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            env={**os.environ, "PYTHONPATH": str(LIB)},
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=20,
+        )
+        child, status = result.stdout.split()
+        self.assertEqual(status, "143", result.stderr)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(child), 0)
+
+
+class LongMonitorLogTests(unittest.TestCase):
+    def test_rotation_keeps_the_newest_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "monitor.log"
+            lines = [f"line {number}" for number in range(MONITOR_STATE.MAX_LOG_LINES)]
+            log.write_text("\n".join(lines) + "\n")
+            with log.open("r+b") as handle:
+                MONITOR_STATE.rotate_log_fd(handle.fileno())
+                self.assertEqual(log.read_text().splitlines(), lines)
+                handle.seek(0, 2)
+                handle.write(b"one more\n")
+                handle.flush()
+                MONITOR_STATE.rotate_log_fd(handle.fileno())
+            kept = log.read_text().splitlines()
+            self.assertEqual(kept[-2:], [lines[-1], "one more"])
+            self.assertEqual(len(kept), MONITOR_STATE.RETAINED_LOG_LINES)
+
+    def test_diagnose_reads_the_end_of_a_long_log(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory).resolve()
+            (state / ".monitor").mkdir(mode=0o700)
+            log = state / ".monitor/monitor.log"
+            # 26-byte lines never end on the 512 KiB limit, so one line is cut.
+            log.write_text("203.0.113.250 is a line..\n" * 40_000 + "the end\n")
+            log.chmod(0o600)
+            self.assertGreater(
+                log.stat().st_size, DIAGNOSE.MAX_DIAGNOSTIC_LOG_BYTES
+            )
+            lines = DIAGNOSE._read_recent_monitor_log_lines(state, 10**6)
+            self.assertEqual(lines[-1], "the end")
+            self.assertEqual(set(lines[:-1]), {"203.0.113.250 is a line.."})
 
 
 class SmallHelperTests(ScriptTestCase):
     def test_compose_inventory_accepts_both_formats_and_rejects_duplicates(self):
-        rows = [{"Service": "qbittorrent", "ID": "qbt-id"},
-                {"Service": "gluetun", "ID": "gluetun-id"}]
+        rows = [
+            {"Service": "qbittorrent", "ID": "qbt-id"},
+            {"Service": "gluetun", "ID": "gluetun-id"},
+        ]
         for output in (json.dumps(rows), "\n".join(map(json.dumps, rows))):
             self.assertEqual(
-                HELPERS.compose_inventory(output), ["gluetun-id", "qbt-id", "-"]
+                COMPOSE_CHECKS.compose_inventory(output), ["gluetun-id", "qbt-id", "-"]
             )
         with self.assertRaisesRegex(ValueError, "one per service"):
-            HELPERS.compose_inventory(json.dumps(rows + rows))
+            COMPOSE_CHECKS.compose_inventory(json.dumps(rows + rows))
 
     def test_bounded_output_rejects_oversized_and_slow_streams(self):
         for script, expected in (
             ('print("x" * 65)', "output exceeds"),
-            ("import time\nwhile True:\n print('x', flush=True)\n time.sleep(.1)",
-             "deadline"),
+            (
+                "import time\nwhile True:\n print('x', flush=True)\n time.sleep(.1)",
+                "deadline",
+            ),
         ):
             with self.subTest(expected=expected):
                 result = subprocess.run(
-                    [sys.executable, str(LIB / "stack_helpers.py"), "bounded-output",
-                     "0.7", "64", sys.executable, "-c", script],
-                    capture_output=True, text=True, check=False, timeout=5,
+                    [
+                        sys.executable,
+                        str(LIB / "stack_helpers.py"),
+                        "bounded-output",
+                        "0.7",
+                        "64",
+                        sys.executable,
+                        "-c",
+                        script,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5,
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, "")
@@ -510,15 +708,17 @@ class SmallHelperTests(ScriptTestCase):
             listener.bind(("127.0.0.1", 0))
             listener.listen()
             port = listener.getsockname()[1]
-            self.assertTrue(HELPERS.port_in_use(port))
-        self.assertFalse(HELPERS.port_in_use(port))
+            self.assertTrue(NETNS.port_in_use(port))
+        self.assertFalse(NETNS.port_in_use(port))
 
     def test_geoip_releases_roll_back_across_the_year(self):
         self.assertEqual(
-            HELPERS.geoip_release_candidates(date(2027, 1, 3)), ["2027-01", "2026-12"]
+            GEOIP_FILES.geoip_release_candidates(date(2027, 1, 3)),
+            ["2027-01", "2026-12"],
         )
         self.assertEqual(
-            HELPERS.geoip_release_candidates(date(2026, 10, 7)), ["2026-10", "2026-09"]
+            GEOIP_FILES.geoip_release_candidates(date(2026, 10, 7)),
+            ["2026-10", "2026-09"],
         )
 
     def test_validate_countries_rejects_help_flags_and_spaces(self) -> None:
@@ -552,42 +752,32 @@ class SmallHelperTests(ScriptTestCase):
 
     def test_hardened_helper_edges(self) -> None:
         # add_trackers_enabled sanitizes ANSI/newlines; missing required keys fails.
-        prefs = {
-            key: expected for _, key, expected in HELPERS.QBT_SETTINGS if key
-        }
+        prefs = {key: expected for _, key, expected in QBT_POLICY.QBT_SETTINGS if key}
         prefs.update(
             current_network_interface="tun0",
             listen_port=6881,
             add_trackers_enabled="true\nFAKE\x1b[2J",
         )
-        fields, _ = HELPERS.evaluate_preferences(prefs)
+        fields, _ = QBT_POLICY.evaluate_preferences(prefs)
         self.assertEqual(fields[2], "truefake[2j")
         del prefs["listen_port"]
-        with self.assertRaises(HELPERS.PreferencesError):
-            HELPERS.evaluate_preferences(prefs)
+        with self.assertRaises(QBT_POLICY.PreferencesError):
+            QBT_POLICY.evaluate_preferences(prefs)
 
         # ipv6_global_routes does not silently skip `throw`.
         with self.assertRaises(ValueError):
-            HELPERS.ipv6_global_routes("throw 2000::/3 dev lo")
+            NETNS.ipv6_global_routes("throw 2000::/3 dev lo")
 
-        # listen_binding requires header and valid port, and CLI requires #SOCKETS.
+        # listen_binding requires a header and a valid port.
         with self.assertRaises(ValueError):
-            HELPERS.listen_binding("", "0: 00000000:1AE1 00000000:0000 0A", 6881)
+            NETNS.listen_binding("", "0: 00000000:1AE1 00000000:0000 0A", 6881)
         with self.assertRaises(ValueError):
-            HELPERS.listen_binding("", "  sl  local_address rem_address   st", 0)
-        res_sep = subprocess.run(
-            [sys.executable, str(LIB / "stack_helpers.py"), "listen-binding", "6881"],
-            input="no-delimiter\n",
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertNotEqual(res_sep.returncode, 0)
+            NETNS.listen_binding("", "  sl  local_address rem_address   st", 0)
 
         # missing/true [Network] PortForwardingEnabled fails; unsafe value isn't echoed.
         seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
         autorun_bad = seed + "\nAutoRun\\enabled=SECRET_VALUE\n"
-        autorun_problems = HELPERS.qbt_config_problems(autorun_bad)
+        autorun_problems = QBT_POLICY.qbt_config_problems(autorun_bad)
         self.assertTrue(autorun_problems)
         self.assertNotIn("SECRET_VALUE", "\n".join(autorun_problems))
         # H3: Qt %XX escapes, `/` subkeys, and case duplicates are rejected.
@@ -598,43 +788,41 @@ class SmallHelperTests(ScriptTestCase):
             seed + "\n[preferences]\nWebUI\\csrfprotection=false\n",
             seed + "\nAutoRun/enabled=true\n",
         ):
-            self.assertTrue(HELPERS.qbt_config_problems(qt_variant), qt_variant[-60:])
+            self.assertTrue(
+                QBT_POLICY.qbt_config_problems(qt_variant), qt_variant[-60:]
+            )
 
         upnp_bad = seed.replace("WebUI\\UseUPnP=false", "WebUI\\UseUPnP=true")
-        self.assertTrue(HELPERS.qbt_config_problems(upnp_bad))
+        self.assertTrue(QBT_POLICY.qbt_config_problems(upnp_bad))
         pf_missing = seed.replace("PortForwardingEnabled=false", "")
-        self.assertTrue(HELPERS.qbt_config_problems(pf_missing))
+        self.assertTrue(QBT_POLICY.qbt_config_problems(pf_missing))
         pf_enabled = seed.replace(
             "PortForwardingEnabled=false", "PortForwardingEnabled=true"
         )
-        self.assertTrue(HELPERS.qbt_config_problems(pf_enabled))
+        self.assertTrue(QBT_POLICY.qbt_config_problems(pf_enabled))
 
         # L1 & H2: qbt_prepare_config validates seed, recovers interrupted temp
         # hardlink, rejects unrelated hardlink, and validates qBittorrent_new.conf.
         bad_seed = self.temporary_directory() / "bad-seed.conf"
         bad_seed.write_text("[BitTorrent]\nSession\\Encryption=0\n")
         qbt_root = self.temporary_directory() / "qbt-root"
-        installed, seed_problems = HELPERS.qbt_prepare_config(
+        installed, seed_problems = QBT_POLICY.qbt_prepare_config(
             qbt_root, Path("qBittorrent/config/qBittorrent.conf"), bad_seed
         )
         self.assertFalse(installed)
         self.assertTrue(seed_problems)
-        self.assertFalse(
-            (qbt_root / "qBittorrent/config/qBittorrent.conf").exists()
-        )
+        self.assertFalse((qbt_root / "qBittorrent/config/qBittorrent.conf").exists())
 
         good_seed = REPO / "qbittorrent/defaults/qBittorrent.conf"
-        installed_ok, problems_ok = HELPERS.qbt_prepare_config(
+        installed_ok, problems_ok = QBT_POLICY.qbt_prepare_config(
             qbt_root, Path("qBittorrent/config/qBittorrent.conf"), good_seed
         )
         self.assertTrue(installed_ok)
         self.assertEqual(problems_ok, [])
         conf_path = qbt_root / "qBittorrent/config/qBittorrent.conf"
-        stale_tmp = conf_path.with_name(
-            ".qBittorrent.conf.tmp-" + "a" * 32
-        )
+        stale_tmp = conf_path.with_name(".qBittorrent.conf.tmp-" + "a" * 32)
         stale_tmp.hardlink_to(conf_path)
-        _, recovered_problems = HELPERS.qbt_prepare_config(
+        _, recovered_problems = QBT_POLICY.qbt_prepare_config(
             qbt_root, Path("qBittorrent/config/qBittorrent.conf"), good_seed
         )
         self.assertEqual(recovered_problems, [])
@@ -642,7 +830,7 @@ class SmallHelperTests(ScriptTestCase):
 
         recovery_new = conf_path.with_name("qBittorrent_new.conf")
         recovery_new.write_text(seed + "\nAutoRun\\enabled=true\n")
-        _, new_problems = HELPERS.qbt_prepare_config(
+        _, new_problems = QBT_POLICY.qbt_prepare_config(
             qbt_root, Path("qBittorrent/config/qBittorrent.conf"), good_seed
         )
         self.assertTrue(any("qBittorrent_new.conf" in p for p in new_problems))
@@ -651,7 +839,7 @@ class SmallHelperTests(ScriptTestCase):
         # geoip_is_fresh(path, 0) always returns False.
         db = self.temporary_directory() / "db.mmdb"
         db.write_bytes(b"x")
-        self.assertFalse(HELPERS.geoip_is_fresh(db, 0))
+        self.assertFalse(GEOIP_FILES.geoip_is_fresh(db, 0))
 
         # gunzip_bounded cleans up on zlib.error, keeps existing target on
         # FileExistsError, and keeps pre-existing target if source is missing.
@@ -664,7 +852,7 @@ class SmallHelperTests(ScriptTestCase):
         corrupt_gz.write_bytes(bytes(corrupt_bytes))
         corrupt_out = self.temporary_directory() / "corrupt.out"
         with self.assertRaises(zlib.error):
-            HELPERS.gunzip_bounded(corrupt_gz, corrupt_out, 1024)
+            GEOIP_FILES.gunzip_bounded(corrupt_gz, corrupt_out, 1024)
         self.assertFalse(corrupt_out.exists())
 
         valid_gz = self.temporary_directory() / "valid.gz"
@@ -673,26 +861,26 @@ class SmallHelperTests(ScriptTestCase):
         existing = self.temporary_directory() / "existing.out"
         existing.write_bytes(b"keep")
         with self.assertRaises(FileExistsError):
-            HELPERS.gunzip_bounded(valid_gz, existing, 1024)
+            GEOIP_FILES.gunzip_bounded(valid_gz, existing, 1024)
         self.assertEqual(existing.read_bytes(), b"keep")
         with self.assertRaises(FileNotFoundError):
-            HELPERS.gunzip_bounded(valid_gz.with_name("missing.gz"), existing, 1024)
+            GEOIP_FILES.gunzip_bounded(valid_gz.with_name("missing.gz"), existing, 1024)
         self.assertEqual(existing.read_bytes(), b"keep")
 
         # load_servers handles UnicodeDecodeError and RecursionError as CatalogError.
         bad_utf8 = self.temporary_directory() / "bad.json"
         bad_utf8.write_bytes(b"\xff\xfe")
-        with self.assertRaises(HELPERS.CatalogError):
-            HELPERS.load_servers(bad_utf8)
+        with self.assertRaises(ERRORS.CatalogError):
+            CATALOG.load_servers(bad_utf8)
         deep_json = self.temporary_directory() / "deep.json"
         deep_json.write_text('{"servers": []}')
         with (
             patch.object(
-                HELPERS.json, "loads", side_effect=RecursionError("max recursion depth")
+                json, "loads", side_effect=RecursionError("max recursion depth")
             ),
-            self.assertRaises(HELPERS.CatalogError),
+            self.assertRaises(ERRORS.CatalogError),
         ):
-            HELPERS.load_servers(deep_json)
+            CATALOG.load_servers(deep_json)
 
         # write_managed_env rejects symlinks and uses .env-* (not ..env-*).
         env_dir = self.temporary_directory()
@@ -701,7 +889,7 @@ class SmallHelperTests(ScriptTestCase):
         link = env_dir / ".env"
         link.symlink_to(target)
         with self.assertRaises((OSError, ValueError)):
-            HELPERS.write_managed_env(link, {"VPN_MODE": "secure-core"})
+            DOTENV.write_managed_env(link, {"VPN_MODE": "secure-core"})
         self.assertEqual(target.read_text(), "KEEP=1\n")
 
         # M11 & L7: Inspect the actual temporary basename created by
@@ -711,15 +899,15 @@ class SmallHelperTests(ScriptTestCase):
         env_real.write_text("KEEP=1\n")
         env_real.chmod(0o600)
         created_temps: list[str] = []
-        orig_os_open = HELPERS.os.open
+        orig_os_open = os.open
 
         def spy_open(path_arg, flags, mode=0o777, *, dir_fd=None):
             if isinstance(path_arg, str) and "env-" in path_arg:
                 created_temps.append(path_arg)
             return orig_os_open(path_arg, flags, mode, dir_fd=dir_fd)
 
-        with patch.object(HELPERS.os, "open", side_effect=spy_open):
-            HELPERS.write_managed_env(env_real, {"VPN_MODE": "secure-core"})
+        with patch.object(os, "open", side_effect=spy_open):
+            DOTENV.write_managed_env(env_real, {"VPN_MODE": "secure-core"})
         self.assertEqual(len(created_temps), 1)
         self.assertTrue(created_temps[0].startswith(".env-"))
         ignore_check = subprocess.run(
@@ -741,12 +929,12 @@ class SmallHelperTests(ScriptTestCase):
             },
         ]
         self.assertEqual(
-            HELPERS.compose_inventory(json.dumps(oneoff_rows)),
+            COMPOSE_CHECKS.compose_inventory(json.dumps(oneoff_rows)),
             ["gluetun-id", "-", "-"],
         )
         oneoff_rows[1]["State"] = "running"
         with self.assertRaisesRegex(ValueError, "one-off"):
-            HELPERS.compose_inventory(json.dumps(oneoff_rows))
+            COMPOSE_CHECKS.compose_inventory(json.dumps(oneoff_rows))
         sole_oneoff = [
             {
                 "Service": "trackers-sync",
@@ -756,17 +944,17 @@ class SmallHelperTests(ScriptTestCase):
             }
         ]
         with self.assertRaisesRegex(ValueError, "one-off"):
-            HELPERS.compose_inventory(json.dumps(sole_oneoff))
+            COMPOSE_CHECKS.compose_inventory(json.dumps(sole_oneoff))
         rows_220 = [
             {"Service": "gluetun", "ID": "gluetun-id", "State": "running"},
             {"Service": "gluetun", "ID": "oneoff-220", "State": "exited"},
         ]
         self.assertEqual(
-            HELPERS.compose_needs_label_ids(json.dumps(rows_220)),
+            COMPOSE_CHECKS.compose_needs_label_ids(json.dumps(rows_220)),
             ["gluetun-id", "oneoff-220"],
         )
         self.assertEqual(
-            HELPERS.compose_inventory(
+            COMPOSE_CHECKS.compose_inventory(
                 json.dumps(rows_220), {"gluetun-id": False, "oneoff-220": True}
             ),
             ["gluetun-id", "-", "-"],
@@ -775,7 +963,7 @@ class SmallHelperTests(ScriptTestCase):
         # H4 & H2: ipv6_global_routes skips table local route types and
         # preserves forwarding matches alongside `throw` in either order.
         self.assertEqual(
-            HELPERS.ipv6_global_routes(
+            NETNS.ipv6_global_routes(
                 "local 2001:db8::1 dev lo table local\n"
                 "multicast ff00::/8 dev eth0 table local\n"
                 "anycast 2001:db8::/64 dev eth0 table local\n"
@@ -786,10 +974,9 @@ class SmallHelperTests(ScriptTestCase):
         for mixed in (
             "throw 2000::/3 dev lo table 50\n"
             "2000::/3 via fe80::1 dev eth0 table 100 metric 100\n",
-            "2000::/3 via fe80::1 dev eth0 table 100\n"
-            "throw default dev lo table 200\n",
+            "2000::/3 via fe80::1 dev eth0 table 100\nthrow default dev lo table 200\n",
         ):
-            routes_out = HELPERS.ipv6_global_routes(mixed)
+            routes_out = NETNS.ipv6_global_routes(mixed)
             self.assertEqual(len(routes_out), 1, routes_out)
 
         # M7 & M9: listen_binding distinguishes unassigned, elsewhere, ambiguous.
@@ -803,53 +990,50 @@ class SmallHelperTests(ScriptTestCase):
         on_eth0 = "   1: 1E00580A:1AE1 00000000:0000 0A 0"  # 10.88.0.30:6881
         on_shared = "   2: 0200020A:1AE1 00000000:0000 0A 0"  # 10.2.0.2:6881
         self.assertEqual(
-            HELPERS.listen_binding(addrs, f"{header}\n{stale_tun0}", 6881),
+            NETNS.listen_binding(addrs, f"{header}\n{stale_tun0}", 6881),
             "unassigned 10.2.0.1",
         )
         self.assertEqual(
-            HELPERS.listen_binding(addrs, f"{header}\n{on_eth0}", 6881),
+            NETNS.listen_binding(addrs, f"{header}\n{on_eth0}", 6881),
             "elsewhere 10.88.0.30",
         )
         overlap_addrs = addrs + "\n2: eth0    inet 10.2.0.2/32 scope global eth0"
         self.assertEqual(
-            HELPERS.listen_binding(overlap_addrs, f"{header}\n{on_shared}", 6881),
+            NETNS.listen_binding(overlap_addrs, f"{header}\n{on_shared}", 6881),
             "ambiguous 10.2.0.2",
         )
 
         # M1 & L5: partial parked preferences stay indeterminate; malformed values
         # are redacted; invalid tun0 port with missing key stays a violation.
         partial_parked = {
-            key: expected for _, key, expected in HELPERS.QBT_SETTINGS if key
+            key: expected for _, key, expected in QBT_POLICY.QBT_SETTINGS if key
         }
         partial_parked["random_port"] = True
         partial_parked["current_network_interface"] = "lo"
-        with self.assertRaises(HELPERS.PreferencesError):
-            HELPERS.evaluate_preferences(partial_parked)
+        with self.assertRaises(QBT_POLICY.PreferencesError):
+            QBT_POLICY.evaluate_preferences(partial_parked)
 
         partial_bad_port = {"current_network_interface": "tun0", "listen_port": 70000}
-        _, bad_port_violations = HELPERS.evaluate_preferences(partial_bad_port)
+        _, bad_port_violations = QBT_POLICY.evaluate_preferences(partial_bad_port)
         self.assertTrue(any("listen_port" in v for v in bad_port_violations))
 
         partial = {
             "current_network_interface": "tun0",
             "autorun_enabled": "UNTRUSTED_PAYLOAD",
         }
-        _, partial_violations = HELPERS.evaluate_preferences(partial)
+        _, partial_violations = QBT_POLICY.evaluate_preferences(partial)
         self.assertTrue(any("autorun_enabled" in v for v in partial_violations))
         self.assertNotIn("UNTRUSTED_PAYLOAD", "\n".join(partial_violations))
         partial_iface = {"current_network_interface": "SECRET_IFACE"}
-        _, iface_violations = HELPERS.evaluate_preferences(partial_iface)
-        self.assertTrue(
-            any("current_network_interface" in v for v in iface_violations)
-        )
+        _, iface_violations = QBT_POLICY.evaluate_preferences(partial_iface)
+        self.assertTrue(any("current_network_interface" in v for v in iface_violations))
         self.assertNotIn("SECRET_IFACE", "\n".join(iface_violations))
 
         # M6: bounded_output terminates child after stdout EOF when parent dies.
         child_pid_file = self.temporary_directory() / "post-eof-child.pid"
         helper_script = str(LIB / "stack_helpers.py")
         shell_cmd = (
-            "printf ok; exec >&-; "
-            f"echo $$ > {str(child_pid_file)!r}; exec sleep 60"
+            f"printf ok; exec >&-; echo $$ > {str(child_pid_file)!r}; exec sleep 60"
         )
         parent_script = (
             "import pathlib, subprocess, sys, time; "
@@ -919,17 +1103,16 @@ class SmallHelperTests(ScriptTestCase):
         import io
         from unittest import mock
 
-        HELPERS.check_python_version((3, 11, 0))
+        stack_helpers.check_python_version((3, 11, 0))
         stderr = io.StringIO()
         with (
-            mock.patch.object(HELPERS.sys, "stderr", stderr),
+            mock.patch.object(sys, "stderr", stderr),
             self.assertRaises(SystemExit) as exited,
         ):
-            HELPERS.check_python_version((3, 9, 6))
+            stack_helpers.check_python_version((3, 9, 6))
         self.assertEqual(exited.exception.code, 2)
         self.assertIn("Python 3.11 or newer", stderr.getvalue())
         self.assertIn("3.9", stderr.getvalue())
-
 
     def test_leak_mitigation_rules_cover_qbt_nat64_udp_gluetun_env_and_firewall(
         self,
@@ -953,11 +1136,13 @@ class SmallHelperTests(ScriptTestCase):
                 "[Preferences]\nProxy\\Type=2",
             ),
         ):
-            problems = HELPERS.qbt_config_problems(seed.replace(old_line, bad_line, 1))
+            problems = QBT_POLICY.qbt_config_problems(
+                seed.replace(old_line, bad_line, 1)
+            )
             self.assertTrue(problems, bad_line)
             self.assertNotIn("198.51.100.99", "\n".join(problems))
         self.assertEqual(
-            HELPERS.qbt_config_problems(
+            QBT_POLICY.qbt_config_problems(
                 seed.replace(
                     "PortForwardingEnabled=false",
                     "PortForwardingEnabled=false\nProxy\\Type=None",
@@ -968,11 +1153,11 @@ class SmallHelperTests(ScriptTestCase):
         )
 
         base_prefs = {
-            key: expected for _, key, expected in HELPERS.QBT_SETTINGS if key
+            key: expected for _, key, expected in QBT_POLICY.QBT_SETTINGS if key
         }
         base_prefs.update(current_network_interface="tun0", listen_port=6881)
         self.assertEqual(
-            HELPERS.evaluate_preferences({**base_prefs, "proxy_type": 0})[1], []
+            QBT_POLICY.evaluate_preferences({**base_prefs, "proxy_type": 0})[1], []
         )
         for bad_key, bad_val in (
             ("announce_ip", "198.51.100.10"),
@@ -981,7 +1166,7 @@ class SmallHelperTests(ScriptTestCase):
             ("proxy_type", 2),
             ("proxy_type", True),
         ):
-            _, violations = HELPERS.evaluate_preferences(
+            _, violations = QBT_POLICY.evaluate_preferences(
                 {**base_prefs, bad_key: bad_val}
             )
             self.assertTrue(
@@ -994,7 +1179,7 @@ class SmallHelperTests(ScriptTestCase):
             "64:ff9b::/96 via fe80::1 dev eth0\n"
             "64:ff9b:1::/48 via fe80::1 dev eth0\n"
         )
-        self.assertEqual(len(HELPERS.ipv6_global_routes(nat64_table)), 2)
+        self.assertEqual(len(NETNS.ipv6_global_routes(nat64_table)), 2)
 
         # UDP listener on wildcard fails even when TCP is bound on tun0; connected
         # UDP sockets (rem_port != 0 or st != 07) do not count as listeners.
@@ -1011,26 +1196,24 @@ class SmallHelperTests(ScriptTestCase):
             "   1: 00000000:1AE1 01010101:0050 01 0"
         )
         self.assertEqual(
-            HELPERS.listen_binding(addrs, tcp_tun0, 6881, udp_wild),
+            NETNS.listen_binding(addrs, tcp_tun0, 6881, udp_wild),
             "elsewhere 0.0.0.0",
         )
         self.assertEqual(
-            HELPERS.listen_binding(addrs, hdr, 6881, udp_tun0),
+            NETNS.listen_binding(addrs, hdr, 6881, udp_tun0),
             "bound 10.2.0.2",
         )
         with self.assertRaises(ValueError):
-            HELPERS.listen_binding(addrs, tcp_tun0, 6881, "no-header")
+            NETNS.listen_binding(addrs, tcp_tun0, 6881, "no-header")
 
         # Gluetun env containment checks.
         environment = gluetun_environment()
         valid_env = "\n".join(f"{key}={value}" for key, value in environment.items())
-        self.assertEqual(HELPERS.gluetun_env_settings(valid_env)[1], [])
+        self.assertEqual(NETNS.gluetun_env_settings(valid_env)[1], [])
         inherited = valid_env.replace("HTTPPROXY=off", "HTTPPROXY=")
-        self.assertEqual(HELPERS.gluetun_env_settings(inherited)[1], [])
+        self.assertEqual(NETNS.gluetun_env_settings(inherited)[1], [])
         for alias in ("PROXY", "TINYPROXY"):
-            self.assertTrue(
-                HELPERS.gluetun_env_settings(inherited + f"\n{alias}=on")[1]
-            )
+            self.assertTrue(NETNS.gluetun_env_settings(inherited + f"\n{alias}=on")[1])
         for bad_env in (
             "FIREWALL_ENABLED_DISABLING_IT_SHOOTS_YOU_IN_YOUR_FOOT=off",
             "FIREWALL_OUTBOUND_SUBNETS=10.89.0.0/24",
@@ -1043,7 +1226,7 @@ class SmallHelperTests(ScriptTestCase):
             "SHADOWSOCKS=on",
             "SOCKS5_ENABLED=on",
         ):
-            _, env_violations = HELPERS.gluetun_env_settings(valid_env + "\n" + bad_env)
+            _, env_violations = NETNS.gluetun_env_settings(valid_env + "\n" + bad_env)
             self.assertTrue(env_violations, bad_env)
 
         # Live namespace DNS and firewall containment rules.
@@ -1054,6 +1237,7 @@ class SmallHelperTests(ScriptTestCase):
             "-A OUTPUT -o lo -j ACCEPT\n"
             "-A OUTPUT ! -o tun0 -p udp -m udp --dport 53 -j DROP\n"
             "-A OUTPUT ! -o tun0 -p tcp -m tcp --dport 53 -j DROP\n"
+            "-A OUTPUT -s 10.2.0.2/32 ! -o tun0 -j DROP\n"
             "-A OUTPUT -s 10.89.0.2/32 -d 10.89.0.0/24 -o eth0 -j ACCEPT"
         )
         v6_fw = (
@@ -1063,18 +1247,18 @@ class SmallHelperTests(ScriptTestCase):
             "-A OUTPUT ! -o tun0 -p tcp --dport 53 -j DROP"
         )
         self.assertEqual(
-            HELPERS.namespace_containment(
+            NETNS.namespace_containment(
                 "nameserver 127.0.0.1\n", tcp_53, udp_53, v4_fw, v6_fw
             ),
             "ok",
         )
         self.assertTrue(
-            HELPERS.namespace_containment(
+            NETNS.namespace_containment(
                 "nameserver 1.1.1.1\n", tcp_53, udp_53, v4_fw, v6_fw
             ).startswith("not-ready ")
         )
         self.assertTrue(
-            HELPERS.namespace_containment(
+            NETNS.namespace_containment(
                 "nameserver 127.0.0.1\n", hdr, udp_53, v4_fw, v6_fw
             ).startswith("not-ready ")
         )
@@ -1085,7 +1269,7 @@ class SmallHelperTests(ScriptTestCase):
             "nameserver 127.0.0.1\nnameserver 1.1.1.1\n",
         ):
             self.assertTrue(
-                HELPERS.namespace_containment(
+                NETNS.namespace_containment(
                     bad_resolv, tcp_53, udp_53, v4_fw, v6_fw
                 ).startswith("fail "),
                 bad_resolv,
@@ -1103,11 +1287,61 @@ class SmallHelperTests(ScriptTestCase):
             shadowed_v4,
         ):
             self.assertTrue(
-                HELPERS.namespace_containment(
+                NETNS.namespace_containment(
                     "nameserver 127.0.0.1\n", tcp_53, udp_53, bad_v4, v6_fw
                 ).startswith("fail "),
                 bad_v4,
             )
+
+    def test_tunnel_source_drop_must_precede_conntrack(self) -> None:
+        drop = "-A OUTPUT -s 10.2.0.2/32 ! -o tun0 -j DROP\n"
+        conntrack = "-A OUTPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n"
+        rules = LIVE_IPTABLES_RULES
+        self.assertIn(drop + conntrack, rules)
+        self.assertIsNone(NETNS._firewall_rule_problem(rules, ipv6=False))
+        for name, broken in (
+            ("missing", rules.replace(drop, "")),
+            ("after conntrack", rules.replace(drop + conntrack, conntrack + drop)),
+            ("narrowed", rules.replace(drop, drop.replace("! -o", "-p tcp ! -o"))),
+            ("wrong interface", rules.replace(drop, drop.replace("! -o", "-o"))),
+            ("wrong address", rules.replace("10.2.0.2/32", "10.2.0.3/32")),
+        ):
+            with self.subTest(name):
+                self.assertNotEqual(broken, rules)
+                self.assertIn(
+                    "keeps tunnel traffic off other interfaces",
+                    NETNS._firewall_rule_problem(broken, ipv6=False) or "",
+                )
+
+    def test_containment_fails_when_the_drop_rule_misses_the_tunnel_address(
+        self,
+    ) -> None:
+        header = "  sl  local_address rem_address   st"
+        listener = f"{header}\n   0: 0100007F:0035 00000000:0000 %s 0"
+
+        def verdict(address: str) -> str:
+            return NETNS.namespace_containment(
+                "nameserver 127.0.0.1\n",
+                listener % "0A",
+                listener % "07",
+                LIVE_IPTABLES_RULES,
+                addresses=(
+                    "2: eth0    inet 172.18.0.2/16 scope global eth0\n"
+                    f"3: tun0    inet {address}/32 scope global tun0"
+                ),
+            )
+
+        self.assertEqual(verdict("10.2.0.2"), "ok")
+        self.assertTrue(verdict("10.2.0.9").startswith("fail tun0 uses 10.2.0.9"))
+
+    def test_checker_launch_errors_are_unmade_checks(self) -> None:
+        # Exit 1 means "observed unsafe"; an error before any observation is 2.
+        for argv in (
+            ["checker-exec", str(REPO), "/elsewhere/check-connection.sh"],
+            ["checker-worker", str(REPO), "no-such-phase"],
+        ):
+            with self.subTest(argv[0]), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(HELPER_VERBS.main(argv), 2)
 
     def test_read_safe_text_handles_root_cwd_and_rejects_symlinks(self) -> None:
         if os.getuid() == 0:
@@ -1127,21 +1361,21 @@ class SmallHelperTests(ScriptTestCase):
         # GUI apps launched from Finder/Dock/open run with cwd="/"; reading
         # absolute user-owned state files must succeed.
         self.assertEqual(
-            HELPERS.read_safe_text(env_file, max_bytes=1024),
+            FS_SECURITY.read_safe_text(env_file, max_bytes=1024),
             "DOWNLOADS_PATH=/Users/example/Downloads\n",
         )
         # Symlinked parents and files remain rejected even from cwd="/".
         with self.assertRaises((OSError, ValueError)):
-            HELPERS.read_safe_text(symlink_dir / ".env", max_bytes=1024)
+            FS_SECURITY.read_safe_text(symlink_dir / ".env", max_bytes=1024)
         with self.assertRaises((OSError, ValueError)):
-            HELPERS.read_safe_text(symlink_file, max_bytes=1024)
+            FS_SECURITY.read_safe_text(symlink_file, max_bytes=1024)
         # Paths inside an explicit base_dir still walk strictly.
         sub = root / "sub"
         sub.mkdir()
         sub_link = sub / "dir-link"
         sub_link.symlink_to(root)
         with self.assertRaises((OSError, ValueError)):
-            HELPERS.open_parent_directory(sub_link / ".env", base_dir=root)
+            FS_SECURITY.open_parent_directory(sub_link / ".env", base_dir=root)
 
     def test_split_proton_catalog_and_qbt_hardening_defaults(self) -> None:
         # Gluetun v3.41+ writes per-provider files under state/servers/protonvpn.json.
@@ -1168,16 +1402,14 @@ class SmallHelperTests(ScriptTestCase):
             + "\n"
         )
         legacy_path = state_dir / "servers.json"
+        self.assertEqual(CATALOG.resolve_proton_catalog_path(legacy_path), split_file)
+        self.assertEqual(CATALOG.catalog_timestamp(legacy_path), 1765900000)
         self.assertEqual(
-            HELPERS.resolve_proton_catalog_path(legacy_path), split_file
-        )
-        self.assertEqual(HELPERS.catalog_timestamp(legacy_path), 1765900000)
-        self.assertEqual(
-            HELPERS.countries_from_catalog(legacy_path, "port-forwarding"),
+            CATALOG.countries_from_catalog(legacy_path, "port-forwarding"),
             ["Switzerland"],
         )
         self.assertEqual(
-            HELPERS.proton_server(legacy_path, "198.51.100.42"),
+            CATALOG.proton_server(legacy_path, "198.51.100.42"),
             ("Switzerland", "CH#42"),
         )
 
@@ -1185,7 +1417,7 @@ class SmallHelperTests(ScriptTestCase):
         # security/privacy defaults; explicitly disabling SSRF or HTTPS cert
         # validation is rejected both on disk and in live Web API preferences.
         seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
-        self.assertEqual(HELPERS.qbt_config_problems(seed), [])
+        self.assertEqual(QBT_POLICY.qbt_config_problems(seed), [])
         self.assertIn("Session\\BlockPeersOnPrivilegedPorts=true", seed)
         self.assertIn("Session\\SSRFMitigation=true", seed)
         self.assertIn("Session\\ValidateHTTPSTrackerCertificate=true", seed)
@@ -1200,15 +1432,17 @@ class SmallHelperTests(ScriptTestCase):
                 "Session\\ValidateHTTPSTrackerCertificate=false",
             ),
         ):
-            self.assertTrue(HELPERS.qbt_config_problems(bad_seed))
+            self.assertTrue(QBT_POLICY.qbt_config_problems(bad_seed))
 
         base_prefs = {
             "current_network_interface": "tun0",
             "listen_port": 51820,
-            **{key: expected for _, key, expected in HELPERS.QBT_SETTINGS if key},
+            **{key: expected for _, key, expected in QBT_POLICY.QBT_SETTINGS if key},
         }
         for bad_key in ("ssrf_mitigation", "validate_https_tracker_certificate"):
-            _, violations = HELPERS.evaluate_preferences({**base_prefs, bad_key: False})
+            _, violations = QBT_POLICY.evaluate_preferences(
+                {**base_prefs, bad_key: False}
+            )
             self.assertTrue(any(bad_key in v for v in violations), bad_key)
 
     def test_qbittorrent_53_migrated_webui_and_upnp_schema(self):
@@ -1239,9 +1473,9 @@ class SmallHelperTests(ScriptTestCase):
             "Port=8080\n"
             "UseUPnP=false\n"
         )
-        self.assertEqual(HELPERS.qbt_migration_version(migrated), 12)
-        self.assertEqual(HELPERS.qbt_config_problems(migrated), [])
-        self.assertTrue(HELPERS.qbt_password_configured(migrated))
+        self.assertEqual(QBT_POLICY.qbt_migration_version(migrated), 12)
+        self.assertEqual(QBT_POLICY.qbt_config_problems(migrated), [])
+        self.assertTrue(QBT_POLICY.qbt_password_configured(migrated))
 
         # Missing/unsafe settings in [WebUI] or [Network] must be rejected.
         for bad_variant, expected in (
@@ -1293,7 +1527,7 @@ class SmallHelperTests(ScriptTestCase):
             ),
         ):
             with self.subTest(expected=expected):
-                problems = HELPERS.qbt_config_problems(bad_variant)
+                problems = QBT_POLICY.qbt_config_problems(bad_variant)
                 self.assertTrue(
                     any(expected in problem for problem in problems), problems
                 )
@@ -1302,7 +1536,7 @@ class SmallHelperTests(ScriptTestCase):
         # rejected because qBittorrent 5.3+ will not re-run migrateWebUISettings.
         seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
         seed_marked_v12 = seed.replace("MigrationVersion=8", "MigrationVersion=12")
-        problems_v12 = HELPERS.qbt_config_problems(seed_marked_v12)
+        problems_v12 = QBT_POLICY.qbt_config_problems(seed_marked_v12)
         self.assertTrue(
             any("[WebUI] CSRFProtection=true" in p for p in problems_v12),
             problems_v12,
@@ -1310,10 +1544,10 @@ class SmallHelperTests(ScriptTestCase):
 
         # Pre-5.3 config with an unsafe [WebUI] override is also rejected.
         self.assertTrue(
-            HELPERS.qbt_config_problems(seed + "\n[WebUI]\nCSRFProtection=false\n")
+            QBT_POLICY.qbt_config_problems(seed + "\n[WebUI]\nCSRFProtection=false\n")
         )
         self.assertTrue(
-            HELPERS.qbt_config_problems(
+            QBT_POLICY.qbt_config_problems(
                 seed + "\n[WebUI]\nReverseProxySupportEnabled=true\n"
             )
         )
@@ -1326,7 +1560,7 @@ class SmallHelperTests(ScriptTestCase):
             "General\\Locale=en\n",
             'General\\Locale=en\nWebUI\\Password_PBKDF2="@ByteArray(c2FsdA==:aGFzaA==)"\n',
         )
-        self.assertFalse(HELPERS.qbt_password_configured(stale_pw_only))
+        self.assertFalse(QBT_POLICY.qbt_password_configured(stale_pw_only))
 
     def test_qt_ini_differentials_firewall_chains_echo_urls_and_secret_links(
         self,
@@ -1366,12 +1600,12 @@ class SmallHelperTests(ScriptTestCase):
             seed + "\nBittorrent\\LSD=true\n",
             seed + "\nAdvanced\\AnonymousMode=false\n",
         ):
-            self.assertTrue(HELPERS.qbt_config_problems(smuggled), smuggled[-80:])
+            self.assertTrue(QBT_POLICY.qbt_config_problems(smuggled), smuggled[-80:])
 
         base_prefs = {
             "current_network_interface": "tun0",
             "listen_port": 51820,
-            **{key: expected for _, key, expected in HELPERS.QBT_SETTINGS if key},
+            **{key: expected for _, key, expected in QBT_POLICY.QBT_SETTINGS if key},
         }
         for bad_key, bad_val in (
             ("autorun_on_torrent_finished_enabled", True),
@@ -1381,7 +1615,7 @@ class SmallHelperTests(ScriptTestCase):
             ("listen_port", 8000),
             ("listen_port", 8080),
         ):
-            _, violations = HELPERS.evaluate_preferences(
+            _, violations = QBT_POLICY.evaluate_preferences(
                 {**base_prefs, bad_key: bad_val}
             )
             self.assertTrue(violations, (bad_key, bad_val))
@@ -1397,7 +1631,7 @@ class SmallHelperTests(ScriptTestCase):
             "0.0.0.1",
             "255.255.255.255",
         ):
-            self.assertIsNone(HELPERS.canonical_ipv4(non_public_v4), non_public_v4)
+            self.assertIsNone(NETNS.canonical_ipv4(non_public_v4), non_public_v4)
         for non_public_v6 in (
             "::1",
             "::",
@@ -1408,9 +1642,9 @@ class SmallHelperTests(ScriptTestCase):
             "::ffff:203.0.113.1",
             "100::1",
         ):
-            self.assertIsNone(HELPERS.canonical_ipv6(non_public_v6), non_public_v6)
-        self.assertEqual(HELPERS.canonical_ipv6("2001:db8::1"), "2001:db8::1")
-        self.assertEqual(HELPERS.canonical_ipv6("64:ff9b::1.1.1.1"), "64:ff9b::101:101")
+            self.assertIsNone(NETNS.canonical_ipv6(non_public_v6), non_public_v6)
+        self.assertEqual(NETNS.canonical_ipv6("2001:db8::1"), "2001:db8::1")
+        self.assertEqual(NETNS.canonical_ipv6("64:ff9b::1.1.1.1"), "64:ff9b::101:101")
         for bad_url in (
             "@".join(("https://user:pass", "api.ipify.org/")),
             "https://127.0.0.1:8443/ip",
@@ -1423,13 +1657,11 @@ class SmallHelperTests(ScriptTestCase):
             "https://2130706433/ip",
             "https://[::1]/ip",
         ):
-            self.assertFalse(HELPERS.is_safe_https_echo_url(bad_url), bad_url)
-        self.assertTrue(HELPERS.is_safe_https_echo_url("https://api.ipify.org"))
+            self.assertFalse(NETNS.is_safe_https_echo_url(bad_url), bad_url)
+        self.assertTrue(NETNS.is_safe_https_echo_url("https://api.ipify.org"))
 
         # HTTPPROXY=off no longer masks PROXY=on or TINYPROXY=on; drift vars checked.
-        valid_env = "\n".join(
-            f"{k}={v}" for k, v in gluetun_environment().items()
-        )
+        valid_env = "\n".join(f"{k}={v}" for k, v in gluetun_environment().items())
         for extra_bad in (
             "PROXY=on",
             "TINYPROXY=on",
@@ -1443,7 +1675,7 @@ class SmallHelperTests(ScriptTestCase):
             "DNS_UPSTREAM_RESOLVERS=quad9 unsecured",
             "BLOCK_MALICIOUS=off",
         ):
-            _, env_v = HELPERS.gluetun_env_settings(valid_env + "\n" + extra_bad)
+            _, env_v = NETNS.gluetun_env_settings(valid_env + "\n" + extra_bad)
             self.assertTrue(env_v, extra_bad)
 
         # Complete firewall chain & port-8000 listener checks (matching Gluetun's
@@ -1453,6 +1685,7 @@ class SmallHelperTests(ScriptTestCase):
             "-A OUTPUT -o lo -j ACCEPT\n"
             "-A OUTPUT ! -o tun0 -p tcp -m tcp --dport 53 -j DROP\n"
             "-A OUTPUT ! -o tun0 -p udp -m udp --dport 53 -j DROP\n"
+            "-A OUTPUT -s 10.2.0.2/32 ! -o tun0 -j DROP\n"
             "-A OUTPUT -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n"
             "-A OUTPUT -d 185.159.157.10/32 -o eth0 -p udp --dport 51820 -j ACCEPT\n"
             "-A OUTPUT -s 172.18.0.2/32 -d 172.18.0.0/16 -o eth0 -j ACCEPT\n"
@@ -1463,11 +1696,18 @@ class SmallHelperTests(ScriptTestCase):
             "-A INPUT -d 10.89.0.0/24 -i eth0 -j ACCEPT\n"
             "-A INPUT -i tun0 -p tcp -m tcp --dport 49152 -j ACCEPT"
         )
-        self.assertIsNone(HELPERS._firewall_rule_problem(base_fw, ipv6=False))
+        self.assertIsNone(NETNS._firewall_rule_problem(base_fw, ipv6=False))
         for bad_rule in (
             "-A OUTPUT -o eth0 -j ACCEPT",
             "-A OUTPUT -d 1.1.1.1/32 -o eth0 -j ACCEPT",
             "-A OUTPUT -d 1.1.1.1/32 -o eth0 -p udp --dport 53 -j ACCEPT",
+            "-A OUTPUT -d 1.1.1.1/32 -o eth0 -p tcp --dport 443 -j ACCEPT",
+            "-A OUTPUT -d 1.1.1.1/32 -p udp --dport 51820 -j ACCEPT",
+            "-A OUTPUT -d 1.1.1.1/32 ! -o eth0 -p udp --dport 51820 -j ACCEPT",
+            "-A OUTPUT -d 1.1.1.1/32 -o eth0 -p udp --dport 1:65535 -j ACCEPT",
+            "-A OUTPUT -d 1.1.1.1/32 -o eth0 -p udp --dport 443 -j ACCEPT",
+            "-A OUTPUT -m conntrack --ctstate NEW,RELATED,ESTABLISHED -j ACCEPT",
+            "-A OUTPUT -m state --state NEW -j ACCEPT",
             "-A OUTPUT -j CUSTOM_CHAIN",
             "-A INPUT -j ACCEPT",
             "-A INPUT -i eth0 -j ACCEPT",
@@ -1476,11 +1716,21 @@ class SmallHelperTests(ScriptTestCase):
             "-A INPUT -i tun0 -d 10.2.0.2/32 -j ACCEPT",
             "-A INPUT -i tun0 -p tcp --dport 8080 -j ACCEPT",
             "-A INPUT -i tun0 -p tcp --dport 8000 -j ACCEPT",
+            "-A INPUT -i tun0 -p tcp --dport 8889 -j ACCEPT",
             "-A FORWARD -j ACCEPT",
         ):
             self.assertIsNotNone(
-                HELPERS._firewall_rule_problem(base_fw + "\n" + bad_rule, ipv6=False),
+                NETNS._firewall_rule_problem(base_fw + "\n" + bad_rule, ipv6=False),
                 bad_rule,
+            )
+
+        for policy in ("INPUT", "FORWARD", "OUTPUT"):
+            self.assertIsNotNone(
+                NETNS._firewall_rule_problem(
+                    base_fw.replace(f"-P {policy} DROP", f"-P {policy} ACCEPT"),
+                    ipv6=False,
+                ),
+                policy,
             )
 
         base_fw6 = (
@@ -1495,7 +1745,7 @@ class SmallHelperTests(ScriptTestCase):
             "-A INPUT -d ff02::1:ff00:0/104 -i eth0 -j ACCEPT\n"
             "-A INPUT -d fe80::/64 -i eth0 -j ACCEPT"
         )
-        self.assertIsNone(HELPERS._firewall_rule_problem(base_fw6, ipv6=True))
+        self.assertIsNone(NETNS._firewall_rule_problem(base_fw6, ipv6=True))
         for bad_v6_rule in (
             "-A OUTPUT -d ff0e::/16 -o eth0 -j ACCEPT",
             "-A OUTPUT -d ::ffff:1.1.1.1/128 -o eth0 -j ACCEPT",
@@ -1503,9 +1753,7 @@ class SmallHelperTests(ScriptTestCase):
             "-A INPUT -d 2001:db8::/32 -i eth0 -j ACCEPT",
         ):
             self.assertIsNotNone(
-                HELPERS._firewall_rule_problem(
-                    base_fw6 + "\n" + bad_v6_rule, ipv6=True
-                ),
+                NETNS._firewall_rule_problem(base_fw6 + "\n" + bad_v6_rule, ipv6=True),
                 bad_v6_rule,
             )
 
@@ -1513,13 +1761,13 @@ class SmallHelperTests(ScriptTestCase):
         opt_root = self.temporary_directory()
         missing_conf = opt_root / "qBittorrent_new.conf"
         self.assertEqual(
-            HELPERS.main(["qbt-config", "--optional", "--", str(missing_conf)]), 0
+            HELPER_VERBS.main(["qbt-config", "--optional", "--", str(missing_conf)]), 0
         )
         empty_conf = opt_root / "empty_new.conf"
         empty_conf.write_text("")
         empty_conf.chmod(0o600)
         self.assertEqual(
-            HELPERS.main(
+            HELPER_VERBS.main(
                 ["qbt-config", "--optional", "--allow-empty", "--", str(empty_conf)]
             ),
             0,
@@ -1527,7 +1775,7 @@ class SmallHelperTests(ScriptTestCase):
         dangling = opt_root / "dangling.conf"
         dangling.symlink_to(opt_root / "does-not-exist")
         self.assertEqual(
-            HELPERS.main(["qbt-config", "--optional", "--", str(dangling)]), 1
+            HELPER_VERBS.main(["qbt-config", "--optional", "--", str(dangling)]), 1
         )
 
         # sanitize-lines tolerates invalid UTF-8 bytes without failing.
@@ -1590,7 +1838,7 @@ class SmallHelperTests(ScriptTestCase):
         udp_53 = f"{hdr}\n   0: 0100007F:0035 00000000:0000 07 0"
         self.assertIn(
             "port 8000",
-            HELPERS.namespace_containment(
+            NETNS.namespace_containment(
                 "nameserver 127.0.0.1\n", tcp_wild_8000, udp_53, base_fw
             ),
         )
@@ -1603,12 +1851,12 @@ class SmallHelperTests(ScriptTestCase):
         key_file.write_text("test-wg-key\n")
         key_file.chmod(0o600)
         self.assertEqual(
-            HELPERS.main(["validate-secret-file", "--", str(key_file)]), 0
+            HELPER_VERBS.main(["validate-secret-file", "--", str(key_file)]), 0
         )
         hardlink = sec_root / "leaked-link"
         hardlink.hardlink_to(key_file)
         self.assertNotEqual(
-            HELPERS.main(["validate-secret-file", "--", str(key_file)]), 0
+            HELPER_VERBS.main(["validate-secret-file", "--", str(key_file)]), 0
         )
 
     def test_qbt_backfill_missing_upgrade_defaults(self):
@@ -1639,12 +1887,13 @@ class SmallHelperTests(ScriptTestCase):
             "Port=8080\n"
             "UseUPnP=false\n"
         )
-        updated, added = HELPERS.qbt_backfill_missing_defaults(legacy_v12)
+        updated, added = QBT_POLICY.qbt_backfill_missing_defaults(legacy_v12)
         self.assertEqual(
             added,
             [
                 "[BitTorrent] Session\\BlockPeersOnPrivilegedPorts=true",
                 "[BitTorrent] Session\\WebTorrentSTUNServer=",
+                '[WebUI] ServerDomains="127.0.0.1;localhost"',
             ],
         )
         self.assertIn(
@@ -1655,11 +1904,11 @@ class SmallHelperTests(ScriptTestCase):
             "[Meta]\n",
             updated,
         )
-        self.assertEqual(HELPERS.qbt_config_problems(updated), [])
-        self.assertTrue(HELPERS.qbt_password_configured(updated))
+        self.assertEqual(QBT_POLICY.qbt_config_problems(updated), [])
+        self.assertTrue(QBT_POLICY.qbt_password_configured(updated))
 
         # Idempotent when all defaults are already present, and partial when one is.
-        again, added_again = HELPERS.qbt_backfill_missing_defaults(updated)
+        again, added_again = QBT_POLICY.qbt_backfill_missing_defaults(updated)
         self.assertEqual(added_again, [])
         self.assertEqual(again, updated)
 
@@ -1667,12 +1916,50 @@ class SmallHelperTests(ScriptTestCase):
             "Session\\Port=41637\n",
             "Session\\Port=41637\nSession\\BlockPeersOnPrivilegedPorts=true\n",
         )
-        partial_updated, partial_added = HELPERS.qbt_backfill_missing_defaults(partial)
-        self.assertEqual(partial_added, ["[BitTorrent] Session\\WebTorrentSTUNServer="])
+        partial_updated, partial_added = QBT_POLICY.qbt_backfill_missing_defaults(
+            partial
+        )
+        self.assertEqual(
+            partial_added,
+            [
+                "[BitTorrent] Session\\WebTorrentSTUNServer=",
+                '[WebUI] ServerDomains="127.0.0.1;localhost"',
+            ],
+        )
+
+        # qBittorrent's own default accepts every name and is replaced. Names that
+        # someone chose are kept.
+        for chosen, expected in {
+            "*": '"127.0.0.1;localhost"',
+            '"*;localhost"': '"127.0.0.1;localhost"',
+            '"127.0.0.1;qbt.test"': '"127.0.0.1;qbt.test"',
+        }.items():
+            with self.subTest(chosen=chosen):
+                section = f"[WebUI]\nServerDomains={chosen}\n"
+                named, _ = QBT_POLICY.qbt_backfill_missing_defaults(
+                    legacy_v12.replace("[WebUI]\n", section)
+                )
+                self.assertEqual(
+                    [line for line in named.splitlines() if "ServerDomains" in line],
+                    [f"ServerDomains={expected}"],
+                )
+        # Before 5.3 the key lives in [Preferences]. Private mode has its own rules.
+        seed_text = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
+        self.assertIn('WebUI\\ServerDomains="127.0.0.1;localhost"\n', seed_text)
+        private, _ = QBT_POLICY.qbt_apply_tracker_mode_text(
+            seed_text.replace('"127.0.0.1;localhost"', "*"), "private"
+        )
+        restored, added = QBT_POLICY.qbt_backfill_missing_defaults(
+            private, tracker_mode="private"
+        )
+        self.assertEqual(
+            added, ['[Preferences] WebUI\\ServerDomains="127.0.0.1;localhost"']
+        )
+        self.assertEqual(restored.count("ServerDomains"), 1)
         self.assertEqual(
             partial_updated.count("Session\\BlockPeersOnPrivilegedPorts="), 1
         )
-        self.assertEqual(HELPERS.qbt_config_problems(partial_updated), [])
+        self.assertEqual(QBT_POLICY.qbt_config_problems(partial_updated), [])
 
         # CLI `qbt-prepare-config` leaves existing profiles untouched without
         # `--backfill-missing`, backfills both qBittorrent.conf and non-empty
@@ -1780,10 +2067,10 @@ class SmallHelperTests(ScriptTestCase):
 class SharedProxyHelperTests(ScriptTestCase):
     def test_resolve_stack_topology_and_parse_proxy_port(self) -> None:
         self.assertEqual(
-            HELPERS.resolve_stack_topology(None, environ={}), ("full", False, 8888)
+            COMPOSE.resolve_stack_topology(None, environ={}), ("full", False, 8888)
         )
         self.assertEqual(
-            HELPERS.resolve_stack_topology(
+            COMPOSE.resolve_stack_topology(
                 None,
                 environ={
                     "STACK_PROFILE": "full",
@@ -1795,11 +2082,11 @@ class SharedProxyHelperTests(ScriptTestCase):
         )
         # vpn-only implicitly enables proxy when VPN_PROXY_ENABLED is unset.
         self.assertEqual(
-            HELPERS.resolve_stack_topology(None, environ={"STACK_PROFILE": "vpn-only"}),
+            COMPOSE.resolve_stack_topology(None, environ={"STACK_PROFILE": "vpn-only"}),
             ("vpn-only", True, 8888),
         )
         self.assertEqual(
-            HELPERS.resolve_stack_topology(
+            COMPOSE.resolve_stack_topology(
                 None,
                 environ={
                     "STACK_PROFILE": "vpn-only",
@@ -1821,59 +2108,57 @@ class SharedProxyHelperTests(ScriptTestCase):
             {"VPN_PROXY_ENABLED": "1", "VPN_PROXY_PORT": "08888"},
         ):
             with self.subTest(bad_env=bad_env), self.assertRaises(ValueError):
-                HELPERS.resolve_stack_topology(None, environ=bad_env)
+                COMPOSE.resolve_stack_topology(None, environ=bad_env)
 
     def test_ensure_proxy_secrets_lifecycle_and_validation(self) -> None:
         state_dir = self.temporary_directory() / "state"
         state_dir.mkdir(mode=0o700)
-        self.assertTrue(HELPERS.ensure_proxy_secrets(state_dir))
+        self.assertTrue(VPN_PROXY.ensure_proxy_secrets(state_dir))
 
         secrets_dir = state_dir / "secrets"
         values = {}
-        for name in HELPERS.PROXY_SECRET_FILES:
+        for name in CONSTANTS.PROXY_SECRET_FILES:
             path = secrets_dir / name
             self.assertTrue(path.is_file())
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             values[name] = path.read_text().strip()
             self.assertTrue(values[name])
         # Client and upstream credentials must be distinct.
-        self.assertNotEqual(
-            values["proxy_client_user"], values["proxy_upstream_user"]
-        )
+        self.assertNotEqual(values["proxy_client_user"], values["proxy_upstream_user"])
         self.assertNotEqual(
             values["proxy_client_password"], values["proxy_upstream_password"]
         )
 
         # Idempotent on repeat.
-        self.assertFalse(HELPERS.ensure_proxy_secrets(state_dir))
+        self.assertFalse(VPN_PROXY.ensure_proxy_secrets(state_dir))
         self.assertEqual(
-            HELPERS.read_proxy_client_credentials(state_dir),
+            VPN_PROXY.read_proxy_client_credentials(state_dir),
             (values["proxy_client_user"], values["proxy_client_password"]),
         )
 
         # Rotate replaces all four secret files.
-        self.assertTrue(HELPERS.ensure_proxy_secrets(state_dir, rotate=True))
+        self.assertTrue(VPN_PROXY.ensure_proxy_secrets(state_dir, rotate=True))
         rotated = {
             name: (secrets_dir / name).read_text().strip()
-            for name in HELPERS.PROXY_SECRET_FILES
+            for name in CONSTANTS.PROXY_SECRET_FILES
         }
-        for name in HELPERS.PROXY_SECRET_FILES:
+        for name in CONSTANTS.PROXY_SECRET_FILES:
             self.assertNotEqual(rotated[name], values[name])
 
         # Partial state fails closed rather than silently regenerating half.
         (secrets_dir / "proxy_upstream_password").unlink()
         with self.assertRaisesRegex(ValueError, "incomplete"):
-            HELPERS.ensure_proxy_secrets(state_dir)
+            VPN_PROXY.ensure_proxy_secrets(state_dir)
 
         # Group-readable secret file or colon in username fails closed.
         (secrets_dir / "proxy_upstream_password").write_text("fresh-secret\n")
         (secrets_dir / "proxy_upstream_password").chmod(0o644)
         with self.assertRaisesRegex(ValueError, "mode 600"):
-            HELPERS.ensure_proxy_secrets(state_dir)
+            VPN_PROXY.ensure_proxy_secrets(state_dir)
         (secrets_dir / "proxy_upstream_password").chmod(0o600)
         (secrets_dir / "proxy_client_user").write_text("bad:user\n")
         with self.assertRaisesRegex(ValueError, "must not contain ':'"):
-            HELPERS.read_proxy_client_credentials(state_dir)
+            VPN_PROXY.read_proxy_client_credentials(state_dir)
 
     def test_gluetun_env_settings_enforces_proxy_and_dns_rebinding_rules(self) -> None:
         base_env = [
@@ -1894,12 +2179,12 @@ class SharedProxyHelperTests(ScriptTestCase):
             "HTTPPROXY_USER_SECRETFILE=/run/secrets/proxy_upstream_user",
             "HTTPPROXY_PASSWORD_SECRETFILE=/run/secrets/proxy_upstream_password",
         ]
-        _, violations = HELPERS.gluetun_env_settings(
+        _, violations = NETNS.gluetun_env_settings(
             "\n".join(base_env), proxy_enabled=True
         )
         self.assertEqual(violations, [])
         # When proxy_enabled=False, HTTPPROXY=on must be rejected.
-        _, violations_off = HELPERS.gluetun_env_settings(
+        _, violations_off = NETNS.gluetun_env_settings(
             "\n".join(base_env), proxy_enabled=False
         )
         self.assertTrue(violations_off)
@@ -1919,19 +2204,19 @@ class SharedProxyHelperTests(ScriptTestCase):
                 key = override.split("=", 1)[0]
                 mutated = [e for e in base_env if not e.startswith(f"{key}=")]
                 mutated.append(override)
-                _, problems = HELPERS.gluetun_env_settings(
+                _, problems = NETNS.gluetun_env_settings(
                     "\n".join(mutated), proxy_enabled=True
                 )
                 self.assertTrue(problems, override)
 
     def test_validate_network_internal_and_compose_inventory_with_proxy(self) -> None:
         self.assertTrue(
-            HELPERS.validate_network_internal(
+            VPN_PROXY.validate_network_internal(
                 json.dumps([{"Name": "gluetun-vpn-clients", "Internal": True}])
             )
         )
         self.assertFalse(
-            HELPERS.validate_network_internal(
+            VPN_PROXY.validate_network_internal(
                 json.dumps([{"Name": "gluetun-vpn-clients", "Internal": False}])
             )
         )
@@ -1940,7 +2225,7 @@ class SharedProxyHelperTests(ScriptTestCase):
             {"Service": "vpn-proxy", "ID": "proxy-id"},
         ]
         self.assertEqual(
-            HELPERS.compose_inventory(json.dumps(rows), include_proxy=True),
+            COMPOSE_CHECKS.compose_inventory(json.dumps(rows), include_proxy=True),
             ["gluetun-id", "-", "-", "proxy-id"],
         )
 
@@ -1954,7 +2239,7 @@ class SharedProxyHelperTests(ScriptTestCase):
         (state / "state").mkdir(parents=True)
         (state / "secrets").mkdir(parents=True)
         (state / "secrets/wireguard_private_key").write_text("k\n")
-        for secret in HELPERS.PROXY_SECRET_FILES:
+        for secret in CONSTANTS.PROXY_SECRET_FILES:
             (state / "secrets" / secret).write_text("s\n")
 
         def mk_mount(src: Path, dst: str, rw: bool = False) -> dict[str, object]:
@@ -1990,7 +2275,7 @@ class SharedProxyHelperTests(ScriptTestCase):
                 },
                 **{
                     name: {"file": str(state / "secrets" / name)}
-                    for name in HELPERS.PROXY_SECRET_FILES
+                    for name in CONSTANTS.PROXY_SECRET_FILES
                 },
             },
             "networks": {
@@ -1998,7 +2283,7 @@ class SharedProxyHelperTests(ScriptTestCase):
                 "vpn-clients": {"name": "gluetun-vpn-clients", "internal": True},
             },
         }
-        HELPERS.validate_compose_mounts(
+        COMPOSE_CHECKS.validate_compose_mounts(
             vpn_only_cfg,
             state_dir=state,
             assets_dir=assets,
@@ -2009,7 +2294,7 @@ class SharedProxyHelperTests(ScriptTestCase):
         bad_cfg = json.loads(json.dumps(vpn_only_cfg))
         bad_cfg["services"]["vpn-proxy"]["volumes"][0]["read_only"] = False
         with self.assertRaisesRegex(ValueError, "proxy-guard.py"):
-            HELPERS.validate_compose_mounts(
+            COMPOSE_CHECKS.validate_compose_mounts(
                 bad_cfg,
                 state_dir=state,
                 assets_dir=assets,
@@ -2019,13 +2304,39 @@ class SharedProxyHelperTests(ScriptTestCase):
         bad_net = json.loads(json.dumps(vpn_only_cfg))
         bad_net["networks"]["vpn-clients"]["internal"] = False
         with self.assertRaisesRegex(ValueError, "internal"):
-            HELPERS.validate_compose_mounts(
+            COMPOSE_CHECKS.validate_compose_mounts(
                 bad_net,
                 state_dir=state,
                 assets_dir=assets,
                 profile="vpn-only",
                 proxy_enabled=True,
             )
+
+    def test_downloads_inside_a_cloud_synced_folder_are_refused(self) -> None:
+        # Such a folder uploads finished torrents over the normal connection.
+        home = self.temporary_directory()
+        for parent in (
+            "Library/Mobile Documents/com~apple~CloudDocs",
+            "Library/CloudStorage/Dropbox",
+        ):
+            folder = home / parent / "Torrents"
+            folder.mkdir(parents=True)
+            link = home / f"link-{Path(parent).name}"
+            link.symlink_to(folder)
+            for candidate in (folder, link):
+                with (
+                    self.subTest(str(candidate)),
+                    self.assertRaisesRegex(ValueError, "cloud-synced"),
+                ):
+                    HOST_PATHS._validate_bind_directory(
+                        candidate, "DOWNLOADS_PATH", roots=[]
+                    )
+        local = home / "Library/Caches/Torrents"
+        local.mkdir(parents=True)
+        self.assertEqual(
+            HOST_PATHS._validate_bind_directory(local, "DOWNLOADS_PATH", roots=[]),
+            local.resolve(),
+        )
 
     def test_validate_host_paths_rejects_watch_overlap_and_protected_dirs(self) -> None:
         root = self.temporary_directory()
@@ -2041,7 +2352,7 @@ class SharedProxyHelperTests(ScriptTestCase):
         watch_child = downloads / "nested-watch"
         watch_child.mkdir()
 
-        HELPERS.validate_host_paths(
+        HOST_PATHS.validate_host_paths(
             downloads,
             watch=watch_ok,
             code_dir=state,
@@ -2050,7 +2361,7 @@ class SharedProxyHelperTests(ScriptTestCase):
         )
         for bad_watch in (downloads, watch_child, root, state / "secrets"):
             with self.subTest(bad_watch=bad_watch), self.assertRaises(ValueError):
-                HELPERS.validate_host_paths(
+                HOST_PATHS.validate_host_paths(
                     downloads,
                     watch=bad_watch,
                     code_dir=state,
@@ -2066,7 +2377,7 @@ class SharedProxyHelperTests(ScriptTestCase):
         wf = target_dir / "watched_folders.json"
         wf.write_text(json.dumps({"/custom": {"recursive": True}}))
 
-        self.assertEqual(HELPERS.qbt_sync_watched_folders(cfg_root, True), "updated")
+        self.assertEqual(QBT_POLICY.qbt_sync_watched_folders(cfg_root, True), "updated")
         data = json.loads(wf.read_text())
         self.assertIn("/custom", data)
         self.assertEqual(
@@ -2080,13 +2391,19 @@ class SharedProxyHelperTests(ScriptTestCase):
             },
         )
         self.assertEqual(wf.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(HELPERS.qbt_sync_watched_folders(cfg_root, True), "unchanged")
+        self.assertEqual(
+            QBT_POLICY.qbt_sync_watched_folders(cfg_root, True), "unchanged"
+        )
 
-        self.assertEqual(HELPERS.qbt_sync_watched_folders(cfg_root, False), "removed")
+        self.assertEqual(
+            QBT_POLICY.qbt_sync_watched_folders(cfg_root, False), "removed"
+        )
         after = json.loads(wf.read_text())
         self.assertNotIn("/watch", after)
         self.assertIn("/custom", after)
-        self.assertEqual(HELPERS.qbt_sync_watched_folders(cfg_root, False), "unchanged")
+        self.assertEqual(
+            QBT_POLICY.qbt_sync_watched_folders(cfg_root, False), "unchanged"
+        )
 
     def test_alternative_webui_vuetorrent_passes_qbt_config_checks(self) -> None:
         seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
@@ -2094,9 +2411,9 @@ class SharedProxyHelperTests(ScriptTestCase):
             "WebUI\\Port=8080",
             "WebUI\\Port=8080\nWebUI\\AlternativeUIEnabled=true\nWebUI\\RootFolder=/config/vuetorrent",
         )
-        self.assertEqual(HELPERS.qbt_config_problems(pre_v11), [])
+        self.assertEqual(QBT_POLICY.qbt_config_problems(pre_v11), [])
         self.assertTrue(
-            HELPERS.qbt_config_problems(
+            QBT_POLICY.qbt_config_problems(
                 pre_v11.replace(
                     "WebUI\\CSRFProtection=true",
                     "WebUI\\CSRFProtection=false",
@@ -2132,9 +2449,9 @@ class SharedProxyHelperTests(ScriptTestCase):
             "RootFolder=/config/vuetorrent\n"
             "UseUPnP=false\n"
         )
-        self.assertEqual(HELPERS.qbt_config_problems(v12), [])
+        self.assertEqual(QBT_POLICY.qbt_config_problems(v12), [])
         self.assertTrue(
-            HELPERS.qbt_config_problems(
+            QBT_POLICY.qbt_config_problems(
                 v12.replace("HostHeaderValidation=true", "HostHeaderValidation=false")
             )
         )
@@ -2143,32 +2460,32 @@ class SharedProxyHelperTests(ScriptTestCase):
         root = self.temporary_directory()
         env_file = root / ".env"
         env_file.write_text("TZ=Europe/Berlin\n")
-        self.assertEqual(HELPERS.resolve_tracker_mode(env_file, environ={}), "public")
+        self.assertEqual(COMPOSE.resolve_tracker_mode(env_file, environ={}), "public")
         env_file.write_text("TZ=Europe/Berlin\nTRACKER_MODE=private\n")
-        self.assertEqual(HELPERS.resolve_tracker_mode(env_file, environ={}), "private")
+        self.assertEqual(COMPOSE.resolve_tracker_mode(env_file, environ={}), "private")
         env_file.write_text("TZ=Europe/Berlin\nTRACKER_MODE=hybrid\n")
         with self.assertRaisesRegex(ValueError, "TRACKER_MODE"):
-            HELPERS.resolve_tracker_mode(env_file, environ={})
+            COMPOSE.resolve_tracker_mode(env_file, environ={})
 
         seed = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
         # Public seed fails private mode validation (DHT/PeX/Anon/AddTrackers).
-        self.assertTrue(HELPERS.qbt_config_problems(seed, tracker_mode="private"))
+        self.assertTrue(QBT_POLICY.qbt_config_problems(seed, tracker_mode="private"))
 
-        private_text, changed = HELPERS.qbt_apply_tracker_mode_text(seed, "private")
+        private_text, changed = QBT_POLICY.qbt_apply_tracker_mode_text(seed, "private")
         self.assertTrue(changed)
         self.assertEqual(
-            HELPERS.qbt_config_problems(private_text, tracker_mode="private"), []
+            QBT_POLICY.qbt_config_problems(private_text, tracker_mode="private"), []
         )
         # Encryption=0 and 1 are accepted in private mode; 2 is rejected.
         self.assertEqual(
-            HELPERS.qbt_config_problems(
+            QBT_POLICY.qbt_config_problems(
                 private_text.replace("Session\\Encryption=0", "Session\\Encryption=1"),
                 tracker_mode="private",
             ),
             [],
         )
         self.assertTrue(
-            HELPERS.qbt_config_problems(
+            QBT_POLICY.qbt_config_problems(
                 private_text.replace("Session\\Encryption=0", "Session\\Encryption=2"),
                 tracker_mode="private",
             )
@@ -2193,7 +2510,7 @@ class SharedProxyHelperTests(ScriptTestCase):
         ):
             with self.subTest(bad_line=bad_line):
                 self.assertTrue(
-                    HELPERS.qbt_config_problems(
+                    QBT_POLICY.qbt_config_problems(
                         private_text.replace(bad_line, replacement),
                         tracker_mode="private",
                     )
@@ -2217,29 +2534,29 @@ class SharedProxyHelperTests(ScriptTestCase):
         cache_file = data_dir / "additional_trackers_from_url.txt"
         cache_file.write_text("https://stale.example.org/announce\n")
 
-        self.assertIsNotNone(HELPERS.qbt_url_trackers_cache_problem(config_root))
+        self.assertIsNotNone(QBT_POLICY.qbt_url_trackers_cache_problem(config_root))
         self.assertEqual(
-            HELPERS.qbt_sync_tracker_mode(config_root, "private"), "updated"
+            QBT_POLICY.qbt_sync_tracker_mode(config_root, "private"), "updated"
         )
         self.assertFalse(cache_file.exists())
-        self.assertIsNone(HELPERS.qbt_url_trackers_cache_problem(config_root))
+        self.assertIsNone(QBT_POLICY.qbt_url_trackers_cache_problem(config_root))
         synced_main = (conf_dir / "qBittorrent.conf").read_text()
         synced_new = (conf_dir / "qBittorrent_new.conf").read_text()
         self.assertEqual(
-            HELPERS.qbt_config_problems(synced_main, tracker_mode="private"), []
+            QBT_POLICY.qbt_config_problems(synced_main, tracker_mode="private"), []
         )
         self.assertEqual(
-            HELPERS.qbt_config_problems(synced_new, tracker_mode="private"), []
+            QBT_POLICY.qbt_config_problems(synced_new, tracker_mode="private"), []
         )
         self.assertNotIn("stale.example.org", synced_main)
 
         # Switching back to public restores public-mode invariants cleanly.
         self.assertEqual(
-            HELPERS.qbt_sync_tracker_mode(config_root, "public"), "updated"
+            QBT_POLICY.qbt_sync_tracker_mode(config_root, "public"), "updated"
         )
         restored = (conf_dir / "qBittorrent.conf").read_text()
         self.assertEqual(
-            HELPERS.qbt_config_problems(restored, tracker_mode="public"), []
+            QBT_POLICY.qbt_config_problems(restored, tracker_mode="public"), []
         )
 
     def test_evaluate_preferences_private_mode(self) -> None:
@@ -2270,11 +2587,13 @@ class SharedProxyHelperTests(ScriptTestCase):
             "add_trackers_url": "",
             "add_trackers_url_list": "",
         }
-        _, violations = HELPERS.evaluate_preferences(base_priv, tracker_mode="private")
+        _, violations = QBT_POLICY.evaluate_preferences(
+            base_priv, tracker_mode="private"
+        )
         self.assertEqual(violations, [])
 
         # Encryption=1 is also accepted in private mode; 2 is rejected.
-        _, v1 = HELPERS.evaluate_preferences(
+        _, v1 = QBT_POLICY.evaluate_preferences(
             {**base_priv, "encryption": 1}, tracker_mode="private"
         )
         self.assertEqual(v1, [])
@@ -2290,7 +2609,7 @@ class SharedProxyHelperTests(ScriptTestCase):
             ("add_trackers_url_list", "udp://stale.example.org:80"),
         ):
             with self.subTest(key=key):
-                _, bad = HELPERS.evaluate_preferences(
+                _, bad = QBT_POLICY.evaluate_preferences(
                     {**base_priv, key: bad_val}, tracker_mode="private"
                 )
                 self.assertTrue(bad, f"expected violation for {key}={bad_val!r}")
@@ -2299,34 +2618,36 @@ class SharedProxyHelperTests(ScriptTestCase):
             with self.subTest(missing=required_key):
                 missing_prefs = dict(base_priv)
                 missing_prefs.pop(required_key)
-                with self.assertRaises(HELPERS.PreferencesError):
-                    HELPERS.evaluate_preferences(missing_prefs, tracker_mode="private")
+                with self.assertRaises(QBT_POLICY.PreferencesError):
+                    QBT_POLICY.evaluate_preferences(
+                        missing_prefs, tracker_mode="private"
+                    )
 
         # Reserved internal port 8889 (Gluetun internal proxy) is rejected in
         # both live preferences and saved qBittorrent.conf validation.
-        _, v8889 = HELPERS.evaluate_preferences(
+        _, v8889 = QBT_POLICY.evaluate_preferences(
             {**base_priv, "listen_port": 8889}, tracker_mode="private"
         )
         self.assertTrue(any("listen_port" in msg for msg in v8889), v8889)
         seed_text = (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text()
         bad_conf = seed_text.replace("Session\\Port=0", "Session\\Port=8889", 1)
-        problems = HELPERS.qbt_config_problems(bad_conf)
+        problems = QBT_POLICY.qbt_config_problems(bad_conf)
         self.assertTrue(any("Session\\Port" in msg for msg in problems), problems)
 
     def test_stage_assets_skips_rewriting_unchanged_verified_files(self) -> None:
         state_dir = self.temporary_directory() / "split-state"
         state_dir.mkdir(mode=0o700)
-        assets_dir = HELPERS.stage_assets(REPO, state_dir)
+        assets_dir = HOST_PATHS.stage_assets(REPO, state_dir)
         auth_file = assets_dir / "gluetun/control-server-auth.toml"
         first_ino = auth_file.stat().st_ino
 
         # Repeating stage_assets with identical verified content preserves inodes.
-        HELPERS.stage_assets(REPO, state_dir)
+        HOST_PATHS.stage_assets(REPO, state_dir)
         self.assertEqual(auth_file.stat().st_ino, first_ino)
 
         # Tampering mode or content forces atomic replacement.
         auth_file.chmod(0o644)
-        HELPERS.stage_assets(REPO, state_dir)
+        HOST_PATHS.stage_assets(REPO, state_dir)
         self.assertEqual(auth_file.stat().st_mode & 0o777, 0o444)
 
 

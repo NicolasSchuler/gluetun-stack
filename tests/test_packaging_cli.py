@@ -8,12 +8,15 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import shutil
 import socket
 import stat
 import subprocess
 import sys
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,19 +24,44 @@ from support import (
     EFFECTIVE_COMPOSE_CONFIG,
     ENTRY_POINTS,
     GEOIP,
-    HELPERS,
     REPO,
     ScriptTestCase,
     build_mmdb,
     build_start_stack_project,
     install_fake_podman,
     install_fake_runtime_curl,
-    load_script,
     read_json_lines,
     write_executable,
 )
 
-CLI = load_script("stack_cli", "stack_cli.py")
+# support puts lib/ on sys.path, so the package imports must follow it.
+# isort: split
+from gluetun_stack import cli as CLI
+from gluetun_stack import compose_checks as COMPOSE_CHECKS
+from gluetun_stack import diagnose_redact as DIAGNOSE_REDACT
+from gluetun_stack import dotenv as DOTENV
+from gluetun_stack import host_paths as HOST_PATHS
+from gluetun_stack import lifecycle as LIFECYCLE
+from gluetun_stack import process as PROCESS
+from gluetun_stack import qbt_policy as QBT_POLICY
+from gluetun_stack import runtime as RUNTIME
+from gluetun_stack import status_report as STATUS_REPORT
+from gluetun_stack import vpn_proxy as VPN_PROXY
+from gluetun_stack.cli import completion as CLI_COMPLETION
+from gluetun_stack.cli import config as CLI_CONFIG
+from gluetun_stack.cli import diagnose as CLI_DIAGNOSE
+from gluetun_stack.cli import engine as CLI_ENGINE
+from gluetun_stack.cli import launchd as CLI_LAUNCHD
+from gluetun_stack.cli import migrate as CLI_MIGRATE
+from gluetun_stack.cli import qbt_password as CLI_QBT_PASSWORD
+from gluetun_stack.cli import reconnect as CLI_RECONNECT
+from gluetun_stack.cli import restart as CLI_RESTART
+from gluetun_stack.cli import runtime as CLI_RUNTIME
+from gluetun_stack.cli import settings as CLI_SETTINGS
+from gluetun_stack.cli import status as CLI_STATUS
+from gluetun_stack.cli import upgrade as CLI_UPGRADE
+from gluetun_stack.cli import wireguard_key as CLI_WIREGUARD_KEY
+
 VALID_WG_KEY = "A" * 43 + "="
 
 
@@ -62,6 +90,37 @@ def _install_code_bundle(code_dir: Path) -> None:
     (code_dir / "VERSION").write_text("1.0.0-test\n")
 
 
+class PythonLookupTests(ScriptTestCase):
+    def _lookup(self, code_dir: Path) -> str:
+        return subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                'code_dir=$1; . "$2"; stack_require_python; printf %s "$stack_python"',
+                "sh",
+                str(code_dir),
+                str(REPO / "lib/container-runtime.sh"),
+            ],
+            env={"PATH": os.environ["PATH"]},
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout
+
+    def test_command_inside_the_app_uses_the_python_shipped_with_it(self) -> None:
+        root = self.temporary_directory()
+        resources = root / "Gluetun Stack.app/Contents/Resources"
+        shipped = resources / "python/bin/python3"
+        shipped.parent.mkdir(parents=True)
+        write_executable(shipped, "#!/bin/sh\n")
+        self.assertEqual(self._lookup(resources / "stack"), str(shipped))
+
+        # A folder that only happens to sit next to a checkout is not trusted.
+        (root / "python/bin").mkdir(parents=True)
+        write_executable(root / "python/bin/python3", "#!/bin/sh\n")
+        self.assertEqual(self._lookup(root / "stack"), "python3")
+
+
 class StateDirAndStagingTests(ScriptTestCase):
     def test_resolve_state_dir_rejects_unsafe_paths(self) -> None:
         root = self.temporary_directory()
@@ -78,10 +137,10 @@ class StateDirAndStagingTests(ScriptTestCase):
             str(link),
         ):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                HELPERS.resolve_state_dir(bad)
+                HOST_PATHS.resolve_state_dir(bad)
 
         target = root / "dedicated-state"
-        resolved = HELPERS.resolve_state_dir(str(target), create=True)
+        resolved = HOST_PATHS.resolve_state_dir(str(target), create=True)
         self.assertEqual(resolved, target.resolve())
         self.assertTrue(target.is_dir())
 
@@ -100,13 +159,13 @@ class StateDirAndStagingTests(ScriptTestCase):
         extra_link = planted_dir / "evil-link"
         extra_link.symlink_to("/etc/hosts")
 
-        assets_dir = HELPERS.stage_assets(code_dir, state_dir)
+        assets_dir = HOST_PATHS.stage_assets(code_dir, state_dir)
         self.assertEqual(assets_dir, (state_dir / "assets").resolve())
         self.assertFalse(extra_file.exists())
         self.assertFalse(extra_link.is_symlink())
         self.assertEqual(stat.S_IMODE(assets_dir.stat().st_mode), 0o755)
 
-        for subdir, filename in HELPERS.STAGE_ASSET_FILES:
+        for subdir, filename in HOST_PATHS.STAGE_ASSET_FILES:
             staged = assets_dir / subdir / filename
             self.assertEqual(stat.S_IMODE(staged.stat().st_mode), 0o444)
             self.assertEqual(
@@ -123,7 +182,7 @@ class StateDirAndStagingTests(ScriptTestCase):
             '[[roles]]\nname = "open"\nauth = "none"\nroutes = ["GET /v1/vpn/status"]\n'
         )
         with self.assertRaises(ValueError):
-            HELPERS.stage_assets(code_dir, state_dir)
+            HOST_PATHS.stage_assets(code_dir, state_dir)
 
     def test_validate_compose_mounts_catches_redirected_or_writable_assets(
         self,
@@ -180,7 +239,7 @@ class StateDirAndStagingTests(ScriptTestCase):
                 }
             },
         }
-        HELPERS.validate_compose_mounts(
+        COMPOSE_CHECKS.validate_compose_mounts(
             valid, state_dir=state_dir, assets_dir=assets_dir
         )
 
@@ -188,7 +247,7 @@ class StateDirAndStagingTests(ScriptTestCase):
         writable = json.loads(json.dumps(valid))
         writable["services"]["gluetun"]["volumes"][1]["read_only"] = False
         with self.assertRaises(ValueError):
-            HELPERS.validate_compose_mounts(
+            COMPOSE_CHECKS.validate_compose_mounts(
                 writable, state_dir=state_dir, assets_dir=assets_dir
             )
 
@@ -196,7 +255,7 @@ class StateDirAndStagingTests(ScriptTestCase):
         hijacked = json.loads(json.dumps(valid))
         hijacked["secrets"]["wireguard_private_key"]["file"] = str(root / "other-key")
         with self.assertRaises(ValueError):
-            HELPERS.validate_compose_mounts(
+            COMPOSE_CHECKS.validate_compose_mounts(
                 hijacked, state_dir=state_dir, assets_dir=assets_dir
             )
 
@@ -452,7 +511,7 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
         (mon_dir / "status.json").chmod(0o600)
 
         # Unlocked / absent monitor.guard -> stale running becomes stopped.
-        status = CLI.collect_stack_status(code_dir, state_dir, probe=False)
+        status = CLI_STATUS.collect_stack_status(code_dir, state_dir, probe=False)
         self.assertEqual(status["state"], "stopped")
         self.assertFalse(status["monitor"]["running"])
         self.assertIsNone(status["vpn"]["exit_ip"])
@@ -473,10 +532,10 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
             )
             + "\n"
         )
-        leak_status = CLI.collect_stack_status(code_dir, state_dir, probe=False)
+        leak_status = CLI_STATUS.collect_stack_status(code_dir, state_dir, probe=False)
         self.assertEqual(leak_status["state"], "leak")
         self.assertEqual(leak_status["last_alert"]["id"], 1)
-        leak_human = CLI.format_status_human(leak_status)
+        leak_human = CLI_STATUS.format_status_human(leak_status)
         self.assertIn("[leak] LEAK: detected", leak_human)
         self.assertNotIn("historical", leak_human)
 
@@ -499,7 +558,7 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
                 "message": "the containers' state has been unreadable 4 times",
             },
         }
-        hist_human = CLI.format_status_human(historical_status)
+        hist_human = CLI_STATUS.format_status_human(historical_status)
         self.assertIn("historical — superseded by passing check", hist_human)
         self.assertIn("2026-12-20T18:51:46Z", hist_human)
 
@@ -512,12 +571,14 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
         _install_code_bundle(code_dir)
         state_dir.mkdir()
 
-        CLI.set_qbt_password(code_dir, state_dir, "first-secret", check_running=False)
+        CLI_QBT_PASSWORD.set_qbt_password(
+            code_dir, state_dir, "first-secret", check_running=False
+        )
         conf_path = state_dir / "qbittorrent/config/qBittorrent/config/qBittorrent.conf"
         self.assertTrue(conf_path.is_file())
         self.assertEqual(stat.S_IMODE(conf_path.stat().st_mode), 0o600)
         text = conf_path.read_text()
-        self.assertEqual(HELPERS.qbt_config_problems(text), [])
+        self.assertEqual(QBT_POLICY.qbt_config_problems(text), [])
 
         pw_lines = [
             line
@@ -536,9 +597,11 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
         self.assertEqual(base64.b64decode(hash_b64), expected)
 
         # Updating password again must not create a duplicate key.
-        CLI.set_qbt_password(code_dir, state_dir, "second-secret", check_running=False)
+        CLI_QBT_PASSWORD.set_qbt_password(
+            code_dir, state_dir, "second-secret", check_running=False
+        )
         text2 = conf_path.read_text()
-        self.assertEqual(HELPERS.qbt_config_problems(text2), [])
+        self.assertEqual(QBT_POLICY.qbt_config_problems(text2), [])
         pw_lines2 = [
             line
             for line in text2.splitlines()
@@ -547,11 +610,11 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
         self.assertEqual(len(pw_lines2), 1)
 
         # Holding lifecycle.guard must cause set_qbt_password to refuse.
-        guard = HELPERS.lifecycle_guard(state_dir, create=True)
+        guard = LIFECYCLE.lifecycle_guard(state_dir, create=True)
         try:
             fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self.assertRaises(ValueError):
-                CLI.set_qbt_password(
+                CLI_QBT_PASSWORD.set_qbt_password(
                     code_dir, state_dir, "blocked", check_running=False
                 )
         finally:
@@ -594,26 +657,30 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
         conf_path.chmod(0o600)
 
         # Stale [Preferences] password does not count on MigrationVersion=12.
-        before = CLI.collect_stack_status(code_dir, state_dir, probe=False)
+        before = CLI_STATUS.collect_stack_status(code_dir, state_dir, probe=False)
         self.assertFalse(before["configured"]["qbt_password_set"])
         self.assertFalse(before["webui"]["password_configured"])
 
-        CLI.set_qbt_password(code_dir, state_dir, "migrated-pw-1", check_running=False)
+        CLI_QBT_PASSWORD.set_qbt_password(
+            code_dir, state_dir, "migrated-pw-1", check_running=False
+        )
         text = conf_path.read_text()
-        self.assertEqual(HELPERS.qbt_config_problems(text), [])
+        self.assertEqual(QBT_POLICY.qbt_config_problems(text), [])
         self.assertNotIn("WebUI\\Password_PBKDF2=", text)
         pw_lines = [
             line for line in text.splitlines() if line.startswith("Password_PBKDF2=")
         ]
         self.assertEqual(len(pw_lines), 1)
-        after = CLI.collect_stack_status(code_dir, state_dir, probe=False)
+        after = CLI_STATUS.collect_stack_status(code_dir, state_dir, probe=False)
         self.assertTrue(after["configured"]["qbt_password_set"])
         self.assertTrue(after["webui"]["password_configured"])
 
         # Updating again replaces the [WebUI] entry without duplicating it.
-        CLI.set_qbt_password(code_dir, state_dir, "migrated-pw-2", check_running=False)
+        CLI_QBT_PASSWORD.set_qbt_password(
+            code_dir, state_dir, "migrated-pw-2", check_running=False
+        )
         text2 = conf_path.read_text()
-        self.assertEqual(HELPERS.qbt_config_problems(text2), [])
+        self.assertEqual(QBT_POLICY.qbt_config_problems(text2), [])
         pw_lines2 = [
             line for line in text2.splitlines() if line.startswith("Password_PBKDF2=")
         ]
@@ -629,7 +696,7 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
         state_dir.mkdir()
         py_exe = "/opt/homebrew/opt/python@3.13/bin/python3.13"
 
-        rc = CLI.manage_launchd(
+        rc = CLI_LAUNCHD.manage_launchd(
             code_dir,
             state_dir,
             py_exe,
@@ -652,7 +719,7 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
         )
 
         # Uninstall cleans up the plist.
-        rc2 = CLI.manage_launchd(
+        rc2 = CLI_LAUNCHD.manage_launchd(
             code_dir,
             state_dir,
             py_exe,
@@ -667,7 +734,7 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
             Path("/private/var/folders/xx/AppTranslocation/1234/d/Gluetun Stack.app"),
         ):
             with self.subTest(bad_code=bad_code), self.assertRaises(ValueError):
-                CLI.build_launchd_plist(bad_code, state_dir, py_exe)
+                CLI_LAUNCHD.build_launchd_plist(bad_code, state_dir, py_exe)
 
     def test_migrate_checkout_copies_private_state_and_skips_monitor(self) -> None:
         root = self.temporary_directory()
@@ -684,16 +751,14 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
         new_state = root / "new-state"
 
         with patch.object(
-            CLI.helpers, "_resolve_live_endpoint", return_value=(2, "", "")
+            CLI_ENGINE, "resolve_live_endpoint", return_value=(2, "", "")
         ):
-            rc = CLI.migrate_checkout(old_checkout, code_dir, new_state)
+            rc = CLI_MIGRATE.migrate_checkout(old_checkout, code_dir, new_state)
         self.assertEqual(rc, 0)
         self.assertTrue((new_state / ".env").is_file())
         self.assertEqual(stat.S_IMODE((new_state / ".env").stat().st_mode), 0o600)
         self.assertTrue((new_state / "secrets/wireguard_private_key").is_file())
-        self.assertEqual(
-            stat.S_IMODE((new_state / "secrets").stat().st_mode), 0o700
-        )
+        self.assertEqual(stat.S_IMODE((new_state / "secrets").stat().st_mode), 0o700)
         self.assertTrue((new_state / "state/servers.json").is_file())
         self.assertTrue(
             (new_state / "assets/gluetun/control-server-auth.toml").is_file()
@@ -703,12 +768,10 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
 
         # Re-running without --force must refuse.
         with (
-            patch.object(
-                CLI.helpers, "_resolve_live_endpoint", return_value=(2, "", "")
-            ),
+            patch.object(CLI_ENGINE, "resolve_live_endpoint", return_value=(2, "", "")),
             self.assertRaises(ValueError),
         ):
-            CLI.migrate_checkout(old_checkout, code_dir, new_state)
+            CLI_MIGRATE.migrate_checkout(old_checkout, code_dir, new_state)
 
     def test_geoip_lookup_json_output(self) -> None:
         root = self.temporary_directory()
@@ -775,8 +838,18 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
             check=True,
         ).stdout.splitlines()
         self.assertIn("gluetun-stack-1.2.3/gluetun-stack", listing)
-        self.assertIn("gluetun-stack-1.2.3/lib/stack_cli.py", listing)
-        self.assertIn("gluetun-stack-1.2.3/lib/country_ranking.py", listing)
+        # Every Python source in lib/ and gluetun/ is runtime code; one missing from
+        # the tarball only fails when an operator reaches the verb that needs it.
+        lib_sources = [
+            str(path.relative_to(REPO))
+            for folder in ("lib", "gluetun")
+            for path in sorted((REPO / folder).rglob("*.py"))
+            if "__pycache__" not in path.parts
+        ]
+        self.assertIn("gluetun/observer.py", lib_sources)
+        self.assertIn("lib/gluetun_stack/cli/__init__.py", lib_sources)
+        for source in lib_sources:
+            self.assertIn(f"gluetun-stack-1.2.3/{source}", listing)
         self.assertIn("gluetun-stack-1.2.3/compose.proxy.yaml", listing)
         self.assertIn("gluetun-stack-1.2.3/compose.proxy.docker.yaml", listing)
         self.assertIn("gluetun-stack-1.2.3/compose.proxy.podman.yaml", listing)
@@ -795,6 +868,26 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
         )
         self.assertFalse(any("/secrets/" in item for item in listing))
         self.assertFalse(any("/tests/" in item for item in listing))
+
+        # The same content must give the same bytes on any machine, so a changed
+        # checkout time or umask must not show up in the archive.
+        writer = REPO / "packaging/write-release-archive.py"
+        digests = set()
+        for label, stamp, mode in (("first", 1_000, 0o600), ("second", 2_000, 0o664)):
+            source = root / label / "gluetun-stack-1.2.3"
+            source.mkdir(parents=True)
+            for name in ("b.txt", "a.txt"):
+                member = source / name
+                member.write_text(name)
+                member.chmod(mode)
+                os.utime(member, (stamp, stamp))
+            archive = root / f"{label}.tar.gz"
+            subprocess.run(
+                [sys.executable, str(writer), str(source), str(archive), "1700000000"],
+                check=True,
+            )
+            digests.add(hashlib.sha256(archive.read_bytes()).hexdigest())
+        self.assertEqual(len(digests), 1)
 
         formula_out = root / "gluetun-stack.rb"
         cask_out = root / "gluetun-stack-cask.rb"
@@ -837,6 +930,7 @@ class StatusStalenessPasswordLaunchdMigrateTests(ScriptTestCase):
         self.assertIn('depends_on "python3"', formula_text)
         self.assertIn("opt_libexec", formula_text)
         self.assertIn('Dir["compose*.yaml"]', formula_text)
+        self.assertIn('"completion", shells: [:bash, :zsh, :fish]', formula_text)
         self.assertIn('app "Gluetun Stack.app"', cask_out.read_text())
 
 
@@ -879,6 +973,237 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
             check=False,
             timeout=20,
         )
+
+    def test_help_explains_every_command_without_naming_a_script(self) -> None:
+        _, code_dir, _, env = self._cli_env()
+        top = self._run_cli(code_dir, env, "help")
+        self.assertEqual(top.returncode, 0, top.stderr)
+        dispatcher = (REPO / "gluetun-stack").read_text().partition('case "$cmd" in')[2]
+        commands = {
+            name
+            for names in re.findall(r"^  ([a-z][a-z|-]+)\)$", dispatcher, re.M)
+            for name in names.split("|")
+        }
+        self.assertGreater(len(commands), 15)
+        for command in commands - {"help"}:
+            self.assertRegex(top.stdout, rf"(?m)^  {command} +\S")
+
+        for command, expected in {
+            "start": ("CHECK_ONLY=1", "MONITOR_DISABLE=1"),
+            "stop": ("--timeout SECONDS", "Exit status"),
+            "check": ("LEAK", "NOT READY", "SHOW_IPS=1"),
+            "monitor": ("monitor.log",),
+            "update-geoip": ("DB-IP",),
+            "compose": ("logs gluetun",),
+            "history": ("--verify",),
+        }.items():
+            with self.subTest(command):
+                shown = self._run_cli(code_dir, env, "help", command)
+                self.assertEqual(shown.returncode, 0, shown.stderr)
+                self.assertIn(f"Usage: gluetun-stack {command}", shown.stdout)
+                self.assertNotIn(".sh", shown.stdout)
+                for text in expected:
+                    self.assertIn(text, shown.stdout)
+
+    def test_completion_knows_every_command_and_option(self) -> None:
+        _, code_dir, _, env = self._cli_env()
+        top = self._run_cli(code_dir, env, "help").stdout
+        listed = set(re.findall(r"(?m)^  ([a-z][a-z-]+)  +\S", top))
+        self.assertEqual(set(CLI_COMPLETION.COMMANDS) - {"help"}, listed)
+        # Options that a command's help mentions but that belong to another one.
+        elsewhere = {"check": {"--timeout"}, "alerts": {"--safety-alert-webhook"}}
+
+        def options_in_help(command: str) -> set[str]:
+            shown = self._run_cli(code_dir, env, command, "--help")
+            self.assertEqual(shown.returncode, 0, shown.stderr)
+            return set(re.findall(r"(?<![\w-])--[a-z][a-z0-9-]+", shown.stdout))
+
+        commands = sorted(listed - {"compose", "monitor", "version"})
+        with ThreadPoolExecutor(4) as pool:
+            for command, found in zip(
+                commands, pool.map(options_in_help, commands), strict=True
+            ):
+                with self.subTest(command):
+                    offered = {
+                        word
+                        for word in CLI_COMPLETION.WORDS.get(command, ())
+                        if word.startswith("--")
+                    }
+                    self.assertEqual(offered, found - elsewhere.get(command, set()))
+
+    def test_a_failure_is_json_when_json_was_asked_for(self) -> None:
+        _, code_dir, _, env = self._cli_env()
+        failed = self._run_cli(code_dir, env, "config", "get", "--json", "--nonsense")
+        self.assertEqual(failed.returncode, 1)
+        report = json.loads(failed.stdout)
+        self.assertEqual((report["schema_version"], report["status"]), (1, "error"))
+        self.assertIn(report["error"], failed.stderr)
+        plain = self._run_cli(code_dir, env, "history", "--nonsense")
+        self.assertEqual(plain.stdout, "")
+        for command in ("countries", "reconnect", "status", "torrent", "launchd"):
+            with self.subTest(command):
+                wrong = self._run_cli(code_dir, env, command, "list", "--nonsense")
+                self.assertIn(f"See: gluetun-stack {command} --help", wrong.stderr)
+
+    def test_both_spellings_choose_a_vpn_mode(self) -> None:
+        _, code_dir, state_dir, env = self._cli_env()
+        for option in ("--mode", "--vpn-mode"):
+            for form in ([option, "secure-core"], [f"{option}=secure-core"]):
+                with self.subTest(form=form):
+                    shown = self._run_cli(code_dir, env, "countries", *form)
+                    self.assertNotIn("unknown", shown.stderr)
+                    changed = self._run_cli(code_dir, env, "config", "set", *form)
+                    self.assertEqual(changed.returncode, 0, changed.stderr)
+                    saved = (state_dir / ".env").read_text()
+                    self.assertIn("VPN_MODE=secure-core", saved)
+        # The torrent command has a --mode of its own.
+        self.assertEqual(
+            CLI._with_one_mode_option("torrent", ["--mode", "match-any"]),
+            ["--mode", "match-any"],
+        )
+
+    def test_a_completion_command_can_arrive_on_stdin(self) -> None:
+        _, code_dir, state_dir, env = self._cli_env()
+        script = str(code_dir / "gluetun-stack")
+        saved = subprocess.run(
+            [script, "config", "set", "--complete-command-stdin"],
+            env=env,
+            input="/usr/local/bin/notify --done\n",
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=20,
+        )
+        self.assertEqual(saved.returncode, 0, saved.stderr)
+        self.assertIn("notify --done", (state_dir / ".env").read_text())
+
+    def test_exported_overrides_are_named(self) -> None:
+        _, code_dir, state_dir, env = self._cli_env()
+        env_file = state_dir / ".env"
+        env_file.write_text(env_file.read_text() + "VPN_PROXY_ENABLED=1\n")
+        shown = subprocess.run(
+            [
+                sys.executable,
+                str(code_dir / "lib/stack_helpers.py"),
+                "exported-overrides",
+                str(env_file),
+            ],
+            env={
+                **env,
+                "STACK_PROFILE": "vpn-only",
+                "VPN_PROXY_ENABLED": "1",
+                "TRACKER_MODE": "public",
+            },
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(shown.stdout.split(), ["STACK_PROFILE"], shown.stderr)
+
+    def test_the_completion_scripts_work(self) -> None:
+        _, code_dir, _, env = self._cli_env()
+        bash = self._run_cli(code_dir, env, "completion", "bash")
+        self.assertEqual(bash.returncode, 0, bash.stderr)
+        for typed, expected in {
+            "self": "self-test",
+            "config set --safety-alert-webhook ''": "on off",
+            "config set --safety": "--safety-alert-webhook",
+            "completion z": "zsh",
+        }.items():
+            with self.subTest(typed):
+                shown = subprocess.run(
+                    [
+                        "/bin/bash",
+                        "-c",
+                        f'{bash.stdout}\nCOMP_WORDS=(gluetun-stack {typed})\n'
+                        "COMP_CWORD=$((${#COMP_WORDS[@]} - 1))\n"
+                        '_gluetun_stack; echo "${COMPREPLY[*]}"',
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(shown.stdout.strip(), expected, shown.stderr)
+        for shell in ("zsh", "fish"):
+            script = self._run_cli(code_dir, env, "completion", shell).stdout
+            self.assertIn("self-test", script)
+            if (binary := shutil.which(shell)) is None:
+                continue
+            with self.subTest(shell):
+                parsed = subprocess.run(
+                    [binary, "-n"],
+                    input=script,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual((parsed.returncode, parsed.stderr), (0, ""))
+
+    def test_status_names_the_next_step_and_an_ageing_key(self) -> None:
+        _, code_dir, state_dir, env = self._cli_env()
+        fresh = self._run_cli(code_dir, env, "status")
+        self.assertIn("Not set up yet. Run: gluetun-stack init", fresh.stdout)
+
+        key = state_dir / "secrets/wireguard_private_key"
+        key.parent.mkdir(mode=0o700, exist_ok=True)
+        key.write_text(VALID_WG_KEY)
+        key.chmod(0o600)
+        ready = self._run_cli(code_dir, env, "status")
+        self.assertIn("Next:      Run: gluetun-stack start", ready.stdout)
+        self.assertNotIn("Key: ", ready.stdout)
+        # In a checkout the command isn't on PATH, so it has to be runnable as shown.
+        self.assertEqual(CLI_STATUS.program_name(code_dir, code_dir), "./gluetun-stack")
+
+        a_year_ago = time.time() - 350 * 86400
+        os.utime(key, (a_year_ago, a_year_ago))
+        old = self._run_cli(code_dir, env, "status")
+        self.assertIn("350 days old", old.stdout)
+        report = json.loads(self._run_cli(code_dir, env, "status", "--json").stdout)
+        self.assertEqual(report["wireguard_key_age_days"], 350)
+
+    def test_a_leak_asks_for_a_stop_until_one_is_confirmed(self) -> None:
+        _, code_dir, state_dir, env = self._cli_env()
+        for name in (".env", "secrets/wireguard_private_key"):
+            path = state_dir / name
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            path.write_text(VALID_WG_KEY)
+            path.chmod(0o600)
+        saved = STATUS_REPORT.build_monitor_status(
+            code_dir,
+            state_dir,
+            state="leak",
+            pid=None,
+            ready=False,
+            last_exit_code=4,
+            runtime_engine="",
+            runtime_name="",
+            vpn_mode="",
+            alert_severity="leak",
+            alert_message="LEAK: could not stop every container",
+        )
+        monitor = state_dir / ".monitor"
+        monitor.mkdir(mode=0o700, exist_ok=True)
+        status_file = monitor / "status.json"
+        status_file.write_text(json.dumps(saved))
+        status_file.chmod(0o600)
+
+        before = self._run_cli(code_dir, env, "status")
+        self.assertIn("Stop them now: gluetun-stack stop --timeout 0", before.stdout)
+
+        STATUS_REPORT.confirm_leak_stopped(state_dir)
+        after = self._run_cli(code_dir, env, "status")
+        self.assertIn("State:     leak", after.stdout)
+        self.assertNotIn("Stop them now", after.stdout)
+        self.assertIn("gluetun-stack history", after.stdout)
+        self.assertEqual(
+            json.loads(status_file.read_text())["last_alert"], saved["last_alert"]
+        )
+
+        # Any other state is none of its business.
+        saved["state"] = "running"
+        status_file.write_text(json.dumps(saved))
+        STATUS_REPORT.confirm_leak_stopped(state_dir)
+        self.assertEqual(json.loads(status_file.read_text()), saved)
 
     def test_config_get_set_reset_and_allowlist_enforcement(self) -> None:
         root, code_dir, state_dir, env = self._cli_env()
@@ -982,9 +1307,7 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
         _root, code_dir, state_dir, env = self._cli_env()
 
         # Before state/servers.json exists: built-in defaults only.
-        pre_pf = json.loads(
-            self._run_cli(code_dir, env, "countries", "--json").stdout
-        )
+        pre_pf = json.loads(self._run_cli(code_dir, env, "countries", "--json").stdout)
         self.assertFalse(pre_pf["catalog_available"])
         self.assertEqual(len(pre_pf["defaults"]), 13)
         self.assertEqual(len(pre_pf["countries"]), 13)
@@ -1052,9 +1375,7 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
         (state_dir / "state/servers.json").write_text(json.dumps(catalog) + "\n")
         (state_dir / "state/servers.json").chmod(0o600)
 
-        live_pf = json.loads(
-            self._run_cli(code_dir, env, "countries", "--json").stdout
-        )
+        live_pf = json.loads(self._run_cli(code_dir, env, "countries", "--json").stdout)
         self.assertTrue(live_pf["catalog_available"])
         by_name = {c["name"]: c for c in live_pf["countries"]}
         self.assertEqual(by_name["Switzerland"]["server_count"], 2)
@@ -1217,7 +1538,7 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
         probe_script = (
             f'project_dir="{code_dir}"\n'
             f'. "{code_dir}/lib/container-runtime.sh"\n'
-            'stack_init_state_dir\n'
+            "stack_init_state_dir\n"
             'p1="$(stack_dotenv_default QBT_UNFORWARDED_PORT 6881)"\n'
             'p2="$(stack_dotenv_default MONITOR_TICK_SECONDS 20)"\n'
             'p3="$(stack_dotenv_default LISTEN_RECHECK_SECONDS 2)"\n'
@@ -1244,7 +1565,7 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
         link_env = root / "link.env"
         link_env.symlink_to(real_env)
         with self.assertRaises((OSError, ValueError)):
-            HELPERS.dotenv_value(link_env, "TZ")
+            DOTENV.dotenv_value(link_env, "TZ")
 
         # Test init TZ injection rejection and spaced DOWNLOADS_PATH quoting.
         wg_conf = root / "proton.conf"
@@ -1294,7 +1615,7 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
         )
         self.assertEqual(ok_init.returncode, 0, ok_init.stderr)
         self.assertEqual(
-            HELPERS.dotenv_value(fresh_state / ".env", "DOWNLOADS_PATH"),
+            DOTENV.dotenv_value(fresh_state / ".env", "DOWNLOADS_PATH"),
             str(spaced_dl.resolve()),
         )
 
@@ -1322,7 +1643,7 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
         )
         (mon_dir / "status.json").chmod(0o600)
 
-        starting = CLI.build_monitor_status(
+        starting = STATUS_REPORT.build_monitor_status(
             code_dir,
             state_dir,
             state="starting",
@@ -1353,7 +1674,7 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
             + "\n"
         )
         report_file.chmod(0o600)
-        fresh = CLI.build_monitor_status(
+        fresh = STATUS_REPORT.build_monitor_status(
             code_dir,
             state_dir,
             state="running",
@@ -1379,7 +1700,9 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
 
         # 1. qBittorrent_new.conf (MigrationVersion=12) alongside MigrationVersion=8
         # main config must also be rotated and checked for password presence.
-        CLI.set_qbt_password(code_dir, state_dir, "first-password", check_running=False)
+        CLI_QBT_PASSWORD.set_qbt_password(
+            code_dir, state_dir, "first-password", check_running=False
+        )
         conf_path = state_dir / "qbittorrent/config/qBittorrent/config/qBittorrent.conf"
         new_conf = conf_path.with_name("qBittorrent_new.conf")
         new_conf.write_text(
@@ -1402,15 +1725,17 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
         )
         new_conf.chmod(0o600)
         # Missing password in pending qBittorrent_new.conf marks password unconfigured.
-        before = CLI.collect_stack_status(code_dir, state_dir, probe=False)
+        before = CLI_STATUS.collect_stack_status(code_dir, state_dir, probe=False)
         self.assertFalse(before["configured"]["qbt_password_set"])
 
-        CLI.set_qbt_password(code_dir, state_dir, "rotated-both", check_running=False)
-        after = CLI.collect_stack_status(code_dir, state_dir, probe=False)
+        CLI_QBT_PASSWORD.set_qbt_password(
+            code_dir, state_dir, "rotated-both", check_running=False
+        )
+        after = CLI_STATUS.collect_stack_status(code_dir, state_dir, probe=False)
         self.assertTrue(after["configured"]["qbt_password_set"])
-        self.assertTrue(HELPERS.qbt_password_configured(conf_path.read_text()))
-        self.assertTrue(HELPERS.qbt_password_configured(new_conf.read_text()))
-        self.assertEqual(HELPERS.qbt_config_problems(new_conf.read_text()), [])
+        self.assertTrue(QBT_POLICY.qbt_password_configured(conf_path.read_text()))
+        self.assertTrue(QBT_POLICY.qbt_password_configured(new_conf.read_text()))
+        self.assertEqual(QBT_POLICY.qbt_config_problems(new_conf.read_text()), [])
 
         # 2. Leak state never retains leaked exit_ip; degraded sets reachable=False.
         report_file = root / "leak-report.json"
@@ -1418,7 +1743,7 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
             json.dumps({"exit_ip": "198.51.100.10", "webui_reachable": True}) + "\n"
         )
         report_file.chmod(0o600)
-        leak_st = CLI.build_monitor_status(
+        leak_st = STATUS_REPORT.build_monitor_status(
             code_dir,
             state_dir,
             state="leak",
@@ -1433,7 +1758,7 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
         self.assertIsNone(leak_st["vpn"]["exit_ip"])
         self.assertFalse(leak_st["webui"]["reachable"])
 
-        degraded_st = CLI.build_monitor_status(
+        degraded_st = STATUS_REPORT.build_monitor_status(
             code_dir,
             state_dir,
             state="degraded",
@@ -1452,7 +1777,9 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
             Path.home() / "Downloads/Gluetun Stack.app/Contents/Resources/stack"
         )
         with self.assertRaises(ValueError):
-            CLI.build_launchd_plist(downloads_bundle, state_dir, "/usr/bin/python3")
+            CLI_LAUNCHD.build_launchd_plist(
+                downloads_bundle, state_dir, "/usr/bin/python3"
+            )
 
         (state_dir / ".env").write_text(
             "DOWNLOADS_PATH=/tmp\nPODMAN_COMPOSE_PROVIDER=/opt/homebrew/bin/docker-compose\n"
@@ -1460,7 +1787,9 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
         (state_dir / ".env").chmod(0o600)
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("PODMAN_COMPOSE_PROVIDER", None)
-            plist_obj = CLI.build_launchd_plist(code_dir, state_dir, "/usr/bin/python3")
+            plist_obj = CLI_LAUNCHD.build_launchd_plist(
+                code_dir, state_dir, "/usr/bin/python3"
+            )
         self.assertEqual(
             plist_obj["EnvironmentVariables"].get("PODMAN_COMPOSE_PROVIDER"),
             "/opt/homebrew/bin/docker-compose",
@@ -1473,13 +1802,13 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
             ("HOST_IP_CHECK_URL", "@".join(("https://user:pass", "api.ipify.org/"))),
         ):
             with self.assertRaises(ValueError):
-                CLI._validate_config_value(
+                CLI_SETTINGS.validate_config_value(
                     bad_key, bad_val, code_dir=code_dir, state_dir=state_dir
                 )
 
         # 5. Non-normalized /Volumes traversal and active-monitor key replacement fail.
         self.assertTrue(
-            CLI.is_untrusted_code_location(
+            CLI_LAUNCHD.is_untrusted_code_location(
                 Path("/Applications/../Volumes/Gluetun Stack/Gluetun Stack.app")
             )
         )
@@ -1488,13 +1817,13 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
         wg_conf.chmod(0o600)
         with (
             patch.object(
-                CLI,
-                "_assert_monitor_and_checker_inactive",
+                CLI_ENGINE,
+                "assert_monitor_and_checker_inactive",
                 side_effect=ValueError("a monitor or checker is still active"),
             ),
             self.assertRaises(ValueError),
         ):
-            CLI.manage_wireguard_key(
+            CLI_WIREGUARD_KEY.manage_wireguard_key(
                 state_dir,
                 ["--wg-conf", str(wg_conf), "--force"],
                 code_dir=code_dir,
@@ -1511,7 +1840,7 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
                 return 0, "ssh://root@127.0.0.1:5555/run/podman/podman.sock", ""
             return 3, "", ""
 
-        real_run_bounded = HELPERS._run_bounded
+        real_run_bounded = PROCESS.run_bounded
 
         def fake_bounded(cmd, *args, **kwargs):
             if cmd[0] == "podman" and "info" in cmd:
@@ -1523,18 +1852,20 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
             return real_run_bounded(cmd, *args, **kwargs)
 
         with (
-            patch.object(CLI.shutil, "which", return_value="/usr/bin/podman"),
-            patch.object(HELPERS, "_resolve_live_endpoint", side_effect=fake_resolve),
-            patch.object(HELPERS, "_run_bounded", side_effect=fake_bounded),
-            patch.object(HELPERS, "_cmd_compose_ready", return_value=0),
+            patch.object(shutil, "which", return_value="/usr/bin/podman"),
+            patch.object(
+                CLI_RUNTIME, "resolve_live_endpoint", side_effect=fake_resolve
+            ),
+            patch.object(CLI_RUNTIME, "run_bounded", side_effect=fake_bounded),
+            patch.object(CLI_RUNTIME, "cmd_compose_ready", return_value=0),
         ):
-            rc = CLI.manage_runtime(
+            rc = CLI_RUNTIME.manage_runtime(
                 code_dir,
                 docker_state,
                 ["select", "--runtime", "docker", "--context", "desktop-linux"],
             )
         self.assertEqual(rc, 0)
-        saved_rt = HELPERS.runtime_load(docker_state / ".runtime.json")
+        saved_rt = RUNTIME.runtime_load(docker_state / ".runtime.json")
         self.assertIsNotNone(saved_rt)
         assert saved_rt is not None
         self.assertEqual(saved_rt["engine"], "docker")
@@ -1549,12 +1880,12 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
         )
         self.assertEqual(set_res.returncode, 0, set_res.stderr)
         self.assertEqual(
-            HELPERS.dotenv_value(state_dir / ".env", "VPN_PROXY_ENABLED"), "1"
+            DOTENV.dotenv_value(state_dir / ".env", "VPN_PROXY_ENABLED"), "1"
         )
         self.assertEqual(
-            HELPERS.dotenv_value(state_dir / ".env", "VPN_PROXY_PORT"), "8895"
+            DOTENV.dotenv_value(state_dir / ".env", "VPN_PROXY_PORT"), "8895"
         )
-        user1, pass1 = HELPERS.read_proxy_client_credentials(state_dir)
+        user1, pass1 = VPN_PROXY.read_proxy_client_credentials(state_dir)
 
         # Reject port collision with QBT_UNFORWARDED_PORT and invalid vpn-only + off.
         clash = self._run_cli(
@@ -1574,10 +1905,10 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
         )
         self.assertEqual(vpn_only_res.returncode, 0, vpn_only_res.stderr)
         self.assertEqual(
-            HELPERS.dotenv_value(state_dir / ".env", "STACK_PROFILE"), "vpn-only"
+            DOTENV.dotenv_value(state_dir / ".env", "STACK_PROFILE"), "vpn-only"
         )
         self.assertEqual(
-            HELPERS.dotenv_value(state_dir / ".env", "VPN_MODE"),
+            DOTENV.dotenv_value(state_dir / ".env", "VPN_MODE"),
             "port-forwarding-off",
         )
 
@@ -1621,7 +1952,7 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
         # 4. `proxy rotate-credentials` replaces all four secrets.
         rot = self._run_cli(code_dir, env, "proxy", "rotate-credentials")
         self.assertEqual(rot.returncode, 0, rot.stderr)
-        user2, pass2 = HELPERS.read_proxy_client_credentials(state_dir)
+        user2, pass2 = VPN_PROXY.read_proxy_client_credentials(state_dir)
         self.assertNotEqual(user2, user1)
         self.assertNotEqual(pass2, pass1)
 
@@ -1740,9 +2071,7 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
         self.assertEqual(get_res.returncode, 0, get_res.stderr)
         snap = json.loads(get_res.stdout)
         self.assertEqual(snap["settings"]["AUTO_START_VM"]["value"], "1")
-        self.assertEqual(
-            snap["settings"]["VM_START_TIMEOUT_SECONDS"]["value"], "90"
-        )
+        self.assertEqual(snap["settings"]["VM_START_TIMEOUT_SECONDS"]["value"], "90")
 
         status_res = self._run_cli(code_dir, env, "status", "--json")
         self.assertEqual(status_res.returncode, 0, status_res.stderr)
@@ -1763,9 +2092,7 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
             self._run_cli(code_dir, env, "config", "get", "--json").stdout
         )
         self.assertEqual(snap2["settings"]["AUTO_START_VM"]["value"], "0")
-        self.assertEqual(
-            snap2["settings"]["VM_START_TIMEOUT_SECONDS"]["value"], "120"
-        )
+        self.assertEqual(snap2["settings"]["VM_START_TIMEOUT_SECONDS"]["value"], "120")
 
 
 class DiagnoseAndUpgradeTests(ScriptTestCase):
@@ -1825,9 +2152,7 @@ class DiagnoseAndUpgradeTests(ScriptTestCase):
             "name": target,
             "endpoint": endpoint,
         }
-        (project / ".runtime.json").write_text(
-            json.dumps(runtime_record) + "\n"
-        )
+        (project / ".runtime.json").write_text(json.dumps(runtime_record) + "\n")
         (project / ".runtime.json").chmod(0o600)
 
         img_state = root / "images.json"
@@ -1836,9 +2161,7 @@ class DiagnoseAndUpgradeTests(ScriptTestCase):
                 {
                     "docker.io/qmcgaw/gluetun:latest": {
                         "id": "sha256:gluetun-old",
-                        "digests": [
-                            "docker.io/qmcgaw/gluetun@sha256:" + "a" * 64
-                        ],
+                        "digests": ["docker.io/qmcgaw/gluetun@sha256:" + "a" * 64],
                     },
                     "docker.io/qbittorrentofficial/qbittorrent-nox:latest": {
                         "id": "sha256:qbt-old",
@@ -1849,9 +2172,7 @@ class DiagnoseAndUpgradeTests(ScriptTestCase):
                     },
                     "docker.io/library/python:3-alpine": {
                         "id": "sha256:py-old",
-                        "digests": [
-                            "docker.io/library/python@sha256:" + "c" * 64
-                        ],
+                        "digests": ["docker.io/library/python@sha256:" + "c" * 64],
                     },
                 }
             )
@@ -1890,8 +2211,7 @@ class DiagnoseAndUpgradeTests(ScriptTestCase):
                             "Service": "qbittorrent",
                             "State": "running",
                             "Image": (
-                                "docker.io/qbittorrentofficial/"
-                                "qbittorrent-nox:latest"
+                                "docker.io/qbittorrentofficial/qbittorrent-nox:latest"
                             ),
                             "Labels": "com.docker.compose.oneoff=False",
                         },
@@ -2057,9 +2377,7 @@ class DiagnoseAndUpgradeTests(ScriptTestCase):
 
         # --output writes mode 0600 and refuses symlinks.
         out_file = root / "diag.txt"
-        out_res = self._run_cli(
-            project, env, "diagnose", "--output", str(out_file)
-        )
+        out_res = self._run_cli(project, env, "diagnose", "--output", str(out_file))
         self.assertEqual(out_res.returncode, 0, out_res.stderr)
         self.assertEqual(stat.S_IMODE(out_file.stat().st_mode), 0o600)
         out_text = out_file.read_text()
@@ -2068,9 +2386,7 @@ class DiagnoseAndUpgradeTests(ScriptTestCase):
 
         link_path = root / "diag-link.txt"
         link_path.symlink_to(out_file)
-        sym_res = self._run_cli(
-            project, env, "diagnose", "--output", str(link_path)
-        )
+        sym_res = self._run_cli(project, env, "diagnose", "--output", str(link_path))
         self.assertNotEqual(sym_res.returncode, 0)
 
         # --include-ips warns and keeps secrets/paths strictly redacted.
@@ -2103,9 +2419,7 @@ class DiagnoseAndUpgradeTests(ScriptTestCase):
         pull_updates = {
             "docker.io/qmcgaw/gluetun:latest": {
                 "id": "sha256:gluetun-new",
-                "digests": [
-                    "docker.io/qmcgaw/gluetun@sha256:" + "d" * 64
-                ],
+                "digests": ["docker.io/qmcgaw/gluetun@sha256:" + "d" * 64],
             }
         }
         _root, project, env, _ = self._setup_project(
@@ -2117,9 +2431,7 @@ class DiagnoseAndUpgradeTests(ScriptTestCase):
         data = json.loads(res.stdout)
         self.assertEqual(data["status"], "pulled")
         self.assertFalse(data["was_running"])
-        gluetun_entry = next(
-            i for i in data["images"] if "gluetun" in i["image"]
-        )
+        gluetun_entry = next(i for i in data["images"] if "gluetun" in i["image"])
         self.assertTrue(gluetun_entry["changed"])
         self.assertEqual(gluetun_entry["before_id"], "sha256:gluetun-old")
         self.assertEqual(gluetun_entry["after_id"], "sha256:gluetun-new")
@@ -2145,14 +2457,12 @@ class DiagnoseAndUpgradeTests(ScriptTestCase):
         self.assertFalse(any(i["changed"] for i in data["images"]))
 
     def test_upgrade_images_running_success_and_rollback_paths(self) -> None:
-        import stack_cli
 
         pull_updates = {
             "docker.io/qbittorrentofficial/qbittorrent-nox:latest": {
                 "id": "sha256:qbt-new",
                 "digests": [
-                    "docker.io/qbittorrentofficial/qbittorrent-nox@sha256:"
-                    + "e" * 64
+                    "docker.io/qbittorrentofficial/qbittorrent-nox@sha256:" + "e" * 64
                 ],
             }
         }
@@ -2172,14 +2482,13 @@ class DiagnoseAndUpgradeTests(ScriptTestCase):
         qbt_conf = project / "qbittorrent/config/qBittorrent/config/qBittorrent.conf"
         qbt_conf.parent.mkdir(parents=True, exist_ok=True)
         original_conf = (
-            "[Meta]\nMigrationVersion=8\n[Preferences]\n"
-            "WebUI\\LocalHostAuth=false\n"
+            "[Meta]\nMigrationVersion=8\n[Preferences]\nWebUI\\LocalHostAuth=false\n"
         )
         qbt_conf.write_text(original_conf)
         qbt_conf.chmod(0o600)
 
         start_calls: list[int] = []
-        orig_stream = stack_cli._stream_lifecycle_script
+        orig_stream = CLI_RESTART.stream_lifecycle_script
 
         def fake_stream(
             script_path: Path, args: list[str], **kwargs: object
@@ -2188,9 +2497,7 @@ class DiagnoseAndUpgradeTests(ScriptTestCase):
                 start_calls.append(1)
                 if len(start_calls) == 1:
                     # Simulate failed qBittorrent migration mutating config.
-                    qbt_conf.write_text(
-                        "[Meta]\nMigrationVersion=99\nBROKEN\n"
-                    )
+                    qbt_conf.write_text("[Meta]\nMigrationVersion=99\nBROKEN\n")
                     return 1, "FAIL: qBittorrent_new.conf migration error\n"
                 return 0, "PASS: stack started and passed live check\n"
             if script_path.name == "stop-stack.sh":
@@ -2200,12 +2507,10 @@ class DiagnoseAndUpgradeTests(ScriptTestCase):
         with (
             patch.dict(os.environ, env, clear=True),
             patch.object(
-                stack_cli, "_stream_lifecycle_script", side_effect=fake_stream
+                CLI_UPGRADE, "stream_lifecycle_script", side_effect=fake_stream
             ),
         ):
-            rc, result = stack_cli.upgrade_images(
-                project, project, pull_only=False
-            )
+            rc, result = CLI_UPGRADE.upgrade_images(project, project, pull_only=False)
 
         self.assertEqual(rc, 1)
         self.assertEqual(result["status"], "rolled_back")
@@ -2225,14 +2530,11 @@ class DiagnoseAndUpgradeTests(ScriptTestCase):
         self.assertEqual(stat.S_IMODE(qbt_conf.stat().st_mode), 0o600)
 
     def test_upgrade_images_double_failure_reports_failed(self) -> None:
-        import stack_cli
 
         pull_updates = {
             "docker.io/qmcgaw/gluetun:latest": {
                 "id": "sha256:gluetun-new",
-                "digests": [
-                    "docker.io/qmcgaw/gluetun@sha256:" + "f" * 64
-                ],
+                "digests": ["docker.io/qmcgaw/gluetun@sha256:" + "f" * 64],
             }
         }
         _root, project, env, _ = self._setup_project(
@@ -2248,7 +2550,7 @@ class DiagnoseAndUpgradeTests(ScriptTestCase):
                 ),
             },
         )
-        orig_stream = stack_cli._stream_lifecycle_script
+        orig_stream = CLI_RESTART.stream_lifecycle_script
 
         def fake_stream(
             script_path: Path, args: list[str], **kwargs: object
@@ -2262,12 +2564,10 @@ class DiagnoseAndUpgradeTests(ScriptTestCase):
         with (
             patch.dict(os.environ, env, clear=True),
             patch.object(
-                stack_cli, "_stream_lifecycle_script", side_effect=fake_stream
+                CLI_UPGRADE, "stream_lifecycle_script", side_effect=fake_stream
             ),
         ):
-            rc, result = stack_cli.upgrade_images(
-                project, project, pull_only=False
-            )
+            rc, result = CLI_UPGRADE.upgrade_images(project, project, pull_only=False)
 
         self.assertEqual(rc, 1)
         self.assertEqual(result["status"], "failed")
@@ -2295,14 +2595,10 @@ class DiagnoseAndUpgradeTests(ScriptTestCase):
         guard_path.touch(mode=0o600)
         with guard_path.open("r+") as fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            lock_res = self._run_cli(
-                project, env, "upgrade-images", "--json"
-            )
+            lock_res = self._run_cli(project, env, "upgrade-images", "--json")
             self.assertEqual(lock_res.returncode, 1)
             lock_data = json.loads(lock_res.stdout)
-            self.assertEqual(
-                lock_data["failure"]["category"], "lock_contention"
-            )
+            self.assertEqual(lock_data["failure"]["category"], "lock_contention")
 
     def test_diagnose_check_running_forces_show_ips_off(self) -> None:
         _root, project, env, _ = self._setup_project(running=True)
@@ -2334,7 +2630,6 @@ class DiagnoseAndUpgradeTests(ScriptTestCase):
         self.assertEqual(status_file.read_text(), original_status)
 
     def test_upgrade_images_running_vpn_only_succeeds(self) -> None:
-        import stack_cli
 
         pull_updates = {
             "docker.io/library/python:3-alpine": {
@@ -2357,7 +2652,7 @@ class DiagnoseAndUpgradeTests(ScriptTestCase):
             },
         )
         calls: list[str] = []
-        orig_stream = stack_cli._stream_lifecycle_script
+        orig_stream = CLI_RESTART.stream_lifecycle_script
 
         def fake_stream(
             script_path: Path, args: list[str], **kwargs: object
@@ -2372,22 +2667,16 @@ class DiagnoseAndUpgradeTests(ScriptTestCase):
         with (
             patch.dict(os.environ, env, clear=True),
             patch.object(
-                stack_cli, "_stream_lifecycle_script", side_effect=fake_stream
+                CLI_UPGRADE, "stream_lifecycle_script", side_effect=fake_stream
             ),
         ):
-            rc, result = stack_cli.upgrade_images(
-                project, project, pull_only=False
-            )
+            rc, result = CLI_UPGRADE.upgrade_images(project, project, pull_only=False)
 
         self.assertEqual(rc, 0)
         self.assertEqual(result["status"], "upgraded")
         self.assertEqual(result["profile"], "vpn-only")
-        self.assertEqual(
-            calls, ["stack-compose.sh", "stop-stack.sh", "start-stack.sh"]
-        )
-        py_entry = next(
-            i for i in result["images"] if "python:3-alpine" in i["image"]
-        )
+        self.assertEqual(calls, ["stack-compose.sh", "stop-stack.sh", "start-stack.sh"])
+        py_entry = next(i for i in result["images"] if "python:3-alpine" in i["image"])
         self.assertTrue(py_entry["changed"])
         self.assertEqual(py_entry["before_id"], "sha256:py-old")
         self.assertEqual(py_entry["after_id"], "sha256:py-new")
@@ -2397,7 +2686,6 @@ class TorrentIntegrationCliTests(ScriptTestCase):
     def test_qbt_password_secret_persisted_status_redacted_and_migrated(
         self,
     ) -> None:
-        import stack_cli
 
         root = self.temporary_directory()
         state_dir = root / "state"
@@ -2405,25 +2693,23 @@ class TorrentIntegrationCliTests(ScriptTestCase):
         state_dir.mkdir(mode=0o755)
         sample_pw = "-".join(("hud", "fixture", "value", "98765"))
 
-        stack_cli.set_qbt_password(
+        CLI_QBT_PASSWORD.set_qbt_password(
             REPO, state_dir, sample_pw, check_running=False
         )
         secret_path = state_dir / "secrets" / "qbt_webui_password"
         self.assertTrue(secret_path.is_file())
         self.assertFalse(secret_path.is_symlink())
         self.assertEqual(stat.S_IMODE(secret_path.stat().st_mode), 0o600)
-        self.assertEqual(
-            stat.S_IMODE((state_dir / "secrets").stat().st_mode), 0o700
-        )
+        self.assertEqual(stat.S_IMODE((state_dir / "secrets").stat().st_mode), 0o700)
         self.assertEqual(secret_path.read_text(encoding="utf-8"), sample_pw)
 
-        status = stack_cli.collect_stack_status(REPO, state_dir, probe=False)
+        status = CLI_STATUS.collect_stack_status(REPO, state_dir, probe=False)
         self.assertTrue(status["webui"]["credentials_saved"])
 
         # diagnose must scrub plaintext literal and report only metadata
-        scrub_vals = stack_cli._collect_local_secret_scrub_values(state_dir)
+        scrub_vals = DIAGNOSE_REDACT.collect_local_secret_scrub_values(state_dir)
         self.assertIn(sample_pw, scrub_vals)
-        scrubbed = stack_cli.redact_diagnostic_text(
+        scrubbed = DIAGNOSE_REDACT.redact_diagnostic_text(
             f"oops {sample_pw} leaked",
             secret_literals=scrub_vals,
         )
@@ -2440,13 +2726,11 @@ class TorrentIntegrationCliTests(ScriptTestCase):
         env_file = state_dir / ".env"
         env_file.write_text("DOWNLOADS_PATH=/tmp\n", encoding="utf-8")
         env_file.chmod(0o600)
-        rc = stack_cli.migrate_checkout(state_dir, REPO, target_dir)
+        rc = CLI_MIGRATE.migrate_checkout(state_dir, REPO, target_dir)
         self.assertEqual(rc, 0)
         migrated_secret = target_dir / "secrets" / "qbt_webui_password"
         self.assertEqual(stat.S_IMODE(migrated_secret.stat().st_mode), 0o600)
-        self.assertEqual(
-            migrated_secret.read_text(encoding="utf-8"), sample_pw
-        )
+        self.assertEqual(migrated_secret.read_text(encoding="utf-8"), sample_pw)
         migrated_webhook = target_dir / "secrets" / "completion_webhook_url"
         self.assertTrue(migrated_webhook.is_file())
         self.assertEqual(stat.S_IMODE(migrated_webhook.stat().st_mode), 0o600)
@@ -2455,8 +2739,34 @@ class TorrentIntegrationCliTests(ScriptTestCase):
             "https://hooks.example.test/secret\n",
         )
 
+    def test_diagnostic_text_redacts_transformed_secrets_and_addresses(self) -> None:
+
+        token = "aBcD1234" * 3
+        for text, gone in (
+            ("exit ip:2001:db8:c0c:1234::1 ok", "2001:db8:c0c"),
+            ("peer 2001:db8:1:2:3:4:5:6:51820 up", "2001:db8:1"),
+            ('{"password": "hunter2x"}', "hunter2x"),
+            ('"web_ui_password":"hunter2x"', "hunter2x"),
+            (f"POST https://hooks.example.test/api/{token}/go", token),
+            (f"announce http://tracker.example.test/{token}/announce", token),
+            ("GET https://tk_secret1@ntfy.example.test/x", "tk_secret1"),
+            ("magnet:?xt=urn:btih:abc&tr=http%3A%2F%2Ft%2Fkey", "btih:abc"),
+            ("host Someones-MacBook-Pro.local up", "Someones"),
+            ("saving to /Volumes/Private Disk/x", "/Volumes/Private "),
+        ):
+            with self.subTest(text=text):
+                self.assertNotIn(gone, DIAGNOSE_REDACT.redact_diagnostic_text(text))
+        for text in (
+            "2026-12-22T11:22:33Z check passed",
+            "listening on [::1]:8080 and 127.0.0.1:8080",
+            '{"token": true, "webhook_url": null}',
+            "see /srv/x/.local/share/gluetun-stack",
+            "image https://hub.example.test/qmcgaw/gluetun",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(DIAGNOSE_REDACT.redact_diagnostic_text(text), text)
+
     def test_diagnostic_check_scrubs_stack_checker_report_file(self) -> None:
-        import stack_cli
 
         root = self.temporary_directory()
         code_dir = root / "code"
@@ -2466,10 +2776,10 @@ class TorrentIntegrationCliTests(ScriptTestCase):
         report_file = root / "leaked-report.json"
         write_executable(
             code_dir / "check-connection.sh",
-            '#!/bin/sh\n'
+            "#!/bin/sh\n"
             'if [ -n "${STACK_CHECKER_REPORT_FILE:-}" ]; then\n'
             '  printf "LEAKED" >"$STACK_CHECKER_REPORT_FILE"\n'
-            'fi\n'
+            "fi\n"
             'printf "PASS: ok\\n"\n',
         )
         with patch.dict(
@@ -2477,7 +2787,7 @@ class TorrentIntegrationCliTests(ScriptTestCase):
             {"STACK_CHECKER_REPORT_FILE": str(report_file)},
             clear=False,
         ):
-            res = stack_cli._run_diagnostic_check(
+            res = CLI_DIAGNOSE._run_diagnostic_check(
                 code_dir, state_dir, stack_running=True
             )
         self.assertTrue(res["ran"])
@@ -2485,9 +2795,7 @@ class TorrentIntegrationCliTests(ScriptTestCase):
         self.assertFalse(report_file.exists())
 
     def test_build_macos_app_registers_magnet_and_torrent_handlers(self) -> None:
-        script = (REPO / "packaging/build-macos-app.sh").read_text(
-            encoding="utf-8"
-        )
+        script = (REPO / "packaging/build-macos-app.sh").read_text(encoding="utf-8")
         self.assertIn("<key>CFBundleURLTypes</key>", script)
         self.assertIn("<string>magnet</string>", script)
         self.assertIn("<key>CFBundleDocumentTypes</key>", script)
@@ -2496,7 +2804,6 @@ class TorrentIntegrationCliTests(ScriptTestCase):
         self.assertIn("<string>application/x-bittorrent</string>", script)
 
     def test_watch_path_config_status_diagnose_redaction_and_reset(self) -> None:
-        import stack_cli
 
         root = self.temporary_directory()
         code_dir = root / "code"
@@ -2545,7 +2852,7 @@ class TorrentIntegrationCliTests(ScriptTestCase):
         )
 
         # diagnose --json redacts the literal path as <TORRENT_WATCH_PATH>.
-        diag = stack_cli.collect_diagnostics(code_dir, state_dir, include_ips=False)
+        diag = CLI_DIAGNOSE.collect_diagnostics(code_dir, state_dir, include_ips=False)
         diag_text = json.dumps(diag)
         self.assertNotIn(str(watch_dir), diag_text)
         self.assertNotIn(str(watch_dir.resolve()), diag_text)
@@ -2593,7 +2900,6 @@ class ReconnectCliTests(ScriptTestCase):
         )
 
     def test_reconnect_happy_path_rotates_ip_and_releases_fd9(self) -> None:
-        import stack_cli
 
         _root, project, env, _ = self._setup_project(running=True)
         env.pop("MONITOR_DISABLE", None)
@@ -2603,9 +2909,7 @@ class ReconnectCliTests(ScriptTestCase):
         def fake_stream(
             script_path: Path, args: list[str], **kwargs: object
         ) -> tuple[int, str]:
-            calls.append(
-                (script_path.name, bool(kwargs.get("isolated_process_group")))
-            )
+            calls.append((script_path.name, bool(kwargs.get("isolated_process_group"))))
             if script_path.name == "stop-stack.sh":
                 return 0, "PASS: stack stopped\n"
             if script_path.name == "start-stack.sh":
@@ -2616,15 +2920,15 @@ class ReconnectCliTests(ScriptTestCase):
         with (
             patch.dict(os.environ, env, clear=True),
             patch.object(
-                stack_cli, "_stream_lifecycle_script", side_effect=fake_stream
+                CLI_RECONNECT, "stream_lifecycle_script", side_effect=fake_stream
             ),
             patch.object(
-                stack_cli,
-                "_handoff_monitor_after_upgrade",
+                CLI_RECONNECT,
+                "handoff_monitor_after_upgrade",
                 return_value=(True, True, None),
             ) as mock_handoff,
         ):
-            rc, result = stack_cli.reconnect_stack(project, project)
+            rc, result = CLI_RECONNECT.reconnect_stack(project, project)
 
         self.assertEqual(rc, 0)
         self.assertEqual(result["status"], "reconnected")
@@ -2634,13 +2938,10 @@ class ReconnectCliTests(ScriptTestCase):
         self.assertFalse(result["config_changed"])
         self.assertFalse(result["reverted_config"])
         self.assertFalse(result["cancelled"])
-        self.assertEqual(
-            calls, [("stop-stack.sh", True), ("start-stack.sh", True)]
-        )
+        self.assertEqual(calls, [("stop-stack.sh", True), ("start-stack.sh", True)])
         mock_handoff.assert_called_once()
 
     def test_reconnect_same_exit_ip_notes_unchanged(self) -> None:
-        import stack_cli
 
         _root, project, env, _ = self._setup_project(running=True)
         env.pop("MONITOR_DISABLE", None)
@@ -2654,24 +2955,22 @@ class ReconnectCliTests(ScriptTestCase):
         with (
             patch.dict(os.environ, env, clear=True),
             patch.object(
-                stack_cli, "_stream_lifecycle_script", side_effect=fake_stream
+                CLI_RECONNECT, "stream_lifecycle_script", side_effect=fake_stream
             ),
             patch.object(
-                stack_cli,
-                "_handoff_monitor_after_upgrade",
+                CLI_RECONNECT,
+                "handoff_monitor_after_upgrade",
                 return_value=(True, True, None),
             ),
         ):
-            rc, result = stack_cli.reconnect_stack(project, project)
+            rc, result = CLI_RECONNECT.reconnect_stack(project, project)
 
         self.assertEqual(rc, 0)
         self.assertFalse(result["ip_changed"])
-        human = stack_cli._format_reconnect_result_human(result)
+        human = CLI_RECONNECT._format_reconnect_result_human(result)
         self.assertIn("same exit IP", human)
 
     def test_reconnect_switches_mode_and_countries_atomically(self) -> None:
-        import stack_cli
-        import stack_helpers as helpers
 
         _root, project, env, _ = self._setup_project(running=True)
         env.pop("MONITOR_DISABLE", None)
@@ -2682,19 +2981,19 @@ class ReconnectCliTests(ScriptTestCase):
         ) -> tuple[int, str]:
             if script_path.name == "start-stack.sh":
                 self.assertEqual(
-                    helpers.dotenv_value(project / ".env", "VPN_MODE"),
+                    DOTENV.dotenv_value(project / ".env", "VPN_MODE"),
                     "secure-core",
                 )
                 self.assertEqual(
-                    helpers.dotenv_value(project / ".env", "SECURE_CORE_ONLY"),
+                    DOTENV.dotenv_value(project / ".env", "SECURE_CORE_ONLY"),
                     "on",
                 )
                 self.assertEqual(
-                    helpers.dotenv_value(project / ".env", "VPN_PORT_FORWARDING"),
+                    DOTENV.dotenv_value(project / ".env", "VPN_PORT_FORWARDING"),
                     "off",
                 )
                 self.assertEqual(
-                    helpers.dotenv_value(project / ".env", "SERVER_COUNTRIES"),
+                    DOTENV.dotenv_value(project / ".env", "SERVER_COUNTRIES"),
                     "Argentina,Chile",
                 )
                 self._write_status_ip(project, "190.10.20.30")
@@ -2703,15 +3002,15 @@ class ReconnectCliTests(ScriptTestCase):
         with (
             patch.dict(os.environ, env, clear=True),
             patch.object(
-                stack_cli, "_stream_lifecycle_script", side_effect=fake_stream
+                CLI_RECONNECT, "stream_lifecycle_script", side_effect=fake_stream
             ),
             patch.object(
-                stack_cli,
-                "_handoff_monitor_after_upgrade",
+                CLI_RECONNECT,
+                "handoff_monitor_after_upgrade",
                 return_value=(True, True, None),
             ),
         ):
-            rc, result = stack_cli.reconnect_stack(
+            rc, result = CLI_RECONNECT.reconnect_stack(
                 project,
                 project,
                 vpn_mode="secure-core",
@@ -2728,16 +3027,15 @@ class ReconnectCliTests(ScriptTestCase):
     def test_reconnect_refuses_port_forwarding_in_vpn_only_without_stopping(
         self,
     ) -> None:
-        import stack_cli
 
         _root, project, env, _ = self._setup_project(
             running=True, profile="vpn-only", proxy_enabled=True
         )
         with (
             patch.dict(os.environ, env, clear=True),
-            patch.object(stack_cli, "_stream_lifecycle_script") as mock_stream,
+            patch.object(CLI_RECONNECT, "stream_lifecycle_script") as mock_stream,
         ):
-            rc, result = stack_cli.reconnect_stack(
+            rc, result = CLI_RECONNECT.reconnect_stack(
                 project, project, vpn_mode="port-forwarding"
             )
 
@@ -2747,14 +3045,13 @@ class ReconnectCliTests(ScriptTestCase):
         mock_stream.assert_not_called()
 
     def test_reconnect_refuses_when_stopped(self) -> None:
-        import stack_cli
 
         _root, project, env, _ = self._setup_project(running=False)
         with (
             patch.dict(os.environ, env, clear=True),
-            patch.object(stack_cli, "_stream_lifecycle_script") as mock_stream,
+            patch.object(CLI_RECONNECT, "stream_lifecycle_script") as mock_stream,
         ):
-            rc, result = stack_cli.reconnect_stack(project, project)
+            rc, result = CLI_RECONNECT.reconnect_stack(project, project)
 
         self.assertEqual(rc, 1)
         self.assertEqual(result["status"], "not_running")
@@ -2774,15 +3071,12 @@ class ReconnectCliTests(ScriptTestCase):
     ) -> None:
         import fcntl
 
-        import stack_cli
-        import stack_helpers as helpers
-
         _root, project, env, _ = self._setup_project(running=True)
-        guard_fd = helpers.lifecycle_guard(project, create=True)
+        guard_fd = LIFECYCLE.lifecycle_guard(project, create=True)
         try:
             fcntl.flock(guard_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with patch.dict(os.environ, env, clear=True):
-                rc, result = stack_cli.reconnect_stack(project, project)
+                rc, result = CLI_RECONNECT.reconnect_stack(project, project)
         finally:
             os.close(guard_fd)
 
@@ -2793,8 +3087,6 @@ class ReconnectCliTests(ScriptTestCase):
     def test_reconnect_reverts_env_on_failed_start_without_auto_restart(
         self,
     ) -> None:
-        import stack_cli
-        import stack_helpers as helpers
 
         _root, project, env, _ = self._setup_project(running=True)
         start_calls = 0
@@ -2811,10 +3103,10 @@ class ReconnectCliTests(ScriptTestCase):
         with (
             patch.dict(os.environ, env, clear=True),
             patch.object(
-                stack_cli, "_stream_lifecycle_script", side_effect=fake_stream
+                CLI_RECONNECT, "stream_lifecycle_script", side_effect=fake_stream
             ),
         ):
-            rc, result = stack_cli.reconnect_stack(
+            rc, result = CLI_RECONNECT.reconnect_stack(
                 project,
                 project,
                 vpn_mode="secure-core",
@@ -2827,15 +3119,15 @@ class ReconnectCliTests(ScriptTestCase):
         self.assertTrue(result["reverted_config"])
         self.assertEqual(start_calls, 1)
         self.assertEqual(
-            helpers.dotenv_value(project / ".env", "VPN_MODE"),
+            DOTENV.dotenv_value(project / ".env", "VPN_MODE"),
             "port-forwarding",
         )
         self.assertEqual(
-            helpers.dotenv_value(project / ".env", "SERVER_COUNTRIES"),
+            DOTENV.dotenv_value(project / ".env", "SERVER_COUNTRIES"),
             "Switzerland",
         )
         self.assertEqual(
-            helpers.dotenv_value(project / ".env", "SECURE_CORE_ONLY"),
+            DOTENV.dotenv_value(project / ".env", "SECURE_CORE_ONLY"),
             "off",
         )
 
@@ -2843,9 +3135,6 @@ class ReconnectCliTests(ScriptTestCase):
         self,
     ) -> None:
         import signal
-
-        import stack_cli
-        import stack_helpers as helpers
 
         _root, project, env, _ = self._setup_project(running=True)
         calls: list[str] = []
@@ -2862,10 +3151,10 @@ class ReconnectCliTests(ScriptTestCase):
         with (
             patch.dict(os.environ, env, clear=True),
             patch.object(
-                stack_cli, "_stream_lifecycle_script", side_effect=fake_stream
+                CLI_RECONNECT, "stream_lifecycle_script", side_effect=fake_stream
             ),
         ):
-            rc, result = stack_cli.reconnect_stack(
+            rc, result = CLI_RECONNECT.reconnect_stack(
                 project, project, countries="Iceland"
             )
 
@@ -2875,15 +3164,12 @@ class ReconnectCliTests(ScriptTestCase):
         self.assertFalse(result["reverted_config"])
         self.assertEqual(calls, ["stop-stack.sh"])
         self.assertEqual(
-            helpers.dotenv_value(project / ".env", "SERVER_COUNTRIES"),
+            DOTENV.dotenv_value(project / ".env", "SERVER_COUNTRIES"),
             "Switzerland",
         )
 
     def test_reconnect_sigterm_during_start_reverts_env(self) -> None:
         import signal
-
-        import stack_cli
-        import stack_helpers as helpers
 
         _root, project, env, _ = self._setup_project(running=True)
 
@@ -2900,10 +3186,10 @@ class ReconnectCliTests(ScriptTestCase):
         with (
             patch.dict(os.environ, env, clear=True),
             patch.object(
-                stack_cli, "_stream_lifecycle_script", side_effect=fake_stream
+                CLI_RECONNECT, "stream_lifecycle_script", side_effect=fake_stream
             ),
         ):
-            rc, result = stack_cli.reconnect_stack(
+            rc, result = CLI_RECONNECT.reconnect_stack(
                 project, project, countries="Iceland"
             )
 
@@ -2912,13 +3198,55 @@ class ReconnectCliTests(ScriptTestCase):
         self.assertTrue(result["cancelled"])
         self.assertTrue(result["reverted_config"])
         self.assertEqual(
-            helpers.dotenv_value(project / ".env", "SERVER_COUNTRIES"),
+            DOTENV.dotenv_value(project / ".env", "SERVER_COUNTRIES"),
             "Switzerland",
         )
 
+    def _reconnect_with(self, *, start: int, stop_again: int) -> dict[str, object]:
+        _root, project, env, _ = self._setup_project(running=True)
+        env = {**env, "MONITOR_DISABLE": "0"}
+
+        def fake_stream(
+            script_path: Path, args: list[str], **_kwargs: object
+        ) -> tuple[int, str]:
+            if script_path.name == "start-stack.sh":
+                return start, "FAIL: did not verify\n" if start else "PASS\n"
+            return (stop_again if "--timeout" in args else 0), ""
+
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(
+                CLI_RECONNECT, "stream_lifecycle_script", side_effect=fake_stream
+            ),
+            patch.object(
+                CLI_RESTART, "stream_lifecycle_script", side_effect=fake_stream
+            ),
+            patch.object(
+                CLI_RECONNECT,
+                "handoff_monitor_after_upgrade",
+                return_value=(False, False, "monitor exited early"),
+            ),
+            patch.object(
+                CLI_RECONNECT,
+                "collect_container_inventory",
+                return_value=[{"running": True}],
+            ),
+        ):
+            return CLI_RECONNECT.reconnect_stack(project, project)[1]
+
+    def test_a_failed_reconnect_claims_a_stop_only_after_verifying_it(self) -> None:
+        stopped = self._reconnect_with(start=124, stop_again=0)
+        self.assertEqual(stopped["status"], "failed")
+        self.assertNotIn("could not be confirmed", str(stopped["error"]))
+        unclear = self._reconnect_with(start=124, stop_again=1)
+        self.assertIn("could not be confirmed stopped", str(unclear["error"]))
+
+    def test_a_reconnect_without_a_monitor_says_so(self) -> None:
+        result = self._reconnect_with(start=0, stop_again=0)
+        self.assertEqual(result["status"], "reconnected")
+        self.assertIn("monitor exited early", str(result["warnings"]))
+
     def test_tracker_mode_init_config_set_reconnect_and_upgrade_note(self) -> None:
-        import stack_cli
-        import stack_helpers as helpers
 
         # 1. `init --tracker-mode private` writes TRACKER_MODE=private.
         init_root = self.temporary_directory()
@@ -2968,7 +3296,7 @@ class ReconnectCliTests(ScriptTestCase):
         )
         self.assertEqual(init_res.returncode, 0, init_res.stdout + init_res.stderr)
         self.assertEqual(
-            helpers.dotenv_value(init_state / ".env", "TRACKER_MODE"),
+            DOTENV.dotenv_value(init_state / ".env", "TRACKER_MODE"),
             "private",
         )
         st_res = self._run_cli(init_code, init_env, "status", "--json")
@@ -3010,7 +3338,7 @@ class ReconnectCliTests(ScriptTestCase):
         url_cache = (
             stopped_proj
             / "qbittorrent/config"
-            / helpers.ADDITIONAL_TRACKERS_URL_CACHE_REL
+            / QBT_POLICY.ADDITIONAL_TRACKERS_URL_CACHE_REL
         )
         url_cache.parent.mkdir(parents=True, exist_ok=True)
         url_cache.write_text("http://tracker.example/announce\n", encoding="utf-8")
@@ -3026,7 +3354,7 @@ class ReconnectCliTests(ScriptTestCase):
         )
         self.assertEqual(set_res.returncode, 0, set_res.stdout + set_res.stderr)
         self.assertEqual(
-            helpers.dotenv_value(stopped_proj / ".env", "TRACKER_MODE"),
+            DOTENV.dotenv_value(stopped_proj / ".env", "TRACKER_MODE"),
             "private",
         )
         updated_conf = qbt_conf.read_text(encoding="utf-8")
@@ -3046,11 +3374,11 @@ class ReconnectCliTests(ScriptTestCase):
         with (
             patch.dict(os.environ, run_env, clear=True),
             patch.object(
-                stack_cli, "_probe_monitor_live", return_value=(True, 1234, True)
+                CLI_ENGINE, "probe_monitor_live", return_value=(True, 1234, True)
             ),
             self.assertRaises(ValueError) as refuse_ctx,
         ):
-            stack_cli._apply_config_mutation(
+            CLI_CONFIG._apply_config_mutation(
                 run_proj,
                 run_proj,
                 "set",
@@ -3070,7 +3398,9 @@ class ReconnectCliTests(ScriptTestCase):
         run_qbt_conf.write_text(public_conf, encoding="utf-8")
         run_qbt_conf.chmod(0o600)
         run_url_cache = (
-            run_proj / "qbittorrent/config" / helpers.ADDITIONAL_TRACKERS_URL_CACHE_REL
+            run_proj
+            / "qbittorrent/config"
+            / QBT_POLICY.ADDITIONAL_TRACKERS_URL_CACHE_REL
         )
         run_url_cache.parent.mkdir(parents=True, exist_ok=True)
         run_url_cache.write_text("http://tracker.example/announce\n", encoding="utf-8")
@@ -3082,15 +3412,15 @@ class ReconnectCliTests(ScriptTestCase):
 
         with (
             patch.dict(os.environ, run_env, clear=True),
-            patch.object(stack_cli, "_stream_lifecycle_script", side_effect=fake_ok),
+            patch.object(CLI_RECONNECT, "stream_lifecycle_script", side_effect=fake_ok),
         ):
-            rc_ok, res_ok = stack_cli.reconnect_stack(
+            rc_ok, res_ok = CLI_RECONNECT.reconnect_stack(
                 run_proj, run_proj, tracker_mode="private"
             )
         self.assertEqual(rc_ok, 0, res_ok)
         self.assertEqual(res_ok["tracker_mode"], "private")
         self.assertEqual(
-            helpers.dotenv_value(run_proj / ".env", "TRACKER_MODE"), "private"
+            DOTENV.dotenv_value(run_proj / ".env", "TRACKER_MODE"), "private"
         )
         self.assertIn(
             r"Session\DHTEnabled=false", run_qbt_conf.read_text(encoding="utf-8")
@@ -3099,14 +3429,14 @@ class ReconnectCliTests(ScriptTestCase):
 
         # 5. `reconnect --tracker-mode private` rollback on failed start.
         _r3, rb_proj, rb_env, _ = self._setup_project(running=True)
-        rb_qbt_conf = (
-            rb_proj / "qbittorrent/config/qBittorrent/config/qBittorrent.conf"
-        )
+        rb_qbt_conf = rb_proj / "qbittorrent/config/qBittorrent/config/qBittorrent.conf"
         rb_qbt_conf.parent.mkdir(parents=True, exist_ok=True)
         rb_qbt_conf.write_text(public_conf, encoding="utf-8")
         rb_qbt_conf.chmod(0o600)
         rb_url_cache = (
-            rb_proj / "qbittorrent/config" / helpers.ADDITIONAL_TRACKERS_URL_CACHE_REL
+            rb_proj
+            / "qbittorrent/config"
+            / QBT_POLICY.ADDITIONAL_TRACKERS_URL_CACHE_REL
         )
         rb_url_cache.parent.mkdir(parents=True, exist_ok=True)
         rb_url_cache.write_text("http://tracker.example/announce\n", encoding="utf-8")
@@ -3121,17 +3451,15 @@ class ReconnectCliTests(ScriptTestCase):
         with (
             patch.dict(os.environ, rb_env, clear=True),
             patch.object(
-                stack_cli, "_stream_lifecycle_script", side_effect=fake_fail_start
+                CLI_RECONNECT, "stream_lifecycle_script", side_effect=fake_fail_start
             ),
         ):
-            rc_rb, res_rb = stack_cli.reconnect_stack(
+            rc_rb, res_rb = CLI_RECONNECT.reconnect_stack(
                 rb_proj, rb_proj, tracker_mode="private"
             )
         self.assertEqual(rc_rb, 1, res_rb)
         self.assertTrue(res_rb["reverted_config"])
-        self.assertEqual(
-            helpers.dotenv_value(rb_proj / ".env", "TRACKER_MODE"), None
-        )
+        self.assertEqual(DOTENV.dotenv_value(rb_proj / ".env", "TRACKER_MODE"), None)
         self.assertEqual(rb_qbt_conf.read_text(encoding="utf-8"), public_conf)
         self.assertEqual(
             rb_url_cache.read_text(encoding="utf-8"),
@@ -3139,28 +3467,24 @@ class ReconnectCliTests(ScriptTestCase):
         )
 
         # 6. `upgrade-images` emits private-tracker client-whitelist note.
-        _r4, upg_proj, upg_env, _ = self._setup_project(
-            running=False, extra_env={}
-        )
+        _r4, upg_proj, upg_env, _ = self._setup_project(running=False, extra_env={})
         with (upg_proj / ".env").open("a", encoding="utf-8") as fh:
             fh.write("TRACKER_MODE=private\n")
         (upg_proj / ".env").chmod(0o600)
         with patch.dict(os.environ, upg_env, clear=True):
-            rc_upg, res_upg = stack_cli.upgrade_images(
+            rc_upg, res_upg = CLI_UPGRADE.upgrade_images(
                 upg_proj, upg_proj, pull_only=True
             )
         self.assertEqual(rc_upg, 0, res_upg)
         notes = res_upg.get("notes", [])
-        self.assertTrue(
-            any("whitelist" in str(n).lower() for n in notes), notes
-        )
-        human_out = stack_cli._format_upgrade_result_human(res_upg)
+        self.assertTrue(any("whitelist" in str(n).lower() for n in notes), notes)
+        human_out = CLI_UPGRADE._format_upgrade_result_human(res_upg)
         self.assertIn("whitelist", human_out.lower())
 
         # 7. `diagnose` validates qBittorrent.conf under TRACKER_MODE=private.
         priv_conf_dir = upg_proj / "qbittorrent/config/qBittorrent/config"
         priv_conf_dir.mkdir(parents=True, exist_ok=True)
-        priv_conf_text, _ = helpers.qbt_apply_tracker_mode_text(
+        priv_conf_text, _ = QBT_POLICY.qbt_apply_tracker_mode_text(
             (REPO / "qbittorrent/defaults/qBittorrent.conf").read_text(
                 encoding="utf-8"
             ),
@@ -3169,7 +3493,7 @@ class ReconnectCliTests(ScriptTestCase):
         priv_conf_file = priv_conf_dir / "qBittorrent.conf"
         priv_conf_file.write_text(priv_conf_text, encoding="utf-8")
         priv_conf_file.chmod(0o600)
-        qbt_diag = stack_cli._collect_qbt_config_diagnostics(upg_proj)
+        qbt_diag = CLI_DIAGNOSE._collect_qbt_config_diagnostics(upg_proj)
         self.assertEqual(qbt_diag["problem_count"], 0, qbt_diag)
 
     def test_status_probe_false_zero_subprocess_single_dotenv_and_schema_progress(
@@ -3178,8 +3502,6 @@ class ReconnectCliTests(ScriptTestCase):
         import contextlib
         import io
 
-        import stack_cli
-        import stack_helpers as helpers
         from gluetun_stack import dotenv as dotenv_mod
 
         _root, proj, env, _ = self._setup_project(running=False)
@@ -3189,11 +3511,11 @@ class ReconnectCliTests(ScriptTestCase):
                 "TORRENT_COMPLETE_COMMAND=/Users/example/bin/secret-hook.sh\n"
             )
         (proj / ".env").chmod(0o600)
-        helpers.ensure_proxy_secrets(proj)
+        VPN_PROXY.ensure_proxy_secrets(proj)
 
         # 1. collect_stack_status(probe=False) must NOT invoke container subprocesses
         # and should parse .env at most once.
-        real_parse = stack_cli.parse_dotenv_raw
+        real_parse = DOTENV.parse_dotenv_raw
         parse_calls = 0
 
         def counting_parse(*args: object, **kwargs: object) -> dict[str, str]:
@@ -3203,11 +3525,11 @@ class ReconnectCliTests(ScriptTestCase):
 
         with (
             patch.dict(os.environ, env, clear=True),
-            patch.object(stack_cli, "parse_dotenv_raw", side_effect=counting_parse),
+            patch.object(CLI_STATUS, "parse_dotenv_raw", side_effect=counting_parse),
             patch.object(dotenv_mod, "parse_dotenv_raw", side_effect=counting_parse),
             patch.object(
-                stack_cli,
-                "_read_proxy_telemetry",
+                CLI_STATUS,
+                "read_proxy_telemetry",
                 side_effect=AssertionError("proxy telemetry forbidden on probe=False"),
             ),
             patch.object(
@@ -3216,12 +3538,12 @@ class ReconnectCliTests(ScriptTestCase):
                 side_effect=AssertionError("no subprocess expected on probe=False"),
             ),
             patch.object(
-                helpers,
-                "_run_bounded",
+                subprocess,
+                "Popen",
                 side_effect=AssertionError("no subprocess expected on probe=False"),
             ),
         ):
-            status = stack_cli.collect_stack_status(proj, proj, probe=False)
+            status = CLI_STATUS.collect_stack_status(proj, proj, probe=False)
         self.assertEqual(status["schema_version"], 1)
         self.assertEqual(parse_calls, 1)
 
@@ -3245,12 +3567,10 @@ class ReconnectCliTests(ScriptTestCase):
         # 3. Structured PROGRESS_EVENT lines are emitted when GLUETUN_PROGRESS_EVENTS=1.
         stderr_buf = io.StringIO()
         with (
-            patch.dict(
-                os.environ, {**env, "GLUETUN_PROGRESS_EVENTS": "1"}, clear=True
-            ),
+            patch.dict(os.environ, {**env, "GLUETUN_PROGRESS_EVENTS": "1"}, clear=True),
             contextlib.redirect_stderr(stderr_buf),
         ):
-            rc_upg, res_upg = stack_cli.upgrade_images(proj, proj, pull_only=True)
+            rc_upg, res_upg = CLI_UPGRADE.upgrade_images(proj, proj, pull_only=True)
         self.assertEqual(rc_upg, 0, res_upg)
         self.assertEqual(res_upg["schema_version"], 1)
         event_lines = [

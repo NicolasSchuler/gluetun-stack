@@ -6,6 +6,21 @@
 2. **Homebrew CLI (`gluetun-stack`)** — Apple Silicon & Intel macOS via a personal Homebrew tap (`depends_on "python3"`).
 3. **Direct Git Checkout (`./start-stack.sh`, etc.)** — Single-directory checkout for operators who prefer `git diff` auditing before updating.
 
+New here? Start with the [setup guide](getting-started.md) or [Use the Mac app](app.md). This page covers how the packages are built and laid out.
+
+---
+
+## Verify a download
+
+Releases are built on GitHub from this repository. GitHub signs a statement for the `.dmg` and the `.tar.gz` that names the commit and the workflow that produced them. With the [GitHub CLI](https://cli.github.com), check the file you downloaded:
+
+```sh
+gh attestation verify ~/Downloads/Gluetun-Stack-X.Y.Z-arm64.dmg \
+  --repo NicolasSchuler/gluetun-stack
+```
+
+`Verification succeeded!` means the file is exactly what that workflow built. It says nothing about whether the code is free of mistakes, or about the container images, which are downloaded separately. Without the GitHub CLI, compare the output of `shasum -a 256` with the `.sha256` file on the release page. That detects a damaged download, but not a replaced release.
+
 ---
 
 ## Code vs. State Directory Layout
@@ -26,6 +41,7 @@ gluetun-stack init            # Interactive or --non-interactive first-run setup
 gluetun-stack start           # Start and verify the stack
 gluetun-stack stop            # Ordered teardown and verification
 gluetun-stack check           # Run live verification (exit 0/1/2/3/4/5)
+gluetun-stack history         # Show past checks, starts, stops, and alerts (`--verify` checks the records)
 gluetun-stack reconnect       # Rotate exit IP, switch country/city/mode, or apply settings live
 gluetun-stack status --json   # Fast local status snapshot (--probe for live engine check)
 gluetun-stack config get      # Inspect effective settings (use `config set`/`reset` to edit)
@@ -57,18 +73,18 @@ CHECK_ONLY=1 gluetun-stack start
 
 ## macOS Desktop App (`Gluetun Stack.app`)
 
-`Gluetun Stack.app` is a thin native SwiftUI hybrid app (Dock window + Menu Bar icon) wrapping the bundled `gluetun-stack` CLI and an embedded standalone Python 3 runtime.
+`Gluetun Stack.app` is a thin native SwiftUI hybrid app (Dock window + Menu Bar icon) wrapping the bundled `gluetun-stack` CLI and an embedded standalone Python 3 runtime. For a guided tour, see [Use the Mac app](app.md). The points below are reference details.
 
 - **Independent host monitor:** `monitor-stack.sh` stays detached on macOS outside the GUI process. Quitting the app prompts whether to keep the VPN + monitor running in the background or stop them first.
-- **Native torrent handling & Transfer HUD:** `Gluetun Stack.app` registers `magnet:` and `.torrent` handlers, queues incoming torrents fail-closed in memory when the VPN is not verified running, provides drag-and-drop and contextual clipboard quick-add, and includes a loopback-only Transfer HUD in the Dashboard with **Add Torrent**, the **Torrent Inspector** (file selection, speed limits, sequential download, trackers, peers), **Reveal in Finder**, and safe **Remove** confirmations. The Menu Bar popover shows a one-line transfer summary that opens the Dashboard. The qBittorrent `admin` password is stored in mode-`0600` `secrets/qbt_webui_password` so ad-hoc updates never trigger broken Keychain prompts while preserving the unauthenticated-host `403` check.
+- **Native torrent handling & Transfer HUD:** `Gluetun Stack.app` registers `magnet:` and `.torrent` handlers, queues incoming torrents fail-closed in memory when the VPN is not verified running, provides drag-and-drop and contextual clipboard quick-add, and includes a loopback-only Transfer HUD in the Dashboard with **Add Torrent**, the **Torrent Inspector** (file selection, speed limits, sequential download, trackers, peers), **Show in Finder**, and safe **Remove** confirmations. The Menu Bar popover shows a one-line transfer summary that opens the Dashboard. The qBittorrent `admin` password is stored in mode-`0600` `secrets/qbt_webui_password` so ad-hoc updates never trigger broken Keychain prompts while preserving the unauthenticated-host `403` check.
 - **Power & Automation:** Opt-in idle-sleep prevention (`ProcessInfo.beginActivity(options: .idleSystemSleepDisabled)`) keeps container VM networking alive during active downloads (and optionally active uploads), paired with an IOKit **Battery Guard** (default 20% threshold) and a one-shot **"Stop VPN when done"** toggle with a cancellable 15-second grace countdown in the Dashboard's Transfers header and the Menu Bar popover's **⋯** menu (**Stop VPN When Downloads Finish**).
-- **macOS Shortcuts, App Intents & Focus Mode:** `Gluetun Stack.app` exposes fail-closed Shortcuts actions (`Start VPN`, `Stop VPN`, `Rotate VPN Exit IP`, `Switch VPN Country`, `Toggle Turtle Mode`, `Add Magnet or Torrent`, `Get VPN Status & Exit IP`) plus a **Focus Filter** (`SetFocusFilterIntent`) for enabling Turtle Mode, pausing active torrents, or stopping the VPN during a Focus Mode. Release DMGs built with Xcode bundle `Contents/Resources/Metadata.appintents` automatically; after moving an ad-hoc signed app into `/Applications`, refresh LaunchServices if Shortcuts does not list it immediately:
+- **macOS Shortcuts, App Intents & Focus Mode:** `Gluetun Stack.app` exposes fail-closed Shortcuts actions (`Start VPN`, `Stop VPN`, `Rotate VPN Exit IP`, `Switch VPN Country`, `Toggle Turtle Mode`, `Add Magnet or Torrent`, `Pause All Torrents`, `Resume All Torrents`, `Get Transfer Summary`, `Get VPN Status & Exit IP`) plus a **Focus Filter** (`SetFocusFilterIntent`) for enabling Turtle Mode, pausing active torrents, or stopping the VPN during a Focus Mode. Release DMGs built with Xcode bundle `Contents/Resources/Metadata.appintents` automatically; after moving an ad-hoc signed app into `/Applications`, refresh LaunchServices if Shortcuts does not list it immediately:
   ```sh
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/Gluetun Stack.app"
   ```
 - **Six-pane Settings window:** **General** applies app preferences immediately (login items and the login agent that reattaches the safety monitor, monochrome or colorized menu bar icon, country flags, menu bar speed, Dock progress, Power & Automation, the low-disk pause, update checks, data folder, Setup Wizard). **VPN** (VPN mode, searchable Exit Countries picker with privacy tiers, live server counts and Secure Core compatibility, server cities and hostnames, stack profile `Full`/`VPN Only` with the Shared HTTP/HTTPS proxy and SOCKS5h listener, DNS provider and blocking, WireGuard MTU), **Transfers** (downloads and watch folders, default torrent app, Tracker Mode, speed limits and the Turtle Mode schedule, seeding limits, queueing, completion actions) and **Advanced** (container time zone, split IP check URLs, unforwarded port, startup and safety-monitor timing, GeoIP refresh, diagnostics report) stage edits and apply them with one **Save**, sending only the settings that changed. **Security** (WireGuard key replacement, qBittorrent `admin` password, proxy credential rotation, read-only summary of enforced kill-switch protections) and **Runtime** (pinned local Docker/Colima/Podman switching, VM auto-start, image updates) act per item. Settings that need a stopped VPN are locked while it runs, behind a banner with a **Stop VPN** button. Everything delegates to the validated `gluetun-stack` CLI under `lifecycle.guard`. When Shared VPN Proxy is enabled, the Dashboard offers one-click **Copy URL**, **Copy SOCKS5h URL** and **Copy Shell Export** actions, and the Menu Bar popover's **⋯** menu offers **Copy Proxy URL**.
-- **Keyboard & menus:** **⌘O** adds a `.torrent` file, **⌘V** in the Dashboard pastes a magnet link, **⌘L** shows or hides the Activity Log and **⌘I** the Torrent Inspector. The **VPN & Transfers** menu holds **Verify Connection** (**⌘R**), **Rotate Exit IP** (**⇧⌘R**), **Enable/Disable Turtle Mode** (**⇧⌘T**) and **Open qBittorrent Web UI** (**⇧⌘O**). The **Help** menu opens these docs, the troubleshooting guide and the monitor log, and exports redacted diagnostics.
-- **Unsigned distribution & Gatekeeper (macOS 15+ Sequoia):** Releases are built unsigned (bottom-up ad-hoc signed, without an Apple Developer ID). After verifying the `.dmg` SHA-256 checksum and dragging `Gluetun Stack.app` to `/Applications`, if macOS Gatekeeper blocks opening the app or its embedded Python runtime, approve it in **System Settings → Privacy & Security → Open Anyway**, or clear the download quarantine attribute:
+- **Keyboard & menus:** **⌘O** adds a `.torrent` file, **⌘V** in the Dashboard pastes a magnet link, **⌘L** shows or hides the Activity Log, **⌘I** the Torrent Inspector, and **⌘Y** opens the History window. The **VPN & Transfers** menu holds **Verify Connection** (**⌘R**), **Rotate Exit IP** (**⇧⌘R**), **Enable/Disable Turtle Mode** (**⇧⌘T**) and **Open qBittorrent Web UI** (**⇧⌘O**). The **Help** menu opens these docs, the troubleshooting guide and the monitor log, and exports redacted diagnostics.
+- **Unsigned distribution & Gatekeeper (macOS 15+ Sequoia):** Releases are ad-hoc signed, without an Apple Developer ID, so Apple hasn’t checked them. [Verify the download](#verify-a-download) first. Then open the app, and when macOS blocks it, approve it in **System Settings → Privacy & Security → Open Anyway**. macOS keeps checking the app afterwards. Only if it still refuses the Python that comes with the app, clear the download mark by hand. This switches Gatekeeper off for this one app, so do it only for a file you have verified:
   ```sh
   xattr -dr com.apple.quarantine "/Applications/Gluetun Stack.app"
   ```

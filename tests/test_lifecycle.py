@@ -13,6 +13,7 @@ import unittest
 
 from support import (
     EFFECTIVE_COMPOSE_CONFIG,
+    JOURNAL,
     REPO,
     MonitorFixture,
     PreflightFixture,
@@ -208,6 +209,63 @@ class StartupTests(MonitorFixture):
         self.assertEqual(disabled.returncode, 0, disabled.stderr)
         time.sleep(0.2)
         self.assertEqual(self.lines(order_log), ["check", "monitor", "check"])
+
+    def start_with_the_real_monitor(self, check_script: str):
+        root = self.temporary_directory()
+        project, env, order_log = self.build_spawn_project(root, "")
+        shutil.copy2(REPO / "monitor-stack.sh", project / "monitor-stack.sh")
+        write_executable(project / "check-connection.sh", check_script)
+        # Real time: the monitor accepts a recent check only.
+        (root / "bin/date").unlink()
+        self.addCleanup(
+            subprocess.run,
+            ["/bin/sh", "-c", ". ./lib/monitor-lock.sh; monitor_stop"],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            timeout=20,
+        )
+        write_executable(root / "bin/route", "#!/bin/sh\necho 'interface: en0'\n")
+        started = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env={
+                **env,
+                "FAKE_PORTS": "8080/tcp -> 127.0.0.1:8080",
+                "MONITOR_ALERT_COMMAND": ":",
+                "MONITOR_BACKSTOP_SECONDS": "0",
+                "MONITOR_MAX_TICKS": "4",
+                "MONITOR_TICK_SECONDS": "1",
+                "STARTUP_TIMEOUT_SECONDS": "30",
+            },
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.assertIn("stack monitor is watching", started.stdout)
+        self.assertEqual(list((project / ".monitor").glob(".checker-report.*")), [])
+        return order_log, (project / ".monitor/monitor.log").read_text()
+
+    def test_a_start_checks_the_stack_once(self) -> None:
+        order_log, log = self.start_with_the_real_monitor(
+            '#!/bin/sh\nprintf "check\\n" >>"$ORDER_LOG"\n'
+        )
+        self.assertEqual(self.lines(order_log), ["check"])
+        self.assertIn("accepted the check that startup has just made", log)
+
+    def test_a_change_after_the_startup_check_is_checked_again(self) -> None:
+        # The stand-in for a change: the check itself rewrites qBittorrent's
+        # settings, so the stack is not the one that was being checked.
+        order_log, log = self.start_with_the_real_monitor(
+            '#!/bin/sh\nprintf "check\\n" >>"$ORDER_LOG"\n'
+            'cd "$(dirname "$0")/qbittorrent/config/qBittorrent/config"\n'
+            '[ -e changed ] || printf "\\n" >>qBittorrent.conf\n'
+            ": >changed\n"
+        )
+        self.assertEqual(self.lines(order_log), ["check", "check"])
+        self.assertNotIn("accepted the check", log)
 
     def test_startup_replaces_monitor_with_selected_mode(self):
         root = self.temporary_directory()
@@ -564,6 +622,9 @@ class TeardownTests(MonitorFixture):
         monitor_log = project / ".monitor/monitor.log"
         monitor_log.parent.mkdir(parents=True)
         monitor_log.write_text("ALERT: the live check failed\n")
+        status = project / ".monitor/status.json"
+        status.write_text('{"state": "leak", "monitor": {"last_exit_code": 4}}')
+        status.chmod(0o600)
 
         env = os.environ.copy()
         env.update(
@@ -588,6 +649,46 @@ class TeardownTests(MonitorFixture):
         # record of why a stack the operator did not stop is stopped.
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(monitor_log.read_text(), "ALERT: the live check failed\n")
+        # The verified stop also answers the open question of an earlier leak.
+        saved = json.loads(status.read_text())
+        self.assertEqual(saved["state"], "leak")
+        self.assertEqual(saved["monitor"]["last_exit_code"], 3)
+
+    def test_a_port_that_still_answers_is_not_a_verified_stop(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        shutil.copy2(REPO / "stop-stack.sh", project / "stop-stack.sh")
+        write_executable(fake_bin / "curl", "#!/bin/sh\nexit 0\n")
+        write_executable(fake_bin / "sleep", "#!/bin/sh\nexit 0\n")
+        env = os.environ.copy()
+        env.update(
+            {
+                "PATH": f"{fake_bin}{os.pathsep}{env['PATH']}",
+                "PODMAN_LOG": str(root / "podman.jsonl"),
+                "FAKE_COMPOSE_DOWN_MARKER": str(root / "down.marker"),
+                "FAKE_CONTAINER_LOGS": "INFO [vpn] connecting to 203.0.113.9",
+            }
+        )
+        result = subprocess.run(
+            [str(project / "stop-stack.sh")],
+            cwd=project,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("something still answers on 127.0.0.1:8080", result.stderr)
+        self.assertNotIn("stack stopped, removed, and verified", result.stdout)
+        record = JOURNAL.read_events(project)[-1]
+        self.assertEqual((record["event"], record["exit"]), ("stop", 1))
+        # Removal deletes the container's log, so a redacted tail is kept.
+        saved = (project / ".monitor/gluetun-last.log").read_text()
+        self.assertIn("connecting to", saved)
+        self.assertNotIn("203.0.113.9", saved)
 
     def test_a_pid_that_is_not_this_monitor_is_left_alone(self) -> None:
         root = self.temporary_directory()

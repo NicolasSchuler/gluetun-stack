@@ -14,12 +14,14 @@ All runners enforce the following pre-flight interlocks via `e2e/common.py`:
    - Creates/requires an isolated `GLUETUN_STACK_HOME` strictly under `~/.cache/gluetun-stack-e2e/`.
 3. **Target daemon & port isolation:**
    - Aborts if any existing `gluetun-stack` containers exist on the target engine or if required loopback ports (`127.0.0.1:8080`, proxy/SOCKS5h ports) are already in use.
-   - Aborts if a macOS host VPN split-route (`utun*`) is active on `route -n get 1.1.1.1`.
+   - Aborts if the Mac’s internet traffic goes through anything but a hardware
+     interface (`en*`, `bridge*`), which means that a VPN app is connected.
 4. **Automatic redaction & cleanup:**
    - All reports are scrubbed through `gluetun_stack.diagnose_redact.redact_diagnostic_text` and formatted ready for `docs/live-test-results.md`.
    - `atexit` and `SIGINT`/`SIGTERM` handlers always run `./stop-stack.sh --timeout 0` and clean up temporary containers/networks.
 5. **Safe netfilter faults:**
    - `fault_injection_e2e.py` uses **only** marked `raw`-table rules (`iptables -t raw ... -m comment --comment gluetun-e2e-fault-guard`), never `filter`-table comments and never table flushes, paired with both an in-container auto-cleanup watchdog and a host `finally:` exact-rule delete.
+   - The self-test drill is the one exception. It opens the `filter` table for UDP to `198.51.100.77`, an address reserved for documentation that no host has, to prove that `gluetun-stack self-test` notices a hole and stops the stack.
 
 ## Commands
 

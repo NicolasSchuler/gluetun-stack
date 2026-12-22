@@ -558,12 +558,9 @@ public final class StackProcessRunner: StackCLIExecuting, @unchecked Sendable {
         errSrc.resume()
         procSrc.resume()
 
-        // Handle races where the process exited before procSrc armed, or the Swift
-        // Task was already cancelled before spawn completed.
+        // The process may have exited before procSrc was armed. A task cancelled
+        // before the spawn is covered by `cancelBox.setPid` above.
         stateQueue.async {
-            if Task.isCancelled {
-                _ = kill(-pid, SIGTERM)
-            }
             reapChild()
         }
     }

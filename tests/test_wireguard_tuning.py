@@ -5,14 +5,11 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 from support import (
-    HELPERS,
-    LIB,
     REPO,
     ScriptTestCase,
     compose_environment,
@@ -20,10 +17,13 @@ from support import (
     install_fake_podman,
 )
 
-if str(LIB) not in sys.path:
-    sys.path.insert(0, str(LIB))
-
-import stack_cli as cli
+# support puts lib/ on sys.path, so the package imports must follow it.
+# isort: split
+from gluetun_stack import catalog as CATALOG
+from gluetun_stack import compose as COMPOSE
+from gluetun_stack import wireguard as WIREGUARD
+from gluetun_stack.cli import config as CLI_CONFIG
+from gluetun_stack.cli import countries as CLI_COUNTRIES
 
 SAMPLE_WG_KEY = "A" * 43 + "="
 
@@ -47,7 +47,7 @@ PublicKey = {"B" * 43}=
 AllowedIPs = 0.0.0.0/0
 Endpoint = 198.51.100.1:51820
 """
-        meta = HELPERS.parse_wireguard_conf_metadata(conf_off)
+        meta = WIREGUARD.parse_wireguard_conf_metadata(conf_off)
         self.assertTrue(meta["is_proton_conf"])
         self.assertIs(meta["nat_pmp"], False)
         self.assertIs(meta["moderate_nat"], True)
@@ -58,12 +58,12 @@ Endpoint = 198.51.100.1:51820
         self.assertNotIn(SAMPLE_WG_KEY, json.dumps(meta))
         self.assertNotIn("198.51.100.1", json.dumps(meta))
 
-        pf_warnings = HELPERS.preflight_wireguard_warnings(meta, "port-forwarding")
+        pf_warnings = WIREGUARD.preflight_wireguard_warnings(meta, "port-forwarding")
         codes = {w["code"] for w in pf_warnings}
         self.assertIn("nat_pmp_disabled", codes)
         self.assertIn("moderate_nat_conflict", codes)
 
-        no_pf_warnings = HELPERS.preflight_wireguard_warnings(
+        no_pf_warnings = WIREGUARD.preflight_wireguard_warnings(
             meta, "port-forwarding-off"
         )
         self.assertEqual(no_pf_warnings, [])
@@ -74,10 +74,10 @@ Endpoint = 198.51.100.1:51820
 # Moderate NAT = off
 PrivateKey = {SAMPLE_WG_KEY}
 """
-        meta_on = HELPERS.parse_wireguard_conf_metadata(conf_on)
+        meta_on = WIREGUARD.parse_wireguard_conf_metadata(conf_on)
         self.assertIs(meta_on["nat_pmp"], True)
         self.assertEqual(
-            HELPERS.preflight_wireguard_warnings(meta_on, "port-forwarding"), []
+            WIREGUARD.preflight_wireguard_warnings(meta_on, "port-forwarding"), []
         )
 
     def test_wireguard_key_inspect_cli_json_redacts_private_key(self) -> None:
@@ -116,29 +116,29 @@ PrivateKey = {SAMPLE_WG_KEY}
 
     def test_city_hostname_and_mtu_validation(self) -> None:
         for city in ("Zurich", "São Paulo", "San José", "Bogotá", "New York"):
-            self.assertTrue(HELPERS.is_safe_city_name(city), city)
+            self.assertTrue(CATALOG.is_safe_city_name(city), city)
         for bad_city in ("", "Zurich,Geneva", "Bad$City", "Bad\nCity", " Leading"):
-            self.assertFalse(HELPERS.is_safe_city_name(bad_city), bad_city)
+            self.assertFalse(CATALOG.is_safe_city_name(bad_city), bad_city)
 
-        self.assertTrue(HELPERS.is_safe_hostname("ch-01.protonvpn.net"))
-        self.assertTrue(HELPERS.is_safe_hostname("node-ar-04.protonvpn.net"))
+        self.assertTrue(CATALOG.is_safe_hostname("ch-01.protonvpn.net"))
+        self.assertTrue(CATALOG.is_safe_hostname("node-ar-04.protonvpn.net"))
         for bad_host in ("", "localhost", "UPPER.protonvpn.net", "a b.net", "a;b.net"):
-            self.assertFalse(HELPERS.is_safe_hostname(bad_host), bad_host)
+            self.assertFalse(CATALOG.is_safe_hostname(bad_host), bad_host)
 
         for valid_mtu in ("1280", "1320", "1380", "1420"):
-            self.assertEqual(HELPERS.parse_wireguard_mtu(valid_mtu), int(valid_mtu))
+            self.assertEqual(COMPOSE.parse_wireguard_mtu(valid_mtu), int(valid_mtu))
         for bad_mtu in ("", "0", "1279", "1421", "01320", "-1320", "abc"):
             with self.assertRaises(ValueError, msg=bad_mtu):
-                HELPERS.parse_wireguard_mtu(bad_mtu)
+                COMPOSE.parse_wireguard_mtu(bad_mtu)
 
         self.assertEqual(
-            HELPERS.parse_link_mtu(
+            WIREGUARD.parse_link_mtu(
                 "3: tun0: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1320 qdisc fq_codel"
             ),
             1320,
         )
         self.assertIsNone(
-            HELPERS.parse_link_mtu("1: lo: <LOOPBACK,UP> mtu 65536 qdisc noqueue")
+            WIREGUARD.parse_link_mtu("1: lo: <LOOPBACK,UP> mtu 65536 qdisc noqueue")
         )
 
     def test_catalog_cities_and_selection_intersection(self) -> None:
@@ -180,13 +180,13 @@ PrivateKey = {SAMPLE_WG_KEY}
                     }
                 )
             )
-            by_country = HELPERS.cities_by_country_from_catalog(
+            by_country = CATALOG.cities_by_country_from_catalog(
                 catalog, "port-forwarding"
             )
             self.assertEqual([c["name"] for c in by_country["Switzerland"]], ["Zurich"])
             self.assertEqual([c["name"] for c in by_country["Brazil"]], ["São Paulo"])
 
-            ok = HELPERS.servers_for_selection(
+            ok = CATALOG.servers_for_selection(
                 catalog,
                 "port-forwarding",
                 ["Switzerland", "Brazil"],
@@ -195,7 +195,7 @@ PrivateKey = {SAMPLE_WG_KEY}
             self.assertEqual(ok["matched_count"], 1)
             self.assertEqual(ok["missing_cities"], ["Geneva"])
 
-            empty = HELPERS.servers_for_selection(
+            empty = CATALOG.servers_for_selection(
                 catalog,
                 "port-forwarding",
                 ["Switzerland"],
@@ -208,10 +208,10 @@ PrivateKey = {SAMPLE_WG_KEY}
         self.assertIn("WIREGUARD_MTU", mtu_env)
 
         for profile in ("full", "vpn-only"):
-            with_mtu = HELPERS.compose_file_paths(
+            with_mtu = COMPOSE.compose_file_paths(
                 REPO, "docker", profile=profile, proxy_enabled=True, mtu_enabled=True
             )
-            without_mtu = HELPERS.compose_file_paths(
+            without_mtu = COMPOSE.compose_file_paths(
                 REPO, "docker", profile=profile, proxy_enabled=True, mtu_enabled=False
             )
             self.assertTrue(any(p.endswith("compose.mtu.yaml") for p in with_mtu))
@@ -252,7 +252,7 @@ PrivateKey = {SAMPLE_WG_KEY}
                     }
                 )
             )
-            rc = cli.manage_config(
+            rc = CLI_CONFIG.manage_config(
                 REPO,
                 state_dir,
                 [
@@ -267,7 +267,7 @@ PrivateKey = {SAMPLE_WG_KEY}
                 ],
             )
             self.assertEqual(rc, 0)
-            resp = cli.build_countries_response(state_dir, "port-forwarding")
+            resp = CLI_COUNTRIES.build_countries_response(state_dir, "port-forwarding")
             ch = next(c for c in resp["countries"] if c["name"] == "Switzerland")
             self.assertEqual(ch["cities"][0]["name"], "Zurich")
             self.assertEqual(ch["cities"][0]["hostnames"], ["ch-01.protonvpn.net"])

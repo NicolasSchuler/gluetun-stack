@@ -54,9 +54,7 @@ struct HostIntegrationTests {
             try await Task.sleep(nanoseconds: 15_000_000)
         }
 
-        for _ in 0..<25 where hits.value == 0 {
-            try await Task.sleep(nanoseconds: 30_000_000)
-        }
+        await waitUntil { hits.value > 0 }
         try await Task.sleep(nanoseconds: 200_000_000)
         let burstHits = hits.value
         #expect(burstHits >= 1)

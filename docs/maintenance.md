@@ -36,6 +36,10 @@ monitor separately. The checker cannot start it.
 
 ## Check that the monitor is running
 
+`./gluetun-stack status` shows whether the monitor is running and ready.
+`./gluetun-stack history` shows when it was watching over the last days.
+To look at the files yourself, use this.
+
 ```sh
 if [ -f .monitor/lock/pid ]; then
   ps -p "$(cat .monitor/lock/pid)" -o pid=,command=
@@ -68,6 +72,18 @@ relaunch a monitor after an intentional stop. After a reboot, follow
 
 ### Install
 
+```sh
+./gluetun-stack launchd install
+./gluetun-stack launchd status
+```
+
+Remove it with `./gluetun-stack launchd uninstall`. The Mac app has the same
+switch in **Settings → General**. The rest of this section does it by hand
+and explains how to adjust the agent.
+
+<details>
+<summary>Install the agent by hand</summary>
+
 The agent records the full path of this checkout. The block below refuses
 to overwrite an existing plist and starts the agent immediately. If a
 monitor is already running, the second one exits.
@@ -93,6 +109,10 @@ Expect `plutil` to print `OK`. Check the agent and the latest log entries.
 launchctl print "gui/$(id -u)/local.gluetun-stack.monitor"
 tail -n 10 .monitor/monitor.log
 ```
+
+</details>
+
+**What the agent’s state means**
 
 - `Could not find service` means the agent isn’t loaded.
 - `state = running` means the agent is active. [Check readiness](#check-that-the-monitor-is-running).
@@ -129,7 +149,8 @@ launchctl bootstrap "gui/$(id -u)" "$agent"
 
 ### Remove
 
-Unload the agent before removing its plist from your LaunchAgents folder.
+Run `./gluetun-stack launchd uninstall`. To do it by hand, unload the agent
+before removing its plist from your LaunchAgents folder.
 
 ```sh
 agent="$HOME/Library/LaunchAgents/local.gluetun-stack.monitor.plist"
@@ -179,6 +200,28 @@ Your downloads stay on your Mac.
 
 ## Replace the WireGuard key
 
+**Is it about to expire?** Proton configurations are valid for a limited
+time. Open **Downloads → WireGuard configuration** in
+[your Proton account](https://account.protonvpn.com) and extend yours. The
+key stays the same, so there’s nothing to change here. `./gluetun-stack status`
+reminds you once the installed key is 335 days old.
+
+**To install a new key**, [create a configuration](getting-started.md#create-a-wireguard-configuration)
+and import it. The command checks the file and never prints the key.
+
+```sh
+./stop-stack.sh
+./gluetun-stack wireguard-key --wg-conf ~/Downloads/proton-wg.conf --force
+./start-stack.sh
+```
+
+Once the connection works, delete the download and revoke the old
+configuration in your Proton account. In the Mac app, use
+**Settings → Security**.
+
+<details>
+<summary>Replace the key by hand</summary>
+
 If a first import left an empty regular file and you’ve never started
 the stack, follow steps 2 and 3, then [return to your dry run](getting-started.md#do-a-dry-run)
 with the original runtime flags. If any part of the key path is a
@@ -199,7 +242,15 @@ symbolic link, resolve that before proceeding.
 4. Run `./start-stack.sh`. Once the new key works, remove the extra
    download if you no longer need it. Keep the installed key private.
 
+</details>
+
 ## Update to a new version
+
+With the Homebrew CLI, stop the stack and run `brew upgrade gluetun-stack`.
+For the Mac app, stop the VPN, quit the app and run
+`brew upgrade --cask gluetun-stack`, or replace the app with the
+[latest download](https://github.com/NicolasSchuler/gluetun-stack/releases/latest).
+The rest of this section covers a checkout and the container images.
 
 Images track `:latest` in Compose; follow the
 [image update procedure](../CONTRIBUTING.md#bump-a-pinned-image).

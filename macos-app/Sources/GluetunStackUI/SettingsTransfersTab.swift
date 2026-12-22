@@ -12,7 +12,7 @@ struct SettingsTransfersTab: View {
     @Bindable var model: SettingsViewModel
 
     private var stackIsRunning: Bool {
-        controller.status.state.isActiveOrTransitioning
+        controller.status.mayHaveRunningContainers
     }
 
     private var qbtLiveReady: Bool {
@@ -47,7 +47,7 @@ struct SettingsTransfersTab: View {
                 if !qbtLiveReady && controller.status.profile == .full {
                     Section {
                         SettingsFeedbackLabel(
-                            "Start the VPN to edit speed, seeding and queueing limits. qBittorrent applies them live; its config file is never edited while it's stopped.",
+                            "Start the VPN to edit speed, seeding and queueing limits. qBittorrent applies them live; its config file is never edited while it’s stopped.",
                             kind: .info
                         )
                     }
@@ -214,7 +214,7 @@ struct SettingsTransfersTab: View {
                 .font(.headline)
             Text(Self.trackerSwitchSummary(to: target, stackIsRunning: stackIsRunning))
                 .font(.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.supportingText)
                 .fixedSize(horizontal: false, vertical: true)
 
             NoticeBanner(
@@ -224,7 +224,7 @@ struct SettingsTransfersTab: View {
                     ? "\(loadedCount) Torrent\(loadedCount == 1 ? "" : "s") Currently Loaded"
                     : "Existing Torrents",
                 message: target == .privateTrackers
-                    ? "Existing torrents keep their saved trackers; newly added torrents won't get public trackers."
+                    ? "Existing torrents keep their saved trackers; newly added torrents won’t get public trackers."
                     : "Existing private torrents stay loaded while DHT, PeX and public tracker syncing turn back on."
             )
 
@@ -265,18 +265,16 @@ struct SettingsTransfersTab: View {
             for: .timezone,
             fallback: controller.status.config.tz ?? TimeZone.current.identifier
         ) ?? TimeZone.current.identifier
-        let altDown = Int(model.altDlLimitKiB.trimmingCharacters(in: .whitespaces)) ?? 0
-        let altUp = Int(model.altUlLimitKiB.trimmingCharacters(in: .whitespaces)) ?? 0
 
         return Section {
-            LabeledContent("Download") { rateField($model.globalDlLimitKiB) }
-            LabeledContent("Upload") { rateField($model.globalUlLimitKiB) }
-            LabeledContent("Turtle Mode Download") { rateField($model.altDlLimitKiB) }
-            LabeledContent("Turtle Mode Upload") { rateField($model.altUlLimitKiB) }
+            LabeledContent("Download") { rateField("Download", $model.globalDlLimit) }
+            LabeledContent("Upload") { rateField("Upload", $model.globalUlLimit) }
+            LabeledContent("Turtle Mode Download") { rateField("Turtle Mode Download", $model.altDlLimit) }
+            LabeledContent("Turtle Mode Upload") { rateField("Turtle Mode Upload", $model.altUlLimit) }
 
-            if qbtLiveReady && altDown == 0 && altUp == 0 {
+            if qbtLiveReady && model.altDlLimit.bytesPerSecond == 0 && model.altUlLimit.bytesPerSecond == 0 {
                 SettingsFeedbackLabel(
-                    "Both Turtle Mode limits are 0 (unlimited), so Turtle Mode won't slow anything down.",
+                    "Both Turtle Mode limits are unlimited, so Turtle Mode won’t slow anything down.",
                     kind: .warning
                 )
             }
@@ -300,7 +298,7 @@ struct SettingsTransfersTab: View {
             Text("Speed Limits")
         } footer: {
             SettingsFooter {
-                Text("In KiB/s; 0 means unlimited. Turn Turtle Mode on from the Dashboard or with ⇧⌘T. The schedule uses the stack's time zone (\(effectiveTz)).")
+                Text("Limits are in megabytes per second (MB/s). Leave a field empty for no limit. Turn Turtle Mode on from the Dashboard or with ⇧⌘T. The schedule uses the stack’s time zone (\(effectiveTz)).")
             }
         }
         .disabled(!qbtLiveReady)
@@ -342,9 +340,9 @@ struct SettingsTransfersTab: View {
                 }
             }
 
-            Toggle("Limit Inactive Seeding Time", isOn: $model.maxInactiveSeedingTimeEnabled)
+            Toggle("Limit Seeding Without Uploads", isOn: $model.maxInactiveSeedingTimeEnabled)
             if model.maxInactiveSeedingTimeEnabled {
-                LabeledContent("Stop After Inactive For") {
+                LabeledContent("Stop After No Uploads For") {
                     minutesField($model.maxInactiveSeedingTimeMinutes, prompt: "1440") { EmptyView() }
                 }
             }
@@ -368,7 +366,7 @@ struct SettingsTransfersTab: View {
                     || (model.maxSeedingTimeEnabled && seedMinutes < 1_440)
             ) {
                 SettingsFeedbackLabel(
-                    "Private Trackers mode: stopping below a 1.0 ratio or 1 day of seeding, or deleting files automatically, can break a tracker's hit-and-run rules.",
+                    "Private Trackers mode: stopping below a 1.0 ratio or 1 day of seeding, or deleting files automatically, can break a tracker’s hit-and-run rules.",
                     kind: .warning
                 )
             }
@@ -402,7 +400,7 @@ struct SettingsTransfersTab: View {
             Toggle(isOn: $model.preallocateAll) {
                 SettingLabel(
                     "Reserve Disk Space Up Front",
-                    detail: "Allocates each file's full size when it's added, so a full disk shows up early and files fragment less."
+                    detail: "Allocates each file’s full size when it’s added, so a full disk shows up early and files fragment less."
                 )
             }
         }
@@ -419,10 +417,14 @@ struct SettingsTransfersTab: View {
 
     private var completionSection: some View {
         let hooks = controller.status.completionHooks
+        // A saved address stays visible while nothing uses it, or it couldn't be removed.
+        let showsWebhook = model.completeWebhookEnabled || hooks.webhookUrlConfigured
+        let offersSafetyAlerts = showsWebhook
+            && controller.configSnapshot?.knows(.safetyAlertWebhookEnabled) == true
 
         return Section {
             Toggle(isOn: $model.notifyOnDownloadComplete) {
-                SettingLabel("Show a Notification", detail: "With Reveal in Finder and Play buttons.")
+                SettingLabel("Show a Notification", detail: "With Show in Finder and Play buttons.")
             }
 
             Picker("Finder Tag", selection: $model.completeFinderTag) {
@@ -439,11 +441,11 @@ struct SettingsTransfersTab: View {
             Toggle(isOn: $model.completeWebhookEnabled) {
                 SettingLabel(
                     "Send a Push Notification",
-                    detail: "Posts the torrent's name, hash, category and size to a webhook. Never tracker URLs, peer IPs or local paths."
+                    detail: "Posts the torrent’s name, hash, category and size to a webhook. Never tracker URLs, peer IPs or local paths."
                 )
             }
 
-            if model.completeWebhookEnabled {
+            if showsWebhook {
                 Picker("Format", selection: $model.completeWebhookFormat) {
                     Text("Generic JSON").tag("generic")
                     Text("ntfy").tag("ntfy")
@@ -478,8 +480,20 @@ struct SettingsTransfersTab: View {
                 Toggle(isOn: $model.completeWebhookViaProxy) {
                     SettingLabel(
                         "Send Through the VPN",
-                        detail: "Uses the shared proxy instead of your Mac's own connection. Needs the shared proxy turned on in the VPN pane."
+                        detail: "Uses the shared proxy instead of your Mac’s own connection. Needs the shared proxy turned on in the VPN pane."
                     )
+                }
+
+                if offersSafetyAlerts {
+                    Toggle(isOn: $model.safetyAlertWebhookEnabled) {
+                        SettingLabel(
+                            "Also Send Safety Alerts to This Address",
+                            detail: hooks.webhookUrlConfigured
+                                ? "Leaks, forced stops, and a VPN that runs without its safety monitor."
+                                : "Save a webhook URL first."
+                        )
+                    }
+                    .disabled(!hooks.webhookUrlConfigured && !model.safetyAlertWebhookEnabled)
                 }
             }
 
@@ -523,23 +537,36 @@ struct SettingsTransfersTab: View {
         } footer: {
             SettingsFooter {
                 Text("Hooks run on your Mac, outside the containers. The webhook URL is stored in a file only your user account can read.")
+                if offersSafetyAlerts {
+                    Text(
+                        model.completeWebhookViaProxy
+                            ? "The VPN is usually stopped by the time a safety alert is due. With Send Through the VPN on, an alert is sent only while the shared proxy still works."
+                            : "Safety alerts use your Mac’s normal connection, because the VPN is usually stopped by then. The notification service sees your home IP address."
+                    )
+                }
             }
         }
     }
 
     // MARK: - Fields
 
-    private func rateField(_ text: Binding<String>) -> some View {
+    private func rateField(_ label: String, _ limit: Binding<SpeedLimitField>) -> some View {
         HStack(spacing: 6) {
-            TextField("", text: text, prompt: Text("Unlimited"))
+            if !limit.wrappedValue.isValid {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .help("Enter a number, such as 2.5.")
+                    .accessibilityLabel("Not a number")
+            }
+            TextField("\(label) limit in megabytes per second", text: limit.text, prompt: Text("Unlimited"))
                 .labelsHidden()
                 .textFieldStyle(.roundedBorder)
                 .multilineTextAlignment(.trailing)
                 .monospacedDigit()
                 .frame(width: 90)
-            Text("KiB/s")
+            Text("MB/s")
                 .foregroundStyle(.secondary)
-                .help("Kibibytes per second (1 KiB = 1,024 bytes). 0 means unlimited.")
+                .help("Megabytes per second. Empty or 0 means unlimited.")
         }
     }
 
@@ -566,7 +593,7 @@ struct SettingsTransfersTab: View {
                 .monospacedDigit()
                 .frame(width: 72)
             Text(DurationText.humanized(seconds: minutes * 60).map { "minutes (\($0))" } ?? "minutes")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.supportingText)
                 .monospacedDigit()
             accessory()
         }
@@ -625,6 +652,10 @@ struct SettingsTransfersTab: View {
                !(await controller.resetConfig([.torrentWatchPath])) {
                 problems.append("watch folder")
             }
+            if let command = draft.newCommand, problems.isEmpty,
+               !(await controller.saveCompletionCommand(command)) {
+                problems.append("completion command")
+            }
             if draft.webhookURLEntered, problems.isEmpty {
                 if await controller.saveCompletionWebhookURL(draft.webhookURL) {
                     model.completeWebhookUrlInput = ""
@@ -649,7 +680,7 @@ struct SettingsTransfersTab: View {
             } else {
                 let detail = qbtFailed ? (torrents.errorMessage.map { " \($0)" } ?? "") : ""
                 model.transfersFeedback = SettingsFeedback(
-                    "Couldn't save \(problems.joined(separator: " and ")).\(detail)",
+                    "Couldn’t save \(problems.joined(separator: " and ")).\(detail)",
                     kind: .failure
                 )
             }
@@ -697,6 +728,7 @@ struct TransfersPaneDraft {
     let webhookURLEntered: Bool
     let appPreferencesChanged: Bool
     let bandwidthChanged: Bool
+    let speedLimitsAreValid: Bool
     let seedingChanged: Bool
     let queueingChanged: Bool
 
@@ -709,6 +741,9 @@ struct TransfersPaneDraft {
     private let webhookViaProxy: Bool
     private let command: String
     private let timeoutSeconds: String
+    private let commandChanged: Bool
+    private let safetyAlertsEnabled: Bool
+    private let safetyAlertsChanged: Bool
 
     @MainActor
     init(controller: AppController, torrents: TorrentManager, model: SettingsViewModel) {
@@ -745,8 +780,12 @@ struct TransfersPaneDraft {
             || webhookEnabled != savedEnabled
             || webhookFormat != savedFormat
             || webhookViaProxy != savedViaProxy
-            || command != savedCommand
             || (timeoutSeconds.isEmpty ? "30" : timeoutSeconds) != savedTimeout
+
+        commandChanged = command != savedCommand
+        safetyAlertsEnabled = model.safetyAlertWebhookEnabled
+        safetyAlertsChanged = snap?.knows(.safetyAlertWebhookEnabled) == true
+            && safetyAlertsEnabled != (snap?.value(for: .safetyAlertWebhookEnabled, fallback: "0") == "1")
 
         webhookURL = trimmed(model.completeWebhookUrlInput)
         webhookURLEntered = !webhookURL.isEmpty
@@ -754,6 +793,7 @@ struct TransfersPaneDraft {
         appPreferencesChanged = model.skipAddConfirmation != torrents.skipAddConfirmation
             || model.notifyOnDownloadComplete != torrents.notifyOnDownloadComplete
 
+        speedLimitsAreValid = model.qbtFields.bandwidth.limitsAreValid
         if let prefs = torrents.qbtPreferences {
             let saved = QbtPreferenceFields(snapshot: prefs, fallbackShareMode: model.globalShareLimitsMode)
             let edited = model.qbtFields
@@ -768,18 +808,22 @@ struct TransfersPaneDraft {
     }
 
     var foldersChanged: Bool { downloadsChanged || watchChanged }
+    var cliChanged: Bool { hooksChanged || commandChanged || safetyAlertsChanged || webhookURLEntered }
+    /// A command to save through stdin; clearing it is part of `configUpdate()`.
+    var newCommand: String? { commandChanged && !command.isEmpty ? command : nil }
     var qbtChanged: Bool { bandwidthChanged || seedingChanged || queueingChanged }
     var clearsWatchFolder: Bool { watchChanged && watchPath.isEmpty }
 
     var isDirty: Bool {
-        foldersChanged || hooksChanged || webhookURLEntered || appPreferencesChanged || qbtChanged
+        foldersChanged || cliChanged || appPreferencesChanged || qbtChanged
     }
 
     func canSave(canMutate: Bool, foldersLocked: Bool, qbtLiveReady: Bool) -> Bool {
         guard isDirty else { return false }
         if foldersChanged && (foldersLocked || !canMutate) { return false }
-        if (hooksChanged || webhookURLEntered) && !canMutate { return false }
+        if cliChanged && !canMutate { return false }
         if qbtChanged && !qbtLiveReady { return false }
+        if bandwidthChanged && !speedLimitsAreValid { return false }
         return true
     }
 
@@ -787,6 +831,9 @@ struct TransfersPaneDraft {
         guard isDirty else { return nil }
         if foldersChanged && foldersLocked {
             return SettingsFeedback("Stop the VPN to save folder changes.", kind: .warning)
+        }
+        if bandwidthChanged && !speedLimitsAreValid {
+            return SettingsFeedback("Enter speed limits as a number of MB/s, such as 2.5.", kind: .warning)
         }
         return nil
     }
@@ -806,8 +853,13 @@ struct TransfersPaneDraft {
             update.setOnOff(.completeWebhookEnabled, webhookEnabled)
             update.set(.completeWebhookFormat, webhookFormat)
             update.setOnOff(.completeWebhookViaProxy, webhookViaProxy)
-            update.set(.completeCommand, command.isEmpty ? "none" : command)
             update.set(.completeTimeoutSeconds, timeoutSeconds.isEmpty ? "30" : timeoutSeconds)
+        }
+        if commandChanged && command.isEmpty {
+            update.set(.completeCommand, "none")
+        }
+        if safetyAlertsChanged {
+            update.setOnOff(.safetyAlertWebhookEnabled, safetyAlertsEnabled)
         }
         return update
     }
@@ -829,15 +881,15 @@ struct TransfersPaneDraft {
 }
 
 extension QbtPreferenceFields.Bandwidth {
+    var limitsAreValid: Bool {
+        [globalDlLimit, globalUlLimit, altDlLimit, altUlLimit].allSatisfy(\.isValid)
+    }
+
     func apply(to patch: inout QbtPreferencesPatch) {
-        func kibibytes(_ text: String) -> Int {
-            let maxKiB = Int.max / 1_024
-            return min(max(Int(text.trimmingCharacters(in: .whitespaces)) ?? 0, 0), maxKiB) * 1_024
-        }
-        patch.dlLimitBytesPerSec = kibibytes(globalDlLimitKiB)
-        patch.upLimitBytesPerSec = kibibytes(globalUlLimitKiB)
-        patch.altDlLimitBytesPerSec = kibibytes(altDlLimitKiB)
-        patch.altUpLimitBytesPerSec = kibibytes(altUlLimitKiB)
+        patch.dlLimitBytesPerSec = globalDlLimit.bytesPerSecond
+        patch.upLimitBytesPerSec = globalUlLimit.bytesPerSecond
+        patch.altDlLimitBytesPerSec = altDlLimit.bytesPerSecond
+        patch.altUpLimitBytesPerSec = altUlLimit.bytesPerSecond
         patch.schedulerEnabled = schedulerEnabled
         patch.scheduleFrom = (scheduleFromHour, scheduleFromMin)
         patch.scheduleTo = (scheduleToHour, scheduleToMin)

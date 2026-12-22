@@ -8,7 +8,6 @@ import tomllib
 import unittest
 
 from support import (
-    HELPERS,
     REPO,
     ScriptTestCase,
     compose_environment,
@@ -16,9 +15,15 @@ from support import (
     compose_service_block,
     copy_project_files,
     install_fake_podman,
-    load_script,
     read_json_lines,
 )
+
+# support puts lib/ on sys.path, so the package imports must follow it.
+# isort: split
+from gluetun_stack import catalog as CATALOG
+from gluetun_stack import compose_checks as COMPOSE_CHECKS
+from gluetun_stack import country_ranking as RANKING
+from gluetun_stack import netns as NETNS
 
 
 class ComposeTests(ScriptTestCase):
@@ -90,6 +95,33 @@ class ComposeTests(ScriptTestCase):
                 for compose_file in compose_files:
                     svc = compose_service(REPO / compose_file, name)
                     self.assertEqual(svc["restart"], '"no"', compose_file)
+
+    def test_gluetun_is_the_last_container_ended_when_memory_runs_out(self) -> None:
+        # Losing Gluetun removes the kill switch with it, so on a full VM the
+        # kernel must pick every other container first.
+        gluetun = compose_service(REPO / "compose.docker.yaml", "gluetun")
+        self.assertLess(int(gluetun["oom_score_adj"]), 0)
+        for name, compose_file in (
+            ("qbittorrent", "compose.qbittorrent.yaml"),
+            ("trackers-sync", "compose.trackers.yaml"),
+            ("vpn-proxy", "compose.proxy.yaml"),
+        ):
+            with self.subTest(service=name):
+                service = compose_service(REPO / compose_file, name)
+                self.assertGreater(int(service["oom_score_adj"]), 0)
+                self.assertGreater(int(service["pids_limit"]), 0)
+        # Rootless Podman refuses to start a container with a lowered score.
+        for compose_file in ("compose.yaml", "compose.podman.yaml"):
+            self.assertNotIn(
+                "oom_score_adj", compose_service(REPO / compose_file, "gluetun")
+            )
+
+    def test_the_vpn_namespace_is_ipv4_only_regardless_of_upstream(self) -> None:
+        # Any IPv6 answer counts as a leak, so a later Gluetun or runtime that
+        # turns IPv6 on must not be able to cause a false emergency stop.
+        block = compose_service_block(REPO / "compose.yaml", "gluetun")
+        after = block[block.index("    sysctls:") + 1]
+        self.assertEqual(after.strip(), 'net.ipv6.conf.all.disable_ipv6: "1"')
 
     def test_gluetun_has_an_explicit_capability_allowlist(self) -> None:
         gluetun = compose_service(REPO / "compose.yaml", "gluetun")
@@ -293,17 +325,16 @@ class ComposeTests(ScriptTestCase):
         default = environment["SERVER_COUNTRIES"].split(":-", 1)[1].rstrip('}"')
         countries = default.split(",")
         self.assertEqual(len(countries), 13)
-        self.assertTrue(all(HELPERS.is_safe_country_name(c) for c in countries))
+        self.assertTrue(all(CATALOG.is_safe_country_name(c) for c in countries))
         ranking = (REPO / "docs/proton-country-privacy-ranking.md").read_text()
         self.assertIn(default, ranking)
-        country_ranking = load_script("country_ranking", "country_ranking.py")
-        self.assertEqual(list(country_ranking.DEFAULT_COUNTRIES), countries)
-        self.assertEqual(len(country_ranking.RANKED_COUNTRIES), 94)
-        self.assertEqual(len(country_ranking.RANKING_BY_COUNTRY), 94)
+        self.assertEqual(list(RANKING.DEFAULT_COUNTRIES), countries)
+        self.assertEqual(len(RANKING.RANKED_COUNTRIES), 94)
+        self.assertEqual(len(RANKING.RANKING_BY_COUNTRY), 94)
         self.assertTrue(
             all(
-                HELPERS.is_safe_country_name(entry.name)
-                for entry in country_ranking.RANKED_COUNTRIES
+                CATALOG.is_safe_country_name(entry.name)
+                for entry in RANKING.RANKED_COUNTRIES
             )
         )
 
@@ -390,7 +421,7 @@ class ComposeTests(ScriptTestCase):
             "   0: 0100007F:0035 00000000:0000 07 0"
         )
         self.assertEqual(
-            HELPERS.namespace_containment(
+            NETNS.namespace_containment(
                 "nameserver 127.0.0.1\n",
                 tcp_53,
                 udp_53,
@@ -746,7 +777,7 @@ class ComposeTests(ScriptTestCase):
             },
         }
         with self.assertRaisesRegex(ValueError, "trackers-sync must be omitted"):
-            HELPERS.validate_compose_mounts(
+            COMPOSE_CHECKS.validate_compose_mounts(
                 config,
                 state_dir=root,
                 assets_dir=root,
@@ -754,7 +785,7 @@ class ComposeTests(ScriptTestCase):
                 trackers_sync_enabled=False,
             )
         config["services"].pop("trackers-sync")
-        HELPERS.validate_compose_mounts(
+        COMPOSE_CHECKS.validate_compose_mounts(
             config,
             state_dir=root,
             assets_dir=root,

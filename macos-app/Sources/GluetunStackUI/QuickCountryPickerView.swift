@@ -73,17 +73,17 @@ public struct QuickCountryPickerView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
-                    .font(.caption)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
                 TextField("Filter countries…", text: $searchText)
                     .textFieldStyle(.plain)
-                    .font(.caption)
+                    .font(.subheadline)
                 if !searchText.isEmpty {
                     Button {
                         searchText = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.caption)
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
@@ -169,14 +169,14 @@ public struct QuickCountryPickerView: View {
                         }
                     } else if catalog?.catalogAvailable == false && favoriteEntries.isEmpty && recentEntries.isEmpty {
                         Text("Start VPN once to load full Proton server list.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .font(.subheadline)
+                            .foregroundStyle(Color.supportingText)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 8)
                     } else if favoriteEntries.isEmpty && recentEntries.isEmpty && !query.isEmpty {
                         Text("No matching countries")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .font(.subheadline)
+                            .foregroundStyle(Color.supportingText)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 8)
                     }
@@ -194,7 +194,7 @@ public struct QuickCountryPickerView: View {
                         onOpenVPNSettings()
                     }
                     .buttonStyle(.plain)
-                    .font(.caption.weight(.medium))
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(Color.accentColor)
                     Spacer()
                 }
@@ -213,8 +213,8 @@ public struct QuickCountryPickerView: View {
         )
     }
 
-    /// Title Case like the rest of the app; one step above the 10 pt rows so
-    /// the header still stands out without capitals.
+    /// Title Case like the rest of the app; weight and color set the header
+    /// apart from the rows, which are the same size.
     private func sectionHeader(_ title: String) -> some View {
         Text(title)
             .font(.subheadline.weight(.semibold))
@@ -259,7 +259,7 @@ private struct PresetPickerRowView: View {
                     .foregroundStyle(.secondary)
                     .frame(width: 14)
                 Text(title)
-                    .font(.caption.weight(isSelected ? .semibold : .regular))
+                    .font(.subheadline.weight(isSelected ? .semibold : .regular))
                     .foregroundStyle(.primary)
                 Spacer(minLength: 4)
                 if isSelected {
@@ -311,10 +311,10 @@ private struct CountryPickerRowView: View {
                 HStack(spacing: 5) {
                     if let flag {
                         Text(flag)
-                            .font(.caption)
+                            .font(.subheadline)
                     }
                     Text(entry.name)
-                        .font(.caption.weight(isPinned ? .semibold : .regular))
+                        .font(.subheadline.weight(isPinned ? .semibold : .regular))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -348,7 +348,7 @@ private struct CountryPickerRowView: View {
 
                     if let tier = entry.privacyTier {
                         let tierColor = privacyTierColor(tier)
-                        Text(tier.uppercased())
+                        Text("Tier \(tier.uppercased())")
                             .font(.caption2.weight(.semibold).monospacedDigit())
                             .foregroundStyle(.primary)
                             .padding(.horizontal, 5)
@@ -363,8 +363,8 @@ private struct CountryPickerRowView: View {
 
                     if let count = entry.serverCount {
                         Text("\(count)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(Color.supportingText)
                             .frame(width: 24, alignment: .trailing)
                             .help("\(count) \(count == 1 ? "server" : "servers")")
                             .accessibilityLabel("\(count) \(count == 1 ? "server" : "servers")")

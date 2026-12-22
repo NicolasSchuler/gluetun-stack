@@ -11,6 +11,7 @@ import time
 import unittest
 
 from support import (
+    JOURNAL,
     REPO,
     MonitorFixture,
     compose_service,
@@ -191,14 +192,14 @@ class MonitorTests(MonitorFixture):
         state = project / ".monitor"
         state.mkdir()
         log = state / "monitor.log"
-        log.write_text("x" * (2 * 1024 * 1024))
+        log.write_text("x" * (5 * 1024 * 1024))
         victim = root / "host-file"
         victim.write_text("untouched\n")
         (state / "monitor.log.tail").symlink_to(victim)
         result = self.run_monitor(project, root / "bin", root, MONITOR_MAX_TICKS="1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(victim.read_text(), "untouched\n")
-        self.assertLess(log.stat().st_size, 1024 * 1024)
+        self.assertLess(log.stat().st_size, 3 * 1024 * 1024)
         self.assertIn("reached MONITOR_MAX_TICKS", log.read_text())
 
     def test_steady_state_runs_no_checks_and_stops_nothing(self) -> None:
@@ -454,6 +455,54 @@ class MonitorTests(MonitorFixture):
         self.assertFalse((project / ".monitor/lock").exists())
         self.assertTrue((project / ".monitor/monitor.log").exists())
 
+    def test_a_leak_alert_says_what_was_observed(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        reason = "the exit equals the Mac & do shell script"
+
+        result = self.run_monitor(
+            project, fake_bin, root, FAKE_CHECK_EXIT="3", FAKE_CHECK_REASON=reason
+        )
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        status = json.loads((project / ".monitor/status.json").read_text())
+        self.assertIn(reason, status["last_alert"]["message"])
+        # The notification text is an argument to the script, never its source.
+        arguments = (fake_bin / "osascript.args").read_text().splitlines()
+        self.assertEqual(
+            arguments[:6],
+            [
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 1 of argv)",
+                "-e",
+                "end run",
+            ],
+        )
+        self.assertTrue(arguments[6].startswith("stack monitor: LEAK:"), arguments)
+        self.assertIn(reason, arguments[6])
+
+    def test_the_monitor_records_how_it_ended(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+
+        self.run_monitor(project, fake_bin, root, FAKE_CHECK_EXIT="1")
+        events = [
+            (record["event"], record.get("cause", ""))
+            for record in JOURNAL.read_events(project)
+        ]
+        self.assertEqual(events[0][0], "monitor-start")
+        self.assertIn("alert", [event for event, _ in events])
+        self.assertEqual(
+            events[-1],
+            ("monitor-stop", "finished: the stack was stopped after a verdict"),
+        )
+
     def test_an_incomplete_leak_shutdown_falls_back_to_verified_teardown(self) -> None:
         root = self.temporary_directory()
         project = self.build_monitor_project(root)
@@ -516,6 +565,28 @@ class MonitorTests(MonitorFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.lines(root / "stop.log"), ["stop-stack --timeout 0"] * 3)
         self.assertEqual(self.lines(root / "check.log"), ["leak"])
+
+    def test_status_says_when_a_leaked_stack_is_confirmed_down(self) -> None:
+        # 4 means "containers may still be running", which makes the app offer an
+        # emergency stop. It must end once a teardown has verified the removal.
+        for fails, expected in ((True, 4), (False, 3)):
+            with self.subTest(teardown_fails=fails):
+                root = self.temporary_directory()
+                project = self.build_monitor_project(root)
+                fake_bin = root / "bin"
+                install_fake_podman(fake_bin)
+                self.run_monitor(
+                    project,
+                    fake_bin,
+                    root,
+                    FAKE_CHECK_EXIT="4",
+                    FAKE_STOP_EXIT="1" if fails else "0",
+                    MONITOR_MAX_TICKS="2",
+                    MONITOR_ALERT_COMMAND=":",
+                )
+                status = json.loads((project / ".monitor/status.json").read_text())
+                self.assertEqual(status["state"], "leak")
+                self.assertEqual(status["monitor"]["last_exit_code"], expected)
 
     def test_a_degraded_stack_is_never_probed(self) -> None:
         root = self.temporary_directory()
@@ -594,7 +665,7 @@ class MonitorTests(MonitorFixture):
         install_fake_podman(fake_bin)
 
         result = self.run_monitor(
-            project, fake_bin, root, FAKE_COMPOSE_PS_EXIT="1", MONITOR_MAX_TICKS="2"
+            project, fake_bin, root, FAKE_PROJECT_LIST_EXIT="1", MONITOR_MAX_TICKS="2"
         )
 
         # Every service is named in compose.yaml, so an empty listing means the
@@ -622,7 +693,7 @@ class MonitorTests(MonitorFixture):
                     break
                 time.sleep(0.1)
             with monitor_log.open("a") as handle:
-                handle.write("".join(f"filler {n}\n" for n in range(3000)))
+                handle.write("".join(f"filler {n}\n" for n in range(25_000)))
 
         flooder = threading.Thread(target=flood)
         flooder.start()
@@ -633,7 +704,7 @@ class MonitorTests(MonitorFixture):
         flooder.join()
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertLess(len(self.lines(monitor_log)), 2000)
+        self.assertLess(len(self.lines(monitor_log)), 20_000)
         # Bounded by discarding the oldest, so the newest lines survive.
         self.assertIn("reached MONITOR_MAX_TICKS", monitor_log.read_text())
 
@@ -715,7 +786,11 @@ class MonitorTests(MonitorFixture):
         # — taking with it the EXIT trap that releases the lock.
         self.assertEqual(monitor.wait(timeout=15), 143)
         self.assertFalse((project / ".monitor/lock").exists())
-        self.assertTrue((project / ".monitor/monitor.log").exists())
+        # A monitor that was asked to stop must not look like one that died.
+        self.assertIn(
+            "exiting (signal TERM: asked to stop)", monitor_log.read_text()
+        )
+        self.assertEqual(JOURNAL.read_events(project)[-1]["event"], "monitor-stop")
 
     def test_failed_verification_remains_pending_after_route_returns(self):
         for failed_check in (1, 2, 125):
@@ -1165,7 +1240,7 @@ class MonitorTests(MonitorFixture):
         self.assertEqual(legacy_check.returncode, 0, legacy_check.stderr)
         self.assertEqual(legacy_check.stdout.strip(), str(standin.pid))
 
-        # M4: Oversized/failing compose ps does not block pending teardown retry.
+        # M4: An unreadable container list does not block a pending teardown retry.
         t_root = self.temporary_directory()
         t_project = self.build_monitor_project(t_root)
         install_fake_podman(t_root / "bin")
@@ -1184,9 +1259,8 @@ class MonitorTests(MonitorFixture):
             t_root / "bin",
             t_root,
             FAKE_CHECK_EXIT="1",
-            FAKE_COMPOSE_PS_COUNT_FILE=str(ps_count),
-            FAKE_COMPOSE_PS_OVERSIZED="1",
-            FAKE_COMPOSE_PS_OVERSIZED_AFTER="1",
+            FAKE_PROJECT_LIST_COUNT_FILE=str(ps_count),
+            FAKE_PROJECT_LIST_OVERSIZED_AFTER="1",
             MONITOR_TICK_SECONDS="1",
             MONITOR_MAX_TICKS="5",
         )
@@ -1744,7 +1818,6 @@ raise SystemExit(0 if seen == 0 else {exit_code})
             fake_bin,
             root,
             **sequence,
-            FAKE_COMPOSE_PS_SERVICES="gluetun qbittorrent",
             MONITOR_MAX_TICKS="2",
             MONITOR_BACKSTOP_SECONDS="0",
         )

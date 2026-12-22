@@ -22,16 +22,41 @@ public enum StackState: String, Codable, Equatable, Sendable {
     case runningUnmonitored = "running_unmonitored"
     case notReady = "not_ready"
     case degraded
-    case stopping
     case leak
     case unknown
 
     public var isActiveOrTransitioning: Bool {
         switch self {
-        case .starting, .running, .runningUnmonitored, .notReady, .degraded, .stopping:
+        case .starting, .running, .runningUnmonitored, .notReady, .degraded:
             return true
         case .stopped, .leak, .unknown:
             return false
+        }
+    }
+
+    /// A state this version doesn't know decodes as `.unknown`. Rejecting the whole
+    /// status instead would hide a newer CLI's report, including a leak alert.
+    public init(from decoder: Decoder) throws {
+        let rawValue = try decoder.singleValueContainer().decode(String.self)
+        self = StackState(rawValue: rawValue) ?? .unknown
+    }
+}
+
+/// How far `AppController.status` can be trusted right now.
+public enum StatusFreshness: Equatable, Sendable {
+    /// Nothing has been read since launch; `status` still holds placeholders.
+    case loading
+    /// The first read failed, so the app knows nothing about the stack.
+    case unavailable
+    /// The latest read failed; `status` is the last one that succeeded.
+    case stale
+    case current
+
+    /// Whether `AppController.status` describes the stack at all.
+    public var hasStatus: Bool {
+        switch self {
+        case .loading, .unavailable: return false
+        case .stale, .current: return true
         }
     }
 }
@@ -131,6 +156,8 @@ public struct RuntimeInfo: Codable, Equatable, Sendable {
             return "Docker Desktop"
         case ("docker", "colima"):
             return "Colima (Docker)"
+        case ("podman", "podman-machine-default"):
+            return "Rootless Podman"
         case ("podman", _):
             return "Rootless Podman (\(name))"
         default:
@@ -590,6 +617,41 @@ public struct AlertRecord: Codable, Equatable, Sendable {
         self.severity = severity
         self.message = message
     }
+
+    public var isLeak: Bool { severity == "leak" }
+}
+
+/// Turns verdict lines of the stack scripts into sentences for banners and
+/// notifications. The Activity Log and the monitor log keep the raw lines.
+public enum CLIMessageText {
+    private static let verdictPrefixes = ["LEAK:", "FAIL:", "Runtime:"]
+
+    /// `LEAK: the live check detected a leak and stopped the stack (exit 3)` becomes
+    /// "The live check detected a leak and stopped the stack." The surface that shows
+    /// it already names the verdict, and an exit code helps only in the log.
+    public static func sentence(from raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let prefix = verdictPrefixes.first(where: text.hasPrefix) {
+            text = String(text.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+        }
+        if let exitCode = text.range(of: #"\s*\(exit \d+\)$"#, options: .regularExpression) {
+            text.removeSubrange(exitCode)
+        }
+        guard let first = text.first else {
+            return raw
+        }
+        // The scripts print ASCII; in the app's text an apostrophe is curly.
+        text = text.replacingOccurrences(of: #"(?<=\p{L})'(?=(s|t|re|ve|ll)\b)"#, with: "’", options: .regularExpression)
+        // Names such as "qBittorrent", "tun0" and "compose.yaml" keep their spelling.
+        let firstWord = text.prefix { !$0.isWhitespace }
+        if firstWord.allSatisfy({ $0.isLowercase || "'’-,".contains($0) }) {
+            text = first.uppercased() + text.dropFirst()
+        }
+        if let last = text.last, !".!?…".contains(last) {
+            text += "."
+        }
+        return text
+    }
 }
 
 public struct StackStatus: Codable, Equatable, Sendable {
@@ -611,6 +673,8 @@ public struct StackStatus: Codable, Equatable, Sendable {
     public let webui: WebUIInfo
     public let proxy: ProxyInfo
     public let lastAlert: AlertRecord?
+    /// `nil` while no key is stored, and with a CLI that doesn't report it.
+    public let wireguardKeyAgeDays: Int?
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
@@ -631,6 +695,7 @@ public struct StackStatus: Codable, Equatable, Sendable {
         case webui
         case proxy
         case lastAlert = "last_alert"
+        case wireguardKeyAgeDays = "wireguard_key_age_days"
     }
 
     public init(from decoder: Decoder) throws {
@@ -667,6 +732,7 @@ public struct StackStatus: Codable, Equatable, Sendable {
             ProxyInfo.self, forKey: .proxy
         ) ?? ProxyInfo()
         self.lastAlert = try container.decodeIfPresent(AlertRecord.self, forKey: .lastAlert)
+        self.wireguardKeyAgeDays = try? container.decodeIfPresent(Int.self, forKey: .wireguardKeyAgeDays)
     }
 
     /// Strict fail-closed gate matching Python's `_require_verified_qbt_running`:
@@ -676,11 +742,35 @@ public struct StackStatus: Codable, Equatable, Sendable {
         state == .running && profile == .full && monitor.running && monitor.ready
     }
 
+    /// A leak was detected and the emergency stop is not confirmed: the checker reported
+    /// exit 4, or containers are still counted as running. The scripts report exit 3 as
+    /// soon as a stop is verified. Until then nothing may say that the stack stopped or
+    /// offer to start it.
+    public var isLeakStopUnconfirmed: Bool {
+        state == .leak && (monitor.lastExitCode == 4 || (runtime.runningContainerCount ?? 0) > 0)
+    }
+
+    /// Containers run or may still run: quitting asks first, and settings that need a
+    /// stopped stack stay locked.
+    public var mayHaveRunningContainers: Bool {
+        state.isActiveOrTransitioning || isLeakStopUnconfirmed
+    }
+
+    /// The one explanation of `isLeakStopUnconfirmed`, for the status and for refused starts.
+    public static let leakStopUnconfirmedExplanation = "Containers may still be running. Stop them now."
+
     public var hasVersionSkew: Bool {
         guard monitor.running, let monitorCodeVersion, !monitorCodeVersion.isEmpty else {
             return false
         }
         return monitorCodeVersion != codeVersion
+    }
+
+    /// Proton configurations last a year. The CLI's `status` warns from the same day on.
+    public static let keyAgeWarningDays = 335
+
+    public var wireguardKeyNeedsRenewal: Bool {
+        (wireguardKeyAgeDays ?? 0) >= Self.keyAgeWarningDays
     }
 
     public init(
@@ -703,7 +793,8 @@ public struct StackStatus: Codable, Equatable, Sendable {
         vpn: VpnInfo = VpnInfo(),
         webui: WebUIInfo = WebUIInfo(),
         proxy: ProxyInfo = ProxyInfo(),
-        lastAlert: AlertRecord? = nil
+        lastAlert: AlertRecord? = nil,
+        wireguardKeyAgeDays: Int? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.codeDir = codeDir
@@ -723,5 +814,6 @@ public struct StackStatus: Codable, Equatable, Sendable {
         self.webui = webui
         self.proxy = proxy
         self.lastAlert = lastAlert
+        self.wireguardKeyAgeDays = wireguardKeyAgeDays
     }
 }

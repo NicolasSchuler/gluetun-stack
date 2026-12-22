@@ -47,6 +47,10 @@ services:
       - SETUID
     security_opt:
       - no-new-privileges:true
+    # One thread per connection, up to 128, each with a bounded relay buffer.
+    oom_score_adj: 500
+    pids_limit: 256
+    mem_limit: 256m
     read_only: true
     tmpfs:
       - /tmp:size=1m,noexec,nosuid,nodev

@@ -17,16 +17,16 @@ own codes](commands.md).
 
 > [!CAUTION]
 > A **manual** live check can stop containers on a leak. **Exit 4** means
-> the stop failed or couldn’t be confirmed. Run `./stop-stack.sh --timeout 0`
-> immediately and [verify removal](troubleshooting.md#exit-3-4-leak).
+> the stop failed or couldn’t be confirmed. [Stop the stack now](troubleshooting.md#emergency-stop)
+> and [verify removal](troubleshooting.md#exit-3-4-leak).
 
 | Checker result | When you run it | When the monitor runs it |
 | --- | --- | --- |
 | `0` · Passed | Required checks passed. | Records a baseline if the observed state stayed stable. |
-| [`1` · Failed](troubleshooting.md#exit-1-fail) | Observed an unsafe condition. Leaves the stack running. | Starts shutdown immediately. |
+| [`1` · Failed](troubleshooting.md#exit-1-fail) | Observed an unsafe condition. Leaves the stack running. | Stops the containers as soon as the check returns. |
 | [`2` · Unknown](troubleshooting.md#exit-2-unknown) | Couldn’t complete a check. No verdict. | Retries and alerts after four in a row. |
 | [`3` · Leak](troubleshooting.md#exit-3-4-leak) | Emergency stop confirmed. Stopped containers may remain. | Alerts and exits. |
-| [`4` · Leak](troubleshooting.md#exit-3-4-leak) | Emergency stop incomplete or unconfirmed. Act now. | Attempts immediate teardown. |
+| [`4` · Leak](troubleshooting.md#exit-3-4-leak) | Emergency stop incomplete or unconfirmed. Act now. | Stops the containers again and verifies their removal. Retries until that succeeds. |
 | [`5` · Not ready](troubleshooting.md#exit-5-not-ready) | A service is unavailable or still connecting. Leaves the stack alone. | Allows 180 seconds by default, then initiates teardown if the problem persists. |
 
 `FAIL:` means the checker observed a problem, such as an unexpected
@@ -40,9 +40,11 @@ waiting for the VPN on loopback. An interrupted check has no verdict.
 
 qBittorrent and tracker sync share [Gluetun’s network](architecture.md#the-shape-of-it).
 They have no separate network connection. Gluetun’s firewall restricts
-traffic even between checks and during a reconnect. The checker inspects
-the shared network, firewall rules and qBittorrent’s actual listening
-sockets. It leaves the tunnel up.
+traffic even between checks. One extra rule covers reconnects: a packet
+that carries the tunnel’s own address may only leave through `tun0`, so
+an open connection can’t continue over the normal network while the
+tunnel restarts. The checker inspects the shared network, firewall rules
+and qBittorrent’s actual listening sockets. It leaves the tunnel up.
 
 > [!CAUTION]
 > Keep other containers out of this network. Anything on its loopback
@@ -87,20 +89,26 @@ still establish a leak. [How the checker decides](architecture.md#leak-shutdown)
 
 ### Continuous watch
 
-The monitor runs on your Mac. By default, startup waits up to 45 seconds
-for it to complete a second live check while the observed state stays
-stable.
+The monitor runs on your Mac. It takes over the live check that startup has
+just made if nothing has changed since: no restart, no other firewall rule,
+address, port, DNS server or saved setting, and the same way out of the Mac.
+If anything differs, it makes its own check first. Startup waits up to
+45 seconds for this.
 
-- **`PASS: stack monitor is watching`** · Initial verification completed.
+- **`PASS: stack monitor is watching`** · The running stack is the one that
+  was checked.
 - **`WARN:`** · Startup can return `0` even if the monitor is still
   checking or never started. [Check readiness](maintenance.md#check-that-the-monitor-is-running).
 - **`FAIL:`** · If the monitor exits and startup finds containers missing,
   startup returns `1`. [Read the latest log](troubleshooting.md#monitor-alerts).
 
 Every 20 seconds the monitor polls local state. A restart, recovery,
-changed port, tunnel, saved qBittorrent configuration or Mac route can
-trigger a live check. A periodic check is due after a day plus up to
+changed port, tunnel, firewall rule, DNS server, saved qBittorrent
+configuration or Mac route triggers a live check, and the log names what
+changed. A periodic check is due after a day plus up to
 30 minutes of random delay. Checks start at least 60 seconds apart.
+A check usually finishes within seconds. If every network probe times
+out, it can take about three minutes before the monitor sees the result.
 
 **What happens between checks?**
 
@@ -109,12 +117,17 @@ trigger a live check. A periodic check is due after a day plus up to
   teardown. If all three containers are gone, the monitor exits.
 - If the engine is unreadable, the monitor alerts after four consecutive
   unsuccessful polls. That alone doesn’t cause shutdown.
+- Three things aren’t part of the 20-second poll, so only the next live
+  check re-verifies them: which networks Gluetun and `vpn-proxy` are
+  attached to, whether the proxy still reaches Gluetun, and the container
+  VM’s own public address.
 - Once shutdown is necessary, the monitor tries an immediate stop and
   [verified removal](commands.md#stop-stacksh). It retries failed removal
   and alerts you to intervene.
 
 Alerts appear in `.monitor/monitor.log` and use macOS notifications or
-your configured command. [Monitor settings](configuration.md#monitor-stacksh)
+your configured command. They can also go to [your phone or
+chat](commands.md#gluetun-stack-alerts). [Monitor settings](configuration.md#monitor-stacksh)
 control these defaults. `MONITOR_DISABLE=1` skips the monitor at startup.
 
 ## What the live check looks at
@@ -156,8 +169,12 @@ The location is an estimate. Neither label determines whether you pass.
 <summary>Shared VPN proxy checks (when VPN_PROXY_ENABLED=1)</summary>
 
 - `vpn-proxy` publishes exclusively `8888/tcp -> 127.0.0.1:${VPN_PROXY_PORT}`.
-- Both `proxy-upstream` and `gluetun-vpn-clients` are verified `Internal: true`,
-  and `gluetun` must not be attached to `gluetun-vpn-clients`.
+- Both `proxy-upstream` and `gluetun-vpn-clients` are verified `Internal: true`.
+  `gluetun` must be attached to `proxy-upstream` and must not be attached to
+  `gluetun-vpn-clients`.
+- `vpn-proxy` looks up Gluetun’s address once, accepts it only if it is a
+  private address on a directly connected network, and keeps it. While it
+  has no accepted address, it answers `502` instead of forwarding anything.
 - Gluetun’s environment pins `HTTPPROXY=on`, `HTTPPROXY_LISTENING_ADDRESS=:8889`,
   `HTTPPROXY_STEALTH=on`, `HTTPPROXY_LOG=off`, empty inline credentials, mounted
   secret files, `SOCKS5_ENABLED=off`, `SHADOWSOCKS=off`, and empty
@@ -183,7 +200,11 @@ The location is an estimate. Neither label determines whether you pass.
   If only IPv6 wildcard sockets are visible for either transport, the
   checker tries a local TCP connection and UDP lookup of `example.org.`.
 - The checker reads the default `DROP` policies and the rules blocking
-  non-tunnel DNS traffic in `iptables` and `ip6tables`.
+  non-tunnel DNS traffic in `iptables` and `ip6tables`. It also requires
+  the rule that keeps tunnel-addressed packets on `tun0`.
+- Outside the tunnel, the rules may allow WireGuard traffic to one VPN
+  server, a single address and UDP port. A second server, a wider address
+  range or another protocol fails.
 - It checks IPv6 routing tables for global or NAT64 routes. If present,
   it needs a working IPv6 probe. Leaving `IPV6_CHECK_URL` empty cannot
   turn an untested route into a pass.
@@ -252,10 +273,17 @@ as root to prepare its profile, then runs as an unprivileged user.
 - **Watch every packet.** The checker samples DNS settings, firewall
   rules and BitTorrent listeners. It doesn’t capture all outbound
   connections or drop the tunnel to test DNS leakage.
+- **Check itself from the outside.** The firewall and DNS checks run tools
+  from the Gluetun image, the same image they inspect. A malicious image
+  could report a safe state. The public address comparisons also run
+  requests from your Mac, which that image doesn’t control.
+  [`gluetun-stack self-test`](#try-to-break-out) tries from a different image,
+  when you ask for it.
 - **Catch every change.** A short-lived event can fall between polls.
   A live check can also be delayed by rate limiting.
-- **Guarantee monitoring across sessions.** Check the monitor after
-  closing the launching shell. Its lifetime is an [open live-test item](live-test-results.md#run-colima-october-2026).
+- **Guarantee monitoring across sessions.** The monitor outlives the terminal
+  that started it ([tested live](live-test-results.md#run-colima-december-2026-22)).
+  After a logout, [check that it still runs](maintenance.md#check-that-the-monitor-is-running).
   After a reboot, [restart the VM and stack](maintenance.md#after-a-reboot-or-vm-restart).
 - **Automatically whitelist new qBittorrent releases on private trackers.**
   In `TRACKER_MODE=private`, check your tracker's client allowlist after
@@ -290,6 +318,15 @@ as root to prepare its profile, then runs as an unprivileged user.
   `BLOCK_MALICIOUS` blocklist refreshes (`raw.githubusercontent.com`),
   plus qBittorrent's `ResolvePeerCountries` GeoIP database fetch and
   `trackers-sync`'s HTTPS tracker-list fetch.
+- **Your completion webhook (opt-in)** is sent from the Mac outside the
+  tunnel, with your real address. By default it contains the torrent’s
+  name and hash. [What it sends](configuration.md#shared-vpn-proxy--stack-profile)
+- **Your safety alerts (opt-in)** go to the same webhook when the stack finds a
+  leak or stops itself, without IP addresses. With
+  `TORRENT_COMPLETE_WEBHOOK_VIA_PROXY=1` they only go through the VPN. After a
+  leak the VPN is stopped, so such an alert can't be delivered. To be told
+  about leaks on your phone, leave that setting off and accept that the
+  webhook's operator sees your real address.
 - **DB-IP** sees database downloads from the Mac outside the tunnel.
   [Location lookups](maintenance.md#refresh-the-geoip-database) use the
   downloaded file locally. The checker sends no lookup requests to DB-IP.
@@ -301,6 +338,37 @@ as root to prepare its profile, then runs as an unprivileged user.
   make update requests.
 
 ## Check it yourself
+
+### Try to break out
+
+`gluetun-stack self-test` tries to send data around the running VPN and reports
+whether it was blocked. [What it does](commands.md#gluetun-stack-self-test)
+
+### Look back at what happened
+
+Every check, start, stop and alert leaves a record on your Mac.
+
+```sh
+./gluetun-stack history
+```
+
+Add `--details` to see each individual result of a check, or `--days 30`
+to look further back. The records name the exit country and Proton server
+but contain no IP addresses or torrent names. They stay on this Mac for
+12 months. When a check fails or the stack stops, a redacted copy of the
+end of Gluetun’s log is kept in `.monitor/gluetun-last.log`, because
+removing the container deletes the original.
+
+**What the history can prove.** Each record contains a fingerprint of the
+record before it. `./gluetun-stack history --verify` therefore finds
+entries that were edited, removed or damaged. It can’t prove anything to
+another person: whoever controls this Mac could rewrite the whole file.
+It also shows only when checks ran, so read it together with the gaps
+between them.
+
+**What a release can prove.** Downloads are built on GitHub, and each one
+has a signed statement that names the commit and workflow it came from.
+[Verify a download](packaging.md#verify-a-download)
 
 ### Dry run: what it checks
 
@@ -321,7 +389,7 @@ Look for `PASS: static preflight completed without starting containers`.
 
 #### What it checks
 
-- Python, the local engine, Docker Compose 2.20 or newer and the safety
+- Python, the local engine, Docker Compose 2.20.2 or newer and the safety
   of any requested runtime switch.
 - File types and permissions for `.env` and the WireGuard key, plus the
   nonempty key file, downloads directory and deny-all control policy.

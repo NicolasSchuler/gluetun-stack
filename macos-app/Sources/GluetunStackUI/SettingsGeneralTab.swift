@@ -14,7 +14,7 @@ struct SettingsGeneralTab: View {
     let onDismiss: (() -> Void)?
 
     private var stackIsRunning: Bool {
-        controller.status.state.isActiveOrTransitioning
+        controller.status.mayHaveRunningContainers
     }
 
     var body: some View {
@@ -23,6 +23,7 @@ struct SettingsGeneralTab: View {
             menuBarSection
             powerSection
             diskSpaceSection
+            meteredNetworkSection
             updatesSection
             dataSection
         }
@@ -74,11 +75,11 @@ struct SettingsGeneralTab: View {
                 }
                 Text(
                     controller.menuBarIconStyle == .monochrome
-                        ? "Matches light, dark and tinted menu bars. A leak always shows in red."
+                        ? "Matches light, dark and tinted menu bars. Warnings and leaks always show in color."
                         : "Colors the icon by status: green connected, blue changing, amber warning, red leak."
                 )
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(.subheadline)
+                .foregroundStyle(Color.supportingText)
 
                 HStack(spacing: 0) {
                     ForEach(MenuBarIcon.allCases, id: \.self) { icon in
@@ -95,8 +96,8 @@ struct SettingsGeneralTab: View {
                                 .foregroundStyle(.primary)
                                 .accessibilityHidden(true)
                             Text(icon.previewLabel)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(.subheadline)
+                                .foregroundStyle(Color.supportingText)
                         }
                         .frame(maxWidth: .infinity)
                     }
@@ -141,14 +142,14 @@ struct SettingsGeneralTab: View {
             Toggle(isOn: $powerGuard.preventIdleSleepWhileDownloading) {
                 SettingLabel(
                     "Keep Mac Awake While Downloading",
-                    detail: "Prevents idle sleep so the VM's network stays up; the display can still sleep. Ends when downloads finish or pause."
+                    detail: "Prevents idle sleep so the VM’s network stays up; the display can still sleep. Ends when downloads finish or pause."
                 )
             }
 
             Toggle(isOn: $powerGuard.preventIdleSleepWhileSeeding) {
                 SettingLabel(
                     "Also While Uploading to Peers",
-                    detail: "Idle seeding with no connected peers doesn't keep the Mac awake."
+                    detail: "Idle seeding with no connected peers doesn’t keep the Mac awake."
                 )
             }
             .disabled(!powerGuard.preventIdleSleepWhileDownloading)
@@ -177,8 +178,25 @@ struct SettingsGeneralTab: View {
             } label: {
                 SettingLabel(
                     "Shortcuts & Focus",
-                    detail: "Start, stop, rotate the exit IP, switch country, toggle Turtle Mode and add torrents from Shortcuts, or add a Focus filter in System Settings."
+                    detail: "Start, stop, rotate the exit IP, switch country, control and add transfers from Shortcuts, or add a Focus filter in System Settings."
                 )
+            }
+        }
+    }
+
+    private var meteredNetworkSection: some View {
+        @Bindable var network = controller.meteredNetwork
+        return Section {
+            Picker("On a Metered Connection", selection: $network.action) {
+                ForEach(MeteredNetworkAction.allCases) { action in
+                    Text(action.title).tag(action)
+                }
+            }
+        } header: {
+            Text("Metered Connections")
+        } footer: {
+            SettingsFooter {
+                Text("Happens once each time your Mac joins a personal hotspot or a network in Low Data Mode. Nothing resumes on its own: the Dashboard and the menu bar offer to undo it.")
             }
         }
     }
@@ -193,14 +211,14 @@ struct SettingsGeneralTab: View {
             }
 
             if diskGuard.lowDiskSafetyPauseEnabled {
-                Picker("Warn Below", selection: $diskGuard.warnThresholdGiB) {
-                    ForEach(DiskGuardManager.warnThresholdOptionsGiB, id: \.self) { gib in
-                        Text("\(gib) GiB").tag(gib)
+                Picker("Warn Below", selection: $diskGuard.warnThresholdGB) {
+                    ForEach(DiskGuardManager.warnThresholdOptionsGB, id: \.self) { gigabytes in
+                        Text("\(gigabytes) GB").tag(gigabytes)
                     }
                 }
-                Picker("Pause Below", selection: $diskGuard.pauseThresholdGiB) {
-                    ForEach(DiskGuardManager.pauseThresholdOptionsGiB, id: \.self) { gib in
-                        Text("\(gib) GiB").tag(gib)
+                Picker("Pause Below", selection: $diskGuard.pauseThresholdGB) {
+                    ForEach(DiskGuardManager.pauseThresholdOptionsGB, id: \.self) { gigabytes in
+                        Text("\(gigabytes) GB").tag(gigabytes)
                     }
                 }
             }
@@ -213,7 +231,7 @@ struct SettingsGeneralTab: View {
                         let name = diskGuard.volumeSnapshot.volumeName.map { "\($0) · " } ?? ""
                         Text("\(name)\(free)")
                             .monospacedDigit()
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.supportingText)
                     } else {
                         Label {
                             Text("Not connected")
@@ -255,11 +273,11 @@ struct SettingsGeneralTab: View {
                                 Image(systemName: "arrow.down.circle.fill")
                                     .foregroundStyle(StatusPalette.inProgress)
                             }
-                            .font(.caption)
+                            .font(.subheadline)
                         } else {
                             Text(statusText)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(.subheadline)
+                                .foregroundStyle(Color.supportingText)
                         }
                     }
                 }

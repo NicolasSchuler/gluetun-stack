@@ -20,7 +20,19 @@ public final class TorrentManager {
         }
     }
     public private(set) var summaryCounts: TransferSummaryCounts = TransferSummaryCounts()
-    public private(set) var transferInfo: GlobalTransferInfo = GlobalTransferInfo()
+    public private(set) var transferInfo: GlobalTransferInfo = GlobalTransferInfo() {
+        didSet {
+            if isQueueingEnabled != transferInfo.queueing {
+                isQueueingEnabled = transferInfo.queueing
+            }
+        }
+    }
+    /// Copied from `transferInfo`, which changes with every poll, so a view that needs
+    /// only this isn't redrawn each time.
+    public private(set) var isQueueingEnabled: Bool = GlobalTransferInfo().queueing
+    /// Kept after a stop, so a torrent queued for the next start can still get a category.
+    public private(set) var labels = TorrentLabels()
+    public private(set) var labelFilter: TorrentLabelFilter?
     public private(set) var speedHistory: SpeedHistoryBuffer = SpeedHistoryBuffer()
     public private(set) var authState: TorrentAuthState = .unknown
     public private(set) var queuedTorrents: [QueuedTorrentItem] = []
@@ -98,6 +110,8 @@ public final class TorrentManager {
     @ObservationIgnored public var onTransferStateChanged: (() -> Void)?
     @ObservationIgnored public var onTorrentCompleted: ((TorrentItem) -> Void)?
     @ObservationIgnored public var externalBackgroundPollingRequired: (() -> Bool)?
+    /// True on battery or in Low Power Mode; background polls then run less often.
+    @ObservationIgnored public var shouldSaveEnergy: (() -> Bool)?
 
     @ObservationIgnored internal let stateDir: URL
     @ObservationIgnored internal let defaults: UserDefaults
@@ -116,6 +130,7 @@ public final class TorrentManager {
     @ObservationIgnored private var isDashboardVisible: Bool = false
     @ObservationIgnored private var isMenuBarOpen: Bool = false
     @ObservationIgnored private var autoAuthAttemptedForCurrentRun: Bool = false
+    @ObservationIgnored private var isRecoveringSession: Bool = false
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var noticeDismissTask: Task<Void, Never>?
     @ObservationIgnored private var currentPollInterval: UInt64?
@@ -125,7 +140,10 @@ public final class TorrentManager {
     @ObservationIgnored private var selectionAnchorHash: String?
     @ObservationIgnored private var torrentsRevision: UInt64 = 0
     @ObservationIgnored private var filteredCache: [TorrentFilter: [TorrentItem]] = [:]
+    /// Position of each name in Finder order; see `ranksCoveringNames(of:)`.
+    @ObservationIgnored private var nameRanks: [String: Int] = [:]
 
+    private static let energySavingFactor: UInt64 = 3
     private static let skipAddConfirmationKey = "torrentSkipAddConfirmation"
     private static let showSpeedInMenuBarKey = "torrentShowSpeedInMenuBar"
     private static let showDockProgressKey = "torrentShowDockProgressBar"
@@ -225,9 +243,11 @@ public final class TorrentManager {
         speedHistory: SpeedHistoryBuffer = SpeedHistoryBuffer(),
         qbtPreferences: QbtPreferencesSnapshot? = nil,
         queuedTorrents: [QueuedTorrentItem] = [],
-        clipboardMagnet: IncomingTorrentSource? = nil
+        clipboardMagnet: IncomingTorrentSource? = nil,
+        labels: TorrentLabels = TorrentLabels()
     ) {
         self.authState = authState
+        self.labels = labels
         self.torrents = torrents
         self.transferInfo = transferInfo
         self.speedHistory = speedHistory
@@ -278,10 +298,15 @@ public final class TorrentManager {
     }
 
     public func filteredTorrents(filter: TorrentFilter) -> [TorrentItem] {
+        // Read before the cache, or a view that gets a cached list isn't told when it changes.
+        let torrents = torrents
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let labelFilter = labelFilter
+        _ = (sortOption, sortAscending)
         if let cached = filteredCache[filter] {
             return cached
         }
-        let base: [TorrentItem]
+        var base: [TorrentItem]
         switch filter {
         case .active:
             base = torrents.filter { $0.state.isActive }
@@ -293,7 +318,10 @@ public final class TorrentManager {
             base = torrents.filter(\.isIssue)
         }
 
-        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let labelFilter {
+            base = base.filter(labelFilter.matches)
+        }
+
         let searched: [TorrentItem]
         if query.isEmpty {
             searched = base
@@ -303,6 +331,8 @@ public final class TorrentManager {
                     || item.hash.contains(query)
                     || item.state.displayLabel.lowercased().contains(query)
                     || (item.tracker?.lowercased().contains(query) ?? false)
+                    || item.category.lowercased().contains(query)
+                    || item.tags.lowercased().contains(query)
             }
         }
 
@@ -311,15 +341,39 @@ public final class TorrentManager {
         return sorted
     }
 
+    /// `localizedStandardCompare` dominates every sort because it also breaks ties, and
+    /// polls re-sort every two seconds while names hardly change. Ranking the names once
+    /// turns those comparisons into integer ones; a new name rebuilds the ranks.
+    private func ranksCoveringNames(of list: [TorrentItem]) -> [String: Int] {
+        if list.contains(where: { nameRanks[$0.name] == nil }) {
+            var ranks: [String: Int] = [:]
+            var rank = 0
+            var previous: String?
+            for name in Set(list.map(\.name)).sorted(by: { $0.localizedStandardCompare($1) == .orderedAscending }) {
+                if let previous, previous.localizedStandardCompare(name) != .orderedSame {
+                    rank += 1
+                }
+                ranks[name] = rank
+                previous = name
+            }
+            nameRanks = ranks
+        }
+        return nameRanks
+    }
+
     private func sortTorrents(_ list: [TorrentItem]) -> [TorrentItem] {
         let asc = sortAscending
-        return list.sorted { lhs, rhs in
+        let option = sortOption
+        let ranks = ranksCoveringNames(of: list)
+        let ranked = list.map { (item: $0, nameRank: ranks[$0.name] ?? 0) }
+        return ranked.sorted { left, right in
+            let (lhs, rhs) = (left.item, right.item)
             let comparison: ComparisonResult
-            switch sortOption {
+            switch option {
             case .added:
                 comparison = compare(lhs.addedOn, rhs.addedOn)
             case .name:
-                comparison = lhs.name.localizedStandardCompare(rhs.name)
+                comparison = compare(left.nameRank, right.nameRank)
             case .progress:
                 comparison = compare(lhs.progress, rhs.progress)
             case .dlSpeed:
@@ -340,16 +394,33 @@ public final class TorrentManager {
                 comparison = compare(lQ, rQ)
             }
             if comparison == .orderedSame {
-                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                return left.nameRank < right.nameRank
             }
             return asc ? (comparison == .orderedAscending) : (comparison == .orderedDescending)
         }
+        .map(\.item)
     }
 
     private func compare<T: Comparable>(_ lhs: T, _ rhs: T) -> ComparisonResult {
         if lhs < rhs { return .orderedAscending }
         if lhs > rhs { return .orderedDescending }
         return .orderedSame
+    }
+
+    /// Shows only transfers with this category or tag, or all of them again with `nil`.
+    public func setLabelFilter(_ filter: TorrentLabelFilter?) {
+        guard labelFilter != filter else { return }
+        labelFilter = filter
+        filteredCache.removeAll(keepingCapacity: true)
+    }
+
+    private func updateLabels(_ updated: TorrentLabels) {
+        guard labels != updated else { return }
+        labels = updated
+        // A deleted category or tag would leave an empty list with no way to see why.
+        if let labelFilter, !labelFilter.exists(in: updated) {
+            setLabelFilter(nil)
+        }
     }
 
     public func chooseSortOption(_ option: TorrentSortOption) {
@@ -382,6 +453,16 @@ public final class TorrentManager {
     }
 
     // MARK: - Multi-Select Operations
+
+    /// What a row's action applies to: the whole selection if the row belongs to it,
+    /// otherwise the row alone. Read this when the action runs. Rows skip redraws while
+    /// their own data is unchanged, so a captured selection could be an earlier one.
+    public func actionTargets(forRow hash: String) -> [TorrentItem] {
+        if selectedTorrentHashes.count > 1, selectedTorrentHashes.contains(hash) {
+            return selectedTorrents
+        }
+        return torrents.filter { $0.hash == hash }
+    }
 
     public func selectTorrent(
         hash rawHash: String,
@@ -690,6 +771,16 @@ public final class TorrentManager {
         reschedulePolling()
     }
 
+    private var isForeground: Bool { isDashboardVisible || isMenuBarOpen }
+
+    /// `nil` while nothing needs the transfer list.
+    internal var desiredPollInterval: UInt64? {
+        if isForeground { return activePollIntervalNanoseconds }
+        guard shouldPollInBackground() else { return nil }
+        let isSavingEnergy = shouldSaveEnergy?() ?? false
+        return backgroundPollIntervalNanoseconds * (isSavingEnergy ? Self.energySavingFactor : 1)
+    }
+
     /// Used by regression tests to verify `reschedulePolling()` does not churn
     /// the polling task when the desired cadence has not changed.
     internal private(set) var pollScheduleRestartCount: Int = 0
@@ -706,16 +797,7 @@ public final class TorrentManager {
             return
         }
 
-        let desiredInterval: UInt64?
-        if isDashboardVisible || isMenuBarOpen {
-            desiredInterval = activePollIntervalNanoseconds
-        } else if shouldPollInBackground() {
-            desiredInterval = backgroundPollIntervalNanoseconds
-        } else {
-            desiredInterval = nil
-        }
-
-        guard let interval = desiredInterval else {
+        guard let interval = desiredPollInterval else {
             if pollTask != nil {
                 pollTask?.cancel()
                 pollTask = nil
@@ -733,12 +815,15 @@ public final class TorrentManager {
         currentPollInterval = interval
         pollScheduleRestartCount += 1
 
+        // Nobody watches a background poll, so macOS may move it to coincide with other
+        // wake-ups.
+        let tolerance: Duration? = isForeground ? nil : .nanoseconds(Int64(interval / 4))
         pollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: interval)
+                try? await Task.sleep(for: .nanoseconds(Int64(interval)), tolerance: tolerance)
                 guard !Task.isCancelled, let self else { break }
                 await self.refreshNow()
-                if !(self.isDashboardVisible || self.isMenuBarOpen) && !self.shouldPollInBackground() {
+                if self.desiredPollInterval == nil {
                     self.pollTask = nil
                     self.currentPollInterval = nil
                     break
@@ -756,42 +841,91 @@ public final class TorrentManager {
         }
 
         do {
-            let (info, items) = try await client.syncMaindata()
-            guard isVPNReadyForTorrents, authState == .authenticated else {
-                return
-            }
-            handleCompletionTransitions(for: items)
-            if transferInfo != info {
-                transferInfo = info
-            }
-            if torrents != items {
-                torrents = items
-            }
-            if isTurtleModeEnabled != info.useAltSpeedLimits {
-                isTurtleModeEnabled = info.useAltSpeedLimits
-            }
-            if info.dlInfoSpeed > 0 || info.upInfoSpeed > 0 || !speedHistory.samples.isEmpty {
-                speedHistory.append(
-                    downloadBytesPerSec: info.dlInfoSpeed,
-                    uploadBytesPerSec: info.upInfoSpeed
-                )
-            }
-            pruneSelection(against: items)
-            onTransferStateChanged?()
-            reschedulePolling()
+            try await syncTransfers(with: client)
         } catch QbtAPIError.authenticationRequired {
-            authState = .needsPassword(reason: "Session expired. Sign in again to reconnect.")
-            if !torrents.isEmpty { torrents = [] }
-            if transferInfo != GlobalTransferInfo() { transferInfo = GlobalTransferInfo() }
-            speedHistory.clear()
-            qbtPreferences = nil
-            isTurtleModeEnabled = false
-            clearSelection()
-            onTransferStateChanged?()
-            reschedulePolling()
+            await recoverExpiredSession(with: client)
         } catch {
             // Keep existing rows visible during transient single-poll glitches.
         }
+    }
+
+    private func syncTransfers(with client: QbtWebAPIClient) async throws {
+        let (info, items) = try await client.syncMaindata()
+        let currentLabels = await client.labels
+        guard isVPNReadyForTorrents, authState == .authenticated else {
+            return
+        }
+        updateLabels(currentLabels)
+        handleCompletionTransitions(for: items)
+        if transferInfo != info {
+            transferInfo = info
+        }
+        if torrents != items {
+            torrents = items
+        }
+        if isTurtleModeEnabled != info.useAltSpeedLimits {
+            isTurtleModeEnabled = info.useAltSpeedLimits
+        }
+        if info.dlInfoSpeed > 0 || info.upInfoSpeed > 0 || !speedHistory.samples.isEmpty {
+            speedHistory.append(
+                downloadBytesPerSec: info.dlInfoSpeed,
+                uploadBytesPerSec: info.upInfoSpeed
+            )
+        }
+        pruneSelection(against: items)
+        onTransferStateChanged?()
+        reschedulePolling()
+    }
+
+    /// qBittorrent ends sessions on its own timer and whenever it restarts. Signs in
+    /// again with the saved password and keeps the rows on screen; asks for a password
+    /// only when none is stored or qBittorrent refuses it. A refusal stops polling, so
+    /// one expiry costs at most one failed login and can't trip the login ban.
+    private func recoverExpiredSession(with client: QbtWebAPIClient) async {
+        guard !isRecoveringSession else { return }
+        isRecoveringSession = true
+        defer { isRecoveringSession = false }
+
+        let targetStateDir = stateDir
+        let storedPassword = await Task.detached(priority: .userInitiated) {
+            try? QbtSecretStore.readPassword(stateDir: targetStateDir)
+        }.value
+        guard isVPNReadyForTorrents, authState == .authenticated else { return }
+
+        guard let storedPassword, !storedPassword.isEmpty else {
+            requirePassword(reason: "Session expired. Sign in again to reconnect.")
+            return
+        }
+        do {
+            try await client.login(username: "admin", password: storedPassword)
+            guard isVPNReadyForTorrents, authState == .authenticated else {
+                await client.invalidateSession()
+                return
+            }
+            try await syncTransfers(with: client)
+        } catch let error as QbtAPIError {
+            switch error {
+            case .authenticationRequired, .invalidCredentials, .ipBanned:
+                requirePassword(reason: "Session expired. \(error.localizedDescription)")
+            default:
+                // qBittorrent didn't judge the password; the next poll tries again.
+                break
+            }
+        } catch {
+            // Same: a transport problem says nothing about the password.
+        }
+    }
+
+    private func requirePassword(reason: String) {
+        authState = .needsPassword(reason: reason)
+        if !torrents.isEmpty { torrents = [] }
+        if transferInfo != GlobalTransferInfo() { transferInfo = GlobalTransferInfo() }
+        speedHistory.clear()
+        qbtPreferences = nil
+        isTurtleModeEnabled = false
+        clearSelection()
+        onTransferStateChanged?()
+        reschedulePolling()
     }
 
     private func handleCompletionTransitions(for items: [TorrentItem]) {
@@ -831,6 +965,7 @@ public final class TorrentManager {
                 identifier: "gluetun-dl-\(itemHash)",
                 title: "Download Complete",
                 body: itemName,
+                isTimeSensitive: false,
                 categoryIdentifier: TorrentManager.downloadCompleteCategoryID,
                 userInfo: info
             )
