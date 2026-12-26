@@ -43,11 +43,13 @@ from e2e.common import (  # noqa: E402
     check_no_active_macos_vpn,
     check_no_existing_stack_containers,
     collect_image_digests,
+    create_isolated_home,
     default_isolated_home,
     ensure_loopback_ports_free,
     format_markdown_report,
     initialize_isolated_stack_home,
     redact_text,
+    register_isolated_home_cleanup,
     register_stack_stop_cleanup,
     require_opt_in_env,
     run_stack_command,
@@ -343,9 +345,18 @@ def run_live_acceptance_suite(
             )
         except ValueError:
             diag_ok = False
+    pull_pre = collect_image_digests(
+        engine, target, (GLUETUN_IMAGE, QBT_IMAGE, PROXY_IMAGE)
+    )
     pull_only = _cli(
         state_dir, ["upgrade-images", "--pull-only", "--json"], timeout=180
     )
+    pull_post = collect_image_digests(
+        engine, target, (GLUETUN_IMAGE, QBT_IMAGE, PROXY_IMAGE)
+    )
+    updated_imgs = [
+        img for img in sorted(pull_pre) if pull_pre[img] != pull_post.get(img)
+    ]
     if legal_magnet:
         _cli(
             state_dir,
@@ -355,6 +366,11 @@ def run_live_acceptance_suite(
     hooks_and_diag_ok = (
         hooks_test.returncode == 0 and diag_ok and pull_only.returncode == 0
     )
+    pull_note = (
+        f"; pulled newer images mid-run ({len(updated_imgs)})"
+        if updated_imgs
+        else ""
+    )
     results.append(
         ScenarioResult(
             "Hooks Test, Redacted Diagnose & Pull-Only Image Check",
@@ -362,7 +378,7 @@ def run_live_acceptance_suite(
             time.monotonic() - start,
             (
                 f"hooks={hooks_test.returncode}, diagnose={diag.returncode}, "
-                f"pull_only={pull_only.returncode}"
+                f"pull_only={pull_only.returncode}{pull_note}"
             ),
         )
     )
@@ -375,12 +391,47 @@ def run_live_acceptance_suite(
     ):
         start = time.monotonic()
         rec = _cli(state_dir, ["reconnect", *extra_args], timeout=300)
+        rec_status = ""
+        rec_warnings: list[str] = []
+        if rec.returncode == 0:
+            try:
+                rec_data = json.loads(rec.stdout)
+                rec_status = str(rec_data.get("status") or "")
+                raw_w = rec_data.get("warnings")
+                if isinstance(raw_w, list):
+                    rec_warnings = [str(item) for item in raw_w]
+            except ValueError:
+                rec_status = "invalid-json"
+        mon_ok = False
+        if rec.returncode == 0 and rec_status == "reconnected":
+            st_res = _cli(state_dir, ["status", "--json"], timeout=30)
+            if st_res.returncode == 0:
+                try:
+                    mon = json.loads(st_res.stdout).get("monitor") or {}
+                    mon_ok = bool(mon.get("running") and mon.get("ready"))
+                except ValueError:
+                    mon_ok = False
+        unready_warn = any(
+            "initial verification" in w or "monitor did not start" in w
+            for w in rec_warnings
+        )
+        ok_rec = (
+            rec.returncode == 0
+            and rec_status == "reconnected"
+            and mon_ok
+            and not unready_warn
+        )
+        detail = f"exit {rec.returncode}, monitor_ready={mon_ok}"
+        if rec_status and rec_status != "reconnected":
+            detail += f", status={rec_status}"
+        if unready_warn:
+            detail += ", monitor_warning=True"
         results.append(
             ScenarioResult(
                 label,
-                "PASS" if rec.returncode == 0 else "FAIL",
+                "PASS" if ok_rec else "FAIL",
                 time.monotonic() - start,
-                f"exit {rec.returncode}",
+                detail,
             )
         )
 
@@ -483,6 +534,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--report", default="", help="Optional markdown report output path"
     )
+    parser.add_argument(
+        "--keep-home",
+        action="store_true",
+        help="Retain the auto-created isolated home directory after the run.",
+    )
     return parser.parse_args(argv)
 
 
@@ -499,7 +555,7 @@ def _preflight_live_vpn(
         if args.home
         else default_isolated_home(f"live-vpn-{args.engine}-{args.target}")
     )
-    state_dir.mkdir(parents=True, exist_ok=True)
+    create_isolated_home(state_dir)
     if not args.allow_host_vpn:
         check_no_active_macos_vpn()
     check_no_existing_stack_containers(args.engine, args.target)
@@ -509,6 +565,7 @@ def _preflight_live_vpn(
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    auto_home = not bool(args.home)
     wg_conf = Path(args.wg_conf).expanduser().resolve() if args.wg_conf else None
     wg_key_file = (
         Path(args.wg_key_file).expanduser().resolve() if args.wg_key_file else None
@@ -520,9 +577,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     cleanup = CleanupRegistry()
+    if auto_home and not args.keep_home:
+        register_isolated_home_cleanup(cleanup, state_dir)
     register_stack_stop_cleanup(cleanup, state_dir)
     cleanup.install()
 
+    pre_digests = collect_image_digests(
+        args.engine, args.target, (GLUETUN_IMAGE, QBT_IMAGE, PROXY_IMAGE)
+    )
     results = run_live_acceptance_suite(
         engine=args.engine,
         target=args.target,
@@ -536,15 +598,23 @@ def main(argv: list[str] | None = None) -> int:
         host_ip_check_url=args.host_ip_check_url,
         legal_magnet=args.legal_magnet,
     )
-    digests = collect_image_digests(
+    post_digests = collect_image_digests(
         args.engine, args.target, (GLUETUN_IMAGE, QBT_IMAGE, PROXY_IMAGE)
     )
+    report_digests = {
+        img: (
+            post_digests[img]
+            if pre_digests.get(img) == post_digests.get(img)
+            else f"{pre_digests.get(img)} -> {post_digests.get(img)} (updated mid-run)"
+        )
+        for img in sorted(post_digests)
+    }
     report = format_markdown_report(
         suite_title="Live Proton VPN Functional & Security Acceptance E2E",
         engine=args.engine,
         target_name=args.target,
         results=results,
-        image_digests=digests,
+        image_digests=report_digests,
         state_dir=state_dir,
     )
     print(report)

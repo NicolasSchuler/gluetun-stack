@@ -452,11 +452,9 @@ def _manage_torrent_hooks(
     with QbtLoopbackClient(port=qbt_port) as client:
         client.login(password)
         while True:
-            mon_live, _, _ = probe_monitor_live(state_dir)
+            mon_live, _, mon_ready = probe_monitor_live(state_dir)
             saved_state = str(load_existing_status(state_dir).get("state") or "")
-            if saved_state in ("stopped", "leak") or (
-                not mon_live and saved_state != "running"
-            ):
+            if not mon_live or not mon_ready or saved_state != "running":
                 break
             items = client.fetch_torrents()
             current_hashes: set[str] = set()

@@ -163,25 +163,40 @@ def collect_stack_status(
     if monitor_running and isinstance(saved_proxy.get("socks5_port"), int):
         effective_socks5_port = saved_proxy["socks5_port"]
 
-    state = saved_state if isinstance(saved_state, str) else "stopped"
-    if not monitor_running and state in (
+    had_active_saved_state = saved_state in (
         "starting",
         "running",
         "not_ready",
         "degraded",
         "stopping",
-    ):
+    )
+    state = saved_state if isinstance(saved_state, str) else "stopped"
+    if not monitor_running and had_active_saved_state:
         state = "stopped"
 
     runtime_available: bool | None = None
     running_containers: list[str] = []
     if probe and runtime_record is not None:
         runtime_available, running_containers = probe_engine_running_containers(
-            runtime_record["engine"], runtime_record["name"]
+            runtime_record["engine"],
+            runtime_record["name"],
+            expected_endpoint=runtime_record["endpoint"],
         )
         if running_containers and not monitor_running and state != "leak":
             state = "running_unmonitored"
-        elif not running_containers and not monitor_running and state != "leak":
+        elif (
+            not runtime_available
+            and not monitor_running
+            and state != "leak"
+            and had_active_saved_state
+        ):
+            state = "unknown"
+        elif (
+            runtime_available
+            and not running_containers
+            and not monitor_running
+            and state != "leak"
+        ):
             state = "stopped"
 
     want_telemetry = probe if include_telemetry is None else include_telemetry
@@ -214,7 +229,9 @@ def collect_stack_status(
             "engine": runtime_record["engine"] if runtime_record else None,
             "name": runtime_record["name"] if runtime_record else None,
             "available": runtime_available,
-            "running_container_count": len(running_containers) if probe else None,
+            "running_container_count": (
+                len(running_containers) if (probe and runtime_available) else None
+            ),
         },
         "config": env_cfg,
         "completion_hooks": (

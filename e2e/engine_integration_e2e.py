@@ -53,11 +53,13 @@ from e2e.common import (  # noqa: E402
     ScenarioResult,
     check_no_existing_stack_containers,
     collect_image_digests,
+    create_isolated_home,
     default_isolated_home,
     engine_base_cmd,
     ensure_loopback_ports_free,
     format_markdown_report,
     redact_text,
+    register_isolated_home_cleanup,
     require_opt_in_env,
     validate_isolated_home,
 )
@@ -413,6 +415,8 @@ def scenario_proxy_guard_isolated(
             "-e",
             "PROXY_UPSTREAM_PORT=8889",
             "-e",
+            "PROXY_CLIENTS_SELF_HOST=vpn-proxy-clients-net",
+            "-e",
             "PROXY_DROP_UID=65534",
             "-e",
             "PROXY_DROP_GID=65534",
@@ -453,7 +457,17 @@ def scenario_proxy_guard_isolated(
             engine, target, ["network", "connect", net_upstream, c_proxy], check=True
         )
         _run_engine(
-            engine, target, ["network", "connect", net_clients, c_proxy], check=True
+            engine,
+            target,
+            [
+                "network",
+                "connect",
+                "--alias",
+                "vpn-proxy-clients-net",
+                net_clients,
+                c_proxy,
+            ],
+            check=True,
         )
 
         # Wait up to 15s for proxy-guard to drop privileges and start listening.
@@ -1018,11 +1032,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="",
         help="Optional path to write a redacted markdown report.",
     )
+    parser.add_argument(
+        "--keep-home",
+        action="store_true",
+        help="Retain the auto-created isolated home directory after the run.",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    auto_home = not bool(args.home)
     try:
         require_opt_in_env(ENGINE_E2E_ENV)
         state_dir = (
@@ -1030,7 +1050,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.home
             else default_isolated_home(f"engine-{args.engine}-{args.target}")
         )
-        state_dir.mkdir(parents=True, exist_ok=True)
+        create_isolated_home(state_dir)
         check_no_existing_stack_containers(args.engine, args.target)
         ensure_loopback_ports_free((18888, 11080, 18080))
     except E2ESafetyError as exc:
@@ -1038,6 +1058,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     cleanup = CleanupRegistry()
+    if auto_home and not args.keep_home:
+        register_isolated_home_cleanup(cleanup, state_dir)
     cleanup.install()
 
     results: list[ScenarioResult] = [

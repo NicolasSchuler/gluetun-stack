@@ -19,7 +19,9 @@ from support import (
     PreflightFixture,
     build_start_stack_project,
     install_fake_podman,
+    link_project_script,
     read_json_lines,
+    write_cached_executable,
     write_executable,
 )
 
@@ -213,7 +215,7 @@ class StartupTests(MonitorFixture):
     def start_with_the_real_monitor(self, check_script: str):
         root = self.temporary_directory()
         project, env, order_log = self.build_spawn_project(root, "")
-        shutil.copy2(REPO / "monitor-stack.sh", project / "monitor-stack.sh")
+        link_project_script(REPO / "monitor-stack.sh", project / "monitor-stack.sh")
         write_executable(project / "check-connection.sh", check_script)
         # Real time: the monitor accepts a recent check only.
         (root / "bin/date").unlink()
@@ -621,8 +623,8 @@ class TeardownTests(MonitorFixture):
         project = self.build_monitor_project(root)
         fake_bin = root / "bin"
         install_fake_podman(fake_bin)
-        shutil.copy2(REPO / "stop-stack.sh", project / "stop-stack.sh")
-        write_executable(fake_bin / "curl", "#!/bin/sh\nexit 7\n")
+        link_project_script(REPO / "stop-stack.sh", project / "stop-stack.sh")
+        write_cached_executable(fake_bin / "curl", "#!/bin/sh\nexit 7\n")
         monitor_log = project / ".monitor/monitor.log"
         monitor_log.parent.mkdir(parents=True)
         monitor_log.write_text("ALERT: the live check failed\n")
@@ -663,9 +665,9 @@ class TeardownTests(MonitorFixture):
         project = self.build_monitor_project(root)
         fake_bin = root / "bin"
         install_fake_podman(fake_bin)
-        shutil.copy2(REPO / "stop-stack.sh", project / "stop-stack.sh")
-        write_executable(fake_bin / "curl", "#!/bin/sh\nexit 0\n")
-        write_executable(fake_bin / "sleep", "#!/bin/sh\nexit 0\n")
+        link_project_script(REPO / "stop-stack.sh", project / "stop-stack.sh")
+        write_cached_executable(fake_bin / "curl", "#!/bin/sh\nexit 0\n")
+        write_cached_executable(fake_bin / "sleep", "#!/bin/sh\nexit 0\n")
         env = os.environ.copy()
         env.update(
             {
@@ -699,8 +701,8 @@ class TeardownTests(MonitorFixture):
         project = self.build_monitor_project(root)
         fake_bin = root / "bin"
         install_fake_podman(fake_bin)
-        shutil.copy2(REPO / "stop-stack.sh", project / "stop-stack.sh")
-        write_executable(fake_bin / "curl", "#!/bin/sh\nexit 7\n")
+        link_project_script(REPO / "stop-stack.sh", project / "stop-stack.sh")
+        write_cached_executable(fake_bin / "curl", "#!/bin/sh\nexit 7\n")
         # A live process whose command line names the script — a recycled pid
         # landing on an editor, a `tail` on the log, another checkout's monitor
         # — but whose start time is not the one the lock recorded.
@@ -738,8 +740,8 @@ class TeardownTests(MonitorFixture):
         project = self.build_monitor_project(root)
         fake_bin = root / "bin"
         install_fake_podman(fake_bin)
-        shutil.copy2(REPO / "stop-stack.sh", project / "stop-stack.sh")
-        write_executable(fake_bin / "curl", "#!/bin/sh\nexit 7\n")
+        link_project_script(REPO / "stop-stack.sh", project / "stop-stack.sh")
+        write_cached_executable(fake_bin / "curl", "#!/bin/sh\nexit 7\n")
         write_executable(project / "monitor-stack.sh", "#!/bin/sh\nsleep 30\n")
         monitor = self.spawn_stand_in(project / "monitor-stack.sh")
         self.claim_monitor_lock(project, monitor.pid)
@@ -780,7 +782,7 @@ class TeardownTests(MonitorFixture):
         install_fake_podman(fake_bin)
         # This test exercises the real stop-stack.sh, so it replaces the stub
         # the monitor fixture installs for the delegation tests above.
-        shutil.copy2(REPO / "stop-stack.sh", project / "stop-stack.sh")
+        link_project_script(REPO / "stop-stack.sh", project / "stop-stack.sh")
         # A stand-in whose command line names it as the monitor; the real
         # stop-stack must confirm that before signalling it.
         write_executable(project / "monitor-stack.sh", "#!/bin/sh\nsleep 300\n")
@@ -1200,17 +1202,21 @@ class TeardownTests(MonitorFixture):
         # Transient curl 52/56 retries before succeeding on 7.
         root, project, env = self.prepare_stop()
         curl_count = root / "curl.count"
-        write_executable(
+        write_cached_executable(
             root / "bin/curl",
-            f"""
-            #!/usr/bin/env python3
-            from pathlib import Path
-            p = Path({str(curl_count)!r})
-            n = int(p.read_text()) if p.exists() else 0
-            p.write_text(str(n + 1))
-            raise SystemExit(52 if n == 0 else (56 if n == 1 else 7))
+            r"""
+            #!/bin/sh
+            n=0
+            [ ! -r "$CURL_COUNT_FILE" ] || IFS= read -r n < "$CURL_COUNT_FILE"
+            printf '%s\n' "$((n + 1))" > "$CURL_COUNT_FILE"
+            case "$n" in
+              0) exit 52 ;;
+              1) exit 56 ;;
+              *) exit 7 ;;
+            esac
             """,
         )
+        env["CURL_COUNT_FILE"] = str(curl_count)
         res_retry = subprocess.run(
             [str(project / "stop-stack.sh"), "--timeout", "0"],
             cwd=project,
@@ -1319,6 +1325,47 @@ class TeardownTests(MonitorFixture):
         self.assertEqual(res.returncode, 1)
         self.assertIn("stack is no longer running", res.stderr)
 
+        # M13: Fallback `rm` after partial `compose down` tolerates containers
+        # that `down` already removed before failing.
+        _s_root, s_project, s_env = self.prepare_stop()
+        s_env.update(
+            FAKE_COMPOSE_DOWN_REMOVE_IDS="qbt-id",
+            FAKE_COMPOSE_DOWN_EXIT="1",
+            FAKE_RM_FAIL_ON_MISSING="1",
+        )
+        res_stop = subprocess.run(
+            [str(s_project / "stop-stack.sh"), "--timeout", "0"],
+            cwd=s_project,
+            env=s_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res_stop.returncode, 0, res_stop.stdout + res_stop.stderr)
+
+        # L3: Vanished orphan container during fallback rm still exits 0.
+        _o_root, o_proj, o_env = self.prepare_stop()
+        o_env.update(
+            FAKE_COMPOSE_DOWN_EXIT="1",
+            FAKE_COMPOSE_DOWN_REMOVE_IDS="orphan-vanished",
+            FAKE_PROJECT_CONTAINERS="orphan-vanished",
+            FAKE_RM_FAIL_ON_MISSING="1",
+            FAKE_LABELLED_SERVICES="gluetun qbittorrent trackers-sync",
+        )
+        o_env.pop("FAKE_COMPOSE_DOWN_MARKER", None)
+        o_res = subprocess.run(
+            [str(o_proj / "stop-stack.sh"), "--timeout", "0"],
+            cwd=o_proj,
+            env=o_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(o_res.returncode, 0, o_res.stdout + o_res.stderr)
+
+    def test_pre_up_qbittorrent_stop_catches_tampering_and_aborts_on_stop_errors(
+        self,
+    ) -> None:
         # M10: Stopping a running qbittorrent before `up -d` catches config
         # tampering flushed on container exit before booting the new stack.
         qbt_root = self.temporary_directory()
@@ -1347,25 +1394,6 @@ class TeardownTests(MonitorFixture):
             if "up" in c.get("argv", [])
         ]
         self.assertEqual(up_calls, [])
-
-        # M13: Fallback `rm` after partial `compose down` tolerates containers
-        # that `down` already removed before failing.
-        _s_root, s_project, s_env = self.prepare_stop()
-        s_env.update(
-            FAKE_COMPOSE_DOWN_REMOVE_IDS="qbt-id",
-            FAKE_COMPOSE_DOWN_EXIT="1",
-            FAKE_RM_FAIL_ON_MISSING="1",
-        )
-        res_stop = subprocess.run(
-            [str(s_project / "stop-stack.sh"), "--timeout", "0"],
-            cwd=s_project,
-            env=s_env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        self.assertEqual(res_stop.returncode, 0, res_stop.stdout + res_stop.stderr)
-
         # H1: Failed `ps --status running qbittorrent` or failed `stop qbittorrent`
         # aborts startup cleanly before `compose up -d`.
         for fail_env in (
@@ -1398,30 +1426,9 @@ class TeardownTests(MonitorFixture):
                 ]
                 self.assertEqual(ups, [])
 
-        # L3: Vanished orphan container during fallback rm still exits 0.
-        _o_root, o_proj, o_env = self.prepare_stop()
-        o_env.update(
-            FAKE_COMPOSE_DOWN_EXIT="1",
-            FAKE_COMPOSE_DOWN_REMOVE_IDS="orphan-vanished",
-            FAKE_PROJECT_CONTAINERS="gluetun-id\nqbt-id\nsync-id\norphan-vanished",
-            FAKE_RM_FAIL_ON_MISSING="1",
-            FAKE_LABELLED_SERVICES="gluetun qbittorrent trackers-sync",
-        )
-        # Keep non-empty FAKE_PROJECT_CONTAINERS via override only during fallback,
-        # so clear it after initial stop cleanly with marker.
-        o_env.pop("FAKE_COMPOSE_DOWN_MARKER", None)
-        # Re-use direct removal path with vanished orphan-vanished only:
-        o_env["FAKE_PROJECT_CONTAINERS"] = "orphan-vanished"
-        o_res = subprocess.run(
-            [str(o_proj / "stop-stack.sh"), "--timeout", "0"],
-            cwd=o_proj,
-            env=o_env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        self.assertEqual(o_res.returncode, 0, o_res.stdout + o_res.stderr)
-
+    def test_startup_reconciles_forwarded_port_when_hook_exhausted_retries(
+        self,
+    ) -> None:
         # M7: start-stack.sh reconciles forwarded port when hook exhausted retries.
         f_root = self.temporary_directory()
         f_proj, f_env, _ = self.build_spawn_project(f_root, self.LIVE_MONITOR)
@@ -1448,6 +1455,9 @@ class TeardownTests(MonitorFixture):
         self.assertEqual(f_res.returncode, 0, f_res.stdout + f_res.stderr)
         self.assertIn("51413", pref_log.read_text())
 
+    def test_partial_container_disappearance_at_monitor_handoff_fails_startup(
+        self,
+    ) -> None:
         # M6: Partial container disappearance at monitor handoff fails startup.
         m6_root = self.temporary_directory()
         m6_proj, m6_env, _ = self.build_spawn_project(
@@ -1873,18 +1883,13 @@ class SharedProxyLifecycleTests(MonitorFixture):
         self.assertTrue(stop_targets, calls)
         self.assertEqual(stop_targets[0], "proxy-id", stop_targets)
 
-    def test_start_stack_syncs_and_removes_watch_folder_and_rejects_overlap(
-        self,
-    ) -> None:
+    def test_start_stack_rejects_watch_folder_overlapping_downloads(self) -> None:
         root = self.temporary_directory()
         project, env, _ = self.build_spawn_project(root, self.LIVE_MONITOR)
-        watch_dir = root / "watch-folder"
-        watch_dir.mkdir()
         downloads_dir = project / "downloads"
         nested_watch = downloads_dir / "nested-watch"
         nested_watch.mkdir(parents=True, exist_ok=True)
         wf_json = project / "qbittorrent/config/qBittorrent/config/watched_folders.json"
-
         # CHECK_ONLY=1 rejects TORRENT_WATCH_PATH overlapping DOWNLOADS_PATH.
         for bad_watch in (downloads_dir, nested_watch):
             with self.subTest(bad_watch=bad_watch):
@@ -1905,6 +1910,14 @@ class SharedProxyLifecycleTests(MonitorFixture):
                 self.assertEqual(bad_res.returncode, 1, bad_res.stdout + bad_res.stderr)
                 self.assertIn("TORRENT_WATCH_PATH", bad_res.stderr)
                 self.assertFalse(wf_json.exists())
+
+    def test_start_stack_syncs_and_removes_watch_folder(self) -> None:
+        root = self.temporary_directory()
+        project, env, _ = self.build_spawn_project(root, self.LIVE_MONITOR)
+        watch_dir = root / "watch-folder"
+        watch_dir.mkdir()
+        downloads_dir = project / "downloads"
+        wf_json = project / "qbittorrent/config/qBittorrent/config/watched_folders.json"
 
         # Valid sibling TORRENT_WATCH_PATH writes /watch entry at mode 0600.
         (project / ".env").write_text(
@@ -2031,6 +2044,402 @@ class SharedProxyLifecycleTests(MonitorFixture):
             drift_res.stderr,
         )
         self.assertEqual(qbt_conf.read_text(encoding="utf-8"), public_conf)
+
+    def test_stop_falls_back_to_labels_when_env_has_invalid_wireguard_mtu(
+        self,
+    ) -> None:
+        _, project, env = self.prepare_stop()
+        env_path = project / ".env"
+        env_path.write_text(
+            env_path.read_text(encoding="utf-8") + "WIREGUARD_MTU=invalid\n",
+            encoding="utf-8",
+        )
+        env_path.chmod(0o600)
+        res = subprocess.run(
+            [str(project / "stop-stack.sh"), "--timeout", "0"],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("finding its containers by label instead", res.stderr)
+        self.assertIn("stack stopped, removed, and verified", res.stdout)
+
+    def test_start_rejects_empty_csv_items_and_exports_runtime_target_to_checker(
+        self,
+    ) -> None:
+        root = self.temporary_directory()
+        project, env, _ = self.build_spawn_project(root, self.LIVE_MONITOR)
+        base_cfg = json.loads(env["FAKE_COMPOSE_CONFIG"])
+        for key, value in (
+            ("SERVER_COUNTRIES", "Switzerland,,Iceland"),
+            ("SERVER_COUNTRIES", "Switzerland,"),
+            ("SERVER_CITIES", "Zurich,,Geneva"),
+            ("SERVER_HOSTNAMES", "ch-01.protonvpn.net,"),
+        ):
+            with self.subTest(key=key, value=value):
+                cfg = json.loads(json.dumps(base_cfg))
+                cfg["services"]["gluetun"]["environment"][key] = value
+                res = subprocess.run(
+                    [str(project / "start-stack.sh")],
+                    cwd=project,
+                    env={
+                        **env,
+                        "CHECK_ONLY": "1",
+                        "FAKE_COMPOSE_CONFIG": json.dumps(cfg),
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+
+        # Whitespace-only optional SERVER_CITIES is accepted as unset.
+        ws_cfg = json.loads(json.dumps(base_cfg))
+        ws_cfg["services"]["gluetun"]["environment"]["SERVER_CITIES"] = "   "
+        ws_res = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env={
+                **env,
+                "CHECK_ONLY": "1",
+                "FAKE_COMPOSE_CONFIG": json.dumps(ws_cfg),
+            },
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(ws_res.returncode, 0, ws_res.stdout + ws_res.stderr)
+
+        # Child check-connection.sh inherits STACK_RUNTIME_TARGET & PROJECT.
+        from pathlib import Path
+
+        captured_env = root / "checker-env.txt"
+        write_executable(
+            project / "check-connection.sh",
+            f"""
+            #!/bin/sh
+            printf '%s\\n%s\\n' \\
+              "${{STACK_RUNTIME_TARGET:-}}" \\
+              "${{STACK_RUNTIME_PROJECT:-}}" >{str(captured_env)!r}
+            exit 0
+            """,
+        )
+        start_res = subprocess.run(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env={**env, "MONITOR_DISABLE": "1"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(
+            start_res.returncode, 0, start_res.stdout + start_res.stderr
+        )
+        lines = captured_env.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn('"engine":', lines[0])
+        self.assertEqual(Path(lines[1]).resolve(), project.resolve())
+
+    def test_checker_holder_matches_python_check_cli_process(self) -> None:
+        import sys
+
+        from gluetun_stack.monitor_state import (
+            CHECKER_COMMAND_MARKERS,
+            find_process_holder,
+        )
+
+        root = self.temporary_directory()
+        lock_dir = root / ".monitor/lock"
+        lock_dir.mkdir(parents=True, mode=0o700)
+        # Spawn a harmless Python process whose argv carries `check-cli`.
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)", "check-cli"]
+        )
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        started = subprocess.run(
+            ["ps", "-p", str(proc.pid), "-o", "lstart="],
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        started_norm = " ".join(started.split())
+        (lock_dir / "checker-pid").write_text(f"{proc.pid}\n", encoding="utf-8")
+        (lock_dir / "checker-started").write_text(
+            f"UTC:{started_norm}\n", encoding="utf-8"
+        )
+        self.assertEqual(
+            find_process_holder(
+                lock_dir / "checker-pid",
+                lock_dir / "checker-started",
+                CHECKER_COMMAND_MARKERS,
+            ),
+            proc.pid,
+        )
+        shell_probe = subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                f'. {str(REPO / "lib/monitor-lock.sh")!r} && monitor_checker_holder',
+            ],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(shell_probe.returncode, 0, shell_probe.stderr)
+        self.assertEqual(shell_probe.stdout.strip(), str(proc.pid))
+
+    def test_interrupted_mutating_compose_holds_lifecycle_guard_until_child_exits(
+        self,
+    ) -> None:
+        import fcntl
+        import signal
+
+        root = self.temporary_directory()
+        project, env, _ = self.build_spawn_project(root, self.LIVE_MONITOR)
+        orig_bin = root / "bin"
+        wrap_bin = root / "wrap-bin"
+        wrap_bin.mkdir()
+        started = root / "compose-up-started"
+        exited = root / "compose-up-exited"
+        for tool in ("docker", "podman", "podman-compose"):
+            orig_tool = orig_bin / tool
+            if not orig_tool.exists():
+                continue
+            write_executable(
+                wrap_bin / tool,
+                f"""
+                #!/bin/sh
+                case " $* " in
+                  *" up "*)
+                    trap 'sleep 0.35; : >{str(exited)!r}; exit 0' TERM
+                    : >{str(started)!r}
+                    sleep 30 &
+                    wait $! || :
+                    exit 0
+                    ;;
+                esac
+                exec {str(orig_tool)!r} "$@"
+                """,
+            )
+        env = {**env, "PATH": f"{wrap_bin}:{env['PATH']}"}
+        proc = subprocess.Popen(
+            [str(project / "stack-compose.sh"), "up", "-d"],
+            cwd=project,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(proc.wait)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not started.exists():
+            time.sleep(0.02)
+        self.assertTrue(started.exists(), "wrapped compose up did not start")
+
+        proc.send_signal(signal.SIGTERM)
+        guard_path = project / ".monitor/lifecycle.guard"
+        saw_locked_before_child_exit = False
+        fd = os.open(guard_path, os.O_RDWR)
+        try:
+            poll_end = time.monotonic() + 2.0
+            while time.monotonic() < poll_end and not exited.exists():
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    saw_locked_before_child_exit = True
+                    time.sleep(0.02)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    self.fail(
+                        "lifecycle.guard released before interrupted compose exited"
+                    )
+        finally:
+            os.close(fd)
+
+        rc = proc.wait(timeout=10)
+        self.assertEqual(rc, 143)
+        self.assertTrue(exited.exists())
+        self.assertTrue(saw_locked_before_child_exit)
+
+    def test_sigterm_during_preflight_does_not_wake_vm(self) -> None:
+        import fcntl
+        import signal
+
+        root = self.temporary_directory()
+        project, env, _ = self.build_spawn_project(root, self.LIVE_MONITOR)
+        orig_bin = root / "bin"
+        wrap_bin = root / "wrap-bin"
+        wrap_bin.mkdir()
+        info_started = root / "info-started"
+        wake_called = root / "wake-called"
+        write_executable(
+            wrap_bin / "colima",
+            f"#!/bin/sh\n: >{str(wake_called)!r}\nexit 0\n",
+        )
+        for tool in ("docker", "podman"):
+            orig_tool = orig_bin / tool
+            if not orig_tool.exists():
+                continue
+            write_executable(
+                wrap_bin / tool,
+                f"""
+                #!/bin/sh
+                case " $* " in
+                  *" machine start "*)
+                    : >{str(wake_called)!r}
+                    exit 0
+                    ;;
+                  *" info "*)
+                    : >{str(info_started)!r}
+                    sleep 30
+                    exit 0
+                    ;;
+                esac
+                exec {str(orig_tool)!r} "$@"
+                """,
+            )
+        env = {**env, "PATH": f"{wrap_bin}:{env['PATH']}", "AUTO_START_VM": "1"}
+        proc = subprocess.Popen(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(proc.wait)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not info_started.exists():
+            time.sleep(0.02)
+        self.assertTrue(info_started.exists(), "preflight info probe did not start")
+
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=10)
+        self.assertEqual(rc, 143)
+        self.assertFalse(
+            wake_called.exists(), "SIGTERM during preflight must not trigger VM wake"
+        )
+        fd = os.open(project / ".monitor/lifecycle.guard", os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def test_sigterm_during_compose_up_reaps_process_group_before_rollback(
+        self,
+    ) -> None:
+        import signal
+
+        root = self.temporary_directory()
+        project, env, _ = self.build_spawn_project(root, self.LIVE_MONITOR)
+        orig_bin = root / "bin"
+        wrap_bin = root / "wrap-bin"
+        wrap_bin.mkdir()
+        up_started = root / "up-started"
+        grandchild_marker = root / "grandchild-survived"
+        for tool in ("docker", "podman", "podman-compose"):
+            orig_tool = orig_bin / tool
+            if not orig_tool.exists():
+                continue
+            write_executable(
+                wrap_bin / tool,
+                f"""
+                #!/bin/sh
+                case " $* " in
+                  *" up "*)
+                    (sleep 0.5; : >{str(grandchild_marker)!r}) &
+                    : >{str(up_started)!r}
+                    sleep 30
+                    exit 0
+                    ;;
+                esac
+                exec {str(orig_tool)!r} "$@"
+                """,
+            )
+        env = {**env, "PATH": f"{wrap_bin}:{env['PATH']}", "MONITOR_DISABLE": "1"}
+        proc = subprocess.Popen(
+            [str(project / "start-stack.sh")],
+            cwd=project,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(proc.wait)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not up_started.exists():
+            time.sleep(0.02)
+        self.assertTrue(up_started.exists(), "compose up did not start")
+
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=15)
+        self.assertEqual(rc, 143)
+        time.sleep(0.7)
+        self.assertFalse(
+            grandchild_marker.exists(),
+            "orphan grandchild survived SIGTERM during compose up",
+        )
+
+    def test_stop_preserves_inherited_sig_ign_for_rollback_and_nohup(self) -> None:
+        import signal
+
+        root, project, env = self.prepare_stop()
+        orig_bin = root / "bin"
+        wrap_bin = root / "wrap-bin"
+        wrap_bin.mkdir()
+        down_started = root / "down-started"
+        for tool in ("docker", "podman", "podman-compose"):
+            orig_tool = orig_bin / tool
+            if not orig_tool.exists():
+                continue
+            write_executable(
+                wrap_bin / tool,
+                f"""
+                #!/bin/sh
+                case " $* " in
+                  *" down "*)
+                    if [ ! -e {str(down_started)!r} ]; then
+                      : >{str(down_started)!r}
+                      /bin/sleep 0.6
+                    fi
+                    ;;
+                esac
+                exec {str(orig_tool)!r} "$@"
+                """,
+            )
+        env = {**env, "PATH": f"{wrap_bin}:{env['PATH']}"}
+        # Simulate both `nohup` (SIGHUP=SIG_IGN) and startup rollback
+        # (SIGINT/SIGTERM/SIGHUP=SIG_IGN): stop-stack.sh must not override
+        # inherited SIG_IGN and abort mid-teardown on repeated signals.
+        proc = subprocess.Popen(
+            [
+                "/bin/sh",
+                "-c",
+                'trap "" HUP INT TERM; exec "$1" --timeout 0',
+                "sh",
+                str(project / "stop-stack.sh"),
+            ],
+            cwd=project,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(proc.wait)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not down_started.exists():
+            time.sleep(0.02)
+        self.assertTrue(down_started.exists(), "compose down did not start")
+
+        for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            proc.send_signal(sig)
+        stdout, stderr = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 0, stdout + stderr)
+        self.assertIn("stack stopped, removed, and verified", stdout)
 
 
 if __name__ == "__main__":

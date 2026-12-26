@@ -203,11 +203,11 @@ struct SettingsVpnTab: View {
 
             Toggle(isOn: $model.dnsBlockSurveillance) {
                 SettingLabel(
-                    "Block Surveillance",
-                    detail: "Filters known telemetry and surveillance domains in the VPN’s DNS."
+                    "Block Surveillance (Legacy)",
+                    detail: "Legacy Gluetun BLOCK_SURVEILLANCE toggle (obsolete in recent Gluetun builds)."
                 )
             }
-            .help("Gluetun BLOCK_SURVEILLANCE")
+            .help("Gluetun BLOCK_SURVEILLANCE (obsolete upstream)")
             .disabled(locked || !controller.canMutateStack)
         } header: {
             Text("DNS")

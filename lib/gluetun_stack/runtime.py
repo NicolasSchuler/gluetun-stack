@@ -16,10 +16,10 @@ from gluetun_stack.fs_security import open_runtime_directory, open_runtime_file
 from gluetun_stack.process import (
     COMPOSE_SCRUB_VARS,
     ROUTING_ENV_VARS,
-    clean_routing_env,
     run_bounded,
 )
-from gluetun_stack.verb_args import expect_args, fail, strip_separator
+from gluetun_stack.process import clean_routing_env as clean_routing_env
+from gluetun_stack.verb_args import expect_args, strip_separator
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -423,9 +423,18 @@ def verify_podman_machine_rootless(
     return 0
 
 
-def _cmd_runtime_init(
-    project_dir: str, requested_engine: str, requested_name: str
-) -> int:
+def resolve_runtime_init(
+    project_dir: str,
+    requested_engine: str,
+    requested_name: str,
+    *,
+    access: EngineAccess = _THIS_PROCESS,
+) -> tuple[int, dict[str, str] | None, str, str]:
+    """Resolve and verify the runtime target for project_dir.
+
+    Returns (status, selected_record, previous_json, identity). Non-zero status
+    already reports the error to stderr (3 means saved endpoint changed).
+    """
     from pathlib import Path as _Path
 
     previous = runtime_load(_Path(project_dir) / ".runtime.json")
@@ -434,34 +443,51 @@ def _cmd_runtime_init(
     )
     if requested_engine:
         if requested_engine not in ("docker", "podman"):
-            return runtime_error("runtime must be podman or docker")
+            access.report("Runtime: runtime must be podman or docker")
+            return 2, None, "", ""
         if not requested_name:
-            return runtime_error("an explicit context or connection is required")
+            access.report("Runtime: an explicit context or connection is required")
+            return 2, None, "", ""
         engine, name = requested_engine, requested_name
     elif previous is not None:
         engine, name = previous["engine"], previous["name"]
     else:
         engine, name = "podman", "podman-machine-default"
 
-    status, endpoint, identity = resolve_live_endpoint(engine, name)
+    status, endpoint, identity = resolve_live_endpoint(engine, name, access=access)
     if status != 0:
         if previous is None and not requested_engine:
-            return runtime_error(
-                "no saved runtime; configure podman-machine-default or select Docker "
-                "with start-stack.sh --runtime docker --context NAME"
+            access.report(
+                "Runtime: no saved runtime; configure podman-machine-default or "
+                "select Docker with start-stack.sh --runtime docker --context NAME"
             )
-        return runtime_error(f"could not resolve {engine} target {name}")
+            return 2, None, "", ""
+        access.report(f"Runtime: could not resolve {engine} target {name}")
+        return 2, None, "", ""
     selected = runtime_record(engine, name, endpoint)
     if not requested_engine and previous is not None and selected != previous:
-        return endpoint_changed()
+        return endpoint_changed(access), None, "", ""
     selected_json = json.dumps(selected, separators=(",", ":"))
     if (
         not requested_engine
-        and os.environ.get("STACK_RUNTIME_PROJECT") == project_dir
-        and os.environ.get("STACK_RUNTIME_TARGET")
-        and os.environ["STACK_RUNTIME_TARGET"] != selected_json
+        and access.environ.get("STACK_RUNTIME_PROJECT") == project_dir
+        and access.environ.get("STACK_RUNTIME_TARGET")
+        and access.environ["STACK_RUNTIME_TARGET"] != selected_json
     ):
-        return runtime_error("saved runtime changed while an operation was active")
+        access.report("Runtime: saved runtime changed while an operation was active")
+        return 2, None, "", ""
+    return 0, selected, previous_json, identity
+
+
+def _cmd_runtime_init(
+    project_dir: str, requested_engine: str, requested_name: str
+) -> int:
+    status, selected, previous_json, identity = resolve_runtime_init(
+        project_dir, requested_engine, requested_name
+    )
+    if status != 0 or selected is None:
+        return status
+    selected_json = json.dumps(selected, separators=(",", ":"))
     print(selected["engine"])
     print(selected["name"])
     print(selected["endpoint"])
@@ -499,33 +525,54 @@ def apply_dotenv_podman_provider(
                 env["PODMAN_COMPOSE_PROVIDER"] = provider_val
 
 
-def cmd_compose_ready(engine: str, name: str, expected_endpoint: str) -> int:
-    """`compose-ready`: print provider, no-trunc flag, and Podman machine lines.
-
-    Verifies the pinned endpoint and rootless machine first; 0 ready, 2 runtime
-    unverified or Podman Compose too old, 1 no Docker Compose 2.20.2+.
-    """
+def _probe_compose_ready(
+    engine: str,
+    name: str,
+    expected_endpoint: str,
+    env_file: Path | None = None,
+    *,
+    quiet: bool = False,
+    access: EngineAccess = _THIS_PROCESS,
+) -> tuple[int, str, bool, str]:
+    import io
     import shutil
     import subprocess
 
-    clean_env = clean_routing_env()
+    def _report_err(msg: str) -> None:
+        if not quiet:
+            access.report(msg)
+
+    probe_access = (
+        access
+        if not quiet
+        else EngineAccess(
+            environ=access.environ,
+            runner=access.run,
+            stderr=io.StringIO(),
+        )
+    )
+    clean_env = probe_access.clean_env()
     if engine == "podman":
-        apply_dotenv_podman_provider(clean_env)
+        apply_dotenv_podman_provider(
+            clean_env, env_file, environ=probe_access.environ
+        )
         podman_machine = ""
         if expected_endpoint.startswith("ssh://"):
             try:
-                status, raw = run_bounded(
+                status, raw = probe_access.run(
                     ["podman", "machine", "list", "--format", "json"],
                     10.0,
                     262144,
                     env=clean_env,
                 )
             except CommandTimeout as exc:
-                return fail(str(exc), 2)
+                _report_err(f"stack-helpers: {exc}")
+                return 2, "", False, ""
             except (OSError, ValueError) as exc:
-                return fail(f"bounded-output: {exc}", 2)
+                _report_err(f"stack-helpers: bounded-output: {exc}")
+                return 2, "", False, ""
             if status != 0:
-                return 2
+                return 2, "", False, ""
             try:
                 machines = json.loads(raw.decode("utf-8"))
                 podman_machine = podman_machine_name(expected_endpoint, machines)
@@ -535,34 +582,40 @@ def cmd_compose_ready(engine: str, name: str, expected_endpoint: str) -> int:
                     if isinstance(exc, (UnicodeDecodeError, json.JSONDecodeError))
                     else str(exc)
                 )
-                return fail(f"podman-machine-name: {detail}", 2)
-        if verify_podman_machine_rootless(podman_machine) != 0:
-            return 2
-        if verify_live_endpoint(engine, name, expected_endpoint) != 0:
-            return 2
+                _report_err(f"stack-helpers: podman-machine-name: {detail}")
+                return 2, "", False, ""
+        if verify_podman_machine_rootless(podman_machine, access=probe_access) != 0:
+            return 2, "", False, ""
+        if (
+            verify_live_endpoint(engine, name, expected_endpoint, access=probe_access)
+            != 0
+        ):
+            return 2, "", False, ""
         try:
-            status, raw = run_bounded(
+            status, raw = probe_access.run(
                 ["podman", "--connection", name, "compose", "version"],
                 10.0,
                 262144,
                 env=clean_env,
             )
         except CommandTimeout as exc:
-            return fail(str(exc), 2)
+            _report_err(f"stack-helpers: {exc}")
+            return 2, "", False, ""
         except (OSError, ValueError) as exc:
-            return fail(f"bounded-output: {exc}", 2)
+            _report_err(f"stack-helpers: bounded-output: {exc}")
+            return 2, "", False, ""
         version_text = raw.decode("utf-8", errors="replace")
         if status != 0 or not modern_compose_version(version_text):
-            return runtime_error(
-                "Podman requires a Docker Compose provider version 2.20.2 or newer; "
-                "set PODMAN_COMPOSE_PROVIDER to the modern docker-compose executable"
+            _report_err(
+                "Runtime: Podman requires a Docker Compose provider version "
+                "2.20.2 or newer; set PODMAN_COMPOSE_PROVIDER to the modern "
+                "docker-compose executable"
             )
-        no_trunc = "1" if compose_supports_no_trunc(version_text) else "0"
-        print(f"podman\n{no_trunc}\n{podman_machine}")
-        return 0
+            return 2, "", False, ""
+        return 0, "podman", compose_supports_no_trunc(version_text), podman_machine
 
     try:
-        status, raw = run_bounded(
+        status, raw = probe_access.run(
             ["docker", "compose", "version"],
             10.0,
             262144,
@@ -573,13 +626,11 @@ def cmd_compose_ready(engine: str, name: str, expected_endpoint: str) -> int:
         status, raw = 1, b""
     version_text = raw.decode("utf-8", errors="replace")
     if status == 0 and modern_compose_version(version_text):
-        no_trunc = "1" if compose_supports_no_trunc(version_text) else "0"
-        print(f"plugin\n{no_trunc}\n")
-        return 0
+        return 0, "plugin", compose_supports_no_trunc(version_text), ""
 
     if shutil.which("docker-compose"):
         try:
-            status, raw = run_bounded(
+            status, raw = probe_access.run(
                 ["docker-compose", "version"],
                 10.0,
                 262144,
@@ -590,16 +641,46 @@ def cmd_compose_ready(engine: str, name: str, expected_endpoint: str) -> int:
             status, raw = 1, b""
         version_text = raw.decode("utf-8", errors="replace")
         if status == 0 and modern_compose_version(version_text):
-            no_trunc = "1" if compose_supports_no_trunc(version_text) else "0"
-            print(f"standalone\n{no_trunc}\n")
-            return 0
+            return 0, "standalone", compose_supports_no_trunc(version_text), ""
 
-    print(
+    _report_err(
         "Runtime: install Docker Compose 2.20.2 or newer (plugin or modern "
-        "standalone)",
-        file=sys.stderr,
+        "standalone)"
     )
-    return 1
+    return 1, "", False, ""
+
+
+def probe_compose_ready(
+    engine: str,
+    name: str,
+    expected_endpoint: str,
+    env_file: Path | None = None,
+    *,
+    access: EngineAccess = _THIS_PROCESS,
+) -> tuple[int, str, bool, str]:
+    """Verify Compose readiness and return (status, provider, no_trunc, machine).
+
+    Reports actionable errors to stderr on non-zero status: 2 for runtime
+    unverified or Podman Compose too old, 1 for missing Docker Compose 2.20.2+.
+    """
+    return _probe_compose_ready(
+        engine, name, expected_endpoint, env_file=env_file, quiet=False, access=access
+    )
+
+
+def cmd_compose_ready(engine: str, name: str, expected_endpoint: str) -> int:
+    """`compose-ready`: print provider, no-trunc flag, and Podman machine lines.
+
+    Verifies the pinned endpoint and rootless machine first; 0 ready, 2 runtime
+    unverified or Podman Compose too old, 1 no Docker Compose 2.20.2+.
+    """
+    status, provider, no_trunc, podman_machine = probe_compose_ready(
+        engine, name, expected_endpoint
+    )
+    if status != 0:
+        return status
+    print(f"{provider}\n{'1' if no_trunc else '0'}\n{podman_machine}")
+    return 0
 
 
 def engine_command(engine: str, name: str, arguments: Sequence[str]) -> list[str]:
@@ -644,77 +725,12 @@ def resolve_compose_ready_tuple(
     env_file: Path | None = None,
 ) -> tuple[str, bool, str] | None:
     """In-process equivalent of `compose-ready`: (provider, no_trunc, machine)."""
-    import shutil
-    import subprocess
-
-    clean_env = clean_routing_env()
-    if engine == "podman":
-        apply_dotenv_podman_provider(clean_env, env_file)
-        podman_machine = ""
-        if expected_endpoint.startswith("ssh://"):
-            try:
-                status, raw = run_bounded(
-                    ["podman", "machine", "list", "--format", "json"],
-                    10.0,
-                    262144,
-                    env=clean_env,
-                )
-            except (CommandTimeout, OSError, ValueError):
-                return None
-            if status != 0:
-                return None
-            try:
-                machines = json.loads(raw.decode("utf-8"))
-                podman_machine = podman_machine_name(expected_endpoint, machines)
-            except (UnicodeDecodeError, ValueError, TypeError):
-                return None
-        if verify_podman_machine_rootless(podman_machine) != 0:
-            return None
-        if verify_live_endpoint(engine, name, expected_endpoint) != 0:
-            return None
-        try:
-            status, raw = run_bounded(
-                ["podman", "--connection", name, "compose", "version"],
-                10.0,
-                262144,
-                env=clean_env,
-            )
-        except (CommandTimeout, OSError, ValueError):
-            return None
-        version_text = raw.decode("utf-8", errors="replace")
-        if status != 0 or not modern_compose_version(version_text):
-            return None
-        return "podman", compose_supports_no_trunc(version_text), podman_machine
-
-    try:
-        status, raw = run_bounded(
-            ["docker", "compose", "version"],
-            10.0,
-            262144,
-            env=clean_env,
-            stderr=subprocess.DEVNULL,
-        )
-    except (CommandTimeout, OSError, ValueError):
-        status, raw = 1, b""
-    version_text = raw.decode("utf-8", errors="replace")
-    if status == 0 and modern_compose_version(version_text):
-        return "plugin", compose_supports_no_trunc(version_text), ""
-
-    if shutil.which("docker-compose"):
-        try:
-            status, raw = run_bounded(
-                ["docker-compose", "version"],
-                10.0,
-                262144,
-                env=clean_env,
-                stderr=subprocess.DEVNULL,
-            )
-        except (CommandTimeout, OSError, ValueError):
-            status, raw = 1, b""
-        version_text = raw.decode("utf-8", errors="replace")
-        if status == 0 and modern_compose_version(version_text):
-            return "standalone", compose_supports_no_trunc(version_text), ""
-    return None
+    status, provider, no_trunc, podman_machine = _probe_compose_ready(
+        engine, name, expected_endpoint, env_file=env_file, quiet=True
+    )
+    if status != 0:
+        return None
+    return provider, no_trunc, podman_machine
 
 
 def prepare_compose_invocation(
@@ -787,12 +803,14 @@ def verb_runtime_save(raw: list[str]) -> int:
     return 0
 
 
-def verb_runtime_resolve_endpoint(raw: list[str]) -> int:
+def verb_runtime_resolve_endpoint(
+    raw: list[str], *, access: EngineAccess = _THIS_PROCESS
+) -> int:
     """`runtime-resolve-endpoint ENGINE NAME`: print the live endpoint."""
     engine, name = expect_args("runtime-resolve-endpoint", raw, 2)
-    status, endpoint, _ = resolve_live_endpoint(engine, name)
+    status, endpoint, _ = resolve_live_endpoint(engine, name, access=access)
     if status == 0:
-        print(endpoint)
+        access.write_output(f"{endpoint}\n".encode())
     return status
 
 

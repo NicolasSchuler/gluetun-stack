@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import tempfile
 import time
@@ -251,6 +253,67 @@ class ObserveStackTests(unittest.TestCase):
         self.assertEqual(self.read(FakeEngine()).proxy_health, "healthy")
         with_proxy = self.read(FakeEngine(), (*SERVICES, "vpn-proxy"))
         self.assertEqual(with_proxy.proxy_health, "missing")
+
+    def test_gluetun_running_and_extra_running_flags(self) -> None:
+        unhealthy = self.read(
+            FakeEngine(
+                container("gluetun", health="unhealthy"),
+                container("qbittorrent"),
+                container("trackers-sync"),
+            )
+        )
+        self.assertTrue(unhealthy.gluetun_running)
+        self.assertFalse(unhealthy.extra_running)
+
+        stopped_gluetun = self.read(
+            FakeEngine(
+                container("gluetun", running=False),
+                container("qbittorrent"),
+                container("trackers-sync"),
+            )
+        )
+        self.assertFalse(stopped_gluetun.gluetun_running)
+        self.assertFalse(stopped_gluetun.extra_running)
+
+        # Only an extra running project container (vpn-proxy outside SERVICES)
+        # must set extra_running=True and stay observable rather than empty.
+        extra_only = self.read(FakeEngine(container("vpn-proxy", running=True)))
+        self.assertEqual(extra_only.ids, {})
+        self.assertFalse(extra_only.all_running)
+        self.assertFalse(extra_only.gluetun_running)
+        self.assertTrue(extra_only.extra_running)
+        self.assertNotEqual(extra_only.signature, "")
+
+        # Exited extra containers alone count as gone.
+        exited_extra = self.read(FakeEngine(container("vpn-proxy", running=False)))
+        self.assertFalse(exited_extra.extra_running)
+        self.assertEqual(exited_extra.signature, "")
+
+        # verb_monitor_observe prints both flags for monitor-stack.sh.
+        out = io.StringIO()
+        with (
+            mock.patch.object(
+                observe, "_pinned_engine", return_value=FakeEngine(
+                    container("vpn-proxy", running=True)
+                )
+            ),
+            contextlib.redirect_stdout(out),
+        ):
+            rc = observe.verb_monitor_observe(
+                [
+                    "podman",
+                    "podman-machine-default",
+                    "unix:///fake",
+                    str(self.state_dir),
+                    *SERVICES,
+                ]
+            )
+        self.assertEqual(rc, 0)
+        lines = dict(
+            line.split("=", 1) for line in out.getvalue().splitlines() if "=" in line
+        )
+        self.assertEqual(lines["gluetun_running"], "false")
+        self.assertEqual(lines["extra_running"], "true")
 
 
 class FakeEngineWithoutContainers(FakeEngine):

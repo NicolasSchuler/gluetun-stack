@@ -113,8 +113,11 @@ out, it can take about three minutes before the monitor sees the result.
 **What happens between checks?**
 
 - If a service stops or disappears, or Gluetun becomes unhealthy, the
-  monitor allows 180 seconds to recover. A persistent problem triggers
-  teardown. If all active stack containers are gone, the monitor exits.
+  monitor allows 180 seconds to recover; while Gluetun itself is running,
+  the monitor still probes its firewall and egress so a failure or leak
+  tears down immediately instead of waiting out the grace window. A
+  persistent problem triggers teardown. If all project containers are gone,
+  the monitor exits.
 - If the engine is unreadable, the monitor alerts after four consecutive
   unsuccessful polls. That alone doesn’t cause shutdown.
 - Three things aren’t part of the 20-second poll, so only the next live
@@ -172,10 +175,15 @@ The location is an estimate. Neither label determines whether you pass.
   (plus `1080/tcp -> 127.0.0.1:${VPN_SOCKS5_PORT}` when `VPN_SOCKS5_ENABLED=1`).
 - Both `proxy-upstream` and `gluetun-vpn-clients` are verified `Internal: true`.
   `gluetun` must be attached to `proxy-upstream` and must not be attached to
-  `gluetun-vpn-clients`.
-- `vpn-proxy` looks up Gluetun’s address once, accepts it only if it is a
-  private address on a directly connected network, and keeps it. While it
-  has no accepted address, it answers `502` instead of forwarding anything.
+  `gluetun-vpn-clients`, `proxy-upstream` may contain only `gluetun` and
+  `vpn-proxy`, and no external container on `gluetun-vpn-clients` may claim
+  the reserved `gluetun-proxy-upstream` name or alias.
+- `vpn-proxy` suppresses inherited search domains (`dns_search: [.]`),
+  excludes both its default-route bridge and its own locally verified
+  `gluetun-vpn-clients` interface (`PROXY_CLIENTS_SELF_HOST=vpn-proxy-clients-net`),
+  looks up Gluetun’s address once, accepts it only if it resolves uniquely to
+  one private address on `proxy-upstream`, and keeps it. While it has no
+  accepted address, it answers `502` instead of forwarding anything.
 - Gluetun’s environment pins `HTTPPROXY=on`, `HTTPPROXY_LISTENING_ADDRESS=:8889`,
   `HTTPPROXY_STEALTH=on`, `HTTPPROXY_LOG=off`, empty inline credentials, mounted
   secret files, `SOCKS5_ENABLED=off`, `SHADOWSOCKS=off`, and empty

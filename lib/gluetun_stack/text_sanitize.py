@@ -31,6 +31,10 @@ _BENIGN_CONTAINER_LOG_NOTES: tuple[tuple[tuple[str, ...], str], ...] = (
         "benign: NET_RAW is intentionally dropped",
     ),
     (
+        ("BLOCK_SURVEILLANCE is obsolete",),
+        "benign: upstream Gluetun deprecated its surveillance blocklist",
+    ),
+    (
         ("/api/v2/app/setPreferences", '[0/0] -> "-" [1]'),
         "benign: HTTP 200 port sync; wget wrote progress to stderr",
     ),

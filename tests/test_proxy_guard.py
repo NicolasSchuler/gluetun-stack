@@ -75,10 +75,25 @@ class UpstreamConnectorTests(unittest.TestCase):
         ]
 
     def test_reads_directly_attached_networks(self) -> None:
+        # eth0 carries the default gateway route (0.0.0.0/0), so only non-default
+        # internal on-link bridges (eth1) may be pinned for upstream forwarding.
         self.assertEqual(
             [str(net) for net in GUARD._on_link_networks(self.ROUTES)],
-            ["172.18.0.0/16", "172.19.0.0/16"],
+            ["172.19.0.0/16"],
         )
+
+    def test_refuses_default_bridge_addresses_and_vm_gateway(self) -> None:
+        for address in ("172.18.0.1", "172.18.0.2"):
+            with (
+                self.subTest(address=address),
+                patch.object(
+                    GUARD.socket, "getaddrinfo", return_value=self.answers(address)
+                ),
+                patch.object(GUARD.socket, "socket") as opened,
+            ):
+                with self.assertRaises(OSError):
+                    self.connector().connect()
+                opened.assert_not_called()
 
     def test_refuses_public_and_routed_answers(self) -> None:
         for address in ("203.0.113.9", "93.184.216.34", "192.168.1.10"):
@@ -106,6 +121,93 @@ class UpstreamConnectorTests(unittest.TestCase):
             self.assertEqual(connector.pin(), "172.19.0.2")
             self.assertEqual(connector.pin(), "172.19.0.2")
             self.assertEqual(lookup.call_count, 2)
+
+    def test_rejects_ambiguous_upstream_and_excludes_clients_network(self) -> None:
+        # eth0=default (172.18/16), eth1=proxy-upstream (172.19/16),
+        # eth2=vpn-clients (172.20/16).
+        routes = (
+            self.ROUTES
+            + "eth2\t000014AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\n"
+        )
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        route_table = Path(directory.name) / "route"
+        route_table.write_text(routes)
+
+        # Ambiguous resolution (two distinct allowed on-link IPs) must fail closed.
+        ambig_conn = GUARD._UpstreamConnector(
+            "gluetun-proxy-upstream", 8889, route_table=route_table
+        )
+        with (
+            patch.object(
+                GUARD.socket,
+                "getaddrinfo",
+                return_value=self.answers("172.19.0.2", "172.19.0.3"),
+            ),
+            self.assertRaisesRegex(OSError, "ambiguously"),
+        ):
+            ambig_conn.pin()
+
+        # With exclude_self_host pointing at vpn-proxy's locally owned address on
+        # eth2 (172.20.0.2), a rogue client on 172.20.0.5 is rejected while
+        # Gluetun's unique address on 172.19.0.2 is pinned.
+        def fake_bind_check(addr) -> bool:
+            return str(addr) == "172.20.0.2"
+
+        def fake_getaddrinfo_rogue_only(host, port, *_args):
+            del port
+            if host == "vpn-proxy-clients-net":
+                return self.answers("172.20.0.2")
+            return self.answers("172.20.0.5")
+
+        conn_rogue = GUARD._UpstreamConnector(
+            "gluetun-proxy-upstream",
+            8889,
+            route_table=route_table,
+            exclude_self_host="vpn-proxy-clients-net",
+            local_bind_check=fake_bind_check,
+        )
+        with (
+            patch.object(
+                GUARD.socket, "getaddrinfo", side_effect=fake_getaddrinfo_rogue_only
+            ),
+            self.assertRaises(OSError),
+        ):
+            conn_rogue.pin()
+
+        def fake_getaddrinfo_both(host, port, *_args):
+            del port
+            if host == "vpn-proxy-clients-net":
+                return self.answers("172.20.0.2", "172.19.0.99")
+            return self.answers("172.20.0.5", "172.19.0.2")
+
+        conn_both = GUARD._UpstreamConnector(
+            "gluetun-proxy-upstream",
+            8889,
+            route_table=route_table,
+            exclude_self_host="vpn-proxy-clients-net",
+            local_bind_check=fake_bind_check,
+        )
+        with patch.object(
+            GUARD.socket, "getaddrinfo", side_effect=fake_getaddrinfo_both
+        ):
+            self.assertEqual(conn_both.pin(), "172.19.0.2")
+
+        # If exclude_self_host cannot be matched to a locally bindable IP, fail closed.
+        conn_unverifiable = GUARD._UpstreamConnector(
+            "gluetun-proxy-upstream",
+            8889,
+            route_table=route_table,
+            exclude_self_host="vpn-proxy-clients-net",
+            local_bind_check=lambda _addr: False,
+        )
+        with (
+            patch.object(
+                GUARD.socket, "getaddrinfo", side_effect=fake_getaddrinfo_both
+            ),
+            self.assertRaisesRegex(OSError, "excluded client network"),
+        ):
+            conn_unverifiable.pin()
 
 
 class TargetValidationTests(unittest.TestCase):
@@ -251,7 +353,7 @@ class ProxyGuardServerTests(unittest.TestCase):
         self.upstream = _RecordingUpstreamServer()
         self.upstream_thread = threading.Thread(
             target=self.upstream.serve_forever,
-            kwargs={"poll_interval": 0.05},
+            kwargs={"poll_interval": 0.01},
             daemon=True,
         )
         self.upstream_thread.start()
@@ -269,7 +371,7 @@ class ProxyGuardServerTests(unittest.TestCase):
         )
         self.guard_thread = threading.Thread(
             target=self.guard.serve_forever,
-            kwargs={"poll_interval": 0.05},
+            kwargs={"poll_interval": 0.01},
             daemon=True,
         )
         self.guard_thread.start()
@@ -492,7 +594,9 @@ class Socks5GuardAndTelemetryTests(unittest.TestCase):
         self.upstream_auth = _basic_auth("upuser", "upsecret")
         self.upstream = _RecordingUpstreamServer()
         self.upstream_thread = threading.Thread(
-            target=self.upstream.serve_forever, daemon=True
+            target=self.upstream.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
         )
         self.upstream_thread.start()
 
@@ -518,7 +622,9 @@ class Socks5GuardAndTelemetryTests(unittest.TestCase):
         )
         self.port = self.socks5.server_address[1]
         self.socks5_thread = threading.Thread(
-            target=self.socks5.serve_forever, daemon=True
+            target=self.socks5.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
         )
         self.socks5_thread.start()
 
@@ -698,7 +804,11 @@ class Socks5GuardAndTelemetryTests(unittest.TestCase):
             upstream_port=self.upstream.server_address[1],
             telemetry=http_tel,
         )
-        t = threading.Thread(target=http_srv.serve_forever, daemon=True)
+        t = threading.Thread(
+            target=http_srv.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         t.start()
         try:
             http_port = http_srv.server_address[1]

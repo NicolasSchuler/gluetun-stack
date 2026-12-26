@@ -28,6 +28,7 @@ from support import (
     ScriptTestCase,
     build_mmdb,
     build_start_stack_project,
+    hardlink_or_copy,
     install_fake_podman,
     install_fake_runtime_curl,
     read_json_lines,
@@ -65,21 +66,22 @@ from gluetun_stack.cli import wireguard_key as CLI_WIREGUARD_KEY
 VALID_WG_KEY = "A" * 43 + "="
 
 
+
+
 def _install_code_bundle(code_dir: Path) -> None:
     """Copy immutable repo code/assets into a standalone code_dir."""
     code_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(
-        REPO / "lib",
-        code_dir / "lib",
-        ignore=shutil.ignore_patterns("__pycache__"),
-    )
+    shutil.copytree(REPO / "lib", code_dir / "lib", copy_function=hardlink_or_copy)
     for name in (*ENTRY_POINTS, "gluetun-stack", ".env.example"):
-        shutil.copy2(REPO / name, code_dir / name)
+        hardlink_or_copy(REPO / name, code_dir / name)
     for compose_file in sorted(REPO.glob("compose*.yaml")):
-        shutil.copy2(compose_file, code_dir / compose_file.name)
+        if compose_file.name == "compose.yaml":
+            shutil.copy2(compose_file, code_dir / compose_file.name)
+        else:
+            hardlink_or_copy(compose_file, code_dir / compose_file.name)
     shutil.copytree(REPO / "gluetun", code_dir / "gluetun")
     (code_dir / "qbittorrent/defaults").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(
+    hardlink_or_copy(
         REPO / "qbittorrent/sync-trackers.sh",
         code_dir / "qbittorrent/sync-trackers.sh",
     )
@@ -88,7 +90,6 @@ def _install_code_bundle(code_dir: Path) -> None:
         code_dir / "qbittorrent/defaults/qBittorrent.conf",
     )
     (code_dir / "VERSION").write_text("1.0.0-test\n")
-
 
 class PythonLookupTests(ScriptTestCase):
     def _lookup(self, code_dir: Path) -> str:
@@ -955,10 +956,13 @@ class ConfigCountriesKeyRuntimeTests(ScriptTestCase):
             "# --- End managed section ---\n"
         )
         (state_dir / ".env").chmod(0o600)
+        cli_bin = root / ".cli-bin"
+        cli_bin.mkdir()
+        install_fake_podman(cli_bin)
         env = {
             **os.environ,
             "GLUETUN_STACK_HOME": str(state_dir),
-            "GLUETUN_STACK_PYTHON": sys.executable,
+            "GLUETUN_STACK_PYTHON": str(cli_bin / "python3"),
         }
         return root, code_dir, state_dir, env
 
@@ -2251,7 +2255,7 @@ class DiagnoseAndUpgradeTests(ScriptTestCase):
         env = {
             **os.environ,
             "PATH": f"{fake_bin}:{os.environ['PATH']}",
-            "GLUETUN_STACK_PYTHON": sys.executable,
+            "GLUETUN_STACK_PYTHON": str(fake_bin / "python3"),
             "PODMAN_LOG": str(root / "engine.jsonl"),
             "MONITOR_DISABLE": "1",
             "FAKE_IMAGE_STATE_FILE": str(img_state),
@@ -2753,9 +2757,19 @@ class TorrentIntegrationCliTests(ScriptTestCase):
             ("magnet:?xt=urn:btih:abc&tr=http%3A%2F%2Ft%2Fkey", "btih:abc"),
             ("host Someones-MacBook-Pro.local up", "Someones"),
             ("saving to /Volumes/Private Disk/x", "/Volumes/Private "),
+            ("|   ├── Private key: aBc...xYz=", "aBc"),
+            ("Preshared key: pSk...123=", "pSk"),
         ):
             with self.subTest(text=text):
                 self.assertNotIn(gone, DIAGNOSE_REDACT.redact_diagnostic_text(text))
+        from gluetun_stack.text_sanitize import annotate_benign_container_log_line
+
+        self.assertIn(
+            "benign: upstream Gluetun deprecated",
+            annotate_benign_container_log_line(
+                "2026-12-26T11:14:52Z WARN BLOCK_SURVEILLANCE is obsolete"
+            ),
+        )
         for text in (
             "2026-12-22T11:22:33Z check passed",
             "listening on [::1]:8080 and 127.0.0.1:8080",
@@ -3667,6 +3681,114 @@ class ReconnectCliTests(ScriptTestCase):
         parsed_event = json.loads(event_lines[0])
         self.assertEqual(parsed_event["schema_version"], 1)
         self.assertEqual(parsed_event["stage"], "upgrade")
+
+    def test_status_probe_enforces_pinned_endpoint_and_fails_closed(self) -> None:
+        root = self.temporary_directory()
+        proj = root / "state"
+        proj.mkdir(mode=0o700)
+        RUNTIME.runtime_save(
+            proj / ".runtime.json",
+            {
+                "engine": "docker",
+                "name": "colima",
+                "endpoint": "unix:///Users/example/.colima/default/docker.sock",
+            },
+        )
+        mon_dir = proj / ".monitor"
+        mon_dir.mkdir(mode=0o700)
+        status_path = mon_dir / "status.json"
+        status_path.write_text(
+            json.dumps({"state": "running", "monitor": {"last_exit_code": 0}}) + "\n"
+        )
+        status_path.chmod(0o600)
+
+        drifted_ep = (0, "unix:///Users/example/.colima/other/docker.sock", "local")
+        # If the saved Docker context now points to a different endpoint,
+        # status --probe must refuse to query it and must not claim "stopped"
+        # for a previously active unmonitored stack.
+        with (
+            patch.object(
+                CLI_ENGINE,
+                "resolve_live_endpoint",
+                return_value=drifted_ep,
+            ),
+            patch.object(
+                CLI_ENGINE,
+                "run_bounded",
+                side_effect=AssertionError("must not query unpinned endpoint"),
+            ),
+        ):
+            status = CLI_STATUS.collect_stack_status(REPO, proj, probe=True)
+        self.assertIs(status["runtime"]["available"], False)
+        self.assertIsNone(status["runtime"]["running_container_count"])
+        self.assertEqual(status["state"], "unknown")
+
+        # When previously stopped, an unavailable/drifted runtime stays stopped
+        # with running_container_count=None rather than fabricating 0.
+        status_path.write_text(json.dumps({"state": "stopped"}) + "\n")
+        status_path.chmod(0o600)
+        with (
+            patch.object(
+                CLI_ENGINE,
+                "resolve_live_endpoint",
+                return_value=drifted_ep,
+            ),
+            patch.object(
+                CLI_ENGINE,
+                "run_bounded",
+                side_effect=AssertionError("must not query unpinned endpoint"),
+            ),
+        ):
+            stopped = CLI_STATUS.collect_stack_status(REPO, proj, probe=True)
+        self.assertIs(stopped["runtime"]["available"], False)
+        self.assertIsNone(stopped["runtime"]["running_container_count"])
+        self.assertEqual(stopped["state"], "stopped")
+
+        # Saved unknown state must stay unknown when runtime is unavailable/drifted.
+        status_path.write_text(json.dumps({"state": "unknown"}) + "\n")
+        status_path.chmod(0o600)
+        with (
+            patch.object(
+                CLI_ENGINE,
+                "resolve_live_endpoint",
+                return_value=drifted_ep,
+            ),
+            patch.object(
+                CLI_ENGINE,
+                "run_bounded",
+                side_effect=AssertionError("must not query unpinned endpoint"),
+            ),
+        ):
+            unk = CLI_STATUS.collect_stack_status(REPO, proj, probe=True)
+        self.assertIs(unk["runtime"]["available"], False)
+        self.assertIsNone(unk["runtime"]["running_container_count"])
+        self.assertEqual(unk["state"], "unknown")
+
+        # A saved leak state never clears or queries a drifted endpoint.
+        status_path.write_text(
+            json.dumps({"state": "leak", "monitor": {"last_exit_code": 4}}) + "\n"
+        )
+        status_path.chmod(0o600)
+        with (
+            patch.object(
+                CLI_ENGINE,
+                "resolve_live_endpoint",
+                return_value=drifted_ep,
+            ),
+            patch.object(
+                CLI_ENGINE,
+                "run_bounded",
+                side_effect=AssertionError("must not query unpinned endpoint"),
+            ),
+        ):
+            leaked = CLI_STATUS.collect_stack_status(REPO, proj, probe=True)
+        self.assertEqual(leaked["state"], "leak")
+        self.assertIs(leaked["runtime"]["available"], False)
+        self.assertIsNone(leaked["runtime"]["running_container_count"])
+
+        # probe_engine_running_containers requires explicit expected_endpoint.
+        with self.assertRaises(TypeError):
+            CLI_ENGINE.probe_engine_running_containers("docker", "colima")  # type: ignore[call-arg]
 
 
 if __name__ == "__main__":

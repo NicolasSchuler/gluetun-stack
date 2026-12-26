@@ -53,17 +53,24 @@ from e2e.common import (  # noqa: E402
     build_self_test_hole_args,
     check_no_active_macos_vpn,
     check_no_existing_stack_containers,
+    collect_image_digests,
+    create_isolated_home,
     default_isolated_home,
     engine_base_cmd,
     ensure_loopback_ports_free,
     format_markdown_report,
     initialize_isolated_stack_home,
     redact_text,
+    register_isolated_home_cleanup,
     register_stack_stop_cleanup,
     require_opt_in_env,
     run_stack_command,
     validate_isolated_home,
 )
+
+GLUETUN_IMAGE = "docker.io/qmcgaw/gluetun:latest"
+QBT_IMAGE = "docker.io/qbittorrentofficial/qbittorrent-nox:latest"
+PROXY_IMAGE = "docker.io/library/python:3-alpine"
 
 RUNTIME_PRESETS: dict[str, tuple[str, str]] = {
     "colima": ("docker", "colima"),
@@ -541,6 +548,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--home", default="")
     parser.add_argument("--allow-host-vpn", action="store_true")
     parser.add_argument("--report", default="")
+    parser.add_argument(
+        "--keep-home",
+        action="store_true",
+        help="Retain the auto-created isolated home directory after the run.",
+    )
     return parser.parse_args(argv)
 
 
@@ -576,6 +588,7 @@ def main(argv: list[str] | None = None) -> int:
     all_passed = True
     reports: list[str] = []
 
+    auto_home = not bool(args.home)
     for key in runtime_keys:
         if key not in RUNTIME_PRESETS:
             print(f"Unknown runtime preset: {key}", file=sys.stderr)
@@ -586,7 +599,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.home
             else default_isolated_home(f"fault-{key}")
         )
-        state_dir.mkdir(parents=True, exist_ok=True)
+        create_isolated_home(state_dir)
         try:
             check_no_existing_stack_containers(engine, target)
             ensure_loopback_ports_free((8080,))
@@ -595,6 +608,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
         cleanup = CleanupRegistry()
+        if auto_home and not args.keep_home:
+            register_isolated_home_cleanup(cleanup, state_dir)
         register_stack_stop_cleanup(cleanup, state_dir)
         cleanup.install()
 
@@ -658,18 +673,22 @@ def main(argv: list[str] | None = None) -> int:
                         f"the start before it failed: exit {up_again.returncode}",
                     )
                 )
-        cleanup.run_all()
         if not all(r.status == "PASS" for r in results):
             all_passed = False
+        digests = collect_image_digests(
+            engine, target, (GLUETUN_IMAGE, QBT_IMAGE, PROXY_IMAGE)
+        )
         reports.append(
             format_markdown_report(
                 suite_title=f"Controlled Fault-Injection E2E ({key})",
                 engine=engine,
                 target_name=target,
                 results=results,
+                image_digests=digests,
                 state_dir=state_dir,
             )
         )
+        cleanup.run_all()
 
     combined = "\n".join(reports)
     print(combined)

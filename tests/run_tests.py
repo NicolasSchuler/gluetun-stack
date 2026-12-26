@@ -16,6 +16,7 @@ import concurrent.futures
 import io
 import os
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -45,9 +46,15 @@ def _iter_tests(suite: unittest.TestSuite) -> list[tuple[str, int]]:
                         + source.count("run_monitor(")
                         + source.count("run_script(")
                         + source.count("run_preflight(")
+                        + source.count("run_sync(")
+                        + source.count("_run_cli(")
+                        + source.count("build_spawn_project(")
+                        + source.count("prepare_stop(")
                         + source.count("subprocess.run(")
                         + source.count("for ")
                     )
+                    if "ProductionHelperTests" in item.id():
+                        weight += 200
                 except (OSError, TypeError):
                     weight = 1
             items.append((item.id(), weight))
@@ -110,40 +117,35 @@ def main(argv: list[str] | None = None) -> int:
         print("No tests found.", file=sys.stderr)
         return 1
 
-    # Longest-Processing-Time-First scheduling within the heavy script-driving
-    # modules prevents multi-case tests near the end of the alphabet from
-    # forming a single-core straggler tail after the worker pool drains.
-    priority = {
-        "test_checker": 0,
-        "test_lifecycle": 0,
-        "test_runtime": 0,
-        "test_monitor": 0,
-        "test_trackers": 1,
-    }
-    weighted_tests.sort(
-        key=lambda entry: (priority.get(entry[0].split(".", 1)[0], 2), -entry[1])
-    )
+    # Longest-Processing-Time-First scheduling starts multi-case and
+    # production-helper tests at t=0 across all modules to prevent straggler tails.
+    weighted_tests.sort(key=lambda entry: -entry[1])
     test_ids = [tid for tid, _ in weighted_tests]
     worker_count = jobs if jobs is not None else min(os.cpu_count() or 1, len(test_ids))
     if worker_count < 1:
         print("run_tests.py: --jobs must be at least 1", file=sys.stderr)
         return 2
 
+    import support
+
     started = time.monotonic()
     failures: list[tuple[str, str]] = []
     completed = 0
-    with concurrent.futures.ProcessPoolExecutor(max_workers=worker_count) as pool:
-        futures = [pool.submit(_run_one, test_id) for test_id in test_ids]
-        for future in concurrent.futures.as_completed(futures):
-            test_id, ok, output, elapsed = future.result()
-            completed += 1
-            if not ok:
-                failures.append((test_id, output))
-                if verbose:
-                    print(f"FAIL {test_id} ({elapsed:.2f}s)", flush=True)
-            elif verbose:
-                print(f"ok   {test_id} ({elapsed:.2f}s)", flush=True)
-
+    with tempfile.TemporaryDirectory(prefix="gluetun-test-shared-") as shared_dir:
+        support.prepare_shared_cache(Path(shared_dir))
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=worker_count
+        ) as pool:
+            futures = [pool.submit(_run_one, test_id) for test_id in test_ids]
+            for future in concurrent.futures.as_completed(futures):
+                test_id, ok, output, elapsed = future.result()
+                completed += 1
+                if not ok:
+                    failures.append((test_id, output))
+                    if verbose:
+                        print(f"FAIL {test_id} ({elapsed:.2f}s)", flush=True)
+                elif verbose:
+                    print(f"ok   {test_id} ({elapsed:.2f}s)", flush=True)
     total_elapsed = time.monotonic() - started
     for test_id, output in failures:
         print(f"\n=== FAILURE: {test_id} ===", file=sys.stderr)

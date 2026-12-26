@@ -183,6 +183,27 @@ class E2ESafetyInterlockTests(unittest.TestCase):
             rc = mod.main(argv)
             self.assertEqual(rc, 2)
 
+    def test_create_isolated_home_mode_700_and_lifo_cleanup(self) -> None:
+        import stat
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as fake_home_str:
+            fake_home = Path(fake_home_str).resolve()
+            target = fake_home / ".cache" / "gluetun-stack-e2e" / "run-cleanup"
+            with patch.object(Path, "home", return_value=fake_home):
+                created = common.create_isolated_home(target)
+                self.assertTrue(created.is_dir())
+                self.assertEqual(stat.S_IMODE(created.stat().st_mode), 0o700)
+                (created / "marker").write_text("x", encoding="utf-8")
+
+                order: list[str] = []
+                reg = common.CleanupRegistry()
+                common.register_isolated_home_cleanup(reg, created)
+                reg.add(lambda: order.append(f"stop:{created.exists()}"))
+                reg.run_all()
+                self.assertEqual(order, ["stop:True"])
+                self.assertFalse(created.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

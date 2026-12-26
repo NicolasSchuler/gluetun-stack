@@ -110,6 +110,9 @@ class Observation:
 
     ids: dict[str, str] = field(default_factory=dict)
     all_running: bool = False
+    gluetun_running: bool = False
+    extra_running: bool = False
+    extra_running_ids: tuple[str, ...] = ()
     gluetun_health: str = "missing"
     proxy_health: str = "healthy"
     signature: str = ""
@@ -253,12 +256,19 @@ def observe_stack(
 ) -> Observation:
     """Read the project once. `services` are the ones that should be running."""
     containers, extras = _containers_by_service(run_engine, services)
-    result = Observation(ids={name: row["id"] for name, row in containers.items()})
-    if not containers and not any(running for _, _, running in extras):
+    extra_running_ids = tuple(cid for _, cid, running in extras if running and cid)
+    extra_running = bool(extra_running_ids)
+    result = Observation(
+        ids={name: row["id"] for name, row in containers.items()},
+        extra_running=extra_running,
+        extra_running_ids=extra_running_ids,
+    )
+    if not containers and not extra_running:
         return result
     result.all_running = all(
         name in containers and containers[name]["running"] for name in services
     )
+    result.gluetun_running = bool(containers.get("gluetun", {}).get("running"))
     if "gluetun" in containers:
         result.gluetun_health = containers["gluetun"]["health"]
     if "vpn-proxy" in services:
@@ -321,6 +331,25 @@ def _pinned_engine(engine: str, name: str, endpoint: str) -> EngineRunner:
     return run
 
 
+def observe_stack_signature(
+    engine: str,
+    name: str,
+    endpoint: str,
+    state_dir: Path,
+    services: tuple[str, ...],
+) -> str:
+    """Return the current monitor stack signature, or empty string if unreadable."""
+    try:
+        seen = observe_stack(
+            _pinned_engine(engine, name, endpoint),
+            state_dir,
+            services,
+            route_path=shutil.which("route") or shutil.which("route", path="/sbin"),
+        )
+    except (ObservationError, CommandTimeout, OSError, ValueError, TypeError):
+        return ""
+    return seen.signature
+
 def verb_monitor_observe(raw: list[str]) -> int:
     """`monitor-observe ENGINE NAME ENDPOINT STATE_DIR SERVICE...`: one reading.
 
@@ -346,6 +375,9 @@ def verb_monitor_observe(raw: list[str]) -> int:
         ("sync_id", seen.ids.get("trackers-sync", "")),
         ("proxy_id", seen.ids.get("vpn-proxy", "")),
         ("all_running", "true" if seen.all_running else "false"),
+        ("gluetun_running", "true" if seen.gluetun_running else "false"),
+        ("extra_running", "true" if seen.extra_running else "false"),
+        ("extra_ids", " ".join(seen.extra_running_ids)),
         ("gluetun_health", seen.gluetun_health),
         ("proxy_health", seen.proxy_health),
         ("signature", seen.signature),

@@ -850,8 +850,8 @@ public final class AppController {
         "VPN exit IP:",
         "Proton server:",
         "Approx. location:",
-        "Host public IP:",
-        "VM public IP:",
+        "Mac IP (no VPN):",
+        "VM IP (no VPN):",
     ]
 
     /// Selects the highest-severity verdict line from CLI output so an

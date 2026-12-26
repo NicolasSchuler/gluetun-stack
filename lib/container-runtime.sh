@@ -94,12 +94,6 @@ stack_journal() {
   ) >/dev/null 2>&1 || :
 }
 
-# Removing a container deletes its log, so keep a redacted tail of Gluetun's in
-# .monitor/gluetun-last.log. Call it only once the containers are stopped.
-stack_save_gluetun_log() {
-  { stack_engine_bounded 5 262144 logs --tail 300 "$1" 2>&1 || :; } |
-    stack_runtime_helper save-container-log -- "$state_dir" >/dev/null 2>&1 || :
-}
 
 # Read an allowlisted optional setting with shell > .env > default precedence.
 stack_dotenv_default() {
@@ -150,29 +144,12 @@ stack_init_state_dir() {
   fi
 }
 
-stack_stage_assets() {
-  if [ "$code_dir" = "$state_dir" ]; then
-    stack_assets_dir=$code_dir
-    return 0
-  fi
-  stack_assets_dir=$(stack_runtime_helper stage-assets -- "$code_dir" "$state_dir") || return 1
-}
 
 stack_runtime_error() {
   printf 'Runtime: %s\n' "$*" >&2
   return 2
 }
 
-stack_runtime_valid_name() {
-  case "$1" in
-    [A-Za-z0-9]*) ;;
-    *) return 1 ;;
-  esac
-  case "$1" in
-    *[!A-Za-z0-9_.-]*) return 1 ;;
-  esac
-  [ "${#1}" -le 128 ]
-}
 
 stack_clean_env() {
   env -u CONTAINER_HOST -u CONTAINER_CONNECTION -u CONTAINER_SSHKEY \
@@ -180,42 +157,6 @@ stack_clean_env() {
     "$@"
 }
 
-stack_metadata_command() {
-  stack_clean_env "$stack_python" "$(stack_helper_script)" bounded-output \
-    10 262144 "$@"
-}
-
-stack_runtime_endpoint() {
-  stack_runtime_helper runtime-resolve-endpoint -- "$1" "$2"
-}
-
-stack_runtime_set_fields() {
-  stack_compose_provider=''
-  stack_compose_no_trunc=0
-  stack_podman_machine=''
-  stack_runtime_identity=''
-  stack_runtime_fields=$(printf '%s\n' "$1" | stack_runtime_helper runtime-fields) ||
-    return 2
-  {
-    IFS= read -r stack_runtime_engine || stack_runtime_engine=''
-    IFS= read -r stack_runtime_name || stack_runtime_name=''
-    IFS= read -r stack_runtime_endpoint_value || stack_runtime_endpoint_value=''
-  } <<EOF
-$stack_runtime_fields
-EOF
-  stack_runtime_json=$1
-}
-
-stack_runtime_verify_endpoint() {
-  stack_current_endpoint=$(stack_runtime_endpoint "$stack_runtime_engine" "$stack_runtime_name") || {
-    stack_runtime_error "could not resolve $stack_runtime_engine target $stack_runtime_name"
-    return 2
-  }
-  [ "$stack_current_endpoint" = "$stack_runtime_endpoint_value" ] || {
-    stack_runtime_error 'the selected context/connection now points to another endpoint; restore the saved target'
-    return 3
-  }
-}
 
 stack_runtime_init() {
   stack_compose_provider=''
@@ -241,14 +182,6 @@ EOF
   export STACK_RUNTIME_TARGET STACK_RUNTIME_PROJECT
 }
 
-stack_engine() {
-  stack_runtime_verify_endpoint || return $?
-  case "$stack_runtime_engine" in
-    podman) stack_clean_env podman --connection "$stack_runtime_name" "$@" ;;
-    docker) stack_clean_env docker --context "$stack_runtime_name" "$@" ;;
-    *) stack_runtime_error 'no container runtime is selected'; return 2 ;;
-  esac
-}
 
 stack_engine_bounded() {
   stack_command_seconds=$1
@@ -258,40 +191,6 @@ stack_engine_bounded() {
     "$stack_runtime_engine" "$stack_runtime_name" "$stack_runtime_endpoint_value" -- "$@"
 }
 
-# Shared by start-stack.sh and stop-stack.sh. Docker always names a context;
-# Podman defaults to the connection earlier releases used.
-stack_runtime_request_name() {
-  case "$1" in
-    '')
-      [ -z "$2$3" ] || {
-        stack_runtime_error '--context and --connection require --runtime'
-        return 2
-      }
-      stack_request_name=''
-      ;;
-    docker)
-      [ -n "$2" ] && [ -z "$3" ] || {
-        stack_runtime_error 'Docker requires --context NAME and does not accept --connection'
-        return 2
-      }
-      stack_request_name=$2
-      ;;
-    podman)
-      [ -z "$2" ] || {
-        stack_runtime_error 'Podman does not accept --context'
-        return 2
-      }
-      stack_request_name=${3:-podman-machine-default}
-      ;;
-    *) stack_runtime_error '--runtime must be podman or docker'; return 2 ;;
-  esac
-  if [ -n "$stack_request_name" ]; then
-    stack_runtime_valid_name "$stack_request_name" || {
-      stack_runtime_error 'invalid runtime target name'
-      return 2
-    }
-  fi
-}
 
 # 1 is an observed policy violation; 2 means the engine could not be checked.
 stack_runtime_preflight() {
@@ -312,38 +211,7 @@ stack_runtime_preflight() {
   fi
 }
 
-stack_runtime_wake_vm() {
-  stack_wake_timeout=${1:-120}
-  stack_runtime_helper runtime-wake-vm -- \
-    "$stack_runtime_engine" "$stack_runtime_name" \
-    "$stack_runtime_endpoint_value" "$stack_wake_timeout"
-}
 
-stack_runtime_wake_saved_colima() {
-  stack_runtime_helper runtime-wake-saved-colima -- \
-    "$state_dir" "${1:-}" "${2:-}" "${3:-120}"
-}
-
-# Stopping and inspecting an older engine remains available for recovery.
-stack_runtime_require_loopback_publication() {
-  [ "$stack_runtime_engine" = docker ] || return 0
-  stack_docker_server_version=$(stack_engine_bounded 10 65536 version --format '{{.Server.Version}}') ||
-    return 2
-  stack_runtime_helper docker-loopback-version -- "$stack_docker_server_version"
-}
-
-# `-t` on purpose: Podman spells it --time, and Docker CLIs before 28.0 accept
-# only --time while 28.0 and later document --timeout. The short form works on
-# every version of both.
-stack_stop() {
-  stack_stop_timeout=$1
-  shift
-  if [ "$stack_stop_timeout" = 0 ]; then
-    stack_engine_bounded 10 65536 stop -t 0 "$@"
-  else
-    stack_engine stop -t "$stack_stop_timeout" "$@"
-  fi
-}
 
 # These operations use IDs already obtained from the verified engine. A
 # changed or unreadable name must never redirect a stop, sweep or cleanup.
@@ -368,109 +236,4 @@ stack_stop_immediately() {
   stack_emergency_engine stop -t 0 "$@" || stack_emergency_engine stop -t 0 "$@"
 }
 
-stack_compose_ready() {
-  [ -z "${stack_compose_provider:-}" ] || return 0
-  if [ -z "${PODMAN_COMPOSE_PROVIDER+x}" ] && [ -n "${state_dir:-}" ] &&
-    [ -f "$state_dir/.env" ] && [ ! -L "$state_dir/.env" ]; then
-    stack_dotenv_provider=$(stack_runtime_helper env-value -- "$state_dir/.env" PODMAN_COMPOSE_PROVIDER 2>/dev/null) ||
-      stack_dotenv_provider=''
-    [ -z "$stack_dotenv_provider" ] || export PODMAN_COMPOSE_PROVIDER="$stack_dotenv_provider"
-  fi
-  stack_ready_status=0
-  stack_ready_out=$(stack_runtime_helper compose-ready -- \
-    "$stack_runtime_engine" "$stack_runtime_name" "$stack_runtime_endpoint_value") ||
-    stack_ready_status=$?
-  [ "$stack_ready_status" -eq 0 ] || return "$stack_ready_status"
-  {
-    IFS= read -r stack_compose_provider || stack_compose_provider=''
-    IFS= read -r stack_compose_no_trunc || stack_compose_no_trunc=''
-    IFS= read -r stack_podman_machine || stack_podman_machine=''
-  } <<EOF
-$stack_ready_out
-EOF
-}
 
-stack_podman_compose_target() {
-  [ -n "${stack_podman_machine:-}" ] || return 0
-  # Podman maps a machine SSH connection to its forwarded API socket for a
-  # Docker Compose provider. That socket follows the machine's Rootful setting,
-  # independently of the named connection's user/socket inside the guest.
-  stack_machine_rootful=$(stack_metadata_command podman machine inspect \
-    --format '{{.Rootful}}' -- "$stack_podman_machine") || return 2
-  [ "$stack_machine_rootful" = false ] || {
-    stack_runtime_error 'Podman Compose requires the selected machine to forward its rootless socket; verify the machine Rootful setting before using Compose'
-    return 2
-  }
-}
-
-stack_runtime_assert_empty() (
-  stack_runtime_set_fields "$1" || exit 2
-  # A forwarded Unix socket can change stores without changing its endpoint.
-  # Validate the previous engine before trusting an empty container inventory.
-  stack_runtime_preflight || {
-    stack_runtime_error 'could not validate the previous runtime; restore it before switching'
-    exit 2
-  }
-  for stack_label in com.docker.compose.project io.podman.compose.project; do
-    stack_previous_ids=$(stack_engine ps -a --filter "label=$stack_label=$stack_project_name" \
-      --format '{{.ID}}') || {
-      stack_runtime_error 'could not inspect the previous runtime; stop and verify it before switching'
-      exit 2
-    }
-    [ -z "$stack_previous_ids" ] || {
-      stack_runtime_error 'previous runtime still has project containers; run stop-stack.sh before switching'
-      exit 2
-    }
-  done
-)
-
-stack_runtime_check_switch() {
-  stack_previous_target=$stack_runtime_previous
-  if [ -z "$stack_previous_target" ] && [ "$state_dir" = "$code_dir" ]; then
-    # Legacy in-checkout installs used this named connection before .runtime.json
-    # existed. Fresh split-state GLUETUN_STACK_HOME installations never had a
-    # legacy in-checkout Podman state and should not fail if an unrelated Podman
-    # machine is stopped on the Mac.
-    if [ "$stack_runtime_engine:$stack_runtime_name" = 'podman:podman-machine-default' ]; then
-      return 0
-    fi
-    if command -v podman >/dev/null 2>&1; then
-      stack_legacy_status=0
-      stack_legacy_endpoint=$(stack_runtime_endpoint podman podman-machine-default) ||
-        stack_legacy_status=$?
-      case "$stack_legacy_status" in
-        0)
-          stack_previous_target=$(stack_runtime_helper runtime-record -- podman \
-            podman-machine-default "$stack_legacy_endpoint") || return 2
-          ;;
-        3) ;;
-        *) stack_runtime_error 'could not inspect legacy Podman connection metadata'; return 2 ;;
-      esac
-    fi
-  fi
-  [ "$stack_previous_target" != "$stack_runtime_json" ] || return 0
-  # Validate process records without depending on whether the log is usable.
-  "$stack_python" "$code_dir/lib/monitor-files.py" "$state_dir/.monitor" inspect-lock --require-unlocked || return 2
-  if monitor_lock_holder >/dev/null || monitor_checker_holder >/dev/null; then
-    stack_runtime_error 'a monitor or checker is still active; stop the previous stack before switching'
-    return 2
-  fi
-  [ -z "$stack_previous_target" ] || stack_runtime_assert_empty "$stack_previous_target"
-}
-
-stack_runtime_save() {
-  printf '%s\n' "$stack_runtime_json" |
-    stack_runtime_helper runtime-save -- "$state_dir/.runtime.json"
-}
-
-stack_lifecycle_lock() {
-  if [ "${STACK_LIFECYCLE_PID:-}" = "$$" ]; then
-    stack_runtime_helper lifecycle-check "$state_dir"
-  elif [ "$code_dir" = "$state_dir" ]; then
-    exec "$stack_python" "$(stack_helper_script)" lifecycle-exec \
-      "$code_dir" "$code_dir/${0##*/}" "$@"
-  else
-    exec "$stack_python" "$(stack_helper_script)" lifecycle-exec \
-      --state-dir "$state_dir" "$code_dir" "$code_dir/${0##*/}" "$@"
-  fi
-}

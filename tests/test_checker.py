@@ -9,7 +9,6 @@ import stat
 import subprocess
 import time
 import unittest
-from pathlib import Path
 from typing import ClassVar
 
 from support import (
@@ -132,7 +131,8 @@ class CheckerTests(CheckerFixture):
         shown = self.run_connection_checker(
             "8080/tcp -> 127.0.0.1:8080", FAKE_ENGINE_IP="192.0.2.44", SHOW_IPS="1"
         )
-        self.assertIn("VM public IP:      192.0.2.44", shown.result.stdout)
+        self.assertIn("Mac IP (no VPN):   198.51.100.10", shown.result.stdout)
+        self.assertIn("VM IP (no VPN):    192.0.2.44", shown.result.stdout)
 
     def test_an_unmeasured_vm_address_is_an_unmade_check(self) -> None:
         for extra in (
@@ -831,22 +831,12 @@ class CheckerTests(CheckerFixture):
 
     # --- qBittorrent's running safety settings --------------------------------
 
-    def test_a_dangerous_runtime_preference_fails_the_check(self) -> None:
+    def _assert_dangerous_runtime_preferences(
+        self, pairs: tuple[tuple[str, object], ...]
+    ) -> None:
         # Changed in the Web UI these apply at once; the config-file check at
         # startup would only notice on the next start.
-        for key, value in (
-            ("autorun_enabled", True),
-            ("autorun_on_torrent_added_enabled", True),
-            ("bypass_auth_subnet_whitelist_enabled", True),
-            ("web_ui_reverse_proxy_enabled", True),
-            ("current_network_interface", "tun\n0"),
-            ("listen_port", "6881"),
-            ("listen_port", 6881.0),
-            ("anonymous_mode", False),
-            ("lsd", True),
-            ("encryption", 0),
-            ("upnp", True),
-        ):
+        for key, value in pairs:
             with self.subTest(key=key):
                 run = self.run_connection_checker(
                     "8080/tcp -> 127.0.0.1:8080",
@@ -857,6 +847,29 @@ class CheckerTests(CheckerFixture):
                 self.assertNotIn(
                     "stop", [call[0] for call in run.podman_calls if call]
                 )
+
+    def test_dangerous_webui_and_binding_preferences_fail_the_check(self) -> None:
+        self._assert_dangerous_runtime_preferences(
+            (
+                ("autorun_enabled", True),
+                ("autorun_on_torrent_added_enabled", True),
+                ("bypass_auth_subnet_whitelist_enabled", True),
+                ("web_ui_reverse_proxy_enabled", True),
+                ("current_network_interface", "tun\n0"),
+                ("listen_port", "6881"),
+            )
+        )
+
+    def test_dangerous_privacy_and_discovery_preferences_fail_the_check(self) -> None:
+        self._assert_dangerous_runtime_preferences(
+            (
+                ("listen_port", 6881.0),
+                ("anonymous_mode", False),
+                ("lsd", True),
+                ("encryption", 0),
+                ("upnp", True),
+            )
+        )
 
     def test_a_missing_safety_preference_is_an_unmade_check(self) -> None:
         run = self.run_connection_checker(
@@ -1424,6 +1437,7 @@ class CheckerTests(CheckerFixture):
                     "::" in (tcp, udp),
                 )
 
+    def test_not_ready_stack_skips_wildcard_dns_probe(self) -> None:
         # A parked, tunnel-absent, or not-listening stack stays NOT READY (5)
         # without probing upstream DNS through a wildcard listener.
         for extra in (
@@ -1717,9 +1731,7 @@ class CheckerTests(CheckerFixture):
         )
         self.assert_emergency_shutdown(nat64_leak)
 
-    def test_publicip_control_route_unhealthy_leak_saved_qbt_and_orphan_sweep(
-        self,
-    ) -> None:
+    def test_publicip_control_route_and_wildcard_control_port_fail(self) -> None:
         # 1. /v1/vpn/status 401 + /v1/publicip/ip 200 fails (1).
         publicip_open = self.run_connection_checker(
             "8080/tcp -> 127.0.0.1:8080",
@@ -1741,6 +1753,7 @@ class CheckerTests(CheckerFixture):
         )
         self.assertIn("port 8000", wildcard_ctrl.result.stderr)
 
+    def test_unhealthy_leak_orphan_sweep_and_private_echo_checks(self) -> None:
         # 3. Unhealthy Gluetun with an active IP leak triggers emergency shutdown (3)
         # rather than masking the leak behind NOT READY (5), and omits host IP when
         # SHOW_IPS=0.
@@ -1784,6 +1797,7 @@ class CheckerTests(CheckerFixture):
             private_ip_body.result.returncode, 2, private_ip_body.result.stderr
         )
 
+    def test_saved_qbt_config_validation_and_stopped_qbt_not_ready(self) -> None:
         # 6. Tampered host-side qBittorrent.conf fails (1) even if Web API is 403/500.
         proj = self.temporary_directory() / "tampered-proj"
         proj.mkdir()
@@ -1934,8 +1948,30 @@ class SharedProxyCheckerTests(CheckerFixture):
                         run.result.stderr,
                     )
 
-    def test_proxy_security_violations_fail_with_exit_1(self) -> None:
-        cases: list[tuple[str, str, str, dict[str, str], str]] = [
+    def _assert_proxy_security_violations(
+        self, cases: list[tuple[str, str, str, dict[str, str], str]]
+    ) -> None:
+        for label, env_text, gluetun_ports, overrides, expected_err in cases:
+            with self.subTest(case=label):
+                project, _ = self._make_proxy_project(env_text)
+                env_kwargs = {
+                    "FAKE_GLUETUN_ENV": json.dumps(self.PROXY_GLUETUN_ENV),
+                    "FAKE_PROXY_PORTS": "8888/tcp -> 127.0.0.1:8888",
+                    **overrides,
+                }
+                run = self.run_connection_checker(
+                    gluetun_ports, project=project, **env_kwargs
+                )
+                self.assertEqual(
+                    run.result.returncode,
+                    1,
+                    f"{label}: {run.result.stdout}\n{run.result.stderr}",
+                )
+                self.assertIn(expected_err, run.result.stderr)
+
+    def test_proxy_topology_and_network_violations_fail_with_exit_1(self) -> None:
+        self._assert_proxy_security_violations(
+            [
             (
                 "proxy-shares-gluetun-netns",
                 "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n",
@@ -2011,6 +2047,12 @@ class SharedProxyCheckerTests(CheckerFixture):
                 },
                 "unexpected qbittorrent container exists while STACK_PROFILE=vpn-only",
             ),
+            ]
+        )
+
+    def test_proxy_guard_probe_and_config_violations_fail_with_exit_1(self) -> None:
+        self._assert_proxy_security_violations(
+            [
             (
                 "unauth-proxy-returns-200",
                 "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n",
@@ -2073,24 +2115,84 @@ class SharedProxyCheckerTests(CheckerFixture):
                 },
                 "exited via a different public address than Gluetun",
             ),
-        ]
-        for label, env_text, gluetun_ports, overrides, expected_err in cases:
-            with self.subTest(case=label):
-                project, _ = self._make_proxy_project(env_text)
-                env_kwargs = {
-                    "FAKE_GLUETUN_ENV": json.dumps(self.PROXY_GLUETUN_ENV),
-                    "FAKE_PROXY_PORTS": "8888/tcp -> 127.0.0.1:8888",
-                    **overrides,
-                }
-                run = self.run_connection_checker(
-                    gluetun_ports, project=project, **env_kwargs
-                )
-                self.assertEqual(
-                    run.result.returncode,
-                    1,
-                    f"{label}: {run.result.stdout}\n{run.result.stderr}",
-                )
-                self.assertIn(expected_err, run.result.stderr)
+            (
+                "proxy-missing-dns-search",
+                "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n",
+                "8080/tcp -> 127.0.0.1:8080",
+                {
+                    "FAKE_PROXY_DNS_SEARCH": "",
+                },
+                "vpn-proxy must set dns_search to '.'",
+            ),
+            (
+                "unexpected-container-on-proxy-upstream",
+                "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n",
+                "8080/tcp -> 127.0.0.1:8080",
+                {
+                    "FAKE_UPSTREAM_NET_CONTAINERS": (
+                        "gluetun-id\nproxy-id\nrogue-client-id"
+                    ),
+                },
+                "unexpected container rogue-client-id is attached to internal network",
+            ),
+            (
+                "proxy-missing-clients-self-host-env",
+                "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n",
+                "8080/tcp -> 127.0.0.1:8080",
+                {
+                    "FAKE_PROXY_ENV": json.dumps({"PROXY_CLIENTS_SELF_HOST": ""}),
+                },
+                "vpn-proxy must set PROXY_CLIENTS_SELF_HOST=vpn-proxy-clients-net",
+            ),
+            (
+                "rogue-client-claims-upstream-alias-on-vpn-clients",
+                "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n",
+                "8080/tcp -> 127.0.0.1:8080",
+                {
+                    "FAKE_CLIENTS_NET_CONTAINERS": "proxy-id\nrogue-client-id",
+                    "FAKE_INSPECT_EXTRA_CONTAINERS": json.dumps(
+                        {
+                            "rogue-client-id": {
+                                "Id": "rogue-client-id",
+                                "Name": "/rogue-client",
+                                "NetworkSettings": {
+                                    "Networks": {
+                                        "gluetun-vpn-clients": {
+                                            "Aliases": ["gluetun-proxy-upstream"]
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    ),
+                },
+                "claims reserved upstream name gluetun-proxy-upstream",
+            ),
+            ]
+        )
+
+    def test_http_proxy_mismatch_does_not_skip_socks5_leak_tripwire(self) -> None:
+        project, _ = self._make_proxy_project(
+            "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\nVPN_SOCKS5_ENABLED=1\n"
+        )
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            project=project,
+            FAKE_GLUETUN_ENV=json.dumps(self.PROXY_GLUETUN_ENV),
+            FAKE_PROXY_PORTS=(
+                "8888/tcp -> 127.0.0.1:8888\n1080/tcp -> 127.0.0.1:1080"
+            ),
+            FAKE_ENGINE_IP="192.0.2.44",
+            FAKE_PROXY_EXIT_IP="203.0.113.99",
+            FAKE_SOCKS5_EXIT_IP="198.51.100.10",
+        )
+        self.assertEqual(
+            run.result.returncode, 3, run.result.stdout + run.result.stderr
+        )
+        self.assertIn(
+            "SOCKS5h exit address equals the Mac's public address",
+            run.result.stderr,
+        )
 
     def test_proxy_egress_leak_triggers_emergency_shutdown_stopping_proxy_first(
         self,
@@ -2131,6 +2233,69 @@ class SharedProxyCheckerTests(CheckerFixture):
                 stop_calls = [c for c in run.podman_calls if c and c[0] == "stop"]
                 self.assertTrue(stop_calls, run.podman_calls)
                 self.assertEqual(stop_calls[0][3], "proxy-id", stop_calls[0])
+
+    def test_proxy_and_socks5_leak_triggers_shutdown_even_when_vpn_probe_fails(
+        self,
+    ) -> None:
+        # Even if Gluetun's IPv4 echo probe times out or returns non-IPv4, the
+        # checker must still inspect already-launched proxy egress probes
+        # against the Mac and VM baselines instead of aborting early with exit 2.
+        leak_cases = [
+            (
+                "vpn-timeout-proxy-matches-host-ip",
+                {
+                    "FAKE_VPN_IPV4_EXIT": "1",
+                    "FAKE_ENGINE_IP": "192.0.2.44",
+                    "FAKE_PROXY_EXIT_IP": "198.51.100.10",
+                },
+                3,
+            ),
+            (
+                "vpn-non-ipv4-proxy-matches-vm-ip",
+                {
+                    "FAKE_VPN_IP": "rate-limited",
+                    "FAKE_ENGINE_IP": "192.0.2.44",
+                    "FAKE_PROXY_EXIT_IP": "192.0.2.44",
+                },
+                3,
+            ),
+            (
+                "vpn-timeout-non-leaking-proxy-stays-unknown",
+                {
+                    "FAKE_VPN_IPV4_EXIT": "1",
+                    "FAKE_ENGINE_IP": "192.0.2.44",
+                    "FAKE_PROXY_EXIT_IP": "203.0.113.55",
+                },
+                2,
+            ),
+        ]
+        for label, overrides, expected_rc in leak_cases:
+            with self.subTest(case=label):
+                project, _ = self._make_proxy_project(
+                    "TZ=Europe/Berlin\nVPN_PROXY_ENABLED=1\n"
+                )
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080",
+                    project=project,
+                    FAKE_GLUETUN_ENV=json.dumps(self.PROXY_GLUETUN_ENV),
+                    FAKE_PROXY_PORTS="8888/tcp -> 127.0.0.1:8888",
+                    **overrides,
+                )
+                self.assertEqual(
+                    run.result.returncode,
+                    expected_rc,
+                    f"{label}: {run.result.stdout}\n{run.result.stderr}",
+                )
+                if expected_rc == 3:
+                    self.assertIn("LEAK", run.result.stderr)
+                    stop_calls = [
+                        c for c in run.podman_calls if c and c[0] == "stop"
+                    ]
+                    self.assertTrue(stop_calls, run.podman_calls)
+                    self.assertEqual(stop_calls[0][3], "proxy-id", stop_calls[0])
+                else:
+                    self.assertIn("UNKNOWN", run.result.stderr)
+                    self.assertNotIn("LEAK", run.result.stderr)
 
     def _private_tracker_prefs(self, **overrides: object) -> str:
         prefs = {
@@ -2273,7 +2438,11 @@ class SharedProxyCheckerTests(CheckerFixture):
             upstream_port=1,
         )
         s5_port = s5_server.server_address[1]
-        s5_thread = threading.Thread(target=s5_server.serve_forever, daemon=True)
+        s5_thread = threading.Thread(
+            target=s5_server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         s5_thread.start()
         try:
             project, _ = self._make_proxy_project(
@@ -2302,10 +2471,23 @@ class SharedProxyCheckerTests(CheckerFixture):
                 ok_run.result.stdout + ok_run.result.stderr,
             )
             self.assertIn("SOCKS5h listener routes HTTPS", ok_run.result.stdout)
+            self.assertIn(
+                "PASS: the SOCKS5h listener refuses unauthenticated",
+                ok_run.result.stdout,
+            )
+            self.assertNotIn("PASS: the SOCKS5h listener", ok_run.result.stderr)
 
-            for source, address in (
-                ("Mac", "198.51.100.10"),
-                ("VM", "192.0.2.44"),
+            for source, address, extra_env in (
+                ("Mac", "198.51.100.10", {}),
+                ("VM", "192.0.2.44", {}),
+                (
+                    "Mac-when-vpn-probe-fails",
+                    "198.51.100.10",
+                    {
+                        "FAKE_VPN_IPV4_EXIT": "1",
+                        "FAKE_PROXY_EXIT_IP": "203.0.113.55",
+                    },
+                ),
             ):
                 with self.subTest(leak_target=source):
                     leak_run = self.run_connection_checker(
@@ -2315,6 +2497,7 @@ class SharedProxyCheckerTests(CheckerFixture):
                         FAKE_PROXY_PORTS=proxy_ports,
                         FAKE_ENGINE_IP="192.0.2.44",
                         FAKE_SOCKS5_EXIT_IP=address,
+                        **extra_env,
                     )
                     self.assertEqual(
                         leak_run.result.returncode,
@@ -2327,36 +2510,341 @@ class SharedProxyCheckerTests(CheckerFixture):
             s5_server.server_close()
             s5_thread.join(timeout=2)
 
+    def test_corrupt_catalog_does_not_fail_and_report_writes_typed_ports_and_geoip(
+        self,
+    ) -> None:
+        from support import build_mmdb
+
+        root = self.temporary_directory()
+        corrupt_catalog = root / "servers.json"
+        corrupt_catalog.write_text("{not valid json", encoding="utf-8")
+        geoip_db = root / "dbip-city-lite.mmdb"
+        geoip_db.write_bytes(
+            build_mmdb(
+                {
+                    "country": {"names": {"en": "Switzerland"}},
+                    "city": {"names": {"en": "Zurich"}},
+                }
+            )
+        )
+        report_file = root / "checker-report.json"
+
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_GLUETUN_ENV=json.dumps(
+                {
+                    "VPN_PORT_FORWARDING": "on",
+                    "PORT_FORWARD_ONLY": "on",
+                    "SECURE_CORE_ONLY": "off",
+                }
+            ),
+            FAKE_FORWARDED_PORT="6881\n",
+            VPN_MODE="port-forwarding",
+            PROTON_CATALOG_PATH=str(corrupt_catalog),
+            GEOIP_DB_PATH=str(geoip_db),
+            STACK_CHECKER_REPORT_FILE=str(report_file),
+        )
+        self.assertEqual(
+            run.result.returncode, 0, run.result.stdout + run.result.stderr
+        )
+        self.assertIn("could not be read", run.result.stdout)
+        report = json.loads(report_file.read_text(encoding="utf-8"))
+        self.assertIsInstance(report["listen_port"], int)
+        self.assertEqual(report["listen_port"], 6881)
+        self.assertIsInstance(report["forwarded_port"], int)
+        self.assertEqual(report["forwarded_port"], 6881)
+        self.assertEqual(report["geoip_country"], "Switzerland")
+        self.assertEqual(report["geoip_city"], "Zurich")
+
+    def test_degraded_not_ready_returns_unknown_when_containment_or_baseline_unverified(
+        self,
+    ) -> None:
+        state_file = self.temporary_directory() / "state.json"
+        state_file.write_text(json.dumps({"gluetun-id": {"health": "unhealthy"}}))
+        for label, extra_env in (
+            ("control-server-unknown", {"FAKE_CONTROL_EXIT": "1"}),
+            (
+                "ipv6-probe-unknown",
+                {
+                    "FAKE_IPV6_ROUTES": "2000::/3 dev eth0\n",
+                    "FAKE_VPN_IPV6_WGET_EXIT": "1",
+                },
+            ),
+            (
+                "active-egress-without-host-baseline",
+                {"FAKE_HOST_IPV4_EXIT": "1"},
+            ),
+            (
+                "unattempted-ipv4-empty-check-url",
+                {"IP_CHECK_URL": ""},
+            ),
+            (
+                "unattempted-ipv4-broken-tmpdir",
+                {"TMPDIR": str(self.temporary_directory() / "absent-tmp")},
+            ),
+            (
+                "non-ipv4-http-200-body-from-gluetun",
+                {"FAKE_VPN_IP": "<html>rate-limited</html>"},
+            ),
+        ):
+            with self.subTest(case=label):
+                run = self.run_connection_checker(
+                    "8080/tcp -> 127.0.0.1:8080",
+                    FAKE_INSPECT_STATE_FILE=str(state_file),
+                    **extra_env,
+                )
+                self.assertEqual(
+                    run.result.returncode,
+                    2,
+                    run.result.stdout + run.result.stderr,
+                )
+
+    def test_stopped_qbittorrent_still_checks_wildcard_dns_and_mtu(self) -> None:
+        state_file = self.temporary_directory() / "state.json"
+        state_file.write_text(json.dumps({"qbt-id": {"running": False}}))
+
+        # Wildcard [::]:53 socket with failing 127.0.0.1:53 probe must exit 2, not 5.
+        run_dns = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_INSPECT_STATE_FILE=str(state_file),
+            FAKE_DNS_TCP_ADDRESS="::",
+            FAKE_DNS_UDP_ADDRESS="::",
+            FAKE_DNS_PROBE_EXIT="1",
+            LISTEN_RECHECK_SECONDS="0",
+        )
+        self.assertEqual(
+            run_dns.result.returncode,
+            2,
+            run_dns.result.stdout + run_dns.result.stderr,
+        )
+
+        # Mismatched WIREGUARD_MTU while qBittorrent is stopped must exit 1 (FAIL).
+        run_mtu = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            FAKE_INSPECT_STATE_FILE=str(state_file),
+            WIREGUARD_MTU="1320",
+            FAKE_GLUETUN_ENV=json.dumps({"WIREGUARD_MTU": "1320"}),
+            FAKE_TUN0_LINK=(
+                "3: tun0: <POINTOPOINT,UP> mtu 1420 qdisc noqueue state UNKNOWN"
+            ),
+        )
+        self.assertEqual(
+            run_mtu.result.returncode,
+            1,
+            run_mtu.result.stdout + run_mtu.result.stderr,
+        )
+        self.assertIn("tun0 MTU is 1420", run_mtu.result.stderr)
+
+    def test_ipv6_leak_persists_status_and_journal_even_with_broken_tmpdir(
+        self,
+    ) -> None:
+        project, _ = self._make_proxy_project("TZ=Europe/Berlin\n")
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            project=project,
+            FAKE_IPV6_ROUTES="2000::/3 dev eth0\n",
+            FAKE_VPN_IPV6="2001:db8::55\n",
+            TMPDIR=str(project.parent / "missing-tmpdir"),
+        )
+        self.assertEqual(
+            run.result.returncode, 3, run.result.stdout + run.result.stderr
+        )
+        status = json.loads(
+            (project / ".monitor/status.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(status["state"], "leak")
+        self.assertEqual(status["monitor"]["last_exit_code"], 3)
+        history_files = list((project / ".monitor").glob("history-*.jsonl"))
+        self.assertTrue(history_files, "expected journal entry despite broken TMPDIR")
+
+    def test_empty_catalog_and_geoip_env_vars_fall_back_to_defaults(self) -> None:
+        project, _ = self._make_proxy_project("TZ=Europe/Berlin\n")
+        catalog = project / "state/servers.json"
+        catalog.parent.mkdir(parents=True, exist_ok=True)
+        catalog.write_text(
+            json.dumps(
+                {
+                    "protonvpn": {
+                        "servers": [
+                            {
+                                "vpn": "wireguard",
+                                "country": "Switzerland",
+                                "server_name": "CH#42",
+                                "ips": ["203.0.113.20"],
+                            }
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        run = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080",
+            project=project,
+            PROTON_CATALOG_PATH="",
+            GEOIP_DB_PATH="",
+        )
+        self.assertEqual(
+            run.result.returncode, 0, run.result.stdout + run.result.stderr
+        )
+        self.assertIn("Proton server CH#42 in Switzerland", run.result.stdout)
+
+    def test_cleanup_vm_cidfile_runs_after_tracker_cancelled(self) -> None:
+        from unittest.mock import patch
+
+        from gluetun_stack import checker as CHECKER
+        from gluetun_stack import checker_egress as CHECKER_EGRESS
+
+        root = self.temporary_directory()
+        session = CHECKER.CheckerSession(
+            code_dir=REPO,
+            state_dir=root,
+            show_ips=False,
+            listen_recheck_seconds=0,
+        )
+        session.engine = "docker"
+        session.endpoint = "unix:///tmp/colima.sock"
+        cidfile = root / "vm.cid"
+        cidfile.write_text("vmprobe12345\n", encoding="utf-8")
+        session.tracker.kill_all()
+        self.assertTrue(session.tracker.cancelled.is_set())
+
+        seen_calls: list[list[str]] = []
+
+        def fake_tracked(tracker, cmd, seconds, byte_limit, **kwargs):
+            del seconds, byte_limit, kwargs
+            self.assertFalse(tracker.cancelled.is_set())
+            seen_calls.append(list(cmd))
+            return 0, b""
+
+        with patch.object(
+            CHECKER_EGRESS, "run_tracked_bounded", side_effect=fake_tracked
+        ):
+            CHECKER_EGRESS.cleanup_vm_cidfile(session, cidfile)
+        self.assertEqual(
+            seen_calls,
+            [
+                [
+                    "docker",
+                    "--host",
+                    "unix:///tmp/colima.sock",
+                    "rm",
+                    "-f",
+                    "vmprobe12345",
+                ]
+            ],
+        )
+
+    def test_checker_reuses_parsed_dotenv_for_dns_and_maps_oserror_to_unknown(
+        self,
+    ) -> None:
+        from unittest.mock import patch
+
+        from gluetun_stack import checker as CHECKER
+        from gluetun_stack import checker_egress as CHECKER_EGRESS
+
+        project, _ = self._make_proxy_project(
+            "TZ=Europe/Berlin\nDNS_UPSTREAM_RESOLVERS=not-a-valid-provider\n"
+        )
+        bad_dns = self.run_connection_checker(
+            "8080/tcp -> 127.0.0.1:8080", project=project
+        )
+        self.assertEqual(bad_dns.result.returncode, 1, bad_dns.result.stderr)
+        self.assertIn("invalid DNS_UPSTREAM_RESOLVERS", bad_dns.result.stderr)
+
+        # An OSError during DNS config resolution must yield exit 2 (UNKNOWN),
+        # never exit 1 (FAIL), and resolve_dns_config must receive the cached
+        # dotenv_raw map rather than re-reading .env from disk.
+        env_path = project / ".env"
+        env_path.write_text("DNS_UPSTREAM_RESOLVERS=cloudflare,quad9\n")
+        env_path.chmod(0o600)
+        session = CHECKER.CheckerSession(
+            code_dir=REPO,
+            state_dir=project,
+            show_ips=False,
+            listen_recheck_seconds=0,
+        )
+        seen_dotenv_raw: list[object] = []
+
+        def fake_resolve_dns(path, *, dotenv_raw=None, **_kwargs):
+            del path
+            seen_dotenv_raw.append(dotenv_raw)
+            raise OSError("simulated unreadable .env")
+
+        def fake_engine_bounded(seconds, byte_limit, args, *, stderr=None):
+            del seconds, byte_limit, stderr
+            if args[:2] == ["inspect", "--format"]:
+                fmt = args[2]
+                if "#SEARCH#" in fmt:
+                    return 0, b"1.1.1.1\n#SEARCH#\n.\n"
+                if ".Config.Env" in fmt:
+                    return 0, b"FIREWALL=on\n"
+            return 0, b""
+
+        with (
+            patch.object(
+                CHECKER,
+                "resolve_runtime_init",
+                return_value=(
+                    0,
+                    {
+                        "engine": "podman",
+                        "name": "podman-machine-default",
+                        "endpoint": "unix:///tmp/podman.sock",
+                    },
+                    "",
+                    "",
+                ),
+            ),
+            patch.object(CHECKER, "runtime_preflight", return_value=0),
+            patch.object(
+                CHECKER,
+                "probe_compose_ready",
+                return_value=(0, "podman", True, "podman-machine-default"),
+            ),
+            patch.object(
+                session,
+                "_read_service_ids",
+                side_effect=lambda: (
+                    setattr(session, "gluetun_id", "gluetun-id"),
+                    setattr(session, "qbt_id", "qbt-id"),
+                    setattr(session, "sync_id", "sync-id"),
+                    True,
+                )[-1],
+            ),
+            patch.object(session, "engine_bounded", side_effect=fake_engine_bounded),
+            patch.object(
+                CHECKER, "resolve_dns_config", side_effect=fake_resolve_dns
+            ),
+            self.assertRaises(CHECKER_EGRESS.CheckerExit) as ctx,
+        ):
+            session.check_prepare()
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertEqual(len(seen_dotenv_raw), 1)
+        self.assertIsInstance(seen_dotenv_raw[0], dict)
+
 
 class CheckerReportVerbTests(ScriptTestCase):
-    def report_args(self, report: Path, **overrides: str) -> list[str]:
-        values = {
-            "report": str(report),
-            "exit-code": "0",
-            "vpn-mode": "port-forwarding",
-            "http-failed": "0",
-            "http-unknown": "0",
-            "stack-profile": "full",
-            "proxy-enabled": "1",
-            "proxy-port": "8890",
-            "proxy-failed": "0",
-            "proxy-unknown": "1",
-            "tracker-mode": "private",
-            "socks5-enabled": "1",
-            "socks5-port": "1081",
-            "socks5-failed": "1",
-            "socks5-unknown": "0",
-            **overrides,
-        }
-        args: list[str] = []
-        for key, value in values.items():
-            args += [f"--{key}", value]
-        return args
-
     def test_named_options_reach_the_report(self) -> None:
         report = self.temporary_directory() / "report.json"
-        self.assertEqual(
-            STATUS_REPORT.verb_write_checker_report(self.report_args(report)), 0
+        STATUS_REPORT.write_checker_report(
+            report,
+            0,
+            "port-forwarding",
+            "",
+            "",
+            0,
+            0,
+            stack_profile="full",
+            proxy_enabled=True,
+            proxy_port=8890,
+            proxy_failed=0,
+            proxy_unknown=1,
+            tracker_mode="private",
+            socks5_enabled=True,
+            socks5_port=1081,
+            socks5_failed=1,
+            socks5_unknown=0,
         )
         written = json.loads(report.read_text())
         expected = {
@@ -2372,26 +2860,28 @@ class CheckerReportVerbTests(ScriptTestCase):
         self.assertEqual({key: written[key] for key in expected}, expected)
         self.assertEqual(stat.S_IMODE(report.stat().st_mode), 0o600)
 
-        STATUS_REPORT.verb_write_checker_report(
-            self.report_args(report, **{"http-unknown": "1", "proxy-port": "x"})
+        STATUS_REPORT.write_checker_report(
+            report,
+            0,
+            "port-forwarding",
+            "",
+            "",
+            0,
+            1,
+            stack_profile="full",
+            proxy_enabled=True,
+            proxy_port=8888,
+            proxy_failed=0,
+            proxy_unknown=1,
+            tracker_mode="private",
+            socks5_enabled=True,
+            socks5_port=1081,
+            socks5_failed=1,
+            socks5_unknown=0,
         )
         written = json.loads(report.read_text())
         self.assertFalse(written["webui_reachable"])
         self.assertEqual(written["proxy_port"], 8888)
-
-    def test_unknown_and_missing_options_write_nothing(self) -> None:
-        # The checker ignores this verb's failures so reporting can never change
-        # its verdict; a misspelt option must fail rather than drop a count.
-        report = self.temporary_directory() / "report.json"
-        for args in (
-            [*self.report_args(report), "--proxy-faild", "1"],
-            self.report_args(report)[2:],
-            [*self.report_args(report), "--socks5-port"],
-            [str(report), "0"],
-        ):
-            with self.subTest(args=args[-2:]), self.assertRaises(ValueError):
-                STATUS_REPORT.verb_write_checker_report(args)
-        self.assertFalse(report.exists())
 
 
 if __name__ == "__main__":

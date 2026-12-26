@@ -359,10 +359,21 @@ def verb_stage_assets(raw: list[str]) -> int:
     return 0
 
 
-def verb_check_python_syntax(raw: list[str]) -> int:
-    """`check-python-syntax [--code-dir D] FILE`: parse FILE."""
+def check_python_syntax_file(path: Path, *, code_dir: Path | None = None) -> None:
+    """Validate Python syntax of a staged/read-only file under code_dir."""
     import ast
 
+    source = read_safe_code_text(
+        path, max_bytes=MAX_STAGED_ASSET_BYTES, base_dir=code_dir
+    )
+    try:
+        ast.parse(source, filename=str(path))
+    except SyntaxError as exc:
+        raise ValueError(f"invalid Python syntax in {path}: {exc}") from None
+
+
+def verb_check_python_syntax(raw: list[str]) -> int:
+    """`check-python-syntax [--code-dir D] FILE`: parse FILE."""
     clean = list(raw)
     code_opt: Path | None = None
     if clean[:1] == ["--code-dir"]:
@@ -371,13 +382,7 @@ def verb_check_python_syntax(raw: list[str]) -> int:
         code_opt = Path(clean[1])
         clean = clean[2:]
     (file_arg,) = expect_args("check-python-syntax", clean, 1)
-    source = read_safe_code_text(
-        Path(file_arg), max_bytes=MAX_STAGED_ASSET_BYTES, base_dir=code_opt
-    )
-    try:
-        ast.parse(source, filename=file_arg)
-    except SyntaxError as exc:
-        raise ValueError(f"invalid Python syntax in {file_arg}: {exc}") from None
+    check_python_syntax_file(Path(file_arg), code_dir=code_opt)
     return 0
 
 
@@ -433,15 +438,11 @@ def verb_validate_host_paths(raw: list[str]) -> int:
     return 0
 
 
-def verb_validate_secret_file(raw: list[str]) -> int:
-    """`validate-secret-file FILE...`: require private secrets."""
+def validate_secret_files(paths: list[Path]) -> None:
+    """Verify every secret file is regular, private (0600), owned, and non-empty."""
     import stat
 
-    clean = strip_separator(raw)
-    if not clean:
-        raise ValueError("validate-secret-file requires at least one path")
-    for file_arg in clean:
-        target = Path(file_arg)
+    for target in paths:
         directory, leaf = open_parent_directory(target)
         try:
             if target.parent.name == "secrets":
@@ -457,9 +458,17 @@ def verb_validate_secret_file(raw: list[str]) -> int:
                 info = os.fstat(handle.fileno())
                 check_private_owner(info, regular=True)
                 if stat.S_IMODE(info.st_mode) != 0o600:
-                    raise ValueError(f"{file_arg} must have mode 600")
+                    raise ValueError(f"{target} must have mode 600")
                 if not handle.read(4096).strip():
-                    raise ValueError(f"{file_arg} is missing or empty")
+                    raise ValueError(f"{target} is missing or empty")
         finally:
             os.close(directory)
+
+
+def verb_validate_secret_file(raw: list[str]) -> int:
+    """`validate-secret-file FILE...`: require private secrets."""
+    clean = strip_separator(raw)
+    if not clean:
+        raise ValueError("validate-secret-file requires at least one path")
+    validate_secret_files([Path(file_arg) for file_arg in clean])
     return 0

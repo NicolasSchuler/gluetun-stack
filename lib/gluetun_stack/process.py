@@ -3,10 +3,34 @@
 from __future__ import annotations
 
 import os
+import signal
 import sys
+from typing import Any
 
 from gluetun_stack.errors import CommandTimeout
 from gluetun_stack.verb_args import strip_separator
+
+_TRACKED_SIGNALS: tuple[int, ...] = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+
+def install_signal_handlers(
+    handler: Any,
+    signals: tuple[int, ...] = _TRACKED_SIGNALS,
+) -> dict[int, Any]:
+    """Install handler on each signal not already SIG_IGN; return saved handlers."""
+    saved: dict[int, Any] = {}
+    for sig in signals:
+        prev = signal.getsignal(sig)
+        if prev != signal.SIG_IGN:
+            saved[sig] = signal.signal(sig, handler)
+    return saved
+
+
+def restore_signal_handlers(saved: dict[int, Any]) -> None:
+    """Restore previously replaced signal handlers (idempotent)."""
+    for sig, prev in list(saved.items()):
+        signal.signal(sig, prev)
+    saved.clear()
 
 
 class _BoundedSignal(BaseException):
@@ -50,11 +74,11 @@ def run_bounded(
     *,
     env: dict[str, str] | None = None,
     stderr: int | None = None,
+    abort_on_parent_death: bool = False,
 ) -> tuple[int, bytes]:
     """Capture a subprocess's complete stdout within time and size limits."""
     import math
     import select
-    import signal
     import subprocess
     import threading
     import time
@@ -68,26 +92,26 @@ def run_bounded(
     ):
         raise ValueError("expected positive limits and a command")
     deadline = time.monotonic() + seconds
-    parent_pid = os.getppid()
+    parent_pid = os.getppid() if abort_on_parent_death else 0
+    tracked_signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+    saved_handlers: dict[int, object] = {}
 
     def handle_signal(signum: int, _frame: object) -> None:
         # A stop reaches this process through its group and by its own ID. The
         # second signal must not interrupt the cleanup that the first one began.
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        for sig in saved_handlers:
+            signal.signal(sig, signal.SIG_IGN)
         raise _BoundedSignal(signum)
 
     on_main_thread = threading.current_thread() is threading.main_thread()
-    previous_term = None
-    previous_int = None
-    previous_hup = None
     if on_main_thread:
-        previous_term = signal.signal(signal.SIGTERM, handle_signal)
-        previous_int = signal.signal(signal.SIGINT, handle_signal)
-        previous_hup = signal.signal(signal.SIGHUP, handle_signal)
+        for sig in tracked_signals:
+            prev = signal.getsignal(sig)
+            if prev != signal.SIG_IGN:
+                saved_handlers[sig] = signal.signal(sig, handle_signal)
     process: subprocess.Popen[bytes] | None = None
     completed = False
+    caught_signum: int | None = None
     try:
         try:
             process = subprocess.Popen(  # noqa: S603
@@ -139,7 +163,7 @@ def run_bounded(
                 if not completed:
                     with suppress(ProcessLookupError, PermissionError):
                         os.killpg(process.pid, signal.SIGKILL)
-                    with suppress(OSError):
+                    with suppress(OSError, subprocess.TimeoutExpired):
                         process.wait(timeout=5)
                 if process.stdout is not None:
                     with suppress(OSError):
@@ -148,12 +172,75 @@ def run_bounded(
             raise ValueError("command output contains a NUL byte")
         return (128 + abs(status) if status < 0 else status), bytes(output)
     except _BoundedSignal as exc:
-        return 128 + exc.signum, b""
+        caught_signum = exc.signum
     finally:
         if on_main_thread:
-            signal.signal(signal.SIGTERM, previous_term)
-            signal.signal(signal.SIGINT, previous_int)
-            signal.signal(signal.SIGHUP, previous_hup)
+            for sig, prev in saved_handlers.items():
+                signal.signal(sig, prev)  # type: ignore[arg-type]
+    if caught_signum is not None:
+        prev_handler = saved_handlers.get(caught_signum)
+        if callable(prev_handler) and prev_handler is not signal.default_int_handler:
+            prev_handler(caught_signum, None)
+        return 128 + caught_signum, b""
+    return 1, b""
+
+
+def run_unbounded_group(
+    command: list[str],
+    *,
+    cwd: object = None,
+    env: dict[str, str] | None = None,
+    capture_stdout: bool = False,
+    suppress_stdout: bool = False,
+    stderr: int | None = None,
+    kill_grace_seconds: float = 5.0,
+) -> tuple[int, bytes]:
+    """Run a command in its own process group, reaping the whole group on abort."""
+    import subprocess
+    from contextlib import suppress
+
+    stdout_opt: int | None = (
+        subprocess.PIPE
+        if capture_stdout
+        else (subprocess.DEVNULL if suppress_stdout else None)
+    )
+    proc = subprocess.Popen(  # noqa: S603
+        command,
+        cwd=cwd,  # type: ignore[arg-type]
+        env=env,
+        stdout=stdout_opt,
+        stderr=stderr,
+        start_new_session=True,
+    )
+    completed = False
+    try:
+        if capture_stdout:
+            out, _ = proc.communicate()
+            rc = proc.returncode
+        else:
+            out = b""
+            rc = proc.wait()
+        completed = True
+        return (128 + abs(rc) if rc < 0 else rc), out
+    finally:
+        if not completed:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=kill_grace_seconds)
+            except subprocess.TimeoutExpired:
+                with suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                with suppress(OSError, subprocess.SubprocessError):
+                    proc.wait(timeout=kill_grace_seconds)
+            except OSError:
+                pass
+            # Ensure no orphaned grandchild remains in the interrupted process group.
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        if proc.stdout is not None:
+            with suppress(OSError):
+                proc.stdout.close()
 
 
 def bounded_output(
@@ -165,7 +252,9 @@ def bounded_output(
     always_output: bool = False,
 ) -> int:
     """Capture a subprocess's complete stdout within time and size limits."""
-    status, output = run_bounded(command, seconds, byte_limit, env=env)
+    status, output = run_bounded(
+        command, seconds, byte_limit, env=env, abort_on_parent_death=True
+    )
     if status == 0 or always_output:
         sys.stdout.buffer.write(output)
     return status

@@ -17,7 +17,9 @@ from support import (
     build_start_stack_project,
     install_fake_podman,
     install_fake_runtime_curl,
+    link_project_script,
     read_json_lines,
+    write_cached_executable,
     write_executable,
 )
 
@@ -32,11 +34,11 @@ class RuntimeFixture(ScriptTestCase):
         project = build_start_stack_project(root)
         (project / ".runtime.json").unlink(missing_ok=True)
         for name in ENTRY_POINTS:
-            shutil.copy2(REPO / name, project / name)
+            link_project_script(REPO / name, project / name)
         fake_bin = root / "bin"
         fake_bin.mkdir()
         install_fake_podman(fake_bin)
-        write_executable(project / "update-geoip.sh", "#!/bin/sh\nexit 0\n")
+        write_cached_executable(project / "update-geoip.sh", "#!/bin/sh\nexit 0\n")
         install_fake_runtime_curl(fake_bin)
         env = {
             **os.environ,

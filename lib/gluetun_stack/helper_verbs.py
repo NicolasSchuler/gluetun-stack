@@ -28,6 +28,7 @@ VERBS: dict[str, tuple[str, str]] = {
     "verified-engine": ("runtime", "verb_verified_engine"),
     "verified-compose": ("runtime", "verb_verified_compose"),
     "compose-files": ("compose", "verb_compose_files"),
+    "compose-cli": ("compose_cli", "verb_compose_cli"),
     "monitor-inspect-batch": ("compose_checks", "verb_monitor_inspect_batch"),
     "exported-overrides": ("config_schema", "verb_exported_overrides"),
     "monitor-observe": ("observe", "verb_monitor_observe"),
@@ -57,7 +58,6 @@ VERBS: dict[str, tuple[str, str]] = {
     "validate-compose-mounts": ("compose_checks", "verb_validate_compose_mounts"),
     "compose-settings": ("compose_checks", "verb_compose_settings"),
     "compose-countries": ("compose_checks", "verb_compose_countries"),
-    "compose-inventory": ("compose_checks", "verb_compose_inventory"),
     "validate-countries": ("catalog", "verb_validate_countries"),
     "validate-cities": ("catalog", "verb_validate_cities"),
     "validate-hostnames": ("catalog", "verb_validate_hostnames"),
@@ -88,9 +88,10 @@ VERBS: dict[str, tuple[str, str]] = {
     "geoip-install": ("geoip", "verb_geoip_install"),
     "gunzip-bounded": ("geoip", "verb_gunzip_bounded"),
     "write-checker-fragment": ("status_report", "verb_write_checker_fragment"),
-    "write-checker-report": ("status_report", "verb_write_checker_report"),
     "checker-report-reason": ("status_report", "verb_checker_report_reason"),
-    "confirm-leak-stopped": ("status_report", "verb_confirm_leak_stopped"),
+    "stop-cli": ("teardown", "verb_stop_cli"),
+    "check-cli": ("checker", "verb_check_cli"),
+    "start-cli": ("startup", "verb_start_cli"),
     "journal-append": ("journal", "verb_journal_append"),
     "save-container-log": ("monitor_state", "verb_save_container_log"),
     "write-monitor-status": ("status_report", "verb_write_monitor_status"),
@@ -129,7 +130,7 @@ def failure_report(command: str, exc: BaseException) -> tuple[str, int] | None:
     # that could not be read.
     runtime_command = command.startswith("runtime-")
     # In the checker, 1 means "observed unsafe". Failing to launch it is not.
-    checker_command = command in ("checker-exec", "checker-worker")
+    checker_command = command in ("check-cli", "checker-exec", "checker-worker")
     # OSError contains paths and JSON errors contain input offsets; runtime
     # errors stay bounded and never echo an invalid target or record body.
     detail = (

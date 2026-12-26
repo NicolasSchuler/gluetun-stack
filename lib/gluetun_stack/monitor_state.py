@@ -225,8 +225,13 @@ def _ps_process_info(pid: int, *, utc: bool) -> tuple[str, str, str] | None:
     return proc_state, started, command
 
 
+CHECKER_COMMAND_MARKERS: tuple[str, ...] = ("check-connection.sh", "check-cli")
+
+
 def find_process_holder(
-    pid_file: Path, started_file: Path, expected_command: str
+    pid_file: Path,
+    started_file: Path,
+    expected_command: str | tuple[str, ...],
 ) -> int | None:
     """Return live non-zombie PID if pid/started files match command + kernel lstart."""
     if not pid_file.is_file() or not started_file.is_file():
@@ -252,7 +257,12 @@ def find_process_holder(
     proc_state, utc_started, command = utc_info
     if not proc_state or proc_state.startswith("Z"):
         return None
-    if expected_command not in command:
+    markers = (
+        (expected_command,)
+        if isinstance(expected_command, str)
+        else expected_command
+    )
+    if not any(marker in command for marker in markers):
         return None
 
     if expected_started.startswith("UTC:"):
@@ -316,7 +326,7 @@ def assert_monitor_and_checker_inactive(state_dir: Path) -> None:
         or find_process_holder(
             lock_dir / "checker-pid",
             lock_dir / "checker-started",
-            "check-connection.sh",
+            CHECKER_COMMAND_MARKERS,
         )
         is not None
     ):
@@ -336,16 +346,14 @@ def ensure_private_monitor_dir(state_dir: Path) -> int:
     return open_monitor_directory(monitor_dir)
 
 
-def verb_save_container_log(raw: list[str]) -> int:
-    """`save-container-log STATE_DIR`: keep stdin's redacted log."""
+def save_container_log(state_dir: Path, raw_text: str) -> None:
+    """Save a redacted tail of container logs to .monitor/gluetun-last.log."""
     from gluetun_stack.diagnose_redact import (
         build_diagnostic_path_replacements,
         collect_local_secret_scrub_values,
         redact_diagnostic_text,
     )
 
-    (state_arg,) = expect_args("save-container-log", raw, 1)
-    state_dir = Path(state_arg)
     secret_literals: set[str] = set()
     path_replacements: list[tuple[str, str]] = []
     with suppress(OSError, ValueError):
@@ -353,7 +361,7 @@ def verb_save_container_log(raw: list[str]) -> int:
     with suppress(OSError, ValueError):
         path_replacements = build_diagnostic_path_replacements(state_dir, state_dir)
     log_text = redact_diagnostic_text(
-        sys.stdin.read(262144),
+        raw_text[:262144],
         path_replacements=path_replacements,
         secret_literals=secret_literals,
     ).strip()
@@ -369,4 +377,10 @@ def verb_save_container_log(raw: list[str]) -> int:
             )
         finally:
             os.close(mon_fd)
+
+
+def verb_save_container_log(raw: list[str]) -> int:
+    """`save-container-log STATE_DIR`: keep stdin's redacted log."""
+    (state_arg,) = expect_args("save-container-log", raw, 1)
+    save_container_log(Path(state_arg), sys.stdin.read(262144))
     return 0

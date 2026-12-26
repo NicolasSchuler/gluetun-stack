@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import atexit
+import compileall
 import contextlib
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -37,6 +39,7 @@ LIB = REPO / "lib"
 if str(LIB) not in sys.path:
     sys.path.insert(0, str(LIB))
 
+import cli_main as _cli_main  # noqa: E402
 from gluetun_stack import helper_verbs as _helper_verbs  # noqa: E402
 from gluetun_stack import journal  # noqa: E402
 from gluetun_stack import runtime as _runtime  # noqa: E402
@@ -67,17 +70,37 @@ ENTRY_POINTS = (
 )
 
 
+def hardlink_or_copy(src: str | Path, dst: str | Path) -> str:
+    """Hardlink immutable files across same-volume temp dirs; fall back to copy."""
+    src_path, dst_path = Path(src), Path(dst)
+    try:
+        os.link(src_path, dst_path)
+        return str(dst_path)
+    except OSError:
+        return str(shutil.copy2(src_path, dst_path))
+
+
+def link_project_script(src: Path, dst: Path) -> None:
+    """Replace dst with a hardlink (or copy fallback) to immutable repo script src."""
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    hardlink_or_copy(src, dst)
+
+
 def copy_project_files(project: Path, *names: str) -> None:
     """Copies lib/ and the named root scripts into a disposable project."""
-    shutil.copytree(LIB, project / "lib", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(LIB, project / "lib", copy_function=hardlink_or_copy)
     for name in names:
-        shutil.copy2(REPO / name, project / name)
+        src = REPO / name
+        dst = project / name
+        if name == "compose.yaml":
+            shutil.copy2(src, dst)
+        else:
+            hardlink_or_copy(src, dst)
     for compose_src in sorted(REPO.glob("compose*.yaml")):
-        if compose_src.name == "compose.yaml" and "compose.yaml" in names:
-            continue
         if compose_src.name == "compose.yaml":
             continue
-        shutil.copy2(compose_src, project / compose_src.name)
+        hardlink_or_copy(compose_src, project / compose_src.name)
     if os.environ.get("TEST_CONTAINER_ENGINE") == "docker":
         record = project / ".runtime.json"
         record.write_text(
@@ -94,11 +117,20 @@ def copy_project_files(project: Path, *names: str) -> None:
 
 
 def write_executable(path: Path, content: str) -> None:
-    if path.is_symlink():
+    if path.exists() or path.is_symlink():
         path.unlink()
     path.write_text(textwrap.dedent(content).lstrip())
     path.chmod(0o755)
 
+
+def write_cached_executable(path: Path, content: str) -> None:
+    """Write a read-only content-addressed executable once and hardlink into path."""
+    normalized = textwrap.dedent(content).lstrip()
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+    cached = _ensure_cached_file(f"exec-{digest}.sh", normalized)
+    if path.exists() or path.is_symlink():
+        path.unlink()
+    hardlink_or_copy(cached, path)
 
 def read_json_lines(path: Path) -> list[Any]:
     """Decode fake logs. Engine entries are objects and wget entries are arrays."""
@@ -245,22 +277,42 @@ def gluetun_environment() -> dict[str, str]:
     }
 
 
+SHARED_CACHE_ENV = "GLUETUN_TEST_SHARED_CACHE"
 _FAKE_CACHE_DIR: Path | None = None
+_WORKER_SOCK_PATH: Path | None = None
+_WORKER_SERVER_PROC: subprocess.Popen[bytes] | None = None
 
 
 def _fake_cache_dir() -> Path:
     global _FAKE_CACHE_DIR
     if _FAKE_CACHE_DIR is None:
-        tmp = tempfile.mkdtemp(prefix="gluetun-test-fakes-")
-        _FAKE_CACHE_DIR = Path(tmp)
-        atexit.register(shutil.rmtree, tmp, True)
+        shared = os.environ.get(SHARED_CACHE_ENV)
+        if shared and Path(shared).is_dir():
+            _FAKE_CACHE_DIR = Path(shared)
+        else:
+            tmp = tempfile.mkdtemp(prefix="gluetun-test-fakes-")
+            _FAKE_CACHE_DIR = Path(tmp)
+            atexit.register(shutil.rmtree, tmp, True)
     return _FAKE_CACHE_DIR
+
+
+def _write_atomic_executable(path: Path, content: str) -> Path:
+    if path.exists():
+        return path
+    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    tmp.write_text(textwrap.dedent(content).lstrip())
+    tmp.chmod(0o555)
+    try:
+        tmp.replace(path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+    return path
 
 
 def _ensure_cached_file(name: str, content: str) -> Path:
     path = _fake_cache_dir() / name
     if not path.exists():
-        write_executable(path, content)
+        _write_atomic_executable(path, content)
     return path
 
 
@@ -271,7 +323,6 @@ def _symlink_cached(
     target = fake_bin / target_name
     target.unlink(missing_ok=True)
     target.symlink_to(cached)
-
 
 _FAKE_ENGINE_PY = r"""
 import io
@@ -1072,6 +1123,12 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                 }
                 if state.get("health") is not None:
                     state_obj["Health"] = {"Status": state["health"]}
+                extra_inspect = json.loads(
+                    env.get("FAKE_INSPECT_EXTRA_CONTAINERS", "{}")
+                )
+                if cid in extra_inspect:
+                    items.append(extra_inspect[cid])
+                    continue
                 items.append(
                     {
                         "Id": cid,
@@ -1137,6 +1194,12 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                     f"{prefix}{status_str}\t{str(state['running']).lower()}\t{exit_str}"
                     f"\t0\t{img_id}\t{health_str}"
                 )
+        elif "range .HostConfig.DnsSearch" in template and "#SEARCH#" not in template:
+            if env.get("FAKE_PROXY_DNS_INSPECT_EXIT"):
+                return int(env["FAKE_PROXY_DNS_INSPECT_EXIT"])
+            proxy_search = env.get("FAKE_PROXY_DNS_SEARCH", ".")
+            if proxy_search:
+                out_print(proxy_search)
         elif "range .HostConfig.Dns" in template:
             if env.get("FAKE_DNS_INSPECT_EXIT"):
                 return int(env["FAKE_DNS_INSPECT_EXIT"])
@@ -1155,15 +1218,27 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
             else:
                 out_print(dns_val)
         elif "range .Config.Env" in template:
-            gluetun_env = {
-                **GLUETUN_ENV,
-                "VPN_PORT_FORWARDING": "off",
-                "PORT_FORWARD_ONLY": "off",
-                "SECURE_CORE_ONLY": "off",
-            }
-            gluetun_env.update(json.loads(env.get("FAKE_GLUETUN_ENV", "{}")))
-            for key, value in gluetun_env.items():
-                out_print(f"{key}={value}")
+            if args[-1] == "proxy-id":
+                proxy_env = {
+                    "PROXY_LISTEN_ADDRESS": "0.0.0.0:8888",
+                    "PROXY_UPSTREAM_HOST": "gluetun-proxy-upstream",
+                    "PROXY_UPSTREAM_PORT": "8889",
+                    "PROXY_CLIENTS_SELF_HOST": "vpn-proxy-clients-net",
+                }
+                proxy_env.update(json.loads(env.get("FAKE_PROXY_ENV", "{}")))
+                for key, value in proxy_env.items():
+                    if value is not None:
+                        out_print(f"{key}={value}")
+            else:
+                gluetun_env = {
+                    **GLUETUN_ENV,
+                    "VPN_PORT_FORWARDING": "off",
+                    "PORT_FORWARD_ONLY": "off",
+                    "SECURE_CORE_ONLY": "off",
+                }
+                gluetun_env.update(json.loads(env.get("FAKE_GLUETUN_ENV", "{}")))
+                for key, value in gluetun_env.items():
+                    out_print(f"{key}={value}")
         elif "RestartCount" in template:
             if ".State.RestartCount" in template:
                 out_print(
@@ -1256,6 +1331,23 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
             "\n".join(sorted(removed_networks)) + "\n"
         )
     elif command == "ps" and "{{.ID}}" in args and "--no-trunc" in args:
+        if any(arg.startswith("network=") for arg in args):
+            net_filter = next(
+                arg.split("=", 1)[1] for arg in args if arg.startswith("network=")
+            )
+            if "vpn-clients" in net_filter:
+                if env.get("FAKE_CLIENTS_NET_LIST_EXIT"):
+                    return int(env["FAKE_CLIENTS_NET_LIST_EXIT"])
+                members = env.get("FAKE_CLIENTS_NET_CONTAINERS", "proxy-id")
+                if members:
+                    out_print(members)
+                return 0
+            if env.get("FAKE_UPSTREAM_NET_LIST_EXIT"):
+                return int(env["FAKE_UPSTREAM_NET_LIST_EXIT"])
+            members = env.get("FAKE_UPSTREAM_NET_CONTAINERS", "gluetun-id\nproxy-id")
+            if members:
+                out_print(members)
+            return 0
         # The monitor's list of the project's containers.
         if env.get("FAKE_PROJECT_LIST_EXIT"):
             return int(env["FAKE_PROJECT_LIST_EXIT"])
@@ -1269,8 +1361,16 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                 out_print("x" * 300000)
                 return 0
         marker = env.get("FAKE_COMPOSE_DOWN_MARKER")
+        extra_services = set(env.get("FAKE_EXTRA_SERVICES", "").split())
         if not env.get("FAKE_PS_MISSING") and not (marker and Path(marker).exists()):
             for service, identifier in SERVICE_IDS.items():
+                if (
+                    service == "vpn-proxy"
+                    and env.get("VPN_PROXY_ENABLED", "0") != "1"
+                    and "vpn-proxy" not in extra_services
+                    and identifier not in tick_state
+                ):
+                    continue
                 if (
                     service not in tick_state.get("missing", [])
                     and identifier not in removed_containers
@@ -1429,6 +1529,15 @@ def _run_fake_engine_locked(argv, env, stdout, stderr, cwd):
                             "FAKE_IP6TABLES_RULES", DEFAULT_IP6TABLES_RULES
                         ).rstrip("\n")
                     )
+        elif "ip -o link show dev tun0" in joined:
+            if env.get("FAKE_TUN0_LINK_EXIT"):
+                return int(env["FAKE_TUN0_LINK_EXIT"])
+            out_print(
+                env.get(
+                    "FAKE_TUN0_LINK",
+                    "3: tun0: <POINTOPOINT,UP> mtu 1380 qdisc noqueue state UNKNOWN",
+                )
+            )
         elif "ip -o addr show" in joined:
             out_print(r"1: lo    inet 127.0.0.1/8 scope host lo\       "
                       r"valid_lft forever preferred_lft forever")
@@ -1549,18 +1658,27 @@ if __name__ == "__main__":
 """
 
 
-def _start_fake_engine_server(cache: Path, impl_module) -> tuple[Path, Path]:
+def _serve_fake_engine_socket(cache: Path, impl_module: Any, sock_path: Path) -> None:
     import io
     import socketserver
     import threading
     from contextlib import suppress
 
     helper_lock = threading.Lock()
-    short_raw = tempfile.mkdtemp(prefix="gt-", dir="/tmp")
-    short_dir = Path(short_raw)
-    short_dir.chmod(0o700)
-    atexit.register(shutil.rmtree, str(short_dir), True)
-    sock_path = short_dir / "e.sock"
+    cached_engine_targets = {
+        p.resolve()
+        for p in (cache / "sockclient", cache / "fake-engine.sh")
+        if p.exists()
+    }
+
+    def _is_cached_fake_engine(cmd_name: str, path_env: str | None) -> bool:
+        resolved = shutil.which(cmd_name, path=path_env)
+        if not resolved:
+            return False
+        try:
+            return Path(resolved).resolve() in cached_engine_targets
+        except OSError:
+            return False
 
     def _fast_verified_call(
         helper_args: list[str],
@@ -1617,6 +1735,87 @@ def _start_fake_engine_server(cache: Path, impl_module) -> tuple[Path, Path]:
         out_buf.write(out_bytes.getvalue().decode("utf-8", errors="surrogateescape"))
         return status
 
+    def _run_bounded_inner(
+        raw_args: list[str],
+        env_dict: dict[str, str],
+        stdin_bytes: bytes,
+        cwd: str,
+    ) -> tuple[int, bytes, bytes]:
+        clean = list(raw_args)
+        always_out = False
+        while clean and clean[0] == "--always-output":
+            always_out = True
+            clean.pop(0)
+        clean = _strip_separator(clean)
+        if len(clean) < 3:
+            raise ValueError(
+                "bounded-output requires seconds, byte_limit, and command"
+            )
+        seconds = float(clean[0])
+        byte_limit = int(clean[1])
+        cmd = clean[2:]
+        if (
+            cmd[0] in ("podman", "docker", "docker-compose")
+            and _is_cached_fake_engine(cmd[0], env_dict.get("PATH"))
+            and not env_dict.get("FAKE_INFO_PID_FILE")
+            and not env_dict.get("FAKE_INFO_SLEEP")
+            and not env_dict.get("FAKE_STOP_STALL")
+        ):
+            c_out, c_err = io.StringIO(), io.StringIO()
+            status = impl_module.run_fake_engine(
+                ["fake-engine.py", *cmd], dict(env_dict), c_out, c_err, cwd
+            )
+            raw_out = c_out.getvalue().encode("utf-8", errors="surrogateescape")
+            err_b = c_err.getvalue().encode("utf-8", errors="surrogateescape")
+        else:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    input=stdin_bytes,
+                    capture_output=True,
+                    cwd=cwd or None,
+                    env=env_dict,
+                    timeout=seconds,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                from gluetun_stack.errors import CommandTimeout
+
+                raise CommandTimeout(seconds) from exc
+            status = (
+                128 + abs(proc.returncode)
+                if proc.returncode < 0
+                else proc.returncode
+            )
+            raw_out = proc.stdout
+            err_b = proc.stderr
+        if len(raw_out) > byte_limit:
+            raise ValueError(f"command output exceeds {byte_limit} bytes")
+        if status == 0 and b"\0" in raw_out:
+            raise ValueError("command output contains a NUL byte")
+        return status, (raw_out if status == 0 or always_out else b""), err_b
+
+    def _fast_bounded_call(
+        raw_args: list[str],
+        env_dict: dict[str, str],
+        stdin_bytes: bytes,
+        cwd: str,
+    ) -> tuple[int, bytes, bytes]:
+        try:
+            return _run_bounded_inner(raw_args, env_dict, stdin_bytes, cwd)
+        except Exception as exc:
+            report = _helper_verbs.failure_report("bounded-output", exc)
+            if report is None:
+                raise
+            message, status = report
+            return (
+                status,
+                b"",
+                f"stack-helpers: {message}\n".encode(
+                    "utf-8", errors="surrogateescape"
+                ),
+            )
+
     def _recv_exact(sock, size: int) -> bytes:
         buf = bytearray()
         while len(buf) < size:
@@ -1638,14 +1837,21 @@ def _start_fake_engine_server(cache: Path, impl_module) -> tuple[Path, Path]:
         )
 
     class Handler(socketserver.BaseRequestHandler):
-        def _send_framed(
-            self, status: int, out_buf: io.StringIO, err_buf: io.StringIO
+        def _send_framed_bytes(
+            self, status: int, out_b: bytes, err_b: bytes
         ) -> None:
-            out_b = out_buf.getvalue().encode("utf-8", errors="surrogateescape")
-            err_b = err_buf.getvalue().encode("utf-8", errors="surrogateescape")
             header = struct.pack("<III", status & 0xFF, len(out_b), len(err_b))
             with suppress(BrokenPipeError, ConnectionResetError, OSError):
                 self.request.sendall(header + out_b + err_b)
+
+        def _send_framed(
+            self, status: int, out_buf: io.StringIO, err_buf: io.StringIO
+        ) -> None:
+            self._send_framed_bytes(
+                status,
+                out_buf.getvalue().encode("utf-8", errors="surrogateescape"),
+                err_buf.getvalue().encode("utf-8", errors="surrogateescape"),
+            )
 
         def handle(self) -> None:
             try:
@@ -1661,12 +1867,8 @@ def _start_fake_engine_server(cache: Path, impl_module) -> tuple[Path, Path]:
                     if sep:
                         env_dict[key] = val
                 stdin_len = _recv_u32(self.request)
-                stdin_text = (
-                    _recv_exact(self.request, stdin_len).decode(
-                        "utf-8", errors="surrogateescape"
-                    )
-                    if stdin_len
-                    else ""
+                stdin_bytes = (
+                    _recv_exact(self.request, stdin_len) if stdin_len else b""
                 )
             except (EOFError, OSError):
                 return
@@ -1679,7 +1881,71 @@ def _start_fake_engine_server(cache: Path, impl_module) -> tuple[Path, Path]:
                 self._send_framed(status, out_buf, err_buf)
                 return
 
+            if mode == b"B":
+                # Lock-free bounded-output fast path so parallel egress legs
+                # (including FAKE_EGRESS_RENDEZVOUS) never serialize on helper_lock.
+                status, out_b, err_b = _fast_bounded_call(
+                    args_list[1:], env_dict, stdin_bytes, cwd
+                )
+                self._send_framed_bytes(status, out_b, err_b)
+                return
+
+            if mode in (b"C", b"L"):
+                in_txt = io.TextIOWrapper(
+                    io.BytesIO(stdin_bytes),
+                    encoding="utf-8",
+                    errors="surrogateescape",
+                )
+                out_raw = io.BytesIO()
+                err_raw = io.BytesIO()
+                out_txt = io.TextIOWrapper(
+                    out_raw,
+                    encoding="utf-8",
+                    errors="surrogateescape",
+                    write_through=True,
+                )
+                err_txt = io.TextIOWrapper(
+                    err_raw,
+                    encoding="utf-8",
+                    errors="surrogateescape",
+                    write_through=True,
+                )
+                entry = _cli_main.main if mode == b"L" else _helper_verbs.main
+                with helper_lock:
+                    old_in, old_out, old_err = sys.stdin, sys.stdout, sys.stderr
+                    old_env = dict(os.environ)
+                    old_cwd = Path.cwd()
+                    sys.stdin, sys.stdout, sys.stderr = in_txt, out_txt, err_txt
+                    os.environ.clear()
+                    os.environ.update(env_dict)
+                    if cwd:
+                        os.chdir(cwd)
+                    try:
+                        try:
+                            status = entry(args_list)
+                        except SystemExit as exc:
+                            code = exc.code
+                            status = (
+                                0
+                                if code is None
+                                else (int(code) if isinstance(code, int) else 1)
+                            )
+                    finally:
+                        out_txt.flush()
+                        err_txt.flush()
+                        sys.stdin, sys.stdout, sys.stderr = old_in, old_out, old_err
+                        os.environ.clear()
+                        os.environ.update(old_env)
+                        os.chdir(old_cwd)
+                self._send_framed_bytes(status, out_raw.getvalue(), err_raw.getvalue())
+                return
+
             if mode == b"H":
+                stdin_text = (
+                    stdin_bytes.decode("utf-8", errors="surrogateescape")
+                    if stdin_bytes
+                    else ""
+                )
                 if args_list[:1] == ["env-value"]:
                     clean_ev = _strip_separator(args_list[1:])
                     if len(clean_ev) == 2 and not Path(clean_ev[0]).is_absolute():
@@ -1712,24 +1978,94 @@ def _start_fake_engine_server(cache: Path, impl_module) -> tuple[Path, Path]:
                 ["fake-engine.py", *args_list], env_dict, out_buf, err_buf, cwd
             )
             self._send_framed(status, out_buf, err_buf)
-
     class Server(socketserver.ThreadingUnixStreamServer):
         daemon_threads = True
         request_queue_size = 128
 
     server = Server(str(sock_path), Handler)
-    atexit.register(server.server_close)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+
+    def _watch_parent_stdin() -> None:
+        with suppress(OSError):
+            while sys.stdin.buffer.read(64):
+                pass
+        with suppress(OSError):
+            sock_path.unlink(missing_ok=True)
+        os._exit(0)
+
+    threading.Thread(target=_watch_parent_stdin, daemon=True).start()
+    sys.stdout.write("READY\n")
+    sys.stdout.flush()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+
+
+def _serve_fake_engine_cli(cache_str: str, impl_str: str, sock_str: str) -> None:
+    cache = Path(cache_str)
+    impl = Path(impl_str)
+    sock_path = Path(sock_str)
+    spec = importlib.util.spec_from_file_location("fake_engine_impl", impl)
+    assert spec and spec.loader
+    impl_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(impl_module)
+    _serve_fake_engine_socket(cache, impl_module, sock_path)
+
+
+def _start_fake_engine_server(cache: Path, impl: Path) -> tuple[Path, Path]:
+    global _WORKER_SERVER_PROC
+    short_raw = tempfile.mkdtemp(prefix="gt-", dir="/tmp")
+    short_dir = Path(short_raw)
+    short_dir.chmod(0o700)
+    sock_path = short_dir / "e.sock"
+
+    code = (
+        f"import sys; "
+        f"sys.path.insert(0, {str(REPO / 'tests')!r}); "
+        f"sys.path.insert(0, {str(LIB)!r}); "
+        f"import support; "
+        f"support._serve_fake_engine_cli("
+        f"{str(cache)!r}, {str(impl)!r}, {str(sock_path)!r})"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-S", "-c", code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    _WORKER_SERVER_PROC = proc
+
+    def _cleanup_server() -> None:
+        with contextlib.suppress(OSError):
+            if proc.stdin is not None:
+                proc.stdin.close()
+        with contextlib.suppress(OSError):
+            if proc.stdout is not None:
+                proc.stdout.close()
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            proc.terminate()
+            proc.wait(timeout=2)
+        with contextlib.suppress(OSError):
+            proc.kill()
+        shutil.rmtree(str(short_dir), ignore_errors=True)
+
+    atexit.register(_cleanup_server)
+    ready_line = proc.stdout.readline() if proc.stdout is not None else b""
+    if ready_line.strip() != b"READY" or not sock_path.exists():
+        _cleanup_server()
+        raise RuntimeError("fake-engine RPC server failed to start")
     return sock_path, short_dir
 
 
 _SOCK_CLIENT_C = r"""
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -1758,60 +2094,125 @@ static int write_str(int fd, const char *s) {
     return write_u32(fd, n) < 0 || (n > 0 && write_all(fd, s, n) < 0) ? -1 : 0;
 }
 
-int main(int argc, char **argv) {
-    if (argc < 4) return 125;
-    const char *sock_path = argv[1];
-    char mode = argv[2][0];
-    int read_stdin = argv[3][0] == '1';
-    int send_env = mode != 'H';
+static int is_set(const char *name) {
+    const char *v = getenv(name);
+    return v != NULL && v[0] != '\0';
+}
 
+static int ends_with(const char *s, const char *suffix) {
+    size_t sl = strlen(s), sufl = strlen(suffix);
+    return sl >= sufl && memcmp(s + sl - sufl, suffix, sufl) == 0;
+}
+
+static int in_list(const char *val, const char *const *list) {
+    for (int i = 0; list[i] != NULL; i++) {
+        if (strcmp(val, list[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int try_read_sock_file(const char *dir, size_t dlen, char *out, size_t out_sz) {
+    if (dlen == 0 || dlen + 12 >= 4096) return 0;
+    char pbuf[4096];
+    memcpy(pbuf, dir, dlen);
+    memcpy(pbuf + dlen, "/.sock-path", 12);
+    int fd = open(pbuf, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, out, out_sz - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r')) n--;
+    out[n] = '\0';
+    struct stat st;
+    if (n == 0 || stat(out, &st) != 0 || !S_ISSOCK(st.st_mode)) {
+        out[0] = '\0';
+        return 0;
+    }
+    return 1;
+}
+
+static int read_sock_path(const char *argv0, char *out, size_t out_sz) {
+    const char *slash = strrchr(argv0, '/');
+    if (slash) {
+        return try_read_sock_file(argv0, (size_t)(slash - argv0), out, out_sz);
+    }
+    const char *path_env = getenv("PATH");
+    if (!path_env) return 0;
+    size_t blen = strlen(argv0);
+    const char *p = path_env;
+    while (*p) {
+        const char *colon = strchr(p, ':');
+        size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
+        if (dlen > 0 && dlen + 1 + blen < 4096) {
+            char cand[4096];
+            memcpy(cand, p, dlen);
+            cand[dlen] = '/';
+            memcpy(cand + dlen + 1, argv0, blen + 1);
+            if (access(cand, X_OK) == 0) {
+                return try_read_sock_file(p, dlen, out, out_sz);
+            }
+        }
+        if (!colon) break;
+        p = colon + 1;
+    }
+    return 0;
+}
+
+static int send_rpc(
+    const char *sock_path, char mode, int read_stdin,
+    int payload_argc, char **payload_argv
+) {
+    int send_env = mode != 'H';
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return 125;
+    if (fd < 0) return -1;
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         close(fd);
-        return 125;
+        return -1;
     }
 
     char cwd[4096];
     if (!getcwd(cwd, sizeof(cwd))) cwd[0] = '\0';
-    if (write_all(fd, &mode, 1) < 0 || write_str(fd, cwd) < 0) return 125;
+    if (write_all(fd, &mode, 1) < 0 || write_str(fd, cwd) < 0) {
+        close(fd);
+        return 125;
+    }
 
-    uint32_t payload_argc = (uint32_t)(argc - 4);
-    if (write_u32(fd, payload_argc) < 0) return 125;
-    for (int i = 4; i < argc; i++) {
-        if (write_str(fd, argv[i]) < 0) return 125;
+    if (write_u32(fd, (uint32_t)payload_argc) < 0) { close(fd); return 125; }
+    for (int i = 0; i < payload_argc; i++) {
+        if (write_str(fd, payload_argv[i]) < 0) { close(fd); return 125; }
     }
 
     uint32_t envc = 0;
     if (send_env) {
         for (char **e = environ; *e; e++) envc++;
     }
-    if (write_u32(fd, envc) < 0) return 125;
+    if (write_u32(fd, envc) < 0) { close(fd); return 125; }
     if (send_env) {
         for (char **e = environ; *e; e++) {
-            if (write_str(fd, *e) < 0) return 125;
+            if (write_str(fd, *e) < 0) { close(fd); return 125; }
         }
     }
 
     if (read_stdin) {
         size_t cap = 16384, len = 0;
         char *inbuf = (char *)malloc(cap);
-        if (!inbuf) return 125;
+        if (!inbuf) { close(fd); return 125; }
         for (;;) {
             if (len == cap) {
                 cap *= 2;
                 char *nb = (char *)realloc(inbuf, cap);
-                if (!nb) { free(inbuf); return 125; }
+                if (!nb) { free(inbuf); close(fd); return 125; }
                 inbuf = nb;
             }
             ssize_t n = read(0, inbuf + len, cap - len);
             if (n < 0) {
                 if (errno == EINTR) continue;
                 free(inbuf);
+                close(fd);
                 return 125;
             }
             if (n == 0) break;
@@ -1820,11 +2221,12 @@ int main(int argc, char **argv) {
         if (write_u32(fd, (uint32_t)len) < 0 ||
             (len > 0 && write_all(fd, inbuf, len) < 0)) {
             free(inbuf);
+            close(fd);
             return 125;
         }
         free(inbuf);
     } else {
-        if (write_u32(fd, 0) < 0) return 125;
+        if (write_u32(fd, 0) < 0) { close(fd); return 125; }
     }
     shutdown(fd, SHUT_WR);
 
@@ -1865,195 +2267,403 @@ int main(int argc, char **argv) {
     close(fd);
     return status;
 }
+
+static int exec_python(int isolated, int argc, char **argv, const char *prefix_arg) {
+    int extra = 1 + (isolated ? 1 : 0) + (prefix_arg ? 1 : 0);
+    char **nargv = (char **)malloc((size_t)(argc + extra + 1) * sizeof(char *));
+    if (!nargv) return 125;
+    int idx = 0;
+    nargv[idx++] = (char *)REAL_PYTHON;
+    if (isolated) nargv[idx++] = (char *)"-S";
+    if (prefix_arg) nargv[idx++] = (char *)prefix_arg;
+    for (int i = 0; i < argc; i++) nargv[idx++] = argv[i];
+    nargv[idx] = NULL;
+    execv(REAL_PYTHON, nargv);
+    return 127;
+}
+
+static int dispatch_python3(const char *sock, int argc, char **argv) {
+    static const char *const v_cmds[] = {
+        "verified-engine", "verified-compose", "runtime-resolve-endpoint", NULL
+    };
+    static const char *const h_piped[] = {
+        "gluetun-settings", "qbt-preferences", "namespace-snapshot",
+        "ipv6-global-routes", "compose-settings", "monitor-inspect-batch",
+        "compose-countries", "runtime-fields", "control-status",
+        "sanitize-lines", NULL
+    };
+    static const char *const h_arg[] = {
+        "canonical-ipv4", "canonical-ipv6", "validate-https-url",
+        "validate-countries", "runtime-record", "docker-loopback-version",
+        "env-value", "compose-files", NULL
+    };
+    static const char *const c_arg[] = {
+        "stack-topology", "stack-dns-config", "runtime-init", "compose-ready",
+        "runtime-note", "monitor-observe", "signature-changes",
+        "startup-check-save", "startup-check-take",
+        "write-checker-fragment", "checker-state-write", "checker-state-read",
+        "checker-report-reason", "journal-append",
+        "write-monitor-status", "emit-progress", "exported-overrides",
+        "resolve-state-dir", "ensure-proxy-secrets", "curl-proxy-config",
+        "qbt-prepare-config", "qbt-config", "qbt-sync-watched-folders",
+        "validate-host-paths", "validate-secret-file", "validate-cities",
+        "validate-hostnames", "validate-wireguard-mtu", "parse-link-mtu",
+        "servers-for-selection", "countries-for-mode", "proton-server",
+        "write-env", "check-python-syntax", "port-in-use", NULL
+    };
+    static const char *const c_piped[] = {
+        "validate-network-internal", "validate-compose-mounts",
+        "runtime-save", NULL
+    };
+
+    if (argc >= 2 && (ends_with(argv[1], "/lib/stack_helpers.py") ||
+                      ends_with(argv[1], "/lib/stack_entry.py"))) {
+        if (argc >= 3 && sock[0] &&
+            !is_set("TEST_PRODUCTION_HELPERS") &&
+            !is_set("FAKE_INFO_PID_FILE") &&
+            !is_set("FAKE_INFO_SLEEP") &&
+            !is_set("FAKE_PODMAN_COMPOSE_CHILD")) {
+            const char *verb = argv[2];
+            int rc = -1;
+            if (in_list(verb, v_cmds)) {
+                rc = send_rpc(sock, 'V', 0, argc - 2, argv + 2);
+            } else if (strcmp(verb, "bounded-output") == 0) {
+                int b_stdin = 0;
+                for (int i = 3; i < argc; i++) {
+                    if (strcmp(argv[i], "-") == 0) {
+                        b_stdin = 1;
+                        break;
+                    }
+                }
+                if (!(b_stdin && isatty(0))) {
+                    rc = send_rpc(sock, 'B', b_stdin, argc - 2, argv + 2);
+                }
+            } else if (in_list(verb, h_piped)) {
+                rc = send_rpc(sock, 'H', 1, argc - 2, argv + 2);
+            } else if (in_list(verb, h_arg)) {
+                rc = send_rpc(sock, 'H', 0, argc - 2, argv + 2);
+            } else if (in_list(verb, c_arg)) {
+                rc = send_rpc(sock, 'C', 0, argc - 2, argv + 2);
+            } else if (in_list(verb, c_piped)) {
+                rc = send_rpc(sock, 'C', 1, argc - 2, argv + 2);
+            }
+            if (rc >= 0) return rc;
+        }
+        return exec_python(1, argc - 1, argv + 1, NULL);
+    }
+    if (argc >= 2 && ends_with(argv[1], "/lib/cli_main.py")) {
+        static const char *const cli_fast_cmds[] = {
+            "config", "countries", "completion", "key", "qbt-password",
+            "runtime", "status", "history", "alerts", "launchd",
+            "migrate", "init", "version", NULL
+        };
+        if (argc >= 3 && sock[0] &&
+            !is_set("TEST_PRODUCTION_HELPERS") &&
+            !is_set("FAKE_INFO_PID_FILE") &&
+            !is_set("FAKE_INFO_SLEEP") &&
+            !is_set("FAKE_PODMAN_COMPOSE_CHILD") &&
+            in_list(argv[2], cli_fast_cmds)) {
+            int interactive_tty = isatty(0) && (
+                strcmp(argv[2], "init") == 0 ||
+                strcmp(argv[2], "qbt-password") == 0
+            );
+            int l_stdin = 0;
+            for (int i = 3; i < argc; i++) {
+                if (ends_with(argv[i], "-stdin") || strcmp(argv[i], "-") == 0) {
+                    l_stdin = 1;
+                    break;
+                }
+            }
+            if (!interactive_tty && !(l_stdin && isatty(0))) {
+                int rc = send_rpc(sock, 'L', l_stdin, argc - 2, argv + 2);
+                if (rc >= 0) return rc;
+            }
+        }
+        return exec_python(1, argc - 1, argv + 1, NULL);
+    }
+    if (argc >= 2 && (ends_with(argv[1], "/lib/monitor-files.py") ||
+                      ends_with(argv[1], "/lib/geoip-lookup.py") ||
+                      ends_with(argv[1], "/lib/select-countries.py"))) {
+        return exec_python(1, argc - 1, argv + 1, NULL);
+    }
+    return exec_python(0, argc - 1, argv + 1, NULL);
+}
+
+static int any_meta_var_set(void) {
+    static const char *const meta[] = {
+        "RUNTIME_METADATA_LOG", "FAKE_METADATA_FAILS_AFTER_ECHO",
+        "FAKE_METADATA_FAILS_AFTER_VM", "FAKE_ENDPOINT_AFTER_ECHO",
+        "FAKE_METADATA_OVERSIZED", "FAKE_CONNECTIONS",
+        "FAKE_CONTEXT_EXIT", "FAKE_DOCKER_CONTEXTS",
+        "FAKE_MACHINE_LIST_EXIT", "FAKE_MACHINES",
+        "FAKE_MACHINE_INSPECT_EXIT", "FAKE_MACHINE_ROOTFUL",
+        "FAKE_COMPOSE_PLUGIN_MISSING", "FAKE_COMPOSE_VERSION",
+        "FAKE_STANDALONE_VERSION", "FAKE_PODMAN_COMPOSE_VERSION_OUTPUT",
+        NULL
+    };
+    for (int i = 0; meta[i] != NULL; i++) {
+        if (is_set(meta[i])) return 1;
+    }
+    return 0;
+}
+
+static int dispatch_engine(const char *base, const char *sock, int argc, char **argv) {
+    if (!any_meta_var_set()) {
+        const char *a1 = argc > 1 ? argv[1] : "";
+        const char *a2 = argc > 2 ? argv[2] : "";
+        const char *a3 = argc > 3 ? argv[3] : "";
+        if (strcmp(base, "podman") == 0) {
+            if (strcmp(a1, "system") == 0 && strcmp(a2, "connection") == 0 &&
+                strcmp(a3, "list") == 0) {
+                fputs(
+                    "[{\"Name\":\"podman-machine-default\",\"Default\":true,"
+                    "\"URI\":\"ssh://user@127.0.0.1:5555/run/user/501/podman/podman.sock\","
+                    "\"Identity\":\"/tmp/fake-podman-identity\"}]\n",
+                    stdout
+                );
+                return 0;
+            }
+            if (strcmp(a1, "machine") == 0 && strcmp(a2, "list") == 0) {
+                fputs(
+                    "[{\"Name\":\"podman-machine-default\",\"Port\":5555}]\n", stdout
+                );
+                return 0;
+            }
+            if (strcmp(a1, "machine") == 0 && strcmp(a2, "inspect") == 0) {
+                fputs("false\n", stdout);
+                return 0;
+            }
+            if (strcmp(a1, "--connection") == 0 && strcmp(a3, "compose") == 0 &&
+                argc > 4 && strcmp(argv[4], "version") == 0) {
+                for (int i = 5; i < argc; i++) {
+                    if (strcmp(argv[i], "--short") == 0) {
+                        fputs("2.30.0\n", stdout);
+                        return 0;
+                    }
+                }
+                fputs("Docker Compose version v2.30.0\n", stdout);
+                return 0;
+            }
+        } else if (strcmp(base, "docker") == 0) {
+            if (strcmp(a1, "context") == 0 && strcmp(a2, "ls") == 0) {
+                fputs(
+                    "{\"Name\":\"colima\",\"DockerEndpoint\":\"unix:///tmp/colima.sock\"}\n"
+                    "{\"Name\":\"desktop-linux\",\"DockerEndpoint\":\"unix:///tmp/desktop-linux.sock\"}\n",
+                    stdout
+                );
+                return 0;
+            }
+            if (strcmp(a1, "context") == 0 && strcmp(a2, "inspect") == 0) {
+                const char *ctx = a3;
+                if (strcmp(ctx, "--") == 0) ctx = argc > 4 ? argv[4] : "";
+                if (strcmp(ctx, "colima") == 0 || strcmp(ctx, "desktop-linux") == 0) {
+                    printf(
+                        "[{\"Name\":\"%s\",\"Endpoints\":{\"docker\":"
+                        "{\"Host\":\"unix:///tmp/%s.sock\",\"SkipTLSVerify\":false}}}]\n",
+                        ctx, ctx
+                    );
+                    return 0;
+                }
+            }
+            if (strcmp(a1, "compose") == 0 && strcmp(a2, "version") == 0) {
+                for (int i = 3; i < argc; i++) {
+                    if (strcmp(argv[i], "--short") == 0) {
+                        fputs("2.30.0\n", stdout);
+                        return 0;
+                    }
+                }
+                fputs("Docker Compose version v2.30.0\n", stdout);
+                return 0;
+            }
+        } else if (strcmp(base, "docker-compose") == 0) {
+            if (strcmp(a1, "version") == 0) {
+                for (int i = 2; i < argc; i++) {
+                    if (strcmp(argv[i], "--short") == 0) {
+                        fputs("2.30.0\n", stdout);
+                        return 0;
+                    }
+                }
+                fputs("Docker Compose version v2.30.0\n", stdout);
+                return 0;
+            }
+        }
+    }
+    if (sock[0] && !is_set("FAKE_INFO_PID_FILE") &&
+        !is_set("FAKE_INFO_SLEEP") && !is_set("FAKE_STOP_STALL")) {
+        int rc = send_rpc(sock, 'E', 0, argc, argv);
+        if (rc >= 0) return rc;
+    }
+    return exec_python(1, argc, argv, FAKE_LAUNCHER);
+}
+
+int main(int argc, char **argv) {
+    const char *slash = strrchr(argv[0], '/');
+    const char *base = slash ? slash + 1 : argv[0];
+    char sock[4096];
+    sock[0] = '\0';
+    read_sock_path(argv[0], sock, sizeof(sock));
+    if (strcmp(base, "python3") == 0) {
+        return dispatch_python3(sock, argc, argv);
+    }
+    if (strcmp(base, "podman") == 0 || strcmp(base, "docker") == 0 ||
+        strcmp(base, "docker-compose") == 0) {
+        return dispatch_engine(base, sock, argc, argv);
+    }
+    if (argc < 4) return 125;
+    int rc = send_rpc(argv[1], argv[2][0], argv[3][0] == '1', argc - 4, argv + 4);
+    return rc < 0 ? 125 : rc;
+}
 """
 
 
-def _build_sock_client(cache: Path) -> Path | None:
+def _build_sock_client(cache: Path, launcher: Path) -> Path | None:
+    bin_file = cache / "sockclient"
+    if bin_file.exists():
+        return bin_file
     cc = shutil.which("cc")
     if not cc:
         return None
-    c_file = cache / "sockclient.c"
-    bin_file = cache / "sockclient"
-    c_file.write_text(_SOCK_CLIENT_C.lstrip())
+    pid = os.getpid()
+    c_file = cache / f".sockclient.{pid}.c"
+    tmp_bin = cache / f".sockclient.{pid}.bin"
+    header = (
+        f"static const char *const REAL_PYTHON = {json.dumps(sys.executable)};\n"
+        f"static const char *const FAKE_LAUNCHER = {json.dumps(str(launcher))};\n"
+    )
+    c_file.write_text(header + _SOCK_CLIENT_C.lstrip())
     res = subprocess.run(
-        [cc, "-O2", str(c_file), "-o", str(bin_file)],
+        [cc, "-O2", str(c_file), "-o", str(tmp_bin)],
         capture_output=True,
         check=False,
     )
-    return bin_file if res.returncode == 0 and bin_file.exists() else None
+    c_file.unlink(missing_ok=True)
+    if res.returncode != 0 or not tmp_bin.exists():
+        tmp_bin.unlink(missing_ok=True)
+        return None
+    tmp_bin.chmod(0o555)
+    try:
+        tmp_bin.replace(bin_file)
+    except OSError:
+        tmp_bin.unlink(missing_ok=True)
+    return bin_file if bin_file.exists() else None
 
 
-def _ensure_cached_fake_engine() -> Path:
-    cache = _fake_cache_dir()
-    wrapper = cache / "fake-engine.sh"
-    if wrapper.exists():
-        return wrapper
+def _ensure_shared_fake_assets(cache: Path) -> tuple[Path, Path, Path]:
+    """Create cache-shared fake engine scripts and sockclient once per cache dir."""
     impl = cache / "fake_engine_impl.py"
-    impl.write_text(f"GLUETUN_ENV = {gluetun_environment()!r}\n" + _FAKE_ENGINE_PY)
-    py_compile.compile(str(impl), doraise=True)
-    spec = importlib.util.spec_from_file_location("fake_engine_impl", impl)
-    assert spec and spec.loader
-    impl_module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(impl_module)
-    sock_path, _short_dir = _start_fake_engine_server(cache, impl_module)
-    sock_client = _build_sock_client(cache)
+    sock_client = cache / "sockclient"
+    wrapper = cache / "fake-engine.sh"
     py_wrapper = cache / "fake-python3.sh"
-    piped_cmds = (
-        "gluetun-settings|qbt-preferences|namespace-snapshot|"
-        "ipv6-global-routes|compose-settings|monitor-inspect-batch|"
-        "compose-countries|runtime-fields|control-status|sanitize-lines"
-    )
-    arg_only_cmds = (
-        "canonical-ipv4|canonical-ipv6|validate-https-url|validate-countries|"
-        "runtime-record|docker-loopback-version|env-value|compose-files"
-    )
-    skip_fast = (
-        "${TEST_PRODUCTION_HELPERS:-}"
-        "${FAKE_INFO_PID_FILE:-}${FAKE_INFO_SLEEP:-}"
-        "${FAKE_PODMAN_COMPOSE_CHILD:-}"
-    )
-    fast_py_block = ""
-    if sock_client is not None:
-        fast_py_block = f"""
-            if [ -S {str(sock_path)!r} ] && [ -z "{skip_fast}" ]; then
-              case "${{2:-}}" in
-                verified-engine|verified-compose)
-                  shift
-                  exec {str(sock_client)!r} {str(sock_path)!r} V 0 "$@"
-                  ;;
-                compose-inventory)
-                  case " $* " in
-                    *" --labels-file"*) ;;
-                    *)
-                      shift
-                      exec {str(sock_client)!r} {str(sock_path)!r} H 1 "$@"
-                      ;;
-                  esac
-                  ;;
-                {piped_cmds})
-                  shift
-                  exec {str(sock_client)!r} {str(sock_path)!r} H 1 "$@"
-                  ;;
-                {arg_only_cmds})
-                  shift
-                  exec {str(sock_client)!r} {str(sock_path)!r} H 0 "$@"
-                  ;;
-              esac
-            fi
-        """
-    write_executable(
+    if impl.exists() and sock_client.exists():
+        return sock_client, sock_client, impl
+    if impl.exists() and wrapper.exists() and py_wrapper.exists():
+        return wrapper, py_wrapper, impl
+    if not impl.exists():
+        tmp_impl = cache / f".fake_engine_impl.{os.getpid()}.py"
+        tmp_impl.write_text(
+            f"GLUETUN_ENV = {gluetun_environment()!r}\n" + _FAKE_ENGINE_PY
+        )
+        try:
+            tmp_impl.replace(impl)
+        except OSError:
+            tmp_impl.unlink(missing_ok=True)
+        py_compile.compile(str(impl), doraise=True)
+    launcher = cache / "fake-engine.py"
+    if not launcher.exists():
+        tmp_launcher = cache / f".fake-engine.{os.getpid()}.py"
+        tmp_launcher.write_text(
+            f"import os, sys\nsys.path.insert(0, {str(cache)!r})\n"
+            "import fake_engine_impl\n"
+            "raise SystemExit(fake_engine_impl.run_fake_engine("
+            "sys.argv, dict(os.environ), sys.stdout, sys.stderr))\n"
+        )
+        try:
+            tmp_launcher.replace(launcher)
+        except OSError:
+            tmp_launcher.unlink(missing_ok=True)
+    built_client = _build_sock_client(cache, launcher)
+    if built_client is not None:
+        return built_client, built_client, impl
+    _write_atomic_executable(
         py_wrapper,
         f"""
         #!/bin/sh
         case "${{1:-}}" in
-          */lib/stack_helpers.py|*/lib/stack_entry.py)
-            {fast_py_block}
-            exec {sys.executable} -S "$@"
-            ;;
-          */lib/cli_main.py|*/lib/monitor-files.py|*/lib/geoip-lookup.py|*/lib/select-countries.py)
+          */lib/stack_helpers.py|*/lib/stack_entry.py|*/lib/cli_main.py|*/lib/monitor-files.py|*/lib/geoip-lookup.py|*/lib/select-countries.py)
             exec {sys.executable} -S "$@"
             ;;
         esac
         exec {sys.executable} "$@"
         """,
     )
-    launcher = cache / "fake-engine.py"
-    launcher.write_text(
-        f"import os, sys\nsys.path.insert(0, {str(cache)!r})\n"
-        "import fake_engine_impl\n"
-        "raise SystemExit(fake_engine_impl.run_fake_engine("
-        "sys.argv, dict(os.environ), sys.stdout, sys.stderr))\n"
-    )
-    meta_vars = (
-        "${RUNTIME_METADATA_LOG:-}${FAKE_METADATA_FAILS_AFTER_ECHO:-}"
-        "${FAKE_METADATA_FAILS_AFTER_VM:-}${FAKE_ENDPOINT_AFTER_ECHO:-}"
-        "${FAKE_METADATA_OVERSIZED:-}${FAKE_CONNECTIONS:-}"
-        "${FAKE_CONTEXT_EXIT:-}${FAKE_DOCKER_CONTEXTS:-}"
-        "${FAKE_MACHINE_LIST_EXIT:-}${FAKE_MACHINES:-}"
-        "${FAKE_MACHINE_INSPECT_EXIT:-}${FAKE_MACHINE_ROOTFUL:-}"
-        "${FAKE_COMPOSE_PLUGIN_MISSING:-}${FAKE_COMPOSE_VERSION:-}"
-        "${FAKE_STANDALONE_VERSION:-}${FAKE_PODMAN_COMPOSE_VERSION_OUTPUT:-}"
-    )
-    default_conn = (
-        '[{"Name":"podman-machine-default","Default":true,'
-        '"URI":"ssh://user@127.0.0.1:5555/run/user/501/podman/podman.sock",'
-        '"Identity":"/tmp/fake-podman-identity"}]'
-    )
-    docker_ctx_fmt = (
-        '[{"Name":"%s","Endpoints":{"docker":'
-        '{"Host":"unix:///tmp/%s.sock","SkipTLSVerify":false}}}]'
-    )
-    fast_engine_line = ""
-    if sock_client is not None:
-        fast_engine_line = (
-            f"if [ -S {str(sock_path)!r} ] && "
-            f'[ -z "${{FAKE_INFO_PID_FILE:-}}${{FAKE_INFO_SLEEP:-}}'
-            f'${{FAKE_STOP_STALL:-}}" ]; then '
-            f'exec {str(sock_client)!r} {str(sock_path)!r} E 0 "$0" "$@"; fi'
-        )
-    write_executable(
+    _write_atomic_executable(
         wrapper,
         f"""
         #!/bin/sh
-        if [ -z "{meta_vars}" ]; then
-          engine=${{0##*/}}
-          case "$engine:${{1:-}}:${{2:-}}:${{3:-}}" in
-            podman:system:connection:list)
-              printf '%s\\n' '{default_conn}'
-              exit 0
-              ;;
-            podman:machine:list:*)
-              printf '[{{"Name":"podman-machine-default","Port":5555}}]\\n'
-              exit 0
-              ;;
-            podman:machine:inspect:*)
-              printf 'false\\n'
-              exit 0
-              ;;
-            docker:context:ls:*)
-              printf '{{"Name":"colima","DockerEndpoint":"unix:///tmp/colima.sock"}}\\n'
-              printf '{{"Name":"desktop-linux","DockerEndpoint":"unix:///tmp/desktop-linux.sock"}}\\n'
-              exit 0
-              ;;
-            docker:context:inspect:*)
-              ctx=${{3:-}}
-              [ "$ctx" != "--" ] || ctx=${{4:-}}
-              case "$ctx" in
-                colima|desktop-linux)
-                  printf '{docker_ctx_fmt}\\n' "$ctx" "$ctx"
-                  exit 0
-                  ;;
-              esac
-              ;;
-            docker:compose:version:*|docker-compose:version:*)
-              for _a in "$@"; do
-                if [ "$_a" = "--short" ]; then
-                  printf '2.30.0\\n'
-                  exit 0
-                fi
-              done
-              printf 'Docker Compose version v2.30.0\\n'
-              exit 0
-              ;;
-            podman:--connection:*:compose)
-              if [ "${{4:-}}" = "version" ]; then
-                for _a in "$@"; do
-                  if [ "$_a" = "--short" ]; then
-                    printf '2.30.0\\n'
-                    exit 0
-                  fi
-                done
-                printf 'Docker Compose version v2.30.0\\n'
-                exit 0
-              fi
-              ;;
-          esac
-        fi
-        {fast_engine_line}
         exec {sys.executable} -S {str(launcher)!r} "$0" "$@"
         """,
     )
-    return wrapper
+    return wrapper, py_wrapper, impl
+
+
+def _ensure_cached_fake_engine() -> tuple[Path, Path, Path]:
+    """Ensure shared fake binaries and this worker's isolated Unix-socket server."""
+    global _WORKER_SOCK_PATH
+    cache = _fake_cache_dir()
+    engine_bin, py_bin, impl = _ensure_shared_fake_assets(cache)
+    if _WORKER_SOCK_PATH is None or not _WORKER_SOCK_PATH.exists():
+        _WORKER_SOCK_PATH, _short_dir = _start_fake_engine_server(cache, impl)
+    return engine_bin, py_bin, _WORKER_SOCK_PATH
+
+
+def prepare_shared_cache(cache_dir: Path) -> None:
+    """Pre-build and pre-warm shared fake executables once before worker spawn."""
+    global _FAKE_CACHE_DIR
+    compileall.compile_dir(str(LIB), quiet=1)
+    os.environ[SHARED_CACHE_ENV] = str(cache_dir)
+    _FAKE_CACHE_DIR = cache_dir
+    engine_bin, py_bin, _ = _ensure_shared_fake_assets(cache_dir)
+    static_scripts = {
+        "fake-runtime-curl.sh": _FAKE_RUNTIME_CURL_SH,
+        "fake-checker-curl.sh": _FAKE_CHECKER_CURL_SH,
+        "fake-sleep.sh": _FAKE_SLEEP_SH,
+        "fake-date.sh": _FAKE_DATE_SH,
+        "fake-spawn-date.sh": _FAKE_SPAWN_DATE_SH,
+        "fake-osascript.sh": _FAKE_OSASCRIPT_SH,
+    }
+    for name, body in static_scripts.items():
+        _ensure_cached_file(name, body)
+
+    # Pre-warm newly created executables once in parallel so macOS provenance
+    # vetting finishes before worker processes start running tests.
+    from concurrent.futures import ThreadPoolExecutor
+
+    warm_dir = cache_dir / ".warm"
+    warm_dir.mkdir(exist_ok=True)
+    warm_podman = warm_dir / "podman"
+    warm_podman.unlink(missing_ok=True)
+    warm_podman.symlink_to(engine_bin)
+    warm_osa = warm_dir / "osascript"
+    warm_osa.unlink(missing_ok=True)
+    warm_osa.symlink_to(cache_dir / "fake-osascript.sh")
+    warm_cmds: list[list[str]] = [
+        [str(warm_podman), "system", "connection", "list"],
+        [str(cache_dir / "fake-runtime-curl.sh"), "-w", "%{http_code}"],
+        [str(cache_dir / "fake-checker-curl.sh"), "-w", "%{http_code}"],
+        [str(cache_dir / "fake-sleep.sh"), "0"],
+        [str(cache_dir / "fake-date.sh"), "-u", "+%Y-%m-%dT%H:%M:%SZ"],
+        [str(warm_osa)],
+    ]
+    if py_bin != engine_bin:
+        warm_cmds.append([str(py_bin), "-S", "-c", ""])
+    with ThreadPoolExecutor(max_workers=len(warm_cmds)) as pool:
+        list(
+            pool.map(
+                lambda cmd: subprocess.run(cmd, capture_output=True, check=False),
+                warm_cmds,
+            )
+        )
+    shutil.rmtree(warm_dir, ignore_errors=True)
 
 
 _FAKE_CHECKER_CURL_SH = r"""
@@ -2223,17 +2833,17 @@ def install_fake_runtime_curl(fake_bin: Path) -> None:
 
 
 def install_fake_podman(fake_bin: Path) -> None:
-    wrapper = _ensure_cached_fake_engine()
+    engine_bin, py_bin, sock_path = _ensure_cached_fake_engine()
+    (fake_bin / ".sock-path").write_text(f"{sock_path}\n")
     # Every fixture intercepts both engines and the standalone provider so a
     # routing bug cannot fall through to an installed live Docker binary.
     for name in ("podman", "docker", "docker-compose"):
         target = fake_bin / name
         target.unlink(missing_ok=True)
-        target.symlink_to(wrapper)
-    py_wrapper = _fake_cache_dir() / "fake-python3.sh"
+        target.symlink_to(engine_bin)
     py_target = fake_bin / "python3"
     if not py_target.exists():
-        py_target.symlink_to(py_wrapper)
+        py_target.symlink_to(py_bin)
     if not (fake_bin / "osascript").exists():
         _symlink_cached(
             fake_bin, "osascript", "fake-osascript.sh", _FAKE_OSASCRIPT_SH
@@ -2468,7 +3078,7 @@ class MonitorFixture(ScriptTestCase):
         env_file.chmod(0o600)
         # The checker and the teardown are stubs because the monitor's own
         # behaviour under test is *which* of them it invokes, and with what.
-        write_executable(
+        write_cached_executable(
             project / "check-connection.sh",
             "#!/bin/sh\n"
             'printf "check\\n" >>"$CHECK_LOG"\n'
@@ -2478,7 +3088,7 @@ class MonitorFixture(ScriptTestCase):
             '"$FAKE_CHECK_REASON" >"$STACK_CHECKER_REPORT_FILE"\n'
             'exit "${FAKE_CHECK_EXIT:-0}"\n',
         )
-        write_executable(
+        write_cached_executable(
             project / "stop-stack.sh",
             "#!/bin/sh\n"
             'printf "stop-stack %s\\n" "$*" >>"$STOP_LOG"\n'
@@ -2569,7 +3179,7 @@ class MonitorFixture(ScriptTestCase):
     def install_changing_route(self, fake_bin: Path) -> None:
         # The first call describes one default route, every later call another,
         # so a host-network change lands deterministically between two ticks.
-        write_executable(
+        write_cached_executable(
             fake_bin / "route",
             r"""
             #!/usr/bin/env python3
@@ -2609,7 +3219,7 @@ class MonitorFixture(ScriptTestCase):
 
     def route_sequence(self, root: Path):
         sequence = self.monitor_sequence(root, [{}, {}, {}, {}])
-        write_executable(
+        write_cached_executable(
             root / "bin/route",
             """
             #!/usr/bin/env python3
@@ -2643,13 +3253,13 @@ class MonitorFixture(ScriptTestCase):
         fake_bin.mkdir()
         project = build_start_stack_project(root)
         order_log = root / "order.log"
-        write_executable(project / "update-geoip.sh", "#!/bin/sh\nexit 0\n")
-        write_executable(
+        write_cached_executable(project / "update-geoip.sh", "#!/bin/sh\nexit 0\n")
+        write_cached_executable(
             project / "check-connection.sh",
             '#!/bin/sh\nprintf "check\\n" >>"$ORDER_LOG"\nexit 0\n',
         )
-        write_executable(project / "monitor-stack.sh", monitor_script)
-        write_executable(
+        write_cached_executable(project / "monitor-stack.sh", monitor_script)
+        write_cached_executable(
             project / "stop-stack.sh",
             '#!/bin/sh\nprintf "rollback\\n" >>"$ORDER_LOG"\nexit 0\n',
         )
@@ -2672,11 +3282,12 @@ class MonitorFixture(ScriptTestCase):
         root = self.temporary_directory()
         project = self.build_monitor_project(root)
         install_fake_podman(root / "bin")
-        shutil.copy2(REPO / "stop-stack.sh", project / "stop-stack.sh")
+        link_project_script(REPO / "stop-stack.sh", project / "stop-stack.sh")
         (project / "compose.yaml").write_text("name: gluetun-stack\nservices: {}\n")
         _symlink_cached(
             root / "bin", "curl", "fake-curl-exit7.sh", "#!/bin/sh\nexit 7\n"
         )
+        _symlink_cached(root / "bin", "sleep", "fake-sleep.sh", _FAKE_SLEEP_SH)
         env = monitor_environment(root)
         env["FAKE_COMPOSE_DOWN_MARKER"] = str(root / "down")
         return root, project, env
@@ -2725,25 +3336,25 @@ class TrackerSyncFixture(ScriptTestCase):
         fake_bin = root / "bin"
         fake_bin.mkdir()
         (root / "trackers.txt").write_bytes(tracker_list.encode())
-        write_executable(
+        write_cached_executable(
             fake_bin / "timeout",
             r"""
-            #!/usr/bin/env python3
-            import os
-            import sys
-
+            #!/bin/sh
             # Drop `-k <seconds>` and the duration, then run what is left.
-            args = sys.argv[1:]
-            while args and args[0].startswith("-"):
-                args.pop(0)
-                if args:
-                    args.pop(0)
-            if args:
-                args.pop(0)
-            os.execvp(args[0], args)
+            while [ "$#" -gt 0 ]; do
+              case "$1" in
+                -*)
+                  shift
+                  [ "$#" -eq 0 ] || shift
+                  ;;
+                *) break ;;
+              esac
+            done
+            [ "$#" -eq 0 ] || shift
+            exec "$@"
             """,
         )
-        write_executable(
+        write_cached_executable(
             fake_bin / "wget",
             r"""
             #!/usr/bin/env python3

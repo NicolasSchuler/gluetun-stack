@@ -336,7 +336,7 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         requires_stop=True,
         status_field="dns_block_surveillance",
         cli_placeholder="on|off",
-        help_summary="Opt-in Gluetun DNS surveillance blocking",
+        help_summary="Legacy Gluetun DNS surveillance toggle (obsolete upstream)",
     ),
     SettingSpec(
         key="AUTO_START_VM",
@@ -498,13 +498,21 @@ OVERRIDABLE_SETTINGS = (
 )
 
 
-def verb_exported_overrides(raw: list[str]) -> int:
-    """`exported-overrides ENV_FILE`: name the saved settings the shell overrides."""
-    (env_file,) = expect_args("exported-overrides", raw, 1)
-    saved = parse_dotenv_raw(Path(env_file)) if Path(env_file).is_file() else {}
+def exported_overrides(env_file: Path) -> list[str]:
+    """Return overridable setting keys whose shell export differs from .env/default."""
+    saved = parse_dotenv_raw(env_file) if env_file.is_file() else {}
+    overridden: list[str] = []
     for key in OVERRIDABLE_SETTINGS:
         exported = os.environ.get(key)
         stored = dotenv_lookup(saved, key) or CONFIG_SPECS[key]["default"]
         if exported and exported != stored:
-            print(key)
+            overridden.append(key)
+    return overridden
+
+
+def verb_exported_overrides(raw: list[str]) -> int:
+    """`exported-overrides ENV_FILE`: name the saved settings the shell overrides."""
+    (env_file,) = expect_args("exported-overrides", raw, 1)
+    for key in exported_overrides(Path(env_file)):
+        print(key)
     return 0

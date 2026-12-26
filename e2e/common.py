@@ -7,6 +7,7 @@ import dataclasses
 import datetime as dt
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -493,6 +494,32 @@ def initialize_isolated_stack_home(
         state_dir=state_dir,
         timeout=30,
     )
+
+
+def create_isolated_home(state_dir: Path) -> Path:
+    """Create a validated isolated E2E home directory with owner-only mode 0700."""
+    validated = validate_isolated_home(state_dir)
+    validated.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with suppress(OSError):
+        validated.chmod(0o700)
+    return validated
+
+
+def register_isolated_home_cleanup(
+    registry: CleanupRegistry, state_dir: Path
+) -> None:
+    """Remove an auto-created isolated E2E home after stack teardown finishes.
+
+    Register BEFORE `register_stack_stop_cleanup` because CleanupRegistry runs
+    callbacks in LIFO order.
+    """
+    validated = validate_isolated_home(state_dir)
+
+    def _remove_home() -> None:
+        if validated.exists():
+            shutil.rmtree(validated, ignore_errors=True)
+
+    registry.add(_remove_home)
 
 
 def register_stack_stop_cleanup(

@@ -184,9 +184,13 @@ so only `gluetun` (from [`compose.yaml`](../compose.yaml)) and `vpn-proxy` run.
   `gluetun-vpn-clients` retain a container-network kill switch.
 - **Pinned upstream:** `vpn-proxy` holds the upstream credentials and has a
   normal route to the internet, so it must never follow a name to another
-  host. It resolves `gluetun-proxy-upstream` once at startup, accepts only a
-  private address on a directly connected network, and never resolves it
-  again. If the name isn’t resolvable yet, clients get `502` until it is.
+  host. It disables search-domain inheritance (`dns_search: [.]`), excludes
+  both its default-route bridge and its own locally verified
+  `gluetun-vpn-clients` interface (`PROXY_CLIENTS_SELF_HOST=vpn-proxy-clients-net`),
+  resolves `gluetun-proxy-upstream` once at startup, accepts only a single
+  private address on `proxy-upstream`, and never resolves it again. If the
+  name isn’t uniquely resolvable on `proxy-upstream`, clients get `502` until
+  it is.
 - **SSRF & header filtering:** [`gluetun/proxy-guard.py`](../gluetun/proxy-guard.py)
   runs in `vpn-proxy` (`docker.io/library/python:3-alpine`) **outside**
   Gluetun’s namespace, starts with only `DAC_OVERRIDE`, `SETGID`, `SETUID`
@@ -498,10 +502,14 @@ line said `STOPPED:`. [Respond to a leak](troubleshooting.md#exit-3-4-leak)
 
 ### How results combine
 
-[`check-connection.sh`](../check-connection.sh) re-executes in its own
-process group. Preparation, qBittorrent, IPv6 and IPv4 each run in a
-separate worker group. `SIGHUP`, `SIGINT` or `SIGTERM` stops the active
-group and exits `129`, `130` or `143`.
+[`check-connection.sh`](../check-connection.sh) delegates to the single-process
+Python verifier ([`checker.py`](../lib/gluetun_stack/checker.py),
+[`checker_proxy.py`](../lib/gluetun_stack/checker_proxy.py),
+[`checker_qbt.py`](../lib/gluetun_stack/checker_qbt.py), and
+[`checker_egress.py`](../lib/gluetun_stack/checker_egress.py)), which tracks
+each child subprocess in its own process group. `SIGHUP`, `SIGINT` or `SIGTERM`
+stops all active probe groups, cleans up any throwaway VM probe container, and
+exits `129`, `130` or `143` (respecting inherited `SIG_IGN`).
 
 Preparation includes stopped containers and compares namespaces via
 `readlink /proc/self/ns/net`. When Gluetun is running, a missing or
@@ -510,8 +518,8 @@ status until containment and leak probes run. Otherwise, the checker
 combines results in priority order.
 
 1. A confirmed leak (`3` or `4`).
-2. An observed Web UI, Gluetun authentication, firewall or qBittorrent safety failure (`1`).
-3. A deferred preparation or qBittorrent not-ready state (`5`).
+2. An observed Web UI, proxy, Gluetun authentication, firewall or qBittorrent safety failure (`1`).
+3. A deferred preparation or qBittorrent not-ready state (`5`), **only** when containment and leak baselines were verified (or VPN/proxy egress was confirmed blocked); if containment or a live baseline is unverified, it returns `2` (`UNKNOWN`).
 4. Any remaining inconclusive check (`2`).
 5. All required checks passed (`0`).
 
@@ -613,13 +621,13 @@ the script allows up to five five-second probes.
 
 | File | Responsibility | Selected constants in code |
 | --- | --- | --- |
-| [`start-stack.sh`](../start-stack.sh) | Preflight, VPN selection, startup and monitor handoff | Poll intervals, binding request timeout, 45-second handoff |
-| [`check-connection.sh`](../check-connection.sh) | Verification and leak shutdown | Expected ports and HTTP deadlines |
-| [`stop-stack.sh`](../stop-stack.sh) | Ordered teardown | Stop order, 10-second fallback grace, five Web UI probes |
+| [`start-stack.sh`](../start-stack.sh) | Thin entry wrapper delegating to [`startup.py`](../lib/gluetun_stack/startup.py) & [`startup_preflight.py`](../lib/gluetun_stack/startup_preflight.py) | Poll intervals, binding request timeout, 45-second handoff |
+| [`check-connection.sh`](../check-connection.sh) | Thin entry wrapper delegating to [`checker.py`](../lib/gluetun_stack/checker.py), [`checker_qbt.py`](../lib/gluetun_stack/checker_qbt.py), [`checker_proxy.py`](../lib/gluetun_stack/checker_proxy.py), [`checker_egress.py`](../lib/gluetun_stack/checker_egress.py) | Expected ports and HTTP deadlines |
+| [`stop-stack.sh`](../stop-stack.sh) | Thin entry wrapper delegating to [`teardown.py`](../lib/gluetun_stack/teardown.py) | Stop order, 10-second fallback grace, five Web UI probes |
 | [`monitor-stack.sh`](../monitor-stack.sh) | Watch local changes, including split routes via `route -n get` | [Monitor settings](configuration.md#monitor-stacksh) |
 | [`update-geoip.sh`](../update-geoip.sh) | DB-IP City Lite download | URL, retries, current and previous monthly releases |
-| [`stack-compose.sh`](../stack-compose.sh) | Operator wrapper, also sourced by the lifecycle scripts, checker and monitor | Lock-free commands |
-| [`lib/container-runtime.sh`](../lib/container-runtime.sh) | Engine targeting, preflight, switch checks, immediate stop, lifecycle lock | Project name `gluetun-stack` |
+| [`stack-compose.sh`](../stack-compose.sh) | Operator wrapper delegating to [`compose_cli.py`](../lib/gluetun_stack/compose_cli.py), also sourced by `monitor-stack.sh` | Lock-free commands |
+| [`lib/container-runtime.sh`](../lib/container-runtime.sh) | Shared shell runtime helpers sourced by `monitor-stack.sh` and entry wrappers | Project name `gluetun-stack` |
 | [`lib/stack_helpers.py`](../lib/stack_helpers.py), [`lib/stack_entry.py`](../lib/stack_entry.py) | Entry points for the helper verbs the shell scripts call | Verb table in [`helper_verbs.py`](../lib/gluetun_stack/helper_verbs.py) |
 | [`lib/cli_main.py`](../lib/cli_main.py) | Entry point for the `gluetun-stack` commands written in Python | Command table in [`cli/__init__.py`](../lib/gluetun_stack/cli/__init__.py) |
 | [`lib/gluetun_stack/`](../lib/gluetun_stack/) | Shared parsers, rules and checks, one module per area; [`cli/`](../lib/gluetun_stack/cli/) holds one module per command | `QBT_SETTINGS` in [`qbt_policy.py`](../lib/gluetun_stack/qbt_policy.py), country grammar in [`catalog.py`](../lib/gluetun_stack/catalog.py) |

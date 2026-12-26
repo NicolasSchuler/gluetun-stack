@@ -64,7 +64,16 @@ EOF
   esac
   case "${monitor_ps_cmd:-}" in
     *"$3"*) ;;
-    *) return 1 ;;
+    *)
+      if [ -n "${4:-}" ]; then
+        case "${monitor_ps_cmd:-}" in
+          *"$4"*) ;;
+          *) return 1 ;;
+        esac
+      else
+        return 1
+      fi
+      ;;
   esac
   monitor_utc_actual=$(printf '%s %s %s %s %s' "$monitor_ls1" "$monitor_ls2" "$monitor_ls3" "$monitor_ls4" "$monitor_ls5" | tr -s ' ' | sed 's/^ *//; s/ *$//')
   [ -n "$monitor_utc_actual" ] || return 1
@@ -97,7 +106,8 @@ monitor_checker_record() {
 }
 
 monitor_checker_holder() {
-  monitor_process_holder "$monitor_checker_pid_file" "$monitor_checker_started_file" check-connection.sh
+  monitor_process_holder "$monitor_checker_pid_file" "$monitor_checker_started_file" \
+    check-connection.sh check-cli
 }
 
 monitor_checker_clear() {

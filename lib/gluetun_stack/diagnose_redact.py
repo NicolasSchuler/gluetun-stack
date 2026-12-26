@@ -60,7 +60,7 @@ _SID_COOKIE_RE = re.compile(r"(?i)\bSID=[A-Za-z0-9._~+/=-]+")
 _BYTEARRAY_RE = re.compile(r"@ByteArray\([^)\r\n]*\)")
 _SENSITIVE_KV_RE = re.compile(
     r"(?i)\b("
-    r"PrivateKey|PresharedKey|WIREGUARD_PRIVATE_KEY|WIREGUARD_PRESHARED_KEY|"
+    r"Private\s*Key|Preshared\s*Key|WIREGUARD_PRIVATE_KEY|WIREGUARD_PRESHARED_KEY|"
     r"HTTPPROXY_USER|HTTPPROXY_PASSWORD|Password_PBKDF2|web_ui_password|"
     r"password|passwd|secret|token|api_key"
     r")(\s*[=:]\s*)([^\s,;'\"}\]]+)"

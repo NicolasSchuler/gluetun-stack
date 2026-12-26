@@ -493,6 +493,7 @@ class ComposeTests(ScriptTestCase):
         self.assertEqual(
             proxy_guard["networks"], ["default", "proxy-upstream", "vpn-clients"]
         )
+        self.assertEqual(proxy_guard["dns_search"], ['"."'])
         self.assertEqual(proxy_gluetun["networks"], ["default", "proxy-upstream"])
         self.assertNotIn("vpn-clients", proxy_gluetun["networks"])
         proxy_guard_env = compose_environment(proxy_file, "vpn-proxy")

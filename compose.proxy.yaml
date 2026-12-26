@@ -52,14 +52,18 @@ services:
     pids_limit: 256
     mem_limit: 256m
     read_only: true
+    dns_search:
+      - "."
     tmpfs:
       - /tmp:size=1m,noexec,nosuid,nodev
     ports:
       - "127.0.0.1:${VPN_PROXY_PORT:-8888}:8888/tcp"
     networks:
-      - default
-      - proxy-upstream
-      - vpn-clients
+      default: {}
+      proxy-upstream: {}
+      vpn-clients:
+        aliases:
+          - vpn-proxy-clients-net
     entrypoint:
       - python3
       - -I
@@ -76,6 +80,7 @@ services:
       PROXY_LISTEN_ADDRESS: "0.0.0.0:8888"
       PROXY_UPSTREAM_HOST: gluetun-proxy-upstream
       PROXY_UPSTREAM_PORT: "8889"
+      PROXY_CLIENTS_SELF_HOST: vpn-proxy-clients-net
       PROXY_DROP_UID: "65534"
       PROXY_DROP_GID: "65534"
       TZ: "${TZ:-Europe/Berlin}"

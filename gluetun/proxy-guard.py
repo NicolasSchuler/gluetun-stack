@@ -52,53 +52,28 @@ ALLOWED_HTTP_METHODS = frozenset(
 )
 
 BLOCKED_SUFFIXES = (
-    "localhost",
-    "local",
-    "localdomain",
-    "internal",
-    "arpa",
-    "lan",
-    "intranet",
-    "corp",
-    "home",
-    "podman",
+    "localhost", "local", "localdomain", "internal", "arpa",
+    "lan", "intranet", "corp", "home", "podman",
 )
 
-HOP_BY_HOP_HEADERS = frozenset(
-    {
-        "connection",
-        "proxy-connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailers",
-        "upgrade",
-        "x-forwarded-for",
-        "forwarded",
-        "via",
-    }
-)
+HOP_BY_HOP_HEADERS = frozenset({
+    "connection", "proxy-connection", "keep-alive", "proxy-authenticate",
+    "proxy-authorization", "te", "trailers", "upgrade",
+    "x-forwarded-for", "forwarded", "via",
+})
 
 DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 TLD_LABEL_RE = re.compile(r"^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})\Z")
 NUMERIC_IPV4_LABEL_RE = re.compile(r"^(?:0[xX][0-9A-Fa-f]+|[0-9]+)\Z")
 
-NON_PUBLIC_IPV4_NETS = (
-    ipaddress.IPv4Network("0.0.0.0/8"),
-    ipaddress.IPv4Network("10.0.0.0/8"),
-    ipaddress.IPv4Network("100.64.0.0/10"),
-    ipaddress.IPv4Network("127.0.0.0/8"),
-    ipaddress.IPv4Network("169.254.0.0/16"),
-    ipaddress.IPv4Network("172.16.0.0/12"),
-    ipaddress.IPv4Network("192.0.0.0/24"),
-    ipaddress.IPv4Network("192.0.2.0/24"),
-    ipaddress.IPv4Network("192.168.0.0/16"),
-    ipaddress.IPv4Network("198.18.0.0/15"),
-    ipaddress.IPv4Network("198.51.100.0/24"),
-    ipaddress.IPv4Network("203.0.113.0/24"),
-    ipaddress.IPv4Network("224.0.0.0/4"),
-    ipaddress.IPv4Network("240.0.0.0/4"),
+NON_PUBLIC_IPV4_NETS = tuple(
+    ipaddress.IPv4Network(cidr)
+    for cidr in (
+        "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+        "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24",
+        "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24",
+        "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+    )
 )
 
 IPV6_GLOBAL_UNICAST = ipaddress.IPv6Network("2000::/3")
@@ -555,12 +530,19 @@ class ProxyTelemetry:
 
 
 def _on_link_networks(route_table: str) -> list[ipaddress.IPv4Network]:
-    """Networks this container reaches directly, from /proc/net/route."""
-    networks: list[ipaddress.IPv4Network] = []
+    """On-link IPv4 networks on interfaces without a default gateway route.
+
+    Excludes any interface carrying a 0.0.0.0/0 default route (such as the
+    internet-routed `default` bridge used to publish the loopback host port)
+    so upstream pinning can never select the VM gateway or a peer on `default`.
+    """
+    default_ifaces: set[str] = set()
+    on_link_entries: list[tuple[str, ipaddress.IPv4Network]] = []
     for line in route_table.splitlines()[1:]:
         fields = line.split()
         if len(fields) < 8:
             continue
+        iface = fields[0]
         try:
             flags = int(fields[3], 16)
             if not (flags & 1):  # RTF_UP
@@ -568,26 +550,31 @@ def _on_link_networks(route_table: str) -> list[ipaddress.IPv4Network]:
             destination, gateway, mask = (
                 socket.ntohl(int(fields[at], 16)) for at in (1, 2, 7)
             )
-            if gateway == 0 and mask != 0:
+            if destination == 0 and mask == 0:
+                default_ifaces.add(iface)
+            elif gateway == 0 and mask != 0:
                 net = ipaddress.IPv4Network(
                     f"{ipaddress.IPv4Address(destination)}/{ipaddress.IPv4Address(mask)}",
                     strict=False,
                 )
-                networks.append(net)
+                on_link_entries.append((iface, net))
         except ValueError:
             continue
-    return networks
+    return [net for iface, net in on_link_entries if iface not in default_ifaces]
+
+
+def _local_bindable_ipv4(address: ipaddress.IPv4Address) -> bool:
+    """Return True only when this container's own network namespace owns address."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.bind((str(address), 0))
+        except OSError:
+            return False
+        return True
 
 
 class _UpstreamConnector:
-    """Connects to Gluetun at one address that is chosen once and never changed.
-
-    vpn-proxy also sits on a normal bridge so its port can be published. If the
-    Gluetun name ever stopped resolving locally, the query could be forwarded to
-    the host's DNS, and a public answer would send client traffic outside the
-    VPN. The address must therefore be private and on a directly attached
-    network, and later DNS answers are never consulted.
-    """
+    """Pin Gluetun once to a unique private address on a non-default internal net."""
 
     def __init__(
         self,
@@ -595,10 +582,16 @@ class _UpstreamConnector:
         port: int,
         *,
         route_table: Path = Path("/proc/net/route"),
+        exclude_self_host: str = "",
+        local_bind_check: Callable[
+            [ipaddress.IPv4Address], bool
+        ] = _local_bindable_ipv4,
     ) -> None:
         self._host = host
         self._port = port
         self._route_table = route_table
+        self._exclude_self_host = exclude_self_host.strip()
+        self._local_bind_check = local_bind_check
         self._lock = threading.Lock()
         self._address: str | None = None
         with contextlib.suppress(ValueError):
@@ -611,20 +604,44 @@ class _UpstreamConnector:
                 self._address = self._resolve()
             return self._address
 
+    def _excluded_networks(
+        self, networks: list[ipaddress.IPv4Network]
+    ) -> set[ipaddress.IPv4Network]:
+        if not self._exclude_self_host:
+            return set()
+        infos = socket.getaddrinfo(
+            self._exclude_self_host, None, socket.AF_INET, socket.SOCK_STREAM
+        )
+        excluded = {
+            net
+            for info in infos
+            if self._local_bind_check(addr := ipaddress.IPv4Address(info[4][0]))
+            for net in networks
+            if addr in net
+        }
+        if not excluded:
+            raise OSError("could not identify excluded client network")
+        return excluded
+
     def _resolve(self) -> str:
         infos = socket.getaddrinfo(
             self._host, self._port, socket.AF_INET, socket.SOCK_STREAM
         )
         networks = _on_link_networks(self._route_table.read_text(encoding="ascii"))
-        for info in infos:
-            address = ipaddress.IPv4Address(info[4][0])
-            if (
-                address.is_private
-                and not address.is_loopback
-                and not address.is_link_local
-                and any(address in net for net in networks)
-            ):
-                return str(address)
+        excluded = self._excluded_networks(networks)
+        allowed = [net for net in networks if net not in excluded]
+        candidates = {
+            str(addr)
+            for info in infos
+            if (addr := ipaddress.IPv4Address(info[4][0])).is_private
+            and not addr.is_loopback
+            and not addr.is_link_local
+            and any(addr in net for net in allowed)
+        }
+        if len(candidates) > 1:
+            raise OSError("upstream resolved ambiguously to multiple on-link addresses")
+        if len(candidates) == 1:
+            return next(iter(candidates))
         raise OSError("upstream does not resolve to a directly attached network")
 
     def connect(
@@ -1586,6 +1603,7 @@ def main() -> int:
     )
     upstream_host = os.environ.get("PROXY_UPSTREAM_HOST", "gluetun").strip()
     upstream_port = _parse_port(os.environ.get("PROXY_UPSTREAM_PORT", "8889"))
+    clients_self_host = os.environ.get("PROXY_CLIENTS_SELF_HOST", "").strip()
     if not upstream_host:
         raise ValueError("PROXY_UPSTREAM_HOST must not be empty")
 
@@ -1596,7 +1614,9 @@ def main() -> int:
     )
     shared_slots = threading.BoundedSemaphore(MAX_ACTIVE_CONNECTIONS)
     shared_pending = _PendingConnections()
-    shared_connector = _UpstreamConnector(upstream_host, upstream_port)
+    shared_connector = _UpstreamConnector(
+        upstream_host, upstream_port, exclude_self_host=clients_self_host
+    )
     try:
         shared_connector.pin()
     except OSError as exc:

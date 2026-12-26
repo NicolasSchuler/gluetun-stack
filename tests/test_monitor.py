@@ -16,6 +16,7 @@ from support import (
     MonitorFixture,
     compose_service,
     install_fake_podman,
+    link_project_script,
     monitor_environment,
     read_json_lines,
     write_executable,
@@ -34,7 +35,7 @@ class MonitorTests(MonitorFixture):
                                   MONITOR_BACKSTOP_SECONDS="0",
                                   MONITOR_MAX_TICKS="4")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.lines(root / "check.log"), ["check", "check"])
+        self.assertEqual(self.lines(root / "check.log"), ["check", "check", "check"])
         self.assertIn("live check (the stack recovered",
                       (project / ".monitor/monitor.log").read_text())
 
@@ -123,7 +124,10 @@ class MonitorTests(MonitorFixture):
                     MONITOR_UNHEALTHY_GRACE_SECONDS="1", MONITOR_MAX_TICKS="4",
                 )
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertEqual(self.lines(root / "check.log"), ["check"])
+                expected_checks = (
+                    ["check"] if missing == "gluetun" else ["check", "check"]
+                )
+                self.assertEqual(self.lines(root / "check.log"), expected_checks)
                 self.assertEqual(self.lines(root / "stop.log"),
                                  ["stop-stack --timeout 0"])
                 self.assertNotIn("the project's containers are gone",
@@ -317,15 +321,17 @@ class MonitorTests(MonitorFixture):
         project = self.build_monitor_project(root)
         fake_bin = root / "bin"
         install_fake_podman(fake_bin)
-        (project / "check-connection.sh").write_bytes(
-            (REPO / "check-connection.sh").read_bytes()
+        link_project_script(
+            REPO / "check-connection.sh", project / "check-connection.sh"
         )
         result = self.run_monitor(
             project, fake_bin, root, TMPDIR=str(root / "absent"), MONITOR_MAX_TICKS="1"
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         log = (project / ".monitor/monitor.log").read_text()
-        self.assertIn("UNKNOWN: could not create a temporary checker state file", log)
+        self.assertIn(
+            "UNKNOWN: could not create a temporary checker state directory", log
+        )
         self.assertEqual(self.lines(root / "stop.log"), [])
         self.assertEqual(self.engine_stops(root), [])
 
@@ -402,7 +408,10 @@ class MonitorTests(MonitorFixture):
             set -eu
             project_dir=$(cd -- "$(dirname -- "$0")" && pwd)
             . "$project_dir/lib/container-runtime.sh"
-            stack_lifecycle_lock "$@" || exit 1
+            if [ "${STACK_LIFECYCLE_PID:-}" != "$$" ]; then
+              exec python3 "$project_dir/lib/stack_entry.py" lifecycle-exec \
+                "$project_dir" "$project_dir/${0##*/}" "$@"
+            fi
             printf 'stop-stack %s\\n' "$*" >>"$STOP_LOG"
             """,
         )
@@ -588,13 +597,13 @@ class MonitorTests(MonitorFixture):
                 self.assertEqual(status["state"], "leak")
                 self.assertEqual(status["monitor"]["last_exit_code"], expected)
 
-    def test_a_degraded_stack_is_never_probed(self) -> None:
+    def test_stopped_gluetun_is_not_probed_until_degraded_teardown(self) -> None:
         root = self.temporary_directory()
         project = self.build_monitor_project(root)
         fake_bin = root / "bin"
         install_fake_podman(fake_bin)
         state = root / "state.json"
-        state.write_text(json.dumps({"gluetun-id": {"health": "unhealthy"}}))
+        state.write_text(json.dumps({"gluetun-id": {"running": False}}))
 
         result = self.run_monitor(
             project,
@@ -605,15 +614,215 @@ class MonitorTests(MonitorFixture):
             MONITOR_MAX_TICKS="6",
         )
 
-        # While degraded the checker must never run: its own running and
-        # health assertions would fail and read as a verdict about a stack that
-        # might have recovered seconds later.
+        # When Gluetun itself is not running there is no live namespace to
+        # probe; honor the grace window and tear down if it persists.
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(self.lines(root / "check.log"), [])
         self.assertEqual(self.lines(root / "stop.log"), ["stop-stack --timeout 0"])
         log = (project / ".monitor/monitor.log").read_text()
         self.assertIn("degraded state", log)
         self.assertIn("stayed degraded", log)
+
+    def test_degraded_running_gluetun_tears_down_immediately_on_fail_or_leak(
+        self,
+    ) -> None:
+        # While Gluetun is running in a degraded state (unhealthy Gluetun or
+        # stopped sibling service), check-connection.sh must still run so a
+        # firewall failure (1) or leak (3/4) tears down immediately instead of
+        # hiding behind MONITOR_UNHEALTHY_GRACE_SECONDS (180s).
+        cases = [
+            (
+                "unhealthy-gluetun-fail-1",
+                {"gluetun-id": {"health": "unhealthy"}},
+                1,
+                True,
+            ),
+            (
+                "unhealthy-gluetun-leak-3",
+                {"gluetun-id": {"health": "unhealthy"}},
+                3,
+                False,
+            ),
+            (
+                "unhealthy-gluetun-leak-4",
+                {"gluetun-id": {"health": "unhealthy"}},
+                4,
+                True,
+            ),
+            ("stopped-sync-fail-1", {"sync-id": {"running": False}}, 1, True),
+        ]
+        for label, degraded_state, checker_rc, expect_stop_script in cases:
+            with self.subTest(case=label):
+                root = self.temporary_directory()
+                project = self.build_monitor_project(root)
+                fake_bin = root / "bin"
+                install_fake_podman(fake_bin)
+                write_executable(
+                    project / "check-connection.sh",
+                    "#!/bin/sh\n"
+                    'echo check >>"$CHECK_LOG"\n'
+                    f"exit {checker_rc}\n",
+                )
+                state = root / "state.json"
+                state.write_text(json.dumps(degraded_state))
+                result = self.run_monitor(
+                    project,
+                    fake_bin,
+                    root,
+                    FAKE_INSPECT_STATE_FILE=str(state),
+                    MONITOR_UNHEALTHY_GRACE_SECONDS="180",
+                    MONITOR_MAX_TICKS="3",
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(self.lines(root / "check.log"), ["check"])
+                if expect_stop_script:
+                    self.assertEqual(
+                        self.lines(root / "stop.log"), ["stop-stack --timeout 0"]
+                    )
+                else:
+                    self.assertEqual(self.lines(root / "stop.log"), [])
+
+        # A NOT READY (5) degraded probe honors the grace window without early
+        # teardown, keeps status=degraded, and tears down once grace expires.
+        nr_root = self.temporary_directory()
+        nr_project = self.build_monitor_project(nr_root)
+        nr_bin = nr_root / "bin"
+        install_fake_podman(nr_bin)
+        write_executable(
+            nr_project / "check-connection.sh",
+            '#!/bin/sh\necho check >>"$CHECK_LOG"\nexit 5\n',
+        )
+        nr_state = nr_root / "state.json"
+        nr_state.write_text(json.dumps({"gluetun-id": {"health": "unhealthy"}}))
+        nr_result = self.run_monitor(
+            nr_project,
+            nr_bin,
+            nr_root,
+            FAKE_INSPECT_STATE_FILE=str(nr_state),
+            MONITOR_UNHEALTHY_GRACE_SECONDS="180",
+            MONITOR_MAX_TICKS="2",
+        )
+        self.assertEqual(nr_result.returncode, 0, nr_result.stderr)
+        self.assertEqual(self.lines(nr_root / "check.log"), ["check"])
+        self.assertEqual(self.lines(nr_root / "stop.log"), [])
+        nr_status = json.loads((nr_project / ".monitor/status.json").read_text())
+        self.assertEqual(nr_status["state"], "degraded")
+
+    def test_degraded_signature_drift_retriggers_safety_check(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        # Tick 1: degraded (probe returns 5 -> cached).
+        # Tick 2: same degraded state (must not re-probe).
+        # Tick 3: Gluetun restarts/mutates while still degraded -> re-probes
+        # and returns 1 -> immediate teardown before 180s grace.
+        sequence = self.monitor_sequence(
+            root,
+            [
+                {"gluetun-id": {"health": "unhealthy"}},
+                {"gluetun-id": {"health": "unhealthy"}},
+                {"gluetun-id": {"health": "unhealthy", "restart_count": 1}},
+            ],
+        )
+        write_executable(
+            project / "check-connection.sh",
+            "#!/bin/sh\n"
+            'echo check >>"$CHECK_LOG"\n'
+            'count=$(wc -l <"$CHECK_LOG" | tr -d " ")\n'
+            'if [ "$count" -eq 1 ]; then exit 5; fi\n'
+            "exit 1\n",
+        )
+        result = self.run_monitor(
+            project,
+            fake_bin,
+            root,
+            **sequence,
+            MONITOR_UNHEALTHY_GRACE_SECONDS="180",
+            MONITOR_MAX_TICKS="4",
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.lines(root / "check.log"), ["check", "check"])
+        self.assertEqual(self.lines(root / "stop.log"), ["stop-stack --timeout 0"])
+        log = (project / ".monitor/monitor.log").read_text()
+        self.assertIn("the degraded stack changed", log)
+
+    def test_stray_running_extra_container_does_not_cause_clean_exit(self) -> None:
+        # With VPN_PROXY_ENABLED=0, active services are gluetun/qbittorrent/
+        # trackers-sync. If those disappear while a stray vpn-proxy container
+        # remains running, the monitor must NOT exit 0 ("containers are gone");
+        # it must stay in degraded mode and tear down the stray project.
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        sequence = self.monitor_sequence(
+            root,
+            [
+                {"missing": ["gluetun", "qbittorrent", "trackers-sync"]},
+                {"missing": ["gluetun", "qbittorrent", "trackers-sync"]},
+                {"missing": ["gluetun", "qbittorrent", "trackers-sync"]},
+            ],
+        )
+        result = self.run_monitor(
+            project,
+            fake_bin,
+            root,
+            **sequence,
+            FAKE_EXTRA_SERVICES="vpn-proxy",
+            MONITOR_UNHEALTHY_GRACE_SECONDS="1",
+            MONITOR_MAX_TICKS="4",
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.lines(root / "stop.log"), ["stop-stack --timeout 0"])
+        log = (project / ".monitor/monitor.log").read_text()
+        self.assertNotIn("the project's containers are gone", log)
+        self.assertIn("degraded state", log)
+
+    def test_immediate_stop_includes_extra_running_containers_alongside_active(
+        self,
+    ) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        write_executable(
+            project / "stop-stack.sh",
+            """
+            #!/bin/sh
+            set -eu
+            project_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+            . "$project_dir/lib/container-runtime.sh"
+            if [ "${STACK_LIFECYCLE_PID:-}" != "$$" ]; then
+              exec python3 "$project_dir/lib/stack_entry.py" lifecycle-exec \
+                "$project_dir" "$project_dir/${0##*/}" "$@"
+            fi
+            printf 'stop-stack %s\\n' "$*" >>"$STOP_LOG"
+            """,
+        )
+        monitor_dir = project / ".monitor"
+        monitor_dir.mkdir(mode=0o700)
+        guard = os.open(monitor_dir / "lifecycle.guard", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.run_monitor(
+                project,
+                fake_bin,
+                root,
+                FAKE_CHECK_EXIT="1",
+                FAKE_EXTRA_SERVICES="vpn-proxy",
+                MONITOR_MAX_TICKS="2",
+                MONITOR_ALERT_COMMAND=":",
+            )
+        finally:
+            os.close(guard)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        stops = self.engine_stops(root)
+        self.assertGreaterEqual(len(stops), 1)
+        self.assertEqual(
+            stops[0], ["0", "proxy-id", "qbt-id", "sync-id", "gluetun-id"]
+        )
 
     def test_the_monitor_exits_when_the_project_is_gone(self) -> None:
         root = self.temporary_directory()
@@ -939,7 +1148,7 @@ class MonitorTests(MonitorFixture):
             MONITOR_MAX_TICKS="4", MONITOR_BACKSTOP_SECONDS="0",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.lines(root / "check.log"), ["check"] * 2)
+        self.assertEqual(self.lines(root / "check.log"), ["check"] * 3)
         self.assertEqual(self.lines(root / "stop.log"), [])
         self.assertIn("degraded state", (project / ".monitor/monitor.log").read_text())
 
@@ -1703,11 +1912,13 @@ print(schedule[min(tick, len(schedule) - 1)])
                 {"gluetun-id": {"health": "unhealthy"}},
                 {"gluetun-id": {"health": "unhealthy"}},
                 {},
+                {},
             ],
         )
-        # Degrades at t=1020, sleeps to t=4000 (>180s grace), still degraded on
-        # wake tick 3, then recovers at tick 4 (t=4020).
-        self._install_tick_clock(fake_bin, [1000, 1000, 1020, 4000, 4020])
+        # Degrades at t=1020, sleeps to t=4000 (>180s grace, runs degraded
+        # safety check on wake), recovers at tick 4 (t=4020, rate-limited), and
+        # completes the recovery verification at tick 5 (t=4080).
+        self._install_tick_clock(fake_bin, [1000, 1000, 1020, 4000, 4020, 4080])
         result = self.run_monitor(
             project,
             fake_bin,
@@ -1717,13 +1928,14 @@ print(schedule[min(tick, len(schedule) - 1)])
             MONITOR_UNHEALTHY_GRACE_SECONDS="180",
             MONITOR_MIN_CHECK_INTERVAL_SECONDS="60",
             MONITOR_BACKSTOP_SECONDS="0",
-            MONITOR_MAX_TICKS="4",
+            MONITOR_MAX_TICKS="5",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.lines(root / "stop.log"), [])
-        self.assertEqual(self.lines(root / "check.log"), ["check", "check"])
+        self.assertEqual(self.lines(root / "check.log"), ["check", "check", "check"])
         log = (project / ".monitor/monitor.log").read_text()
         self.assertIn("extended recovery grace window after wake (1/3)", log)
+        self.assertIn("live check (the stack is degraded (safety check))", log)
         self.assertIn("live check (the stack recovered from a degraded state)", log)
 
     def test_persistent_post_wake_degraded_still_tears_down_after_grace(self) -> None:
@@ -1920,6 +2132,90 @@ raise SystemExit(0 if seen == 0 else {exit_code})
             (project / ".monitor/status.json").read_text(encoding="utf-8")
         )
         self.assertEqual(status.get("tracker_mode"), "private")
+
+    def test_wake_clears_cached_degraded_signature_and_rechecks(self) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        sequence = self.monitor_sequence(
+            root,
+            [
+                {},
+                {"gluetun-id": {"health": "unhealthy"}},
+                {"gluetun-id": {"health": "unhealthy"}},
+            ],
+        )
+        write_executable(
+            project / "check-connection.sh",
+            f"""
+            #!/usr/bin/env python3
+            from pathlib import Path
+            log = Path({str(root / "check.log")!r})
+            seen = len(log.read_text().splitlines()) if log.exists() else 0
+            with log.open("a") as fh:
+                fh.write("check\\n")
+            raise SystemExit(0 if seen == 0 else 5)
+            """,
+        )
+        # Tick 1 healthy at t=1000 (initial check); tick 2 degraded at t=1100
+        # (passes min_check_interval=60, caches degraded_checked_signature);
+        # tick 3 after wake jump at t=4700 with IDENTICAL degraded signature ->
+        # wake must clear degraded_checked_signature and run a third check.
+        self._install_tick_clock(fake_bin, [1000, 1000, 1100, 4700])
+        result = self.run_monitor(
+            project,
+            fake_bin,
+            root,
+            **sequence,
+            MONITOR_TICK_SECONDS="20",
+            MONITOR_UNHEALTHY_GRACE_SECONDS="180",
+            MONITOR_MIN_CHECK_INTERVAL_SECONDS="60",
+            MONITOR_BACKSTOP_SECONDS="0",
+            MONITOR_MAX_TICKS="3",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lines(root / "check.log"), ["check", "check", "check"])
+        self.assertEqual(self.lines(root / "stop.log"), [])
+
+    def test_initial_verification_retries_without_min_check_interval_delay(
+        self,
+    ) -> None:
+        root = self.temporary_directory()
+        project = self.build_monitor_project(root)
+        fake_bin = root / "bin"
+        install_fake_podman(fake_bin)
+        sequence = self.monitor_sequence(root, [{}, {}])
+        write_executable(
+            project / "check-connection.sh",
+            f"""
+            #!/usr/bin/env python3
+            from pathlib import Path
+            log = Path({str(root / "check.log")!r})
+            seen = len(log.read_text().splitlines()) if log.exists() else 0
+            with log.open("a") as fh:
+                fh.write("check\\n")
+            raise SystemExit(2 if seen == 0 else 0)
+            """,
+        )
+        # Tick 1 at t=1000 gets UNKNOWN (2); tick 2 at t=1020 (< 60s
+        # MONITOR_MIN_CHECK_INTERVAL_SECONDS) must still retry initial
+        # verification so it can finish within the 45s handoff window.
+        self._install_tick_clock(fake_bin, [1000, 1000, 1020])
+        result = self.run_monitor(
+            project,
+            fake_bin,
+            root,
+            **sequence,
+            MONITOR_TICK_SECONDS="20",
+            MONITOR_MIN_CHECK_INTERVAL_SECONDS="60",
+            MONITOR_BACKSTOP_SECONDS="0",
+            MONITOR_MAX_TICKS="2",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.lines(root / "check.log"), ["check", "check"])
+        log = (project / ".monitor/monitor.log").read_text(encoding="utf-8")
+        self.assertIn("initial verification completed; the monitor is ready", log)
 
 
 if __name__ == "__main__":

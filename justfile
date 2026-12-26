@@ -113,6 +113,43 @@ install-hooks:
 # Run linters and all automated test suites
 check: lint test test-docker test-swift
 
+# Run Tier 1 real-engine integration E2E (no VPN credentials needed; runtime: colima, docker-desktop, podman)
+e2e-engine runtime="colima":
+  @case "{{runtime}}" in \
+    colima) engine="docker"; target="colima" ;; \
+    docker-desktop) engine="docker"; target="desktop-linux" ;; \
+    podman) engine="podman"; target="podman-machine-default" ;; \
+    *) printf 'FAIL: runtime must be colima, docker-desktop, or podman (got %s)\n' "{{runtime}}" >&2; exit 2 ;; \
+  esac; \
+  GLUETUN_ENGINE_E2E=1 python3 e2e/engine_integration_e2e.py --engine "$engine" --target "$target"
+
+# Run full live E2E verification (Tier 1 engine + Tier 2 Proton VPN + Tier 3 fault injection; disconnect Mac VPN first)
+e2e runtime="colima" wg_key="":
+  @case "{{runtime}}" in \
+    colima) engine="docker"; target="colima" ;; \
+    docker-desktop) engine="docker"; target="desktop-linux" ;; \
+    podman) engine="podman"; target="podman-machine-default" ;; \
+    *) printf 'FAIL: runtime must be colima, docker-desktop, or podman (got %s)\n' "{{runtime}}" >&2; exit 2 ;; \
+  esac; \
+  key="{{wg_key}}"; \
+  if [ -z "$key" ]; then \
+    if [ -f "$HOME/.local/share/gluetun-stack/secrets/wireguard_private_key" ]; then \
+      key="$HOME/.local/share/gluetun-stack/secrets/wireguard_private_key"; \
+    elif [ -f "secrets/wireguard_private_key" ]; then \
+      key="$PWD/secrets/wireguard_private_key"; \
+    else \
+      printf 'FAIL: no wireguard_private_key found; pass wg_key=/path/to/key-or-wg.conf\n' >&2; \
+      exit 2; \
+    fi; \
+  fi; \
+  case "$key" in \
+    *.conf) wg_flag="--wg-conf" ;; \
+    *) wg_flag="--wg-key-file" ;; \
+  esac; \
+  GLUETUN_ENGINE_E2E=1 python3 e2e/engine_integration_e2e.py --engine "$engine" --target "$target" && \
+  GLUETUN_LIVE_E2E=1 python3 e2e/live_vpn_e2e.py --engine "$engine" --target "$target" "$wg_flag" "$key" && \
+  GLUETUN_LIVE_E2E=1 python3 e2e/fault_injection_e2e.py --allow-fault-injection --runtimes "{{runtime}}" "$wg_flag" "$key"
+
 # Remove SwiftPM build trees, staging outputs, and local Python linter/test caches (preserves .env, .runtime.json, .monitor/, state/, and geoip/)
 clean:
   rm -rf macos-app/.build dist .ruff_cache .pytest_cache

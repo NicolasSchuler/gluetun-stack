@@ -1257,8 +1257,8 @@ struct CoreTests {
 
             VPN exit IP:       198.51.100.20
             Approx. location:  Buenos Aires, Argentina (DB-IP Lite)
-            Host public IP:    203.0.113.10
-            VM public IP:      203.0.113.10
+            Mac IP (no VPN):   203.0.113.10
+            VM IP (no VPN):    203.0.113.10
             """,
             stderr: "UNKNOWN: could not confirm TCP and UDP service on 127.0.0.1:53 for wildcard DNS sockets\n"
         )
@@ -1269,7 +1269,7 @@ struct CoreTests {
 
         let notReadyWithIPs = ProcessResult(
             exitCode: 5,
-            stdout: "VPN exit IP:       198.51.100.20\nVM public IP:      203.0.113.10\n",
+            stdout: "VPN exit IP:       198.51.100.20\nVM IP (no VPN):    203.0.113.10\n",
             stderr: "NOT READY: qBittorrent is parked on lo while the tunnel reconnects\n"
         )
         #expect(
@@ -1288,7 +1288,7 @@ struct CoreTests {
         // Without any verdict line, never expose informational or SHOW_IPS lines as errors.
         let ipsOnly = ProcessResult(
             exitCode: 2,
-            stdout: "PASS: ok\nHost public IP: 203.0.113.10\nVM public IP: 203.0.113.10\n",
+            stdout: "PASS: ok\nMac IP (no VPN): 203.0.113.10\nVM IP (no VPN): 203.0.113.10\n",
             stderr: ""
         )
         #expect(controller.firstActionableError(from: ipsOnly) == "Operation failed (exit 2)")

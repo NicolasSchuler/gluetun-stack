@@ -941,7 +941,7 @@ def qbt_sync_tracker_mode(config_root: Path, tracker_mode: str) -> str:
     return "updated" if updated_any else "unchanged"
 
 
-def _qbt_prepare_config_impl(
+def prepare_qbt_config_action(
     root: Path,
     relative_path: Path,
     seed: Path,
@@ -1146,7 +1146,7 @@ def qbt_prepare_config(
     tracker_mode: str = DEFAULT_TRACKER_MODE,
 ) -> tuple[bool, list[str]]:
     """Safely install seed if missing, enforce 0600, and validate settings."""
-    action, problems = _qbt_prepare_config_impl(
+    action, problems = prepare_qbt_config_action(
         root,
         relative_path,
         seed,
@@ -1537,7 +1537,7 @@ def verb_qbt_prepare_config(raw: list[str]) -> int:
             tracker_mode = clean.pop(0)
     root_arg, rel_arg, seed_arg = expect_args("qbt-prepare-config", clean, 3)
     try:
-        action, problems = _qbt_prepare_config_impl(
+        action, problems = prepare_qbt_config_action(
             Path(root_arg),
             Path(rel_arg),
             Path(seed_arg),

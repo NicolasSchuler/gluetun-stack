@@ -14,22 +14,27 @@ This table shows current live coverage by container runtime.
 
 | Area | Colima | Rootless Podman | Docker Desktop |
 | --- | --- | --- | --- |
-| Startup | [December 2026](#run-colima-december-2026-22-post-review) | Not run | Not run |
-| Isolation | [December 2026](#run-colima-december-2026-22-post-review) | Not run | Not run |
-| Leak containment | [December 2026](#run-colima-december-2026-22-post-review) | Not run | Not run |
-| Reconnect | [December 2026](#run-colima-december-2026-22-post-review) | Not run | Not run |
-| Monitor | [December 2026](#run-colima-december-2026-22-post-review) | Not run | Not run |
-| Teardown | [December 2026](#run-colima-december-2026-22-post-review) | Not run | Not run |
+| Startup | [December 2026](#run-colima-december-2026-26) | Not run | Not run |
+| Isolation | [December 2026](#run-colima-december-2026-26) | Not run | Not run |
+| Leak containment | [December 2026](#run-colima-december-2026-26) | Not run | Not run |
+| Reconnect | [December 2026](#run-colima-december-2026-26) | Not run | Not run |
+| Monitor | [December 2026](#run-colima-december-2026-26) | Not run | Not run |
+| Teardown | [December 2026](#run-colima-december-2026-26) | Not run | Not run |
 
 Isolation covers steps 2–7 of the [live procedure](#how-a-live-run-is-performed),
 plus the shared HTTP/SOCKS5h `vpn-proxy` guard (UID `65534`, `CapEff 0`,
-dual-homed `leak_risk` audit) and qBittorrent v5.3.1 host SNAT `403` boundary.
-`exit 3` leak shutdown was verified live; `exit 4` (unconfirmed/failed
-emergency stop) remains offline-tested only.
+`PROXY_CLIENTS_SELF_HOST` client-network exclusion, dual-homed `leak_risk`
+audit) and qBittorrent v5.3.2-1 host SNAT `403` boundary. `exit 3` leak
+shutdown was verified live; `exit 4` (unconfirmed/failed emergency stop)
+remains offline-tested only.
 
 ## Changed since the last live run
 
-Nothing that runs the stack. Not covered by the run:
+Minor pre-release code-review fixes verified offline (preserving inherited
+`SIG_IGN` across the single-process Python lifecycle/checker entry points so
+`nohup` and double-`Ctrl-C` startup rollbacks are never interrupted, reusing
+the already-loaded `.env` map for checker DNS validation, and avoiding a
+`/bin/sleep` subprocess in `teardown.py`). Not covered by the run:
 
 - The Mac app’s screens. They have automated tests, but nobody clicked
   through them during the run.
@@ -93,6 +98,45 @@ change summary above. Mirror only the month and year in the README
 [project status](../README.md#project-status).
 
 ## Runs
+
+<a id="run-colima-december-2026-26"></a>
+
+### Colima, December 2026 (full run after single-process Python core & review fixes)
+
+Run on 2026-12-26 on commit `e54858f` with uncommitted working-tree changes
+(`git status --short` non-empty), using `just e2e` across all three runners in
+[`e2e/`](../e2e/README.md) with mode-`0700` isolated homes under
+`~/.cache/gluetun-stack-e2e/` (automatically removed on teardown). All 25
+scenarios passed (`3m53s`) on identical image digests across all three tiers.
+
+Setup: Colima VM (macOS Virtualization.Framework, virtiofs), Docker 29.5.2 on
+Linux/arm64, Compose 5.8.1, default route on `en0` (no Mac VPN active). Images:
+
+- `docker.io/qmcgaw/gluetun:latest` (`198c490`): `qmcgaw/gluetun@sha256:c6e5137f3e678c597131bcd48b49d57c06427daeadc0381d9f2f2ed2d262fbf3`
+- `docker.io/qbittorrentofficial/qbittorrent-nox:latest` (`v5.3.2-1`): `qbittorrentofficial/qbittorrent-nox@sha256:6b5e82f11632e54ac0392b666f5592cdedfe2d4372eb55a02dcf35f906a12643`
+- `docker.io/library/python:3-alpine`: `python@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b`
+
+| Suite | Observed result |
+| --- | --- |
+| Real engine, no VPN (`6/6`) | Compose overlay validation matrix, isolated `vpn-proxy` + SOCKS5h guard (UID `65534`, `CapEff 0`, `PROXY_CLIENTS_SELF_HOST` client-network exclusion, zero-URL telemetry, dual-homed `leak_risk` audit), isolated qBittorrent `v5.3.2-1` contract, Gluetun `198c490` binary smoke, `observer.py` open/closed/single-port firewall detection, and in-flight connection containment (`post-rules.txt`) all passed. |
+| Live Proton VPN (`12/12`) | Isolated init, `CHECK_ONLY=1` dry run, full start with HTTP/SOCKS5h proxy + `/watch` + `WIREGUARD_MTU=1380` + `quad9,libredns`, standalone `check-connection.sh`, `gluetun-stack self-test` (`kill_switch`, `route`, `exit_address`, `torrent_address`, and `live_check` all `pass`), `run` / `run --socks5` + `proxy clients`, completion hooks + redacted `diagnose --check` + `upgrade-images --pull-only`, `reconnect` across `private` / `secure-core` / `port-forwarding-off` (each confirmed `monitor_ready=True`), `vpn-only` profile, and clean teardowns all passed. |
+| Deliberate faults (`7/7`) | PTY `SIGHUP` monitor survival (`19.6s`), parked-state `exit 5` + recovery, DNS containment under `raw` drop, 45s WireGuard UDP `51820` cut + recovery, deterministic leak tripwire `exit 3`, open-firewall `gluetun-stack self-test` drill (`exit 1`, `emergency_stop: pass`, zero containers remaining), and Gluetun `SIGKILL` `restart: "no"` all passed. |
+
+#### Observation limits
+
+- An earlier run on the same day caught that `monitor-stack.sh` gated
+  `initial verification` behind `MONITOR_MIN_CHECK_INTERVAL_SECONDS` (`60s` >
+  the `45s` handoff wait) during a transient proxy `UNKNOWN` on Secure Core,
+  and that `live_vpn_e2e.py` did not check `monitor.ready` after `reconnect`.
+  Both were fixed before the passing run above, where all three reconnects
+  completed with `monitor_ready=True`.
+- During the short fault-injection `self-test` drill no torrent peer reported
+  an address (`torrent_address: unknown`, allowed), while the Live Proton VPN
+  `self-test` confirmed `torrent_address: pass`.
+- Rootless Podman and Docker Desktop were not installed on the test Mac and
+  remain offline-verified only. Live `exit 4` (failed emergency stop),
+  `alerts` with a real push service, `prune-images`, and interactive macOS app
+  screens remain offline-verified only.
 
 <a id="run-colima-december-2026-22-post-review"></a>
 

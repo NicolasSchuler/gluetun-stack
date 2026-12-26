@@ -311,6 +311,9 @@ qbt_id=''
 sync_id=''
 proxy_id=''
 all_running=false
+gluetun_running=false
+extra_running=false
+extra_ids=''
 gluetun_health=missing
 proxy_health=healthy
 seen_signature=''
@@ -332,6 +335,9 @@ observe_stack() {
       sync_id) sync_id=$seen_value ;;
       proxy_id) proxy_id=$seen_value ;;
       all_running) all_running=$seen_value ;;
+      gluetun_running) gluetun_running=$seen_value ;;
+      extra_running) extra_running=$seen_value ;;
+      extra_ids) extra_ids=$seen_value ;;
       gluetun_health) gluetun_health=$seen_value ;;
       proxy_health) proxy_health=$seen_value ;;
       signature) seen_signature=$seen_value ;;
@@ -377,6 +383,12 @@ record_unknown() {
 stop_containers_immediately() {
   [ "$stack_runtime_initialized" -eq 1 ] || return 0
   set --
+  if [ -n "${extra_ids:-}" ]; then
+    # shellcheck disable=SC2086
+    for container_id in $extra_ids; do
+      [ -z "$container_id" ] || set -- "$@" "$container_id"
+    done
+  fi
   for container_id in "${proxy_id:-}" "${qbt_id:-}" "${sync_id:-}" "${gluetun_id:-}"; do
     [ -z "$container_id" ] || set -- "$@" "$container_id"
   done
@@ -452,6 +464,7 @@ check_reason_suffix() {
 
 run_check() {
   run_check_reason=$1
+  run_check_mode=${2:-normal}
   last_check_epoch=$(date +%s)
   log "running the live check ($run_check_reason)"
   monitor_report_dir=$(cd -- "$monitor_state_dir" && pwd -P 2>/dev/null) ||
@@ -476,6 +489,14 @@ run_check() {
     0)
       consecutive_unknown=0
       unknown_alerted=0
+      if [ "$run_check_mode" = "degraded" ]; then
+        last_tick_epoch=$(date +%s)
+        current_monitor_state=degraded
+        write_monitor_status degraded 0 "$checker_report_file"
+        [ -z "$checker_report_file" ] || rm -f "$checker_report_file" || :
+        log "the degraded safety check passed; waiting for recovery"
+        return 0
+      fi
       not_ready_since_epoch=0
       wake_grace_resets=0
       current_monitor_state=running
@@ -499,8 +520,13 @@ run_check() {
       ;;
     2)
       last_tick_epoch=$(date +%s)
-      current_monitor_state=unknown
-      write_monitor_status unknown 2 "$checker_report_file"
+      if [ "$run_check_mode" = "degraded" ]; then
+        current_monitor_state=degraded
+        write_monitor_status degraded 2 "$checker_report_file"
+      else
+        current_monitor_state=unknown
+        write_monitor_status unknown 2 "$checker_report_file"
+      fi
       [ -z "$checker_report_file" ] || rm -f "$checker_report_file" || :
       record_unknown "the live check could not be completed"
       return 1
@@ -530,6 +556,16 @@ run_check() {
       return 1
       ;;
     5)
+      if [ "$run_check_mode" = "degraded" ]; then
+        consecutive_unknown=0
+        unknown_alerted=0
+        last_tick_epoch=$(date +%s)
+        current_monitor_state=degraded
+        write_monitor_status degraded 5 "$checker_report_file"
+        [ -z "$checker_report_file" ] || rm -f "$checker_report_file" || :
+        log "NOT READY: the degraded stack is fail-closed; waiting for recovery"
+        return 0
+      fi
       # Not ready: fail-closed or mid-transition (qBittorrent parked on lo
       # during a reconnect, a forwarded port not yet applied, tun0 being
       # recreated). Not a verdict, so it gets the same grace window as a
@@ -556,8 +592,13 @@ run_check() {
       ;;
     *)
       last_tick_epoch=$(date +%s)
-      current_monitor_state=unknown
-      write_monitor_status unknown "$check_status" "$checker_report_file"
+      if [ "$run_check_mode" = "degraded" ]; then
+        current_monitor_state=degraded
+        write_monitor_status degraded "$check_status" "$checker_report_file"
+      else
+        current_monitor_state=unknown
+        write_monitor_status unknown "$check_status" "$checker_report_file"
+      fi
       [ -z "$checker_report_file" ] || rm -f "$checker_report_file" || :
       record_unknown "the live checker exited unexpectedly ($check_status)"
       return 1
@@ -609,6 +650,7 @@ next_backstop_epoch=$((start_epoch + backstop_seconds + $(random_jitter)))
 [ "$backstop_seconds" -gt 0 ] || next_backstop_epoch=2147483647
 
 baseline_signature=''
+degraded_checked_signature=''
 down_since_epoch=0
 pending_check_reason=''
 pending_teardown_reason=''
@@ -654,7 +696,7 @@ while :; do
   fi
 
   if [ "$unreadable" -eq 0 ] && [ -z "$pending_teardown_reason" ]; then
-    if [ -z "$gluetun_id$qbt_id$sync_id$proxy_id" ]; then
+    if [ -z "$gluetun_id$qbt_id$sync_id$proxy_id" ] && [ "$extra_running" != "true" ]; then
       if stack_runtime_preflight >/dev/null 2>&1; then
         log "the project's containers are gone; the monitor exits"
         exit 0
@@ -663,9 +705,11 @@ while :; do
     fi
   fi
   if [ "$unreadable" -eq 0 ]; then
-    if [ "$consecutive_unreadable" -gt 0 ] && [ -n "$baseline_signature" ] &&
-      [ -z "$pending_check_reason" ]; then
-      pending_check_reason='the containers became readable again'
+    if [ "$consecutive_unreadable" -gt 0 ]; then
+      degraded_checked_signature=''
+      if [ -n "$baseline_signature" ] && [ -z "$pending_check_reason" ]; then
+        pending_check_reason='the containers became readable again'
+      fi
     fi
     consecutive_unreadable=0
     unreadable_alerted=0
@@ -687,6 +731,7 @@ while :; do
       log "detected system wake or clock jump (+${tick_gap}s between ticks)"
       consecutive_unreadable=0
       unreadable_alerted=0
+      degraded_checked_signature=''
       if [ -n "$baseline_signature" ] && [ -z "$pending_check_reason" ]; then
         pending_check_reason='the system woke from sleep'
       fi
@@ -727,25 +772,40 @@ while :; do
       alert "the containers' state has been unreadable $consecutive_unreadable times in a row; the stack is running unwatched"
     fi
   elif [ "$all_running" != "true" ] || [ "$gluetun_health" != "healthy" ] || [ "$proxy_health" != "healthy" ]; then
-    # Never probe while degraded: the checker's own running and health
-    # assertions would fail and read as a verdict about the stack, tearing down
-    # a restart that might have recovered seconds later. Give it the grace
-    # window instead, and only act when it holds.
+    # While Gluetun itself is running, check-connection.sh defers NOT READY (5)
+    # until firewall, DNS, and egress leak checks complete, so a weakened kill
+    # switch or active leak still tears down immediately instead of hiding
+    # behind the degraded grace window.
     if [ "$current_monitor_state" != "degraded" ]; then
       current_monitor_state=degraded
       write_monitor_status degraded "${last_check_exit_code:-}" ""
     fi
     if [ "$down_since_epoch" -eq 0 ]; then
       down_since_epoch=$now
+      degraded_checked_signature=''
       log "degraded state (all running: $all_running, gluetun health: ${gluetun_health:-unknown}, proxy health: ${proxy_health:-unknown}); allowing ${unhealthy_grace_seconds}s to recover"
     fi
     if [ $((now - down_since_epoch)) -ge "$unhealthy_grace_seconds" ]; then
       teardown_stack "the stack stayed degraded for over ${unhealthy_grace_seconds}s and the monitor stopped the stack" ||
         record_unknown "the degraded stack could not be torn down"
+    elif [ "$gluetun_running" = "true" ] &&
+      [ "$seen_signature" != "$degraded_checked_signature" ] &&
+      [ $((now - last_check_epoch)) -ge "$min_check_interval_seconds" ]; then
+      degraded_reason='the stack is degraded (safety check)'
+      if [ -n "$degraded_checked_signature" ]; then
+        changed_parts=$(stack_runtime_helper signature-changes \
+          "$degraded_checked_signature" "$seen_signature" 2>/dev/null) || changed_parts=''
+        degraded_reason="the degraded stack changed${changed_parts:+: $changed_parts}"
+      fi
+      degraded_signature=$seen_signature
+      if run_check "$degraded_reason" degraded; then
+        degraded_checked_signature=$degraded_signature
+      fi
     fi
   else
     if [ "$down_since_epoch" -ne 0 ]; then
       down_since_epoch=0
+      degraded_checked_signature=''
       pending_check_reason='the stack recovered from a degraded state'
       log "the stack recovered from a degraded state"
     fi
@@ -756,9 +816,12 @@ while :; do
       # can land in the gap. The first state becomes a baseline, and
       # start-stack.sh hears that we are ready, only once a check holds for it:
       # startup's own if nothing has changed since, or else a new one.
+      # Do not throttle initial verification by min_check_interval_seconds (60s):
+      # startup/reconnect waits 45s for readiness, so a transient UNKNOWN or
+      # NOT READY must be able to retry on the next tick inside that window.
       if accept_startup_check; then
         become_ready "accepted the check that startup has just made"
-      elif [ $((now - last_check_epoch)) -ge "$min_check_interval_seconds" ]; then
+      else
         if run_check "initial verification"; then
           if unchanged_since "$current_signature"; then
             become_ready "initial verification completed"

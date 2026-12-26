@@ -348,7 +348,9 @@ class _FakeQbtServer:
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = int(self.server.server_address[1])
         self._thread = threading.Thread(
-            target=self.server.serve_forever, daemon=True
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
         )
 
     def __enter__(self) -> _FakeQbtServer:
@@ -1337,6 +1339,68 @@ class TorrentCLITests(ScriptTestCase):
                 )
             self.assertEqual(rc, 0)
             self.assertFalse(json.loads(buf.getvalue())["turtle_mode"])
+
+    def test_watch_events_stops_when_monitor_dies_or_degrades(self) -> None:
+        # When monitor-stack.sh dies without stop-stack.sh, status.json still
+        # holds "state": "running" while probe_monitor_live returns False.
+        # watch-events must exit immediately without polling or firing hooks.
+        cases = [
+            ("monitor-dead-stale-running", (False, None, False), "running"),
+            ("monitor-not-ready", (True, 4242, False), "running"),
+            ("monitor-live-degraded", (True, 4242, True), "degraded"),
+            ("monitor-live-unknown", (True, 4242, True), "unknown"),
+        ]
+        for label, probe_result, saved_state in cases:
+            with self.subTest(case=label):
+                state = self._make_state()
+                with (
+                    _FakeQbtServer() as srv,
+                    mock.patch.object(
+                        CLI_TORRENT, "require_verified_qbt_running", return_value=None
+                    ),
+                    mock.patch.object(
+                        CLI_TORRENT, "probe_monitor_live", return_value=probe_result
+                    ),
+                    mock.patch.object(
+                        CLI_TORRENT,
+                        "load_existing_status",
+                        return_value={"state": saved_state},
+                    ),
+                    mock.patch.object(
+                        CLI_TORRENT.hooks,
+                        "dispatch_completion",
+                        side_effect=AssertionError(
+                            "must not dispatch hooks when unmonitored or degraded"
+                        ),
+                    ),
+                ):
+                    srv.torrents = [
+                        {
+                            "hash": HASH_A,
+                            "name": "Completed ISO",
+                            "state": "uploading",
+                            "progress": 1.0,
+                            "size": 1000,
+                            "category": "",
+                            "content_path": "/downloads/iso",
+                            "save_path": "/downloads",
+                        }
+                    ]
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = CLI_TORRENT.manage_torrent(
+                            REPO,
+                            state,
+                            ["watch-events", "--once", "--json"],
+                            qbt_port=srv.port,
+                        )
+                    self.assertEqual(rc, 0)
+                    payload = json.loads(buf.getvalue())
+                    self.assertEqual(payload["count"], 0)
+                    torrent_info_calls = [
+                        r for r in srv.requests if "/torrents/info" in r["path"]
+                    ]
+                    self.assertEqual(torrent_info_calls, [])
 
 
 if __name__ == "__main__":

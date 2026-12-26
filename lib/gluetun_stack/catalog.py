@@ -371,43 +371,54 @@ def _parse_countries_for_mode(raw: list[str]) -> tuple[str, str, str]:
             raise ValueError(f"unexpected argument: {item}")
         index += 1
     if not all(k in values for k in ("catalog", "mode", "selected")):
-        raise ValueError("--catalog, --mode, and --selected are required")
+        raise ValueError(
+            "countries-for-mode requires --catalog, --mode, and --selected"
+        )
     if values["mode"] not in VPN_MODE_SWITCH_MAP:
         raise ValueError(f"unsupported mode: {values['mode']}")
     return values["catalog"], values["mode"], values["selected"]
 
 
+def validate_countries_csv(value: str) -> bool:
+    """Return True when every comma-separated country label is non-empty and safe."""
+    countries = [item.strip(" \t") for item in value.split(",")]
+    return bool(countries) and not any(
+        not item or not is_safe_country_name(item) for item in countries
+    )
+
+
+def validate_cities_csv(value: str) -> bool:
+    """Return True when optional comma-separated city labels are empty or all safe."""
+    if not value.strip():
+        return True
+    cities = [item.strip(" \t") for item in value.split(",")]
+    return not any(not item or not is_safe_city_name(item) for item in cities)
+
+
+def validate_hostnames_csv(value: str) -> bool:
+    """Return True when optional comma-separated hostnames are empty or all safe."""
+    if not value.strip():
+        return True
+    hosts = [item.strip(" \t").lower() for item in value.split(",")]
+    return not any(not item or not is_safe_hostname(item) for item in hosts)
+
+
 def verb_validate_countries(raw: list[str]) -> int:
     """`validate-countries LIST`: exit 1 unless every label is safe."""
     (value,) = expect_args("validate-countries", raw, 1)
-    countries = [item.strip(" \t") for item in value.split(",")]
-    if not countries or any(
-        not item or not is_safe_country_name(item) for item in countries
-    ):
-        return 1
-    return 0
+    return 0 if validate_countries_csv(value) else 1
 
 
 def verb_validate_cities(raw: list[str]) -> int:
     """`validate-cities LIST`: exit 1 unless every city label is safe."""
     (value,) = expect_args("validate-cities", raw, 1)
-    if not value.strip():
-        return 0
-    cities = [item.strip(" \t") for item in value.split(",")]
-    if any(not item or not is_safe_city_name(item) for item in cities):
-        return 1
-    return 0
+    return 0 if validate_cities_csv(value) else 1
 
 
 def verb_validate_hostnames(raw: list[str]) -> int:
     """`validate-hostnames LIST`: exit 1 unless every name is safe."""
     (value,) = expect_args("validate-hostnames", raw, 1)
-    if not value.strip():
-        return 0
-    hosts = [item.strip(" \t").lower() for item in value.split(",")]
-    if any(not item or not is_safe_hostname(item) for item in hosts):
-        return 1
-    return 0
+    return 0 if validate_hostnames_csv(value) else 1
 
 
 def verb_servers_for_selection(raw: list[str]) -> int:

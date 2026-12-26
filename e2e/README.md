@@ -25,6 +25,19 @@ All runners enforce the following pre-flight interlocks via `e2e/common.py`:
 
 ## Commands
 
+### Quick Start (`just`)
+
+Disconnect any active Mac VPN app first, ensure your container VM is running (for example `colima start`), and run all three tiers in one command:
+
+```sh
+just e2e
+# Optional: pick another runtime or pass an explicit Proton .conf / key file:
+just e2e colima /path/to/isolated-proton-wg.conf
+just e2e podman
+# Tier 1 only (real engine, no VPN credentials or internet egress needed):
+just e2e-engine
+```
+
 ### 1. Real-Engine, No-VPN Integration Suite (~2–3 min)
 
 Tests real Compose overlay rendering + mount validation, real `vpn-proxy` (UID `65534`, `CapEff == 0`, HTTP/SOCKS5h auth & SSRF, zero-URL telemetry, dual-homed `leak_risk` audit), real `qbittorrent-nox:latest` on an `internal: true` bridge, and `gluetun:latest` tool smoke:

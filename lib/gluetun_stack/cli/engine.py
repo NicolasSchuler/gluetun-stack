@@ -31,7 +31,7 @@ def probe_engine_running_containers(
     engine: str,
     name: str,
     *,
-    expected_endpoint: str | None = None,
+    expected_endpoint: str | None,
     include_all: bool = False,
     fail_on_error: bool = False,
 ) -> tuple[bool, list[str]]:
